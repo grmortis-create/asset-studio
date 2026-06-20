@@ -44,6 +44,7 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
   const ref = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const programmatic = useRef(false);   // true while WE auto-scroll, so onScroll doesn't mistake it for the user
+  const lastUp = useRef(0);             // last time the user wheeled UP — blocks snap-back re-engagement
   const restore = useRef<number | null>(null);
   const rowEls = useRef<Record<string, HTMLDivElement | null>>({});
   const [hlKey, setHlKey] = useState<string | null>(null);
@@ -156,10 +157,19 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
   return (
     <div
       ref={ref}
+      // Wheel fires ONLY for real user input (never our auto-scroll), so an upward wheel
+      // reliably means "I'm reading back — stop following" even mid-stream when the scroll
+      // event would be swallowed by our own auto-pin. This is what keeps the view where you
+      // left it while a new answer is still growing below.
+      onWheel={(e) => { if (e.deltaY < 0) { stick.current = false; lastUp.current = Date.now(); } }}
       onScroll={(e) => {
         if (programmatic.current) return;   // ignore our own auto-scroll; only the user unsticks the view
         const el = e.currentTarget;
-        stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+        const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+        if (!atBottom) { stick.current = false; return; }
+        // re-engage auto-follow only once you've settled at the bottom (not mid up-scroll),
+        // so a small wheel-up near the bottom doesn't immediately snap you back down
+        if (Date.now() - lastUp.current > 500) stick.current = true;
       }}
       // translateZ(0) keeps the scroller on one stable GPU layer so text AA doesn't
       // flip subpixel↔grayscale mid-scroll (the "letters get darker" flicker on a
