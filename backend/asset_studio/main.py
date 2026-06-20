@@ -1,0 +1,141 @@
+"""Asset Studio FastAPI application — REST + WebSocket control plane.
+
+Run:  python -m asset_studio.main      (or)   uvicorn asset_studio.main:app
+Serves the built frontend from ``frontend/dist`` when present, so the whole app
+is one local origin.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import __version__
+from .config import FRONTEND_DIST, settings
+from .events import bus
+from .jobs.queue import queue
+from .models import ProgressEvent, WSEventType
+from .routers import agent, catalog, jobs, mission, providers, system
+from .routers import services as services_router
+from .routers import settings as settings_router
+from .routers import setup as setup_router
+from .routers import skills as skills_router
+from .routers import uploads as uploads_router
+from .routers import workspace as workspace_router
+from .routers import ws
+from .system_stats import collect
+
+app = FastAPI(title="Asset Studio", version=__version__)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # local-first single-user; Electron + Vite dev server
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+for r in (system.router, providers.router, jobs.router, catalog.router,
+          settings_router.router, agent.router, mission.router,
+          services_router.router, setup_router.router, skills_router.router,
+          uploads_router.router, workspace_router.router, ws.router):
+    app.include_router(r)
+
+
+@app.get("/api/health")
+def health():
+    return {"ok": True, "version": __version__, "active_jobs": len(queue.active())}
+
+
+async def _stats_broadcaster():
+    """Push live system stats to all WS clients on an interval."""
+    while True:
+        try:
+            await bus.publish(ProgressEvent(type=WSEventType.stats, data=collect().model_dump()))
+        except Exception:
+            pass
+        await asyncio.sleep(2.0)
+
+
+async def _availability_warmer():
+    """Keep provider availability cached & current (local model servers may come
+    up after launch). Runs the parallel checks off the event loop."""
+    from .providers import registry
+
+    loop = asyncio.get_running_loop()
+    while True:
+        try:
+            await loop.run_in_executor(None, registry.warm_availability)
+        except Exception:
+            pass
+        await asyncio.sleep(25.0)
+
+
+@app.on_event("startup")
+async def _startup():
+    await queue.start()
+    # mark jobs left 'running'/'queued' by a previous process as failed
+    try:
+        from . import db
+
+        fixed = db.reconcile_orphans({j.id for j in queue.active()})
+        if fixed:
+            print(f"[startup] reconciled {fixed} orphaned job(s) from a previous run")
+    except Exception:
+        pass
+    app.state._stats_task = asyncio.create_task(_stats_broadcaster())
+    app.state._avail_task = asyncio.create_task(_availability_warmer())
+
+
+@app.on_event("shutdown")
+async def _shutdown():
+    for attr in ("_stats_task", "_avail_task"):
+        task = getattr(app.state, attr, None)
+        if task:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+    try:
+        from .services import manager
+        manager.stop_all_managed()
+    except Exception:
+        pass
+    try:
+        from . import cc_session
+        cc_session.shutdown_all()  # close live claude stdin pipes so children exit
+    except Exception:
+        pass
+    await queue.stop()
+
+
+# Serve the built SPA with client-side-routing fallback: deep URLs like
+# /workspace or /mission return index.html so a refresh stays on that tab.
+# Registered last so /api/* and /ws (added above) win.
+if FRONTEND_DIST.exists():
+    app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIST / "assets")), name="assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def spa(full_path: str):
+        if full_path.startswith("api") or full_path.startswith("ws"):
+            raise HTTPException(404, "not found")
+        candidate = FRONTEND_DIST / full_path
+        if full_path and candidate.is_file():
+            return FileResponse(candidate)
+        return FileResponse(FRONTEND_DIST / "index.html")
+
+
+def main():
+    import os
+    import uvicorn
+
+    # env overrides let the desktop launcher flip LAN access on/off without editing settings
+    host = os.environ.get("ASSET_STUDIO_HOST") or settings.get("host", "127.0.0.1")
+    port = int(os.environ.get("ASSET_STUDIO_PORT") or settings.get("port", 8777))
+    uvicorn.run("asset_studio.main:app", host=host, port=port, reload=False)
+
+
+if __name__ == "__main__":
+    main()

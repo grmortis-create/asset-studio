@@ -1,0 +1,172 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ---- Theme tokens (RGB channel triplets) ---- */
+:root,
+[data-theme="midnight"] {
+  color-scheme: dark;
+  --c-bg: 11 13 18;
+  --c-panel: 19 22 31;
+  --c-panel2: 26 30 43;
+  --c-line: 38 43 58;
+  --c-muted: 139 147 167;
+  --c-text: 230 233 240;
+  --c-brand: 110 168 254;
+  --c-brand600: 79 140 247;
+  --c-brand700: 58 111 217;
+  --c-accent: 157 123 255;
+  --c-ok: 62 207 142;
+  --c-warn: 245 166 35;
+  --c-danger: 245 101 101;
+}
+
+[data-theme="black"] {
+  color-scheme: dark;
+  --c-bg: 0 0 0;
+  --c-panel: 12 12 14;
+  --c-panel2: 20 20 24;
+  --c-line: 36 36 42;
+  --c-muted: 140 145 158;
+  --c-text: 233 236 242;
+  --c-brand: 110 168 254;
+  --c-brand600: 79 140 247;
+  --c-brand700: 58 111 217;
+  --c-accent: 167 139 250;
+  --c-ok: 52 211 153;
+  --c-warn: 245 166 35;
+  --c-danger: 248 113 113;
+}
+
+/* high-contrast: pure-black bg, white text */
+[data-theme="contrast"] {
+  color-scheme: dark;
+  --c-bg: 0 0 0;
+  --c-panel: 10 10 12;
+  --c-panel2: 22 22 26;
+  --c-line: 60 60 68;
+  --c-muted: 190 195 208;
+  --c-text: 255 255 255;
+  --c-brand: 130 180 255;
+  --c-brand600: 96 165 250;
+  --c-brand700: 59 130 246;
+  --c-accent: 192 168 255;
+  --c-ok: 74 222 128;
+  --c-warn: 250 204 21;
+  --c-danger: 248 113 113;
+}
+
+[data-theme="slate"] {
+  color-scheme: dark;
+  --c-bg: 15 19 26;
+  --c-panel: 23 29 40;
+  --c-panel2: 32 40 54;
+  --c-line: 48 58 76;
+  --c-muted: 148 160 180;
+  --c-text: 226 232 240;
+  --c-brand: 56 189 248;
+  --c-brand600: 14 165 233;
+  --c-brand700: 2 132 199;
+  --c-accent: 129 140 248;
+  --c-ok: 52 211 153;
+  --c-warn: 251 191 36;
+  --c-danger: 244 114 114;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: rgb(var(--c-bg));
+  color: rgb(var(--c-text));
+  font-family: Inter, "Segoe UI", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: #262b3a;
+  border-radius: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+@layer components {
+  .card {
+    @apply bg-panel border border-line rounded-xl shadow-card;
+  }
+  .btn {
+    @apply inline-flex items-center gap-2 px-3 py-2 rounded-lg text-sm font-medium
+           border border-line bg-panel2 hover:bg-line transition-colors disabled:opacity-40
+           disabled:cursor-not-allowed;
+  }
+  .btn-primary {
+    @apply btn bg-brand-600 hover:bg-brand-700 border-brand-700 text-white;
+  }
+  .btn-ghost {
+    @apply btn bg-transparent border-transparent hover:bg-panel2;
+  }
+  .input {
+    @apply w-full px-3 py-2 rounded-lg bg-panel2 border border-line text-sm
+           outline-none focus:border-brand placeholder:text-muted;
+  }
+  .label {
+    @apply text-xs font-medium text-muted mb-1 block;
+  }
+  .chip {
+    @apply inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs
+           bg-panel2 border border-line text-muted;
+  }
+  .tab {
+    @apply px-2.5 py-1.5 rounded-lg text-[13px] font-medium text-muted hover:text-text
+           hover:bg-panel2 transition-colors cursor-pointer whitespace-nowrap;
+  }
+  .tab-active {
+    @apply bg-panel2 text-text border border-line;
+  }
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  height: 0;
+  width: 0;
+}
+.no-scrollbar {
+  scrollbar-width: none;
+}
+
+/* agent-spawn: a little bot flies up into the top-right agent counter */
+@keyframes agent-spawn-fly {
+  0%   { transform: translate(-16px, 18px) scale(0.55); opacity: 0; }
+  30%  { opacity: 1; }
+  100% { transform: translate(0, 0) scale(1.05); opacity: 0; }
+}
+.agent-spawn-fly { animation: agent-spawn-fly 0.95s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
+@keyframes agent-count-pop {
+  0%   { transform: scale(1); }
+  40%  { transform: scale(1.45); color: rgb(var(--c-ok)); }
+  100% { transform: scale(1); }
+}
+.agent-count-pop { animation: agent-count-pop 0.55s ease-out; }
+
+/* progress shimmer */
+@keyframes shimmer {
+  100% {
+    transform: translateX(100%);
+  }
+}
+.shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(110, 168, 254, 0.18), transparent);
+  transform: translateX(-100%);
+  animation: shimmer 1.4s infinite;
+}

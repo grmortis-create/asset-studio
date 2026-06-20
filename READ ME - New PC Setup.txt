@@ -1,0 +1,71 @@
+ASSET STUDIO  —  Run it on a new PC
+===================================
+
+Asset Studio runs a small local server behind a native window. The launcher is
+smart: the first time on a new PC it installs everything itself, then opens.
+
+
+STEP 1  —  Install the prerequisites on the new PC (one time)
+------------------------------------------------------------
+  * Python 3.10 or newer    ->  https://www.python.org/downloads/
+        During install, TICK  "Add python.exe to PATH".
+  * Node.js (LTS)           ->  https://nodejs.org/
+  * Claude Code CLI (needed to run/send sessions):
+        Open a terminal (PowerShell) and run:
+            npm install -g @anthropic-ai/claude-code
+        Then run:
+            claude
+        ...and log in once. (This also powers the usage bar. No VS Code needed —
+        the studio reads Claude Code's data from your user folder.)
+
+
+STEP 2  —  Copy this whole STUDIO folder to the new PC
+------------------------------------------------------
+  Put it anywhere you like. The launcher finds everything relative to itself.
+  (You don't need to copy backend\.venv or frontend\node_modules — the setup
+  recreates those for the new machine. Copying them can actually break things.)
+
+
+STEP 3  —  Double-click  "Asset Studio.vbs"
+-------------------------------------------
+  * FIRST run: a setup window opens and installs everything (~3-5 min: Python
+    packages, app dependencies, and the UI build). The studio opens when done.
+  * EVERY run after: it opens instantly and lives in your system tray.
+  * Optional nicer icon: right-click "Create Desktop Shortcut.ps1" ->
+    "Run with PowerShell" to put an Asset Studio icon on your Desktop/Start Menu.
+
+
+STEP 4  —  Re-enter your API keys in Settings
+---------------------------------------------
+  API keys live in Windows' secure Credential Manager, which does NOT travel
+  with the folder. Re-enter any keys on the new PC (Settings tab).
+
+
+OPTIONAL  -  Local AI generators (2D/3D)
+----------------------------------------
+The basic setup runs the studio + Claude + light tools. The heavy local AI
+(image generation, upscaling, local 3D) is opt-in because the models are big and
+GPU-specific:
+  * During setup you'll be asked "install the local AI pack?" - say yes to add
+    background removal + (optionally) the PyTorch GPU stack.
+  * Or run "Install AI Pack.ps1" anytime (right-click -> Run with PowerShell).
+  * ComfyUI models (TripoSplat, Hunyuan3D, TRELLIS.2, TripoSG, SF3D, FLUX/Qwen):
+    install ComfyUI (https://www.comfy.org), set tools.comfyui_url in Settings,
+    then add each model's node + workflow. Settings -> "Local generators" lists
+    every model, its VRAM, and the workflow filename to save.
+
+
+Tray icon (right-click) gives you:
+  Open Asset Studio · Open in browser · Allow access from my network (LAN) ·
+  Start when I log in · Restart backend · Quit.
+
+
+Troubleshooting
+---------------
+  * "Setup didn't finish" -> make sure Python 3.10+ and Node.js are installed and
+    on PATH, then run setup.ps1 manually (right-click -> Run with PowerShell) to
+    read the error.
+  * Claude features don't work -> install the Claude Code CLI (Step 1) and run
+    `claude` once to log in.
+  * Want it reachable from your phone/another device -> tray icon ->
+    "Allow access from my network (LAN)"; it shows the URL to open.

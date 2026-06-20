@@ -1,0 +1,99 @@
+import React from "react";
+
+export function cls(...xs: (string | false | null | undefined)[]) {
+  return xs.filter(Boolean).join(" ");
+}
+
+export function humanBytes(n?: number | null): string {
+  if (!n) return "0 B";
+  const u = ["B", "KB", "MB", "GB"];
+  let f = n,
+    i = 0;
+  while (f >= 1024 && i < u.length - 1) {
+    f /= 1024;
+    i++;
+  }
+  return `${i === 0 ? f.toFixed(0) : f.toFixed(1)} ${u[i]}`;
+}
+
+export function fmtCost(c?: number | null): string {
+  if (!c) return "free";
+  return `$${c.toFixed(c < 0.01 ? 4 : 2)}`;
+}
+
+export function fmtEta(s?: number | null): string {
+  if (s == null || s <= 0) return "—";
+  if (s < 60) return `${Math.ceil(s)}s`;
+  const m = Math.floor(s / 60);
+  return `${m}m ${Math.ceil(s % 60)}s`;
+}
+
+export function timeAgo(ts: number): string {
+  const d = Date.now() / 1000 - ts;
+  if (d < 60) return `${Math.floor(d)}s ago`;
+  if (d < 3600) return `${Math.floor(d / 60)}m ago`;
+  if (d < 86400) return `${Math.floor(d / 3600)}h ago`;
+  return `${Math.floor(d / 86400)}d ago`;
+}
+
+export const STATUS_COLOR: Record<string, string> = {
+  queued: "text-muted",
+  running: "text-brand",
+  succeeded: "text-ok",
+  failed: "text-danger",
+  canceled: "text-warn",
+};
+
+export function Section({
+  title,
+  desc,
+  children,
+  right,
+}: {
+  title: string;
+  desc?: string;
+  children?: React.ReactNode;
+  right?: React.ReactNode;
+}) {
+  return (
+    <div className="card p-4">
+      <div className="flex items-start justify-between mb-3">
+        <div>
+          <h3 className="font-semibold">{title}</h3>
+          {desc && <p className="text-xs text-muted mt-0.5">{desc}</p>}
+        </div>
+        {right}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+export function Spinner({ size = 16 }: { size?: number }) {
+  return (
+    <span
+      className="inline-block animate-spin rounded-full border-2 border-line border-t-brand"
+      style={{ width: size, height: size }}
+    />
+  );
+}
+
+export function Bar({ value, className }: { value: number; className?: string }) {
+  return (
+    <div className={cls("h-2 rounded-full bg-panel2 overflow-hidden", className)}>
+      <div
+        className="h-full bg-brand-600 transition-all duration-300"
+        style={{ width: `${Math.max(0, Math.min(1, value)) * 100}%` }}
+      />
+    </div>
+  );
+}
+
+export function Empty({ icon, label }: { icon?: React.ReactNode; label: string }) {
+  return (
+    <div className="flex flex-col items-center justify-center text-muted py-12 gap-2">
+      {icon}
+      <span className="text-sm">{label}</span>
+    </div>
+  );
+}

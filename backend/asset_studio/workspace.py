@@ -1,0 +1,420 @@
+"""Workspace file APIs — a VSCode-style explorer/editor for Claude Code projects.
+
+SECURITY: every path is gated. Browsing/reading/writing is restricted to inside a
+known Claude Code project root (from the Mission Control scan). Creating new
+folders/projects is allowed inside those roots or inside the user's standard base
+dirs (home / Downloads / Desktop / Documents). Anything else is refused.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import time
+from pathlib import Path
+from typing import Optional
+
+from . import mission
+from .config import settings
+
+# directories we never expand/list (huge / noise)
+_SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist",
+              ".turbo", ".cache", "build", ".idea", ".pytest_cache"}
+_TEXT_MAX = 1_500_000  # 1.5 MB text cap
+_IMG_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".ico"}
+
+
+def _project_roots() -> list[Path]:
+    roots = []
+    for p in mission.overview().get("projects", []):
+        path = p.get("path")
+        if path:
+            try:
+                rp = Path(path).resolve()
+                if rp.exists():
+                    roots.append(rp)
+            except Exception:
+                continue
+    return roots
+
+
+def _claude_id(path: str) -> str:
+    """Encode a folder the way Claude Code names its ~/.claude/projects/<id> dir:
+    EVERY non-alphanumeric char in the absolute path becomes '-' (so spaces, dots,
+    parentheses, ':' '\\' '/' all collapse to '-', and runs like ' - ' become '---').
+    Drive letter is lowercased; Windows' case-insensitive filesystem reconciles any
+    remaining case difference. Critically this means a folder whose NAME has spaces
+    (e.g. "WOLT - EFOOD automatic upload") binds to the correct session/feed/transcript
+    dir — otherwise the working indicators poll an id with literal spaces that matches
+    no dir, so a running turn looks dead."""
+    p = str(Path(path).resolve())
+    if len(p) >= 2 and p[1] == ":":
+        p = p[0].lower() + p[1:]
+    return re.sub(r"[^A-Za-z0-9]", "-", p)
+
+
+def _extra_roots() -> list[Path]:
+    """Folders the user explicitly opened in the workspace (persisted in settings)."""
+    out = []
+    for s in (settings.get("workspace_roots") or []):
+        try:
+            rp = Path(s).resolve()
+            if rp.exists() and rp.is_dir():
+                out.append(rp)
+        except Exception:
+            pass
+    return out
+
+
+def _browse_roots() -> list[Path]:
+    return _project_roots() + _extra_roots()
+
+
+def _create_bases() -> list[Path]:
+    home = Path.home()
+    bases = [home]
+    for sub in ("Downloads", "Desktop", "Documents", "Projects", "dev", "code"):
+        bases.append(home / sub)
+    # also allow making siblings next to existing projects / opened folders
+    for r in _project_roots() + _extra_roots():
+        bases.append(r.parent)
+        bases.append(r)
+    out = []
+    for b in bases:
+        try:
+            out.append(b.resolve())
+        except Exception:
+            pass
+    return out
+
+
+def _within(path: Path, roots: list[Path]) -> bool:
+    try:
+        rp = path.resolve()
+    except Exception:
+        return False
+    for r in roots:
+        if rp == r or r in rp.parents:
+            return True
+    return False
+
+
+def _check_browse(path: str) -> Path:
+    p = Path(path)
+    if not _within(p, _browse_roots()):
+        raise PermissionError("path is outside any open project/folder")
+    rp = p.resolve()
+    if not rp.exists():
+        raise FileNotFoundError(str(rp))
+    return rp
+
+
+def _check_create(parent: str) -> Path:
+    p = Path(parent).resolve()
+    if not (_within(p, _project_roots()) or _within(p, _create_bases())):
+        raise PermissionError("location not allowed (must be a project or a standard folder)")
+    return p
+
+
+# ---------------------------------------------------------------------------
+def roots() -> list[dict]:
+    out = []
+    seen: set[str] = set()
+    for p in mission.overview().get("projects", []):
+        path = p.get("path")
+        if not path:
+            continue
+        try:
+            rp = Path(path).resolve()
+        except Exception:
+            continue
+        if rp.exists() and str(rp).lower() not in seen:
+            seen.add(str(rp).lower())
+            out.append({"id": p.get("id", ""), "name": p.get("name") or rp.name, "path": str(rp)})
+    # folders the user opened that aren't (yet) Claude Code projects
+    for rp in _extra_roots():
+        if str(rp).lower() in seen:
+            continue
+        seen.add(str(rp).lower())
+        out.append({"id": _claude_id(str(rp)), "name": rp.name, "path": str(rp), "opened": True})
+    return out
+
+
+def list_dir(path: str) -> dict:
+    rp = _check_browse(path)
+    if not rp.is_dir():
+        raise NotADirectoryError(str(rp))
+    entries = []
+    try:
+        items = sorted(rp.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
+    except PermissionError:
+        items = []
+    for child in items[:800]:
+        try:
+            is_dir = child.is_dir()
+            entries.append({
+                "name": child.name,
+                "path": str(child),
+                "is_dir": is_dir,
+                "size": (child.stat().st_size if not is_dir else 0),
+                "skip": child.name in _SKIP_DIRS,
+            })
+        except OSError:
+            continue
+    return {"path": str(rp), "entries": entries}
+
+
+def read_file(path: str) -> dict:
+    rp = _check_browse(path)
+    if rp.is_dir():
+        raise IsADirectoryError(str(rp))
+    ext = rp.suffix.lower()
+    st = rp.stat()
+    size, mtime = st.st_size, st.st_mtime
+    if ext in _IMG_EXT:
+        return {"path": str(rp), "kind": "image", "size": size, "mtime": mtime}
+    if size > _TEXT_MAX:
+        return {"path": str(rp), "kind": "toobig", "size": size, "mtime": mtime}
+    try:
+        text = rp.read_text(encoding="utf-8")
+        return {"path": str(rp), "kind": "text", "text": text, "size": size, "mtime": mtime, "ext": ext}
+    except (UnicodeDecodeError, OSError):
+        return {"path": str(rp), "kind": "binary", "size": size, "mtime": mtime}
+
+
+def stat_file(path: str) -> dict:
+    """Cheap mtime/size check for live-sync (detect external edits)."""
+    rp = _check_browse(path)
+    st = rp.stat()
+    return {"path": str(rp), "mtime": st.st_mtime, "size": st.st_size}
+
+
+def write_file(path: str, text: str) -> dict:
+    p = Path(path)
+    # allow writing to a file within any open project or opened folder
+    if not _within(p, _browse_roots()):
+        raise PermissionError("path is outside any open project/folder")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text, encoding="utf-8")
+    st = p.stat()
+    return {"path": str(p.resolve()), "size": st.st_size, "mtime": st.st_mtime, "ok": True}
+
+
+def mkdir(path: str) -> dict:
+    p = Path(path)
+    parent = p.parent
+    _check_create(str(parent))
+    p.mkdir(parents=True, exist_ok=True)
+    return {"path": str(p.resolve()), "ok": True}
+
+
+def delete(path: str) -> dict:
+    rp = _check_browse(path)
+    # never delete a root folder itself
+    if rp in _browse_roots():
+        raise PermissionError("refusing to delete a root folder")
+    if rp.is_dir():
+        shutil.rmtree(rp, ignore_errors=True)
+    else:
+        rp.unlink(missing_ok=True)
+    return {"ok": True}
+
+
+def rename(path: str, new_name: str) -> dict:
+    """Rename a file/folder in place (stays inside its parent)."""
+    rp = _check_browse(path)
+    if rp in _browse_roots():
+        raise PermissionError("refusing to rename a root folder")
+    name = (new_name or "").strip()
+    if not name or name in (".", "..") or re.search(r"[\\/]", name) or any(c in name for c in '<>:"|?*'):
+        raise ValueError("invalid name")
+    dest = rp.parent / name
+    if dest.resolve() == rp.resolve():
+        return {"ok": True, "path": str(rp.resolve()), "name": rp.name}
+    if dest.exists():
+        raise FileExistsError(f"'{name}' already exists")
+    rp.rename(dest)
+    return {"ok": True, "path": str(dest.resolve()), "name": name}
+
+
+def _dest_dir(dest_dir: str) -> Path:
+    d = Path(dest_dir)
+    if not _within(d, _browse_roots()):
+        raise PermissionError("destination is outside any open project/folder")
+    dr = d.resolve()
+    if not dr.exists():
+        raise FileNotFoundError(str(dr))
+    if not dr.is_dir():
+        raise NotADirectoryError(str(dr))
+    return dr
+
+
+def _free_path(dr: Path, name: str) -> Path:
+    """A non-clobbering destination path inside ``dr`` (appends ' (n)' if taken)."""
+    dest = dr / name
+    if not dest.exists():
+        return dest
+    stem, suf = Path(name).stem, Path(name).suffix
+    i = 1
+    while True:
+        i += 1
+        cand = dr / f"{stem} ({i}){suf}"
+        if not cand.exists():
+            return cand
+
+
+def move(path: str, dest_dir: str) -> dict:
+    """Move (cut+paste) a file/folder into another folder."""
+    rp = _check_browse(path)
+    if rp in _browse_roots():
+        raise PermissionError("refusing to move a root folder")
+    dr = _dest_dir(dest_dir)
+    if rp.parent.resolve() == dr:
+        return {"ok": True, "path": str(rp.resolve()), "name": rp.name}  # already there
+    if rp.is_dir() and (dr == rp.resolve() or rp.resolve() in dr.parents):
+        raise ValueError("can't move a folder into itself")
+    dest = dr / rp.name
+    if dest.exists():
+        raise FileExistsError(f"'{rp.name}' already exists in the destination")
+    shutil.move(str(rp), str(dest))
+    return {"ok": True, "path": str(dest.resolve()), "name": rp.name}
+
+
+def copy(path: str, dest_dir: str) -> dict:
+    """Copy a file/folder into another folder (or duplicate within the same one)."""
+    rp = _check_browse(path)
+    dr = _dest_dir(dest_dir)
+    if rp.is_dir() and (dr == rp.resolve() or rp.resolve() in dr.parents):
+        raise ValueError("can't copy a folder into itself")
+    dest = _free_path(dr, rp.name)
+    if rp.is_dir():
+        shutil.copytree(rp, dest)
+    else:
+        shutil.copy2(rp, dest)
+    return {"ok": True, "path": str(dest.resolve()), "name": dest.name}
+
+
+def reveal(path: str) -> dict:
+    """Open the path in the OS file explorer (a folder opens; a file is revealed/selected)."""
+    rp = _check_browse(path)
+    import subprocess
+    import sys as _sys
+    try:
+        if os.name == "nt":
+            if rp.is_dir():
+                os.startfile(str(rp))  # type: ignore[attr-defined]
+            else:
+                subprocess.Popen(["explorer", "/select,", str(rp)])
+        elif _sys.platform == "darwin":
+            subprocess.Popen(["open", str(rp)] if rp.is_dir() else ["open", "-R", str(rp)])
+        else:
+            subprocess.Popen(["xdg-open", str(rp if rp.is_dir() else rp.parent)])
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"could not open file explorer: {e}")
+    return {"ok": True}
+
+
+def add_root(path: str) -> dict:
+    """Open an existing folder in the workspace (persist it as a root so it's
+    browsable/editable). Gated to standard base dirs / project siblings."""
+    p = Path(path).resolve()
+    if not p.exists() or not p.is_dir():
+        raise FileNotFoundError(str(p))
+    if not (_within(p, _project_roots()) or _within(p, _create_bases())):
+        raise PermissionError("location not allowed — open a folder inside your home / Downloads / "
+                              "Desktop / Documents, or next to an existing project")
+    sp = str(p)
+    cur = list(settings.get("workspace_roots") or [])
+    if sp not in cur:
+        cur.append(sp)
+        settings.update({"workspace_roots": cur})
+    return {"id": _claude_id(sp), "name": p.name, "path": sp, "opened": True, "ok": True}
+
+
+def remove_root(path: str) -> dict:
+    sp = str(Path(path).resolve())
+    cur = [x for x in (settings.get("workspace_roots") or []) if str(Path(x).resolve()) != sp]
+    settings.update({"workspace_roots": cur})
+    return {"ok": True}
+
+
+def new_project(parent: str, name: str) -> dict:
+    base = _check_create(parent)
+    safe = "".join(c for c in name if c.isalnum() or c in " ._-").strip() or "new-project"
+    folder = base / safe
+    folder.mkdir(parents=True, exist_ok=True)
+    return add_root(str(folder))   # open it in the workspace right away
+
+
+def search(root: str, query: str, limit: int = 40) -> dict:
+    """Fuzzy-ish filename search under a project root for @-mention pickers."""
+    rp = _check_browse(root)
+    if not rp.is_dir():
+        rp = rp.parent
+    q = (query or "").lower().strip()
+    results: list[dict] = []
+    scanned = 0
+    for cur, dirs, files in os.walk(rp):
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and not d.startswith(".")]
+        for f in files:
+            scanned += 1
+            if scanned > 20000:
+                break
+            if q and q not in f.lower() and q not in os.path.join(cur, f).lower():
+                continue
+            full = Path(cur) / f
+            try:
+                rel = str(full.relative_to(rp))
+            except ValueError:
+                rel = f
+            results.append({"name": f, "path": str(full), "rel": rel.replace("\\", "/")})
+            if len(results) >= limit:
+                break
+        if len(results) >= limit or scanned > 20000:
+            break
+    # shorter relative paths first (closer to root = usually more relevant)
+    results.sort(key=lambda r: (len(r["rel"]), r["rel"].lower()))
+    return {"root": str(rp), "entries": results[:limit]}
+
+
+def save_upload(project_path: str, data: bytes, ext: str = ".png") -> dict:
+    """Save a pasted/uploaded image under the project's .studio-uploads/ folder."""
+    base = _check_create(project_path)
+    up = base / ".studio-uploads"
+    up.mkdir(parents=True, exist_ok=True)
+    ts = int(time.time() * 1000)
+    dest = up / f"paste-{ts}{ext if ext.startswith('.') else '.' + ext}"
+    dest.write_bytes(data)
+    return {"path": str(dest.resolve()), "ok": True}
+
+
+def import_external(src: str, dest_dir: str) -> dict:
+    """Copy a file/folder from anywhere on disk INTO an open project folder. Used by
+    drag-and-drop from Windows Explorer (Electron exposes the dragged item's real path)."""
+    sp = Path(src)
+    try:
+        spr = sp.resolve()
+    except Exception:
+        raise FileNotFoundError(str(src))
+    if not spr.exists():
+        raise FileNotFoundError(str(spr))
+    dr = _dest_dir(dest_dir)
+    if spr.is_dir() and (dr == spr or spr in dr.parents):
+        raise ValueError("can't import a folder into itself")
+    dest = _free_path(dr, spr.name)
+    if spr.is_dir():
+        shutil.copytree(spr, dest)
+    else:
+        shutil.copy2(spr, dest)
+    return {"ok": True, "path": str(dest.resolve()), "name": dest.name}
+
+
+def upload_file(dest_dir: str, filename: str, data: bytes) -> dict:
+    """Write uploaded bytes as a file inside an open project folder (drag-drop fallback
+    for browser mode, where the dragged item's source path isn't available)."""
+    dr = _dest_dir(dest_dir)
+    safe = Path(filename or "file").name
+    safe = "".join(c for c in safe if c not in '<>:"|?*').strip() or "file"
+    dest = _free_path(dr, safe)
+    dest.write_bytes(data)
+    return {"ok": True, "path": str(dest.resolve()), "name": dest.name}

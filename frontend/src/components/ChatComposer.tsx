@@ -1,0 +1,443 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  AtSign, Bot, Brain, Check, ChevronDown, Copy, ExternalLink, FileText, GraduationCap, Hash,
+  Loader2, Paperclip, Send, SlidersHorizontal, Square, Terminal, X,
+} from "lucide-react";
+import { api } from "../api/client";
+import { useStore } from "../store/useStore";
+import type { AgentInfo, SearchEntry, SlashCommand } from "../types";
+import { cls } from "./ui";
+
+const MODELS: [string, string][] = [["default", "Default"], ["opus", "Opus 4.8"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]];
+const EFFORTS: [string, string][] = [["default", "Default"], ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["xhigh", "X-High"], ["max", "Max"], ["ultracode", "Ultracode"]];
+const MODES = ["default", "plan", "acceptEdits", "bypassPermissions"];
+// stable empty reference — returning a fresh [] from a zustand selector makes
+// useSyncExternalStore loop forever (blank screen). Always fall back to this.
+const EMPTY_INFLIGHT: { full: string; images: string[] }[] = [];
+
+type Trigger = { type: "file" | "slash"; query: string; start: number } | null;
+
+export function ChatComposer({
+  projectId, rootPath, rootName, variant = "panel", disabled, onSendingChange,
+  session = "", newSession = false, onSent, onClear,
+}: {
+  projectId: string;
+  rootPath?: string;
+  rootName?: string;
+  variant?: "card" | "panel";
+  disabled?: boolean;
+  onSendingChange?: (v: boolean) => void;
+  session?: string;
+  newSession?: boolean;
+  onSent?: () => void;
+  onClear?: () => void;
+}) {
+  const compact = variant === "card";
+  const toast = useStore((s) => s.toast);
+  const setTab = useStore((s) => s.setTab);
+
+  const [msg, setMsg] = useState("");
+  const [sending, setSending] = useState(false);
+  const [cfg, setCfg] = useState(false);
+  const [agentMenu, setAgentMenu] = useState(false);
+  const [model, setModel] = useState(() => localStorage.getItem("cc-model") || "default");
+  const [effort, setEffort] = useState(() => localStorage.getItem("cc-effort") || "default");
+  const [mode, setMode] = useState(() => localStorage.getItem("cc-mode") || "acceptEdits");
+  const [fork, setFork] = useState(() => localStorage.getItem("cc-fork") === "1");
+  const [thinking, setThinking] = useState(() => localStorage.getItem("cc-thinking") === "1");
+  const [autolearn, setAutolearn] = useState(() => localStorage.getItem("cc-autolearn") !== "0");
+  const [agentId, setAgentId] = useState(() => localStorage.getItem("cc-agent") || "claude");
+  const [agents, setAgents] = useState<AgentInfo[]>([]);
+  const [slash, setSlash] = useState<SlashCommand[]>([]);
+  const [images, setImages] = useState<string[]>([]);
+  const [files, setFiles] = useState<string[]>([]);
+  const [dropping, setDropping] = useState(false);
+
+  // autocomplete (@file / /slash)
+  const [trigger, setTrigger] = useState<Trigger>(null);
+  const [fileHits, setFileHits] = useState<SearchEntry[]>([]);
+  const [mi, setMi] = useState(0);
+
+  // messages already fired into the live session, draining as Claude works through them.
+  // Kept per-project in the store so they persist across workspace/tab switches.
+  const inflight = useStore((s) => s.inflight[projectId] || EMPTY_INFLIGHT);
+  const pushInflight = useStore((s) => s.pushInflight);
+  const dropInflight = useStore((s) => s.dropInflight);
+  const clearInflight = useStore((s) => s.clearInflight);
+  const ta = useRef<HTMLTextAreaElement>(null);
+  const poll = useRef<number | null>(null);
+  const searchTimer = useRef<number | null>(null);
+  const lastSend = useRef(0);
+  const setLS = (k: string, v: string, f: (v: string) => void) => { f(v); localStorage.setItem(k, v); };
+
+  const agent = agents.find((a) => a.id === agentId) || null;
+  const agentAvail = agent ? agent.available : agentId === "claude" ? !disabled : true;
+
+  useEffect(() => {
+    api.missionAgents().then((r) => setAgents(r.agents)).catch(() => {});
+  }, []);
+  useEffect(() => {
+    api.missionSlash(projectId).then((r) => setSlash(r.commands)).catch(() => {});
+  }, [projectId]);
+  useEffect(() => () => { [poll, searchTimer].forEach((r) => r.current && window.clearInterval(r.current)); }, []);
+
+  // auto-grow the textarea with its content, up to a user-adjustable cap (drag the grip)
+  const minH = compact ? 34 : 56;
+  const [maxH, setMaxH] = useState(() =>
+    Number(localStorage.getItem(compact ? "cc-maxh-card" : "cc-maxh-panel")) || (compact ? 150 : 220));
+  useEffect(() => {
+    const el = ta.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.max(minH, Math.min(el.scrollHeight, maxH))}px`;
+    el.style.overflowY = el.scrollHeight > maxH ? "auto" : "hidden";
+  }, [msg, maxH, minH]);
+  function startComposerResize(e: React.PointerEvent) {
+    e.preventDefault();
+    const startY = e.clientY, start = maxH, cap = Math.round(window.innerHeight * 0.7);
+    const move = (ev: PointerEvent) => setMaxH(Math.max(72, Math.min(cap, start + (startY - ev.clientY))));
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      setMaxH((m) => { localStorage.setItem(compact ? "cc-maxh-card" : "cc-maxh-panel", String(m)); return m; });
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  }
+
+  // ---- autocomplete trigger detection ----
+  function recompute(value: string, caret: number) {
+    // slash: a leading "/word" with no space yet
+    if (value.startsWith("/") && !value.slice(0, caret).includes(" ")) {
+      setTrigger({ type: "slash", query: value.slice(1, caret), start: 0 });
+      return;
+    }
+    // @file: token under caret starting with @
+    const upto = value.slice(0, caret);
+    const at = upto.lastIndexOf("@");
+    if (at >= 0 && !/\s/.test(value.slice(at + 1, caret)) && (at === 0 || /\s/.test(value[at - 1]))) {
+      setTrigger({ type: "file", query: value.slice(at + 1, caret), start: at });
+      return;
+    }
+    setTrigger(null);
+  }
+  function onChange(e: React.ChangeEvent<HTMLTextAreaElement>) {
+    setMsg(e.target.value);
+    recompute(e.target.value, e.target.selectionStart || e.target.value.length);
+    setMi(0);
+  }
+
+  // fetch file hits when @-typing
+  useEffect(() => {
+    if (trigger?.type !== "file" || !rootPath) { setFileHits([]); return; }
+    if (searchTimer.current) window.clearTimeout(searchTimer.current);
+    searchTimer.current = window.setTimeout(() => {
+      api.wsSearch(rootPath, trigger.query, 12).then((r) => setFileHits(r.entries)).catch(() => setFileHits([]));
+    }, 120) as unknown as number;
+  }, [trigger, rootPath]);
+
+  const slashHits = slash.filter((c) => c.name.slice(1).toLowerCase().startsWith((trigger?.query || "").toLowerCase())).slice(0, 10);
+  const menuOpen = !!trigger && (trigger.type === "file" ? fileHits.length > 0 : slashHits.length > 0);
+  const menuItems: { label: string; sub: string; tag?: string }[] = trigger?.type === "file"
+    ? fileHits.map((f) => ({ label: f.name, sub: f.rel }))
+    : slashHits.map((c) => ({ label: c.name, sub: c.desc, tag: c.scope }));
+
+  function accept(idx: number) {
+    if (!trigger) return;
+    if (trigger.type === "slash") {
+      const c = slashHits[idx]; if (!c) return;
+      setMsg(c.name + " ");
+    } else {
+      const f = fileHits[idx]; if (!f) return;
+      const before = msg.slice(0, trigger.start);
+      const after = msg.slice((ta.current?.selectionStart) || msg.length);
+      setMsg(`${before}@${f.rel} ${after}`);
+      setFiles((xs) => (xs.includes(f.path) ? xs : [...xs, f.path]));
+    }
+    setTrigger(null);
+    setTimeout(() => ta.current?.focus(), 0);
+  }
+
+  function onKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (menuOpen) {
+      if (e.key === "ArrowDown") { e.preventDefault(); setMi((i) => (i + 1) % menuItems.length); return; }
+      if (e.key === "ArrowUp") { e.preventDefault(); setMi((i) => (i - 1 + menuItems.length) % menuItems.length); return; }
+      if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); accept(mi); return; }
+      if (e.key === "Escape") { e.preventDefault(); setTrigger(null); return; }
+    }
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+  }
+
+  // ---- attachments ----
+  async function uploadBlob(blob: Blob, filename: string) {
+    if (!rootPath) { toast("No project folder to attach into.", "warn"); return; }
+    try { const r = await api.wsUploadImage(rootPath, blob, filename); setImages((im) => [...im, r.path]); toast("Image attached", "ok"); }
+    catch (e: any) { toast(`Attach failed: ${e.message}`, "danger"); }
+  }
+  async function onPaste(e: React.ClipboardEvent) {
+    const img = Array.from(e.clipboardData.items).find((i) => i.type.startsWith("image/"));
+    if (img) { e.preventDefault(); const b = img.getAsFile(); if (b) await uploadBlob(b, `paste.${img.type.split("/")[1] || "png"}`); }
+  }
+  async function onDrop(e: React.DragEvent) {
+    e.preventDefault(); setDropping(false);
+    for (const f of Array.from(e.dataTransfer.files)) {
+      if (f.type.startsWith("image/")) await uploadBlob(f, f.name);
+    }
+  }
+
+  // ---- send (messages stream into the live session right away, like VS Code) ----
+  function done() { setSending(false); onSendingChange?.(false); clearInflight(projectId); if (poll.current) { window.clearInterval(poll.current); poll.current = null; } }
+  function startPoll() {
+    if (poll.current) window.clearInterval(poll.current);
+    poll.current = window.setInterval(async () => {
+      const s = await api.sessionSending(projectId).catch(() => null);
+      if (!s) return;
+      if (s.sending) { setSending(true); onSendingChange?.(true); }
+      else if (Date.now() - lastSend.current > 1500) { done(); }   // settled → idle: clear the chips
+    }, 600);
+  }
+  async function dispatch(payload: { full: string; images: string[] }) {
+    lastSend.current = Date.now();
+    setSending(true); onSendingChange?.(true);
+    startPoll();
+    try {
+      const r = await api.sessionSend(projectId, { message: payload.full, model, permission_mode: mode, fork, effort, thinking, images: payload.images, agent: agentId, new_session: newSession, session, path: rootPath || "" });
+      if (!r.ok) {
+        toast(r.error || "send failed", "danger");
+        if (r.needs_install) setAgentMenu(true);
+        dropInflight(projectId, payload);   // pull the failed one back out
+        return;
+      }
+      onSent?.();
+    } catch (e: any) {
+      toast(e.message, "danger");
+      dropInflight(projectId, payload);
+    }
+  }
+  function send() {
+    const text = msg.trim();
+    if (!text && images.length === 0 && files.length === 0) return;
+    if (!agentAvail) { setAgentMenu(true); return; }
+    // /clear: clear instantly via a fresh conversation instead of round-tripping the command
+    if (agentId === "claude" && text === "/clear" && onClear) {
+      setMsg(""); setImages([]); setFiles([]); setTrigger(null);
+      onClear();
+      return;
+    }
+    let full = text || "(see attached)";
+    if (files.length) full += "\n\nReferenced files — please Read:\n" + files.map((f, i) => `  ${i + 1}. ${f}`).join("\n");
+    const payload = { full, images: [...images] };
+    setMsg(""); setImages([]); setFiles([]); setTrigger(null);   // clear instantly — keep typing
+    pushInflight(projectId, payload);
+    dispatch(payload);   // fire now — Claude queues it; no waiting for the previous turn
+  }
+  async function stop() { await api.sessionCancel(projectId).catch(() => {}); done(); }
+  function toggleAutolearn() {
+    const v = !autolearn;
+    setAutolearn(v); localStorage.setItem("cc-autolearn", v ? "1" : "0");
+    api.updateSettings({ cc_autolearn: v }).catch(() => {});
+    toast(v ? "Auto-learn on — I'll save validated learnings as skills (studio-ui/game/backend/general)" : "Auto-learn off", v ? "ok" : "info");
+  }
+
+  // switching projects (the Workspace reuses one composer) — reset & re-derive real state
+  useEffect(() => {
+    if (poll.current) { window.clearInterval(poll.current); poll.current = null; }
+    setSending(false); onSendingChange?.(false);   // keep inflight chips — they live per-project in the store
+    let alive = true;
+    api.sessionSending(projectId).then((s) => {
+      if (!alive) return;
+      if (s.sending) { setSending(true); onSendingChange?.(true); startPoll(); }
+      else if ((useStore.getState().inflight[projectId] || []).length) startPoll();   // drain leftover chips
+    }).catch(() => {});
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId]);
+
+  const btn = compact
+    ? "inline-flex items-center justify-center h-[34px] w-8 rounded-lg border border-line bg-panel2 hover:bg-line text-muted shrink-0"
+    : "btn !px-2 shrink-0";
+  const sendBtn = compact ? "h-[34px] px-3 rounded-lg shrink-0" : "btn-primary !px-3 shrink-0";
+
+  return (
+    <div className={cls("relative shrink-0", compact ? "" : "border-t border-line bg-panel/70 p-2")}
+      onDragOver={(e) => { if (rootPath) { e.preventDefault(); setDropping(true); } }}
+      onDragLeave={() => setDropping(false)} onDrop={onDrop}>
+
+      {/* drag to set how tall the input can grow */}
+      <div onPointerDown={startComposerResize}
+        className="absolute top-0 left-1/2 -translate-x-1/2 -mt-1 z-20 h-3 w-12 flex items-center justify-center cursor-ns-resize touch-none group/grip"
+        title="Drag to resize the message box">
+        <div className="h-1 w-9 rounded-full bg-line group-hover/grip:bg-brand transition-colors" />
+      </div>
+
+      {dropping && (
+        <div className="absolute inset-1 z-30 rounded-lg border-2 border-dashed border-brand bg-brand/10 flex items-center justify-center text-brand text-xs pointer-events-none">
+          Drop image to attach
+        </div>
+      )}
+
+      {/* autocomplete menu */}
+      {menuOpen && (
+        <div className="absolute bottom-full left-2 right-2 mb-1 z-50 card p-1 max-h-56 overflow-auto shadow-card">
+          <div className="px-2 py-1 text-[10px] text-muted flex items-center gap-1">
+            {trigger?.type === "file" ? <><AtSign size={10} /> add file as context</> : <><Hash size={10} /> slash commands</>}
+          </div>
+          {menuItems.map((it, i) => (
+            <button key={it.label + i}
+              className={cls("w-full text-left px-2 py-1 rounded flex items-center gap-2 text-xs", i === mi ? "bg-brand/15" : "hover:bg-panel2")}
+              onMouseEnter={() => setMi(i)} onClick={() => accept(i)}>
+              {trigger?.type === "file" ? <FileText size={12} className="text-muted shrink-0" /> : <Terminal size={12} className="text-brand shrink-0" />}
+              <span className="font-mono shrink-0">{it.label}</span>
+              <span className="text-muted truncate">{it.sub}</span>
+              {it.tag && <span className="chip ml-auto shrink-0 text-[9px]">{it.tag}</span>}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* settings popover */}
+      {cfg && (
+        <div className="absolute bottom-full left-2 mb-1 z-40 card p-2 w-60 space-y-2 text-xs shadow-card">
+          <div><label className="label !mb-0.5">Model</label>
+            <select className="input !py-1 text-xs" value={model} onChange={(e) => setLS("cc-model", e.target.value, setModel)}>
+              {MODELS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
+          {agentId === "claude" && <>
+            <div><label className="label !mb-0.5 flex items-center gap-1">Effort <span className="text-muted/60 font-normal normal-case">· thinking depth</span></label>
+              <select className="input !py-1 text-xs" value={effort} onChange={(e) => setLS("cc-effort", e.target.value, setEffort)}>
+                {EFFORTS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
+            {/* extended-thinking toggle — maps to Claude Code's `ultrathink` (max thinking budget per message) */}
+            <button className="w-full flex items-center gap-2 rounded-md border border-line bg-panel2/40 px-2 py-1.5 hover:bg-panel2"
+              onClick={() => { const v = !thinking; setThinking(v); localStorage.setItem("cc-thinking", v ? "1" : "0"); }}>
+              <Brain size={14} className={cls("shrink-0", thinking ? "text-brand" : "text-muted/60")} />
+              <span className="text-left">
+                <span className={cls("block text-xs font-medium", !thinking && "text-muted")}>Thinking</span>
+                <span className="block text-[10px] text-muted/70 leading-tight">force max thinking each message</span>
+              </span>
+              <span className={cls("ml-auto flex items-center h-5 w-9 rounded-full transition-colors px-0.5 shrink-0", thinking ? "bg-brand-600 justify-end" : "bg-line justify-start")}>
+                <span className="h-4 w-4 rounded-full bg-white shadow" />
+              </span>
+            </button>
+            <div><label className="label !mb-0.5">Permission mode</label>
+              <select className="input !py-1 text-xs" value={mode} onChange={(e) => setLS("cc-mode", e.target.value, setMode)}>
+                {MODES.map((m) => <option key={m} value={m}>{m}</option>)}</select></div>
+            <label className="flex items-center gap-1.5 cursor-pointer text-muted">
+              <input type="checkbox" checked={fork} onChange={(e) => { setFork(e.target.checked); localStorage.setItem("cc-fork", e.target.checked ? "1" : "0"); }} /> new session (fork)
+            </label>
+            <p className="text-[10px] text-muted/70 leading-snug"><b>Effort</b> = how hard Claude thinks every turn. The <b>Thinking</b> toggle adds Claude Code's <code>ultrathink</code> (maximum thinking budget) on top, per message. Ultracode = X-High + the Workflow tool.</p>
+          </>}
+          {agentId !== "claude" && <p className="text-[10px] text-muted/70 leading-snug">{agent?.note}</p>}
+        </div>
+      )}
+
+      {/* agent picker menu */}
+      {agentMenu && (
+        <div className="absolute bottom-full left-2 mb-1 z-40 card p-1.5 w-72 space-y-0.5 text-xs shadow-card">
+          <div className="px-1.5 py-1 text-[10px] text-muted">Send this chat with…</div>
+          {agents.map((a) => (
+            <div key={a.id} className={cls("rounded px-1.5 py-1.5", a.id === agentId && "bg-panel2")}>
+              <div className="flex items-center gap-2">
+                <span className="h-2.5 w-2.5 rounded-full shrink-0" style={{ background: a.color }} />
+                <button className="font-medium hover:text-brand disabled:opacity-50" disabled={!a.available}
+                  onClick={() => { setLS("cc-agent", a.id, setAgentId); setAgentMenu(false); }}>{a.name}</button>
+                {a.available
+                  ? <span className="chip ml-auto text-ok text-[9px]"><Check size={9} /> installed</span>
+                  : <span className="chip ml-auto text-muted text-[9px]">not installed</span>}
+              </div>
+              {!a.available && (
+                <div className="mt-1 flex items-center gap-1 pl-4">
+                  <code className="flex-1 truncate bg-bg rounded px-1.5 py-1 text-[10px] text-muted font-mono">{a.install_cmd}</code>
+                  <button className="p-1 rounded hover:bg-line text-muted" title="Copy install command"
+                    onClick={() => { navigator.clipboard?.writeText(a.install_cmd); toast("Install command copied", "ok"); }}><Copy size={12} /></button>
+                  <a className="p-1 rounded hover:bg-line text-muted" title="Open docs" href={a.install_url} target="_blank" rel="noreferrer"><ExternalLink size={12} /></a>
+                </div>
+              )}
+            </div>
+          ))}
+          <p className="px-1.5 pt-1 text-[10px] text-muted/70 leading-snug">Claude streams a full live transcript. Others run headless in the project folder; their output shows in the agent console.</p>
+        </div>
+      )}
+
+      {/* in-flight messages — ALL already delivered into the live session; these drain as Claude answers */}
+      {inflight.length > 0 && (
+        <div className="flex flex-col gap-1 mb-2">
+          {inflight.map((q, i) => (
+            <div key={i} className="flex items-center gap-1.5 text-xs bg-panel2/60 border border-line rounded px-2 py-1">
+              {i === 0
+                ? <Loader2 size={11} className="text-brand shrink-0 animate-spin" />
+                : <Check size={11} className="text-ok shrink-0" />}
+              <span className="truncate flex-1 text-text/80">{q.full.split("\n")[0]}</span>
+              <span className="text-[10px] text-muted/60 shrink-0">{i === 0 ? "working…" : "sent · Claude picks this up next"}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* attachment chips */}
+      {(images.length > 0 || files.length > 0) && (
+        <div className="flex gap-1.5 flex-wrap mb-2">
+          {images.map((p, i) => (
+            <div key={p} className="relative">
+              <img src={api.wsRaw(p)} className="h-12 w-12 object-cover rounded border border-line" />
+              <button className="absolute -top-1 -right-1 bg-panel border border-line rounded-full p-0.5 text-muted hover:text-danger"
+                onClick={() => setImages((im) => im.filter((_, j) => j !== i))}><X size={10} /></button>
+            </div>
+          ))}
+          {files.map((p, i) => (
+            <span key={p} className="chip gap-1 max-w-[180px]">
+              <FileText size={11} className="shrink-0" />
+              <span className="truncate">{p.split(/[\\/]/).pop()}</span>
+              <button className="hover:text-danger" onClick={() => setFiles((fs) => fs.filter((_, j) => j !== i))}><X size={10} /></button>
+            </span>
+          ))}
+        </div>
+      )}
+
+      <div className="flex items-end gap-1.5">
+        {/* agent picker button */}
+        <button className={cls(btn, "relative")} title={`Agent: ${agent?.name || agentId}`} onClick={() => { setAgentMenu((v) => !v); setCfg(false); }}>
+          <Bot size={15} />
+          <span className="absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full border border-panel" style={{ background: agent?.color || "#888" }} />
+        </button>
+        {/* settings */}
+        <button className={btn} title={`${model}${agentId === "claude" ? ` · ${effort} · ${mode}` : ""}`} onClick={() => { setCfg((v) => !v); setAgentMenu(false); }}>
+          <SlidersHorizontal size={15} />
+        </button>
+        {/* auto-learn toggle — saves validated learnings as skills (no /save-learnings needed) */}
+        {agentId === "claude" && (
+          <button className={cls(btn, autolearn && "!text-brand !border-brand/50 !bg-brand/10")} onClick={toggleAutolearn}
+            title={autolearn ? "Auto-learn ON — saving validated learnings as skills (click to turn off)" : "Auto-learn OFF — turn on to auto-save learnings as skills"}>
+            <GraduationCap size={15} />
+          </button>
+        )}
+        <textarea ref={ta}
+          className={cls("input flex-1 resize-none font-sans", compact ? "text-xs !py-2" : "text-sm")}
+          style={{ minHeight: minH, maxHeight: maxH }}
+          placeholder={sending ? "working… type & Enter to send another (it'll be picked up next)" : menuHint(agentId, agent?.name, rootName)}
+          value={msg} onPaste={onPaste} onChange={onChange} onKeyDown={onKeyDown} />
+        <label className={cls(btn, "cursor-pointer", !rootPath && "opacity-40 pointer-events-none")} title="Attach image (or drag & drop / paste)">
+          <Paperclip size={15} />
+          <input type="file" accept="image/*" multiple className="hidden"
+            onChange={(e) => { Array.from(e.target.files || []).forEach((f) => uploadBlob(f, f.name)); e.currentTarget.value = ""; }} />
+        </label>
+        {sending && (
+          <button className={cls(btn, "text-danger border border-danger/40 bg-danger/10")} onClick={stop} title="Stop the current turn"><Square size={15} /></button>
+        )}
+        <button className={sendBtn} onClick={send} disabled={!msg.trim() && images.length === 0 && files.length === 0}
+          title={!agentAvail ? `Install ${agent?.name} first` : sending ? "Send now (Claude picks it up after the current step)" : "Send"}><Send size={15} /></button>
+      </div>
+
+      {!agentAvail && (
+        <div className="text-[10px] text-warn mt-1 flex items-center gap-1">
+          {agent?.name} not installed · <button className="underline" onClick={() => setAgentMenu(true)}>install</button>
+          {agentId !== "claude" && <>· <button className="underline" onClick={() => setLS("cc-agent", "claude", setAgentId)}>use Claude</button></>}
+          {agentId === "claude" && <>· <button className="underline" onClick={() => setTab("settings")}>configure path</button></>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function menuHint(agentId: string, name?: string, rootName?: string) {
+  const who = agentId === "claude" ? (rootName ? `Message ${rootName}` : "Message this session") : `Ask ${name || agentId}`;
+  return `${who}…  (@ files · / commands · Ctrl+V image · Enter to send)`;
+}

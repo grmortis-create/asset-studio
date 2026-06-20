@@ -1,0 +1,71 @@
+"""App settings + API-key management (keys live in the OS keychain, never on disk
+in plaintext, and are never returned to the client — only their presence)."""
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter
+from pydantic import BaseModel
+
+from .. import keychain
+from ..config import settings
+from ..providers import registry
+
+router = APIRouter(prefix="/api", tags=["settings"])
+
+# key_name -> label/help shown in the UI
+KNOWN_KEYS = {
+    "tripo": "Tripo 3D",
+    "meshy": "Meshy",
+    "gemini": "Google Gemini / nanobanana",
+    "openai": "OpenAI (gpt-image-1, vision judge)",
+    "anthropic": "Anthropic (optional judge)",
+    "replicate": "Replicate (optional)",
+    "huggingface": "HuggingFace (hosted TRELLIS Space token)",
+}
+
+
+@router.get("/settings")
+def get_settings():
+    return settings.all()
+
+
+class SettingsPatch(BaseModel):
+    patch: dict[str, Any]
+
+
+@router.put("/settings")
+def update_settings(body: SettingsPatch):
+    return settings.update(body.patch)
+
+
+@router.get("/keys")
+def list_keys():
+    # also surface any key_names declared by providers / custom specs
+    names = dict(KNOWN_KEYS)
+    for p in registry.all_providers():
+        if p.key_name:
+            names.setdefault(p.key_name, p.name)
+    return {
+        "backend": keychain.backend_name(),
+        "keys": [{"name": n, "label": label, "present": keychain.has_key(n)}
+                 for n, label in names.items()],
+    }
+
+
+class KeyBody(BaseModel):
+    value: str
+
+
+@router.put("/keys/{name}")
+def set_key(name: str, body: KeyBody):
+    keychain.set_key(name, body.value)
+    registry.reload()  # availability may change
+    return {"ok": True, "present": keychain.has_key(name)}
+
+
+@router.delete("/keys/{name}")
+def delete_key(name: str):
+    keychain.delete_key(name)
+    registry.reload()
+    return {"ok": True, "present": keychain.has_key(name)}

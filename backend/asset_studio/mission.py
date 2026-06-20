@@ -1,0 +1,1014 @@
+"""Mission Control — a live command center for all your Claude Code projects.
+
+Reads Claude Code's on-disk session data (``~/.claude/projects/*``) READ-ONLY and
+inspects OS processes/ports to answer:
+  * which projects exist, when each was last worked on, and is it active now
+  * how many agents are running right now and what each is doing
+  * the latest "upgrades" (git branch + last commit + dirty file count)
+  * each project's running localhost dev server (mapped by process cwd)
+
+Everything is best-effort and heavily guarded — Claude Code's transcript format is
+internal, so parsing never raises; missing data just degrades gracefully. Parsing
+is head/tail-bounded so multi-hundred-MB transcripts stay cheap, results are
+computed in parallel, and the whole overview is cached for a few seconds.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Optional
+
+from pydantic import BaseModel
+
+from .config import settings
+
+PROJECT_ACTIVE_WINDOW = 600   # s — project counted "active" if touched within
+AGENT_ACTIVE_WINDOW = 180     # s — agent transcript counted "running" if written within
+WORKING_WINDOW = 14           # s — transcript written this recently → likely generating now
+_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+_CACHE_TTL = 3.0
+
+
+# ---------------------------------------------------------------------------
+# Models
+# ---------------------------------------------------------------------------
+class CCProject(BaseModel):
+    id: str
+    path: str = ""
+    name: str
+    exists: bool = False
+    last_activity: float = 0.0
+    active: bool = False
+    sessions: int = 0
+    size_bytes: int = 0
+    cc_version: str = ""
+    git_branch: str = ""
+    git_last_commit: str = ""
+    git_last_commit_rel: str = ""
+    git_dirty: int = 0
+    last_summary: str = ""
+    awaiting_input: bool = False     # session ended on a question, waiting for the user
+    working: bool = False            # transcript is actively being written → "Generating…" now
+    model: str = ""
+    ctx_used: int = 0                # tokens in the current context window
+    ctx_max: int = 0                 # model context window size
+    ctx_pct: float = 0.0             # % of context window used
+    ctx_remaining: float = 0.0       # % of headroom left until auto-compact
+    just_compacted: bool = False     # ctx is an estimate right after /compact (no real turn yet)
+    todos_total: int = 0
+    todo_done: int = 0
+    todo_in_progress: str = ""
+    agents_active: int = 0
+    port: Optional[int] = None
+    url: Optional[str] = None
+
+
+class CCAgent(BaseModel):
+    project_id: str
+    project_name: str
+    session: str
+    agent_id: str
+    last_update: float
+    age_seconds: float
+    label: str = ""
+
+
+class CCPort(BaseModel):
+    port: int
+    pid: int = 0
+    process: str = ""
+    cwd: Optional[str] = None
+    project_id: Optional[str] = None
+    project_name: Optional[str] = None
+    is_self: bool = False
+    url: str
+
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+def claude_projects_dir() -> Path:
+    base = os.environ.get("CLAUDE_CONFIG_DIR")
+    home = Path(base) if base else (Path.home() / ".claude")
+    return home / "projects"
+
+
+# ---------------------------------------------------------------------------
+# Transcript parsing (bounded)
+# ---------------------------------------------------------------------------
+def _iter_head(jsonl: Path, maxlines: int = 400):
+    try:
+        with open(jsonl, encoding="utf-8", errors="ignore") as fh:
+            for i, line in enumerate(fh):
+                if i > maxlines:
+                    break
+                line = line.strip()
+                if line:
+                    try:
+                        yield json.loads(line)
+                    except Exception:
+                        continue
+    except OSError:
+        return
+
+
+def _tail_entries(jsonl: Path, kb: int = 96) -> list[dict]:
+    try:
+        sz = jsonl.stat().st_size
+        with open(jsonl, "rb") as fh:
+            fh.seek(max(0, sz - kb * 1024))
+            data = fh.read().decode("utf-8", "ignore")
+    except OSError:
+        return []
+    out = []
+    for line in data.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            out.append(json.loads(line))
+        except Exception:
+            pass
+    return out
+
+
+def _text_of(o: dict) -> str:
+    m = o.get("message") or {}
+    c = m.get("content")
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        for b in c:
+            if isinstance(b, dict) and b.get("type") == "text":
+                return b.get("text", "")
+    return ""
+
+
+def _meta_from_head(jsonl: Path) -> dict:
+    out: dict = {}
+    for o in _iter_head(jsonl):
+        if o.get("cwd") and "cwd" not in out:
+            out["cwd"] = o["cwd"]
+            out["gitBranch"] = o.get("gitBranch", "")
+            out["version"] = o.get("version", "")
+            break
+    return out
+
+
+def _summary_and_todos(entries: list[dict]) -> dict:
+    res = {"summary": "", "todos_total": 0, "todo_done": 0, "todo_in_progress": ""}
+    for o in reversed(entries):
+        t = _text_of(o)
+        if t and o.get("type") in ("assistant", "user"):
+            res["summary"] = " ".join(t.split())[:160]
+            break
+    for o in reversed(entries):
+        m = o.get("message") or {}
+        c = m.get("content")
+        if not isinstance(c, list):
+            continue
+        for b in c:
+            if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "TodoWrite":
+                todos = (b.get("input") or {}).get("todos", []) or []
+                res["todos_total"] = len(todos)
+                res["todo_done"] = sum(1 for x in todos if x.get("status") == "completed")
+                ip = [x for x in todos if x.get("status") == "in_progress"]
+                if ip:
+                    res["todo_in_progress"] = ip[0].get("content", "")[:120]
+                return res
+    return res
+
+
+# ---------------------------------------------------------------------------
+# git
+# ---------------------------------------------------------------------------
+def _git(path: str, args: list[str], timeout: float = 4.0) -> str:
+    try:
+        r = subprocess.run(
+            ["git", "-C", path, *args],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def _git_info(path: str) -> dict:
+    if not path or not Path(path).exists() or not (Path(path) / ".git").exists():
+        return {}
+    branch = _git(path, ["rev-parse", "--abbrev-ref", "HEAD"])
+    last = _git(path, ["log", "-1", "--format=%h|%s|%cr"])
+    dirty = _git(path, ["status", "--porcelain"])
+    info: dict = {"git_branch": branch}
+    if last and "|" in last:
+        h, msg, rel = (last.split("|", 2) + ["", "", ""])[:3]
+        info["git_last_commit"] = f"{h} {msg}"[:120]
+        info["git_last_commit_rel"] = rel
+    info["git_dirty"] = len([l for l in dirty.splitlines() if l.strip()]) if dirty else 0
+    return info
+
+
+# ---------------------------------------------------------------------------
+# Scanning
+# ---------------------------------------------------------------------------
+def _scan_one_project(pdir: Path) -> Optional[CCProject]:
+    jsonls = list(pdir.glob("*.jsonl"))
+    sess_dirs = [d for d in pdir.iterdir() if d.is_dir() and d.name != "memory"]
+
+    # discover real cwd (from main jsonl head, else any agent transcript)
+    meta: dict = {}
+    newest = max(jsonls, key=lambda f: f.stat().st_mtime) if jsonls else None
+    if newest:
+        meta = _meta_from_head(newest)
+    if "cwd" not in meta:
+        for sd in sess_dirs:
+            for ag in sd.rglob("agent-*.jsonl"):
+                meta = _meta_from_head(ag)
+                if "cwd" in meta:
+                    break
+            if "cwd" in meta:
+                break
+
+    cwd = meta.get("cwd", "")
+    last_mtime = max((f.stat().st_mtime for f in jsonls), default=0.0)
+    # also consider session-dir activity (agents) for last_activity
+    for sd in sess_dirs:
+        try:
+            last_mtime = max(last_mtime, sd.stat().st_mtime)
+        except OSError:
+            pass
+
+    name = Path(cwd).name if cwd else pdir.name
+    proj = CCProject(
+        id=pdir.name,
+        path=cwd,
+        name=name or pdir.name,
+        exists=bool(cwd) and Path(cwd).exists(),
+        last_activity=last_mtime,
+        active=(time.time() - last_mtime) < PROJECT_ACTIVE_WINDOW,
+        sessions=len(jsonls),
+        size_bytes=sum((f.stat().st_size for f in jsonls), 0),
+        cc_version=meta.get("version", ""),
+    )
+
+    if newest:
+        tail = _tail_entries(newest)
+        st = _summary_and_todos(tail)
+        proj.last_summary = st["summary"]
+        proj.todos_total = st["todos_total"]
+        proj.todo_done = st["todo_done"]
+        proj.todo_in_progress = st["todo_in_progress"]
+        proj.awaiting_input = _awaiting_input(tail)
+        proj.working = _is_working(tail, last_mtime, proj.awaiting_input, proj.id)
+        for k, v in _context_info(tail).items():
+            setattr(proj, k, v)
+
+    if proj.exists:
+        for k, v in _git_info(cwd).items():
+            setattr(proj, k, v)
+
+    return proj
+
+
+def _scan_agents(pdirs: list[Path], proj_by_id: dict[str, CCProject]) -> list[CCAgent]:
+    now = time.time()
+    agents: list[CCAgent] = []
+    for pdir in pdirs:
+        for sd in pdir.iterdir():
+            if not sd.is_dir() or sd.name == "memory":
+                continue
+            for ag in sd.rglob("agent-*.jsonl"):
+                try:
+                    mt = ag.stat().st_mtime
+                except OSError:
+                    continue
+                if now - mt > AGENT_ACTIVE_WINDOW:
+                    continue
+                label = ""
+                for o in _iter_head(ag, 30):
+                    if o.get("type") == "user":
+                        label = " ".join(_text_of(o).split())[:120]
+                        if label:
+                            break
+                pj = proj_by_id.get(pdir.name)
+                agents.append(CCAgent(
+                    project_id=pdir.name,
+                    project_name=pj.name if pj else pdir.name,
+                    session=sd.name[:8],
+                    agent_id=ag.stem.replace("agent-", "")[:12],
+                    last_update=mt,
+                    age_seconds=now - mt,
+                    label=label,
+                ))
+    agents.sort(key=lambda a: a.last_update, reverse=True)
+    return agents
+
+
+_DEV_SERVER_HINTS = (
+    "node", "python", "deno", "bun", "php", "ruby", "dotnet", "go.exe",
+    "cargo", "caddy", "nginx", "http-server", "vite", "next", "uvicorn", "gunicorn",
+)
+
+
+def _broad_dirs() -> set[Path]:
+    h = Path.home()
+    dirs = {h, Path(h.anchor)} if h.anchor else {h}
+    for sub in ("Downloads", "Desktop", "Documents", "Music", "Pictures", "Videos"):
+        dirs.add(h / sub)
+    return {d.resolve() for d in dirs}
+
+
+def _scan_ports(projects: list[CCProject], self_port: int = 8777) -> list[CCPort]:
+    try:
+        import psutil
+    except Exception:
+        return []
+    broad = _broad_dirs()
+    resolved = []
+    for p in projects:
+        if p.path:
+            try:
+                rp = Path(p.path).resolve()
+                resolved.append((p, rp, rp in broad))
+            except Exception:
+                pass
+
+    def match(cwd: Optional[str]) -> Optional[CCProject]:
+        if not cwd:
+            return None
+        try:
+            c = Path(cwd).resolve()
+        except Exception:
+            return None
+        best, best_depth = None, -1
+        for p, pp, is_broad in resolved:
+            ok = c == pp or (not is_broad and pp in c.parents and _depth_below(pp, c) <= 2)
+            if ok and len(pp.parts) > best_depth:  # deepest (most specific) root wins
+                best, best_depth = p, len(pp.parts)
+        return best
+
+    out: list[CCPort] = []
+    seen: set[int] = set()
+    try:
+        conns = psutil.net_connections(kind="inet")
+    except Exception:
+        return []
+    for c in conns:
+        if c.status != "LISTEN" or not c.laddr:
+            continue
+        port = c.laddr.port
+        if port <= 1024 or port in seen:
+            continue
+        proc_name = ""
+        cwd = None
+        if c.pid:
+            try:
+                pr = psutil.Process(c.pid)
+                proc_name = pr.name()
+                cwd = pr.cwd()
+            except Exception:
+                pass
+        pj = match(cwd)
+        looks_dev = any(h in proc_name.lower() for h in _DEV_SERVER_HINTS)
+        # keep project-matched servers + the studio itself + likely dev servers; drop the rest as noise
+        if pj is None and port != self_port and not looks_dev:
+            continue
+        seen.add(port)
+        out.append(CCPort(
+            port=port, pid=c.pid or 0, process=proc_name, cwd=cwd,
+            project_id=pj.id if pj else None,
+            project_name=pj.name if pj else None,
+            is_self=(port == self_port),
+            url=f"http://localhost:{port}",
+        ))
+    out.sort(key=lambda p: (p.project_id is None, p.port))
+    return out
+
+
+def _depth_below(ancestor: Path, child: Path) -> int:
+    try:
+        return len(child.relative_to(ancestor).parts)
+    except Exception:
+        return 999
+
+
+def overview(force: bool = False) -> dict:
+    if not force and _CACHE["data"] and (time.time() - _CACHE["ts"]) < _CACHE_TTL:
+        return _CACHE["data"]
+
+    root = claude_projects_dir()
+    if not root.exists():
+        data = {"projects": [], "agents": [], "ports": [], "counts": {
+            "projects": 0, "active_projects": 0, "active_agents": 0, "running_servers": 0}}
+        _CACHE.update(ts=time.time(), data=data)
+        return data
+
+    pdirs = [d for d in root.iterdir() if d.is_dir()]
+    with ThreadPoolExecutor(max_workers=min(16, len(pdirs) or 1)) as ex:
+        scanned = [p for p in ex.map(_scan_one_project, pdirs) if p]
+
+    # dedupe by resolved real path (capital/lowercase drive encodings collide)
+    by_key: dict[str, CCProject] = {}
+    for p in scanned:
+        key = p.path.lower() if p.path else p.id.lower()
+        cur = by_key.get(key)
+        if cur is None or p.last_activity > cur.last_activity:
+            if cur:
+                p.sessions += cur.sessions
+            by_key[key] = p
+        else:
+            cur.sessions += p.sessions
+    projects = sorted(by_key.values(), key=lambda p: p.last_activity, reverse=True)
+
+    proj_by_id = {p.id: p for p in projects}
+    agents = _scan_agents(pdirs, proj_by_id)
+    # attach active-agent counts to projects
+    for a in agents:
+        if a.project_id in proj_by_id:
+            proj_by_id[a.project_id].agents_active += 1
+
+    # drop empty orphan dirs (no resolvable path, no sessions, no live agents)
+    projects = [p for p in projects if p.path or p.sessions > 0 or p.agents_active > 0]
+
+    ports = _scan_ports(projects)
+    for pt in ports:
+        if pt.project_id and pt.project_id in proj_by_id and not proj_by_id[pt.project_id].port:
+            proj_by_id[pt.project_id].port = pt.port
+            proj_by_id[pt.project_id].url = pt.url
+
+    data = {
+        "projects": [p.model_dump() for p in projects],
+        "agents": [a.model_dump() for a in agents],
+        "ports": [pt.model_dump() for pt in ports],
+        "counts": {
+            "projects": len(projects),
+            "active_projects": sum(1 for p in projects if p.active),
+            "active_agents": len(agents),
+            "running_servers": sum(1 for pt in ports if pt.project_id),
+        },
+        "generated_at": time.time(),
+    }
+    _CACHE.update(ts=time.time(), data=data)
+    return data
+
+
+# ---------------------------------------------------------------------------
+# Actions
+# ---------------------------------------------------------------------------
+def _oneline(text: str, n: int = 280) -> str:
+    return " ".join((text or "").split())[:n]
+
+
+def _clean(text: str, cap: int = 8000) -> str:
+    """Full message text: keep line breaks, collapse only runs of spaces/blank lines."""
+    t = re.sub(r"[ \t]+", " ", (text or "").strip())
+    t = re.sub(r"\n{3,}", "\n\n", t)
+    return t[:cap]
+
+
+def _tool_brief(block: dict) -> str:
+    name = block.get("name", "tool")
+    inp = block.get("input") or {}
+    for key in ("command", "file_path", "path", "pattern", "prompt", "query", "url", "description"):
+        if isinstance(inp.get(key), str) and inp[key].strip():
+            return f"{name}: {_oneline(inp[key], 400)}"
+    for v in inp.values():
+        if isinstance(v, str) and v.strip():
+            return f"{name}: {_oneline(v, 400)}"
+    return name
+
+
+def _diff_stat(old: str, new: str, cap: int = 20):
+    import difflib
+
+    ol = (old or "").split("\n")
+    nl = (new or "").split("\n")
+    added = removed = 0
+    hunks: list[dict] = []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(a=ol, b=nl).get_opcodes():
+        if tag in ("replace", "delete"):
+            for ln in ol[i1:i2]:
+                removed += 1
+                if len(hunks) < cap:
+                    hunks.append({"t": "del", "s": ln[:260]})
+        if tag in ("replace", "insert"):
+            for ln in nl[j1:j2]:
+                added += 1
+                if len(hunks) < cap:
+                    hunks.append({"t": "add", "s": ln[:260]})
+    return added, removed, hunks
+
+
+def _tool_event(b: dict, ts: str) -> dict:
+    name = b.get("name", "tool")
+    inp = b.get("input") or {}
+    ev: dict = {"kind": "tool", "ts": ts, "tool": name, "title": name, "icon": "tool"}
+    if name in ("Edit", "MultiEdit", "Write", "NotebookEdit"):
+        ev["title"] = "Write" if name == "Write" else "Edit"
+        ev["subtitle"] = inp.get("file_path") or inp.get("notebook_path") or inp.get("path") or ""
+        ev["icon"] = "edit"
+        if name == "Write":
+            lines = (inp.get("content", "") or "").split("\n")
+            ev["diff"] = {"added": len(lines), "removed": 0,
+                          "hunks": [{"t": "add", "s": l[:260]} for l in lines[:20]]}
+        elif name == "MultiEdit":
+            a = r = 0
+            hunks: list[dict] = []
+            for e in inp.get("edits", []) or []:
+                da, dr, hh = _diff_stat(e.get("old_string", ""), e.get("new_string", ""))
+                a += da
+                r += dr
+                for h in hh:
+                    if len(hunks) < 20:
+                        hunks.append(h)
+            ev["diff"] = {"added": a, "removed": r, "hunks": hunks}
+        else:
+            da, dr, hh = _diff_stat(inp.get("old_string", ""), inp.get("new_string", ""))
+            ev["diff"] = {"added": da, "removed": dr, "hunks": hh}
+    elif name in ("Bash", "PowerShell"):
+        ev["title"] = name
+        ev["icon"] = "terminal"
+        ev["command"] = _clean(inp.get("command", ""), 4000)
+        ev["subtitle"] = _clean(inp.get("description", ""), 160)
+    elif name in ("Read", "Grep", "Glob"):
+        ev["title"] = name
+        ev["icon"] = "search"
+        ev["subtitle"] = inp.get("file_path") or inp.get("path") or inp.get("pattern") or ""
+    elif name == "TodoWrite":
+        ev["title"] = "Todos"
+        ev["icon"] = "check"
+        ev["todos"] = [{"content": t.get("content", ""), "status": t.get("status", "")}
+                       for t in (inp.get("todos") or [])][:14]
+    elif name in ("Task", "Agent"):
+        ev["title"] = "Task"
+        ev["icon"] = "bot"
+        ev["subtitle"] = _clean(inp.get("description") or inp.get("prompt", ""), 220)
+    elif name in ("WebFetch", "WebSearch"):
+        ev["title"] = name
+        ev["icon"] = "globe"
+        ev["subtitle"] = inp.get("url") or inp.get("query") or ""
+    else:
+        ev["subtitle"] = _tool_brief(b)
+    return ev
+
+
+def _question_event(b: dict, ts: str) -> dict:
+    """Render AskUserQuestion / ExitPlanMode as a first-class 'question' event."""
+    name = b.get("name", "")
+    inp = b.get("input") or {}
+    if name == "ExitPlanMode":
+        return {"kind": "question", "ts": ts, "tool": name,
+                "text": _clean(inp.get("plan", "") or "Plan ready — approve to proceed?", 2000),
+                "options": [{"label": "Approve", "description": "proceed with the plan"},
+                            {"label": "Keep planning", "description": "revise the plan"}]}
+    parts: list[str] = []
+    options: list[dict] = []
+    for q in inp.get("questions", []) or []:
+        if isinstance(q, dict):
+            if q.get("question"):
+                parts.append(q["question"])
+            for o in q.get("options", []) or []:
+                if isinstance(o, dict):
+                    options.append({"label": o.get("label", ""), "description": o.get("description", "")})
+                elif isinstance(o, str):
+                    options.append({"label": o, "description": ""})
+    return {"kind": "question", "ts": ts, "tool": name,
+            "text": _clean("  •  ".join(p for p in parts if p) or "(question)", 1200),
+            "options": options[:8]}
+
+
+def _awaiting_input(entries: list[dict]) -> bool:
+    """True if the latest conversational turn is an unanswered question."""
+    last = None
+    for o in entries:
+        typ = o.get("type")
+        c = (o.get("message") or {}).get("content")
+        if typ == "user":
+            last = "user"  # a real answer or a tool_result both clear the wait
+        elif typ == "assistant":
+            if isinstance(c, list):
+                if any(isinstance(x, dict) and x.get("type") == "tool_use"
+                       and x.get("name") in ("AskUserQuestion", "ExitPlanMode") for x in c):
+                    last = "question"
+                else:
+                    txts = [x.get("text", "") for x in c if isinstance(x, dict) and x.get("type") == "text"]
+                    if txts and txts[-1].strip().endswith("?"):
+                        last = "question"
+                    elif txts or any(isinstance(x, dict) and x.get("type") == "tool_use" for x in c):
+                        last = "assistant"
+            elif isinstance(c, str) and c.strip():
+                last = "question" if c.strip().endswith("?") else "assistant"
+    return last == "question"
+
+
+def _is_working(entries: list[dict], last_mtime: float, awaiting: bool, project_id: str = "") -> bool:
+    """Best-effort 'generating right now' signal.
+
+    Uses the *shape* of the latest turn rather than only file mtime, so the
+    indicator doesn't flicker off during a long think or a slow tool call:
+      • a turn we launched from the Studio → definitely working
+      • last entry is an assistant ``tool_use`` → a tool is running
+      • last entry is a user row (tool_result or a fresh prompt) → assistant is replying
+      • last entry is an assistant ``end_turn`` → just finished (brief tail only)
+    A session parked on a question is *not* working (it's waiting on the user)."""
+    if project_id:
+        try:
+            from . import cc_session
+            if cc_session.is_sending(project_id):
+                return True
+        except Exception:
+            pass
+    if awaiting:
+        return False
+    age = time.time() - last_mtime
+    if age > 180:  # nothing written in 3 min → idle
+        return False
+    # last *conversational* entry — skip metadata rows (ai-title, queue-operation…)
+    last = None
+    for o in reversed(entries):
+        if isinstance(o, dict) and o.get("type") in ("user", "assistant"):
+            last = o
+            break
+    if last is not None:
+        typ = last.get("type")
+        if typ == "assistant":
+            sr = (last.get("message") or {}).get("stop_reason")
+            if sr == "end_turn":
+                return age < 6         # finished — keep it on only for a brief tail
+            return True                # tool_use / mid-stream → still generating
+        if typ == "user":
+            return True                # assistant is generating its reply
+    return age < WORKING_WINDOW
+
+
+def _turn_tokens(entries: list[dict]) -> int:
+    """Output tokens generated in the current/last turn (sum of assistant message
+    usage back to the user prompt that started it) — a live-ish counter like the
+    VS Code extension's 'N tokens'."""
+    total = 0
+    for o in reversed(entries):
+        typ = o.get("type")
+        m = o.get("message") or {}
+        if typ == "assistant":
+            total += int((m.get("usage") or {}).get("output_tokens", 0) or 0)
+        elif typ == "user":
+            c = m.get("content")
+            is_tr = isinstance(c, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c)
+            if not is_tr:
+                break  # reached the user prompt that began this turn
+    return total
+
+
+def _context_info(entries: list[dict]) -> dict:
+    """Context-window fill from the latest assistant turn's token usage.
+
+    Compaction-aware: right after a /compact the newest *assistant* turn in the
+    transcript is still the pre-compact one (huge), while the live context has
+    been reset to ~the summary size. Claude Code marks the boundary with a
+    `isCompactSummary` user entry. So we only trust assistant usage recorded
+    *after* the most recent boundary; if none exists yet (compact just ran, no
+    new turn), we estimate the fresh fill from the summary + re-read attachments
+    + a base overhead so the meter drops immediately instead of showing the
+    stale high-water mark until the user happens to send another message."""
+    # most recent compaction boundary, if any (a user entry flagged compact-summary)
+    boundary = -1
+    for i in range(len(entries) - 1, -1, -1):
+        if entries[i].get("isCompactSummary"):
+            boundary = i
+            break
+    model = ""
+    used = 0
+    # newest assistant usage that lands *after* the boundary (boundary=-1 ⇒ all)
+    for i in range(len(entries) - 1, boundary, -1):
+        o = entries[i]
+        if o.get("type") != "assistant":
+            continue
+        m = o.get("message") or {}
+        u = m.get("usage") or {}
+        if u:
+            used = (int(u.get("input_tokens", 0) or 0)
+                    + int(u.get("cache_read_input_tokens", 0) or 0)
+                    + int(u.get("cache_creation_input_tokens", 0) or 0))
+            model = m.get("model", "") or ""
+            break
+    just_compacted = False
+    if used <= 0 and boundary >= 0:
+        # compaction just ran and no real turn has reported usage yet — estimate
+        # the post-compact fill (summary + re-read files + fixed system/tools base)
+        just_compacted = True
+        base = int(settings.get("compact_base_tokens", 25000) or 25000)
+        body = 0
+        for o in entries[boundary:]:
+            if o.get("type") == "assistant":
+                continue
+            try:
+                body += len(json.dumps(o, ensure_ascii=False))
+            except Exception:
+                pass
+        used = base + body // 4
+        for o in reversed(entries):  # best-effort model for the window sizing below
+            mm = o.get("message") or {}
+            if mm.get("model"):
+                model = mm["model"]
+                break
+    if used <= 0:
+        return {}
+    ml = model.lower()
+    cw = int(settings.get("context_window", 0) or 0)
+    if cw > 0:
+        mx = cw
+    else:  # auto: 1M tier if the model says so, cc_1m pins Opus to it, or usage already exceeds 200k
+        on_1m = ("1m" in ml) or (used > 200_000) or (bool(settings.get("cc_1m", True)) and "opus" in ml)
+        mx = 1_000_000 if on_1m else 200_000
+    compact_at = float(settings.get("auto_compact_at", 0.92) or 0.92)
+    frac = used / mx
+    return {
+        "model": model, "ctx_used": used, "ctx_max": mx,
+        "ctx_pct": round(100 * frac, 1),
+        "ctx_remaining": round(max(0.0, 100 * (compact_at - frac) / compact_at), 1),
+        "just_compacted": just_compacted,
+    }
+
+
+def project_context(project_id: str) -> dict:
+    root = claude_projects_dir()
+    pdir = root / project_id
+    try:
+        pdir = pdir.resolve()
+        if root.resolve() not in pdir.parents:
+            return {}
+    except Exception:
+        return {}
+    jsonls = list(pdir.glob("*.jsonl")) if pdir.exists() else []
+    if not jsonls:
+        return {}
+    newest = max(jsonls, key=lambda f: f.stat().st_mtime)
+    tail = _tail_entries(newest, kb=128)
+    info = _context_info(tail)
+    awaiting = _awaiting_input(tail)
+    info["awaiting_input"] = awaiting
+    info["working"] = _is_working(tail, newest.stat().st_mtime, awaiting, project_id)
+    info["agents_active"] = _active_agent_count(pdir)
+    info["tokens"] = _turn_tokens(tail)
+    return info
+
+
+# ---------------------------------------------------------------------------
+# Slash commands — built-ins + custom commands discovered on disk
+# ---------------------------------------------------------------------------
+_BUILTIN_SLASH = [
+    ("/clear", "Clear the conversation history"),
+    ("/compact", "Summarize & compact the context now"),
+    ("/model", "Switch the model"),
+    ("/config", "Open settings"),
+    ("/cost", "Show token cost for this session"),
+    ("/context", "Show context-window usage"),
+    ("/review", "Review the current changes"),
+    ("/agents", "Manage subagents"),
+    ("/memory", "Edit CLAUDE.md memory"),
+    ("/init", "Generate a CLAUDE.md for the project"),
+    ("/help", "List commands"),
+]
+
+
+def _commands_in(dir_path: Path, scope: str) -> list[dict]:
+    out: list[dict] = []
+    if not dir_path.exists():
+        return out
+    try:
+        for md in sorted(dir_path.rglob("*.md")):
+            rel = md.relative_to(dir_path).with_suffix("")
+            name = "/" + ":".join(rel.parts)
+            desc = ""
+            try:
+                for line in md.read_text(encoding="utf-8", errors="ignore").splitlines()[:8]:
+                    s = line.strip()
+                    if s.lower().startswith("description:"):
+                        desc = s.split(":", 1)[1].strip().strip("\"'")
+                        break
+                    if s and not s.startswith(("---", "#")):
+                        desc = s[:80]
+                        break
+            except OSError:
+                pass
+            out.append({"name": name, "desc": desc, "scope": scope})
+    except OSError:
+        pass
+    return out
+
+
+def slash_commands(project_id: str = "") -> list[dict]:
+    """Built-in slash commands + custom commands from ~/.claude/commands and the
+    project's .claude/commands. Note: in headless sends, custom (skill) commands
+    run; some built-ins are interactive-only."""
+    cmds = [{"name": n, "desc": d, "scope": "builtin"} for n, d in _BUILTIN_SLASH]
+    home = os.environ.get("CLAUDE_CONFIG_DIR")
+    cc_home = Path(home) if home else (Path.home() / ".claude")
+    cmds += _commands_in(cc_home / "commands", "personal")
+    # project-scoped commands live in <cwd>/.claude/commands
+    try:
+        root = claude_projects_dir()
+        pdir = (root / project_id)
+        if project_id and pdir.exists():
+            cwd = _meta_from_head(max(pdir.glob("*.jsonl"), key=lambda f: f.stat().st_mtime)).get("cwd")
+            if cwd:
+                cmds += _commands_in(Path(cwd) / ".claude" / "commands", "project")
+    except (ValueError, OSError):
+        pass
+    return cmds
+
+
+def list_sessions(project_id: str) -> list[dict]:
+    """All conversations (transcripts) for a project, newest first — so the user can
+    clear to a fresh one and reopen previous ones. The active (newest) is flagged."""
+    root = claude_projects_dir()
+    pdir = root / project_id
+    try:
+        pdir = pdir.resolve()
+        if pdir != root.resolve() and root.resolve() not in pdir.parents:
+            return []
+    except Exception:
+        return []
+    if not pdir.exists():
+        return []
+    jsonls = sorted(pdir.glob("*.jsonl"), key=lambda f: f.stat().st_mtime, reverse=True)
+    out: list[dict] = []
+    for jl in jsonls[:50]:
+        try:
+            st = jl.stat()
+        except OSError:
+            continue
+        title = ""
+        for o in _iter_head(jl, 80):
+            if o.get("type") == "user":
+                t = _text_of(o)
+                if t and not t.lstrip().startswith(("<", "Caveat:")):
+                    title = " ".join(t.split())[:90]
+                    break
+        out.append({"id": jl.stem, "ts": st.st_mtime, "size": st.st_size,
+                    "title": title or "(empty conversation)", "active": False})
+    if out:
+        out[0]["active"] = True
+    return out
+
+
+def _result_text(block: dict):
+    c = block.get("content")
+    ok = not block.get("is_error", False)
+    if isinstance(c, str):
+        return c, ok
+    if isinstance(c, list):
+        return "\n".join(x.get("text", "") for x in c if isinstance(x, dict) and x.get("type") == "text"), ok
+    return "", ok
+
+
+def _active_agent_count(pdir: Path) -> int:
+    """How many subagents (Task tool) are writing transcripts right now."""
+    now = time.time()
+    n = 0
+    try:
+        for sd in pdir.iterdir():
+            if not sd.is_dir() or sd.name == "memory":
+                continue
+            for ag in sd.rglob("agent-*.jsonl"):
+                try:
+                    if now - ag.stat().st_mtime <= AGENT_ACTIVE_WINDOW:
+                        n += 1
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return n
+
+
+_EMPTY_FEED = {"lines": [], "working": False, "tokens": 0, "agents_active": 0, "agent": "", "agent_log": ""}
+
+
+def project_feed(project_id: str, limit: int = 150, session: str = "") -> dict:
+    """Rich, Claude-Code-style event timeline from a project transcript: thinking
+    (with token counts), messages, edits (with diffs), commands, todos, and tool
+    results — plus live status (working now / active subagents) and any non-claude
+    agent's stdout. ``session`` selects a specific conversation; default = newest."""
+    root = claude_projects_dir()
+    pdir = root / project_id
+    try:
+        pdir = pdir.resolve()
+        if root.resolve() not in pdir.parents:
+            return dict(_EMPTY_FEED)
+    except Exception:
+        return dict(_EMPTY_FEED)
+    if not pdir.exists():
+        return dict(_EMPTY_FEED)
+    jsonls = list(pdir.glob("*.jsonl"))
+    if not jsonls:
+        return dict(_EMPTY_FEED)
+    newest = None
+    if session:
+        cand = pdir / f"{os.path.basename(session)}.jsonl"
+        if cand.exists() and cand.parent == pdir:
+            newest = cand
+    if newest is None:
+        newest = max(jsonls, key=lambda f: f.stat().st_mtime)
+    kb = min(24576, 200 + limit * 8)  # up to ~24MB tail so "full history" gets the whole convo
+    entries = _tail_entries(newest, kb=kb)
+    events: list[dict] = []
+    for o in entries:
+        typ = o.get("type")
+        ts = (o.get("timestamp") or "")[11:19]
+        m = o.get("message") or {}
+        c = m.get("content")
+        usage = m.get("usage") or {}
+        out_tok = int(usage.get("output_tokens", 0) or 0)
+        if typ == "user":
+            uid = o.get("uuid") or ""   # lets the UI rewind the conversation to this message
+            if isinstance(c, str) and c.strip():
+                events.append({"kind": "user", "ts": ts, "text": _clean(c), "id": uid})
+            elif isinstance(c, list):
+                for b in c:
+                    if not isinstance(b, dict):
+                        continue
+                    if b.get("type") == "text" and (b.get("text") or "").strip():
+                        events.append({"kind": "user", "ts": ts, "text": _clean(b["text"]), "id": uid})
+                    elif b.get("type") == "tool_result":
+                        txt, ok = _result_text(b)
+                        if txt.strip():
+                            events.append({"kind": "result", "ts": ts, "ok": ok, "text": _clean(txt, 800)})
+        elif typ == "assistant" and isinstance(c, list):
+            thought = False
+            for b in c:
+                if not isinstance(b, dict):
+                    continue
+                bt = b.get("type")
+                if bt in ("thinking", "redacted_thinking"):
+                    if not thought:  # one marker per turn (Claude Code stores thinking text stripped)
+                        thought = True
+                        ev = {"kind": "thinking", "ts": ts, "text": _clean(b.get("thinking") or "")}
+                        if out_tok:
+                            ev["tokens"] = out_tok
+                        events.append(ev)
+                elif bt == "text" and (b.get("text") or "").strip():
+                    events.append({"kind": "text", "ts": ts, "text": _clean(b["text"])})
+                elif bt == "tool_use":
+                    if b.get("name") in ("AskUserQuestion", "ExitPlanMode"):
+                        events.append(_question_event(b, ts))
+                    else:
+                        events.append(_tool_event(b, ts))
+        elif typ == "assistant" and isinstance(c, str) and c.strip():
+            events.append({"kind": "text", "ts": ts, "text": _clean(c)})
+
+    awaiting = _awaiting_input(entries)
+    try:
+        from . import cc_session
+        last_ag = cc_session.last_agent(project_id)
+        agent_log = cc_session.log_tail(project_id) if (last_ag and last_ag != "claude") else ""
+    except Exception:
+        last_ag, agent_log = "", ""
+    return {
+        "lines": events[-limit:],
+        "working": _is_working(entries, newest.stat().st_mtime, awaiting, project_id),
+        "tokens": _turn_tokens(entries),
+        "agents_active": _active_agent_count(pdir),
+        "agent": last_ag,
+        "agent_log": agent_log,
+    }
+
+
+def open_in_editor(path: str, target: str = "vscode") -> dict:
+    p = Path(path)
+    if not p.exists():
+        return {"ok": False, "error": f"path does not exist: {path}"}
+    try:
+        if target == "folder":
+            if os.name == "nt":
+                os.startfile(str(p))  # type: ignore[attr-defined]
+            elif sys_is_mac():
+                subprocess.Popen(["open", str(p)])
+            else:
+                subprocess.Popen(["xdg-open", str(p)])
+            return {"ok": True, "opened": "folder"}
+        # vscode
+        import shutil
+        code = shutil.which("code") or shutil.which("code.cmd")
+        if not code and os.name == "nt":
+            cand = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Microsoft VS Code" / "bin" / "code.cmd"
+            if cand.exists():
+                code = str(cand)
+        if not code:
+            # fall back to opening the folder
+            if os.name == "nt":
+                os.startfile(str(p))  # type: ignore[attr-defined]
+            return {"ok": True, "opened": "folder", "note": "VS Code 'code' CLI not found; opened folder instead"}
+        subprocess.Popen([code, str(p)], shell=(os.name == "nt"))
+        return {"ok": True, "opened": "vscode"}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def sys_is_mac() -> bool:
+    import sys
+    return sys.platform == "darwin"

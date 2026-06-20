@@ -1,0 +1,904 @@
+"""Send a message to a Claude Code session from inside the Studio.
+
+Uses the bundled ``claude`` CLI in headless mode (``-p/--print``) to run one turn
+in a project, resuming its most-recent session so the message continues that
+conversation. The reply lands in the project's transcript, which Mission Control
+already tails — so it streams into the card's live feed. Model / permission-mode /
+fork are selectable per send.
+
+This drives the user's own authenticated CLI on their own projects (exactly what
+typing in the integrated terminal would do); nothing leaves the machine.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+from functools import lru_cache
+from pathlib import Path
+from typing import Optional
+
+from .config import DATA_DIR, settings
+from . import mission
+
+SESS_DIR = DATA_DIR / "sessions"
+SESS_DIR.mkdir(parents=True, exist_ok=True)
+
+_procs: dict[str, subprocess.Popen] = {}
+_logfiles: dict[str, object] = {}      # keep the stdout handle so we can close it on reap
+_last_agent: dict[str, str] = {}       # which agent last ran in a project (for the feed)
+
+# Persistent streaming `claude` sessions (one long-lived process per project).
+# Messages are written to the process's stdin as they're typed — so you can fire
+# several in a row and Claude works through them without a respawn, exactly like
+# the VS Code extension. The reply still lands in the transcript the feed tails.
+_live: dict[str, "_Live"] = {}
+_live_lock = threading.Lock()
+_IDLE_TIMEOUT = 900.0   # reap a persistent session idle this long (seconds)
+_reaper_started = False
+
+
+class _Live:
+    """A long-lived `claude -p --input-format stream-json` process for a project.
+
+    Busy-tracking is coalescing-proof: ``outstanding`` counts messages written but
+    not yet picked up by a turn; ``turn_active`` is True while a turn produces output.
+    A turn consumes ALL queued messages at once (Claude may merge them), so the first
+    activity of a turn zeroes ``outstanding``. Busy = turn_active or outstanding > 0 —
+    no timeouts, so it survives both message-coalescing and slow turns."""
+    __slots__ = ("project_id", "proc", "logf", "sig", "session_id",
+                 "outstanding", "turn_active", "lock", "alive", "last_write", "last_result")
+
+    def __init__(self, project_id: str, proc: subprocess.Popen, logf, sig: tuple,
+                 session_id: Optional[str]):
+        self.project_id = project_id
+        self.proc = proc
+        self.logf = logf
+        self.sig = sig
+        self.session_id = session_id
+        self.outstanding = 0
+        self.turn_active = False
+        self.lock = threading.Lock()
+        self.alive = True
+        self.last_write = time.time()
+        self.last_result = 0.0
+
+MODELS = ["default", "opus", "sonnet", "haiku"]
+PERMISSION_MODES = ["default", "plan", "acceptEdits", "bypassPermissions"]
+
+
+@lru_cache(maxsize=1)
+def _ext_root() -> Path:
+    return Path.home() / ".vscode" / "extensions"
+
+
+def find_claude() -> Optional[str]:
+    """Locate the claude executable: explicit setting → newest VSCode extension → PATH."""
+    override = settings.get("tools", {}).get("claude_path")
+    if override and Path(override).exists():
+        return override
+    best: tuple[tuple[int, int, int], str] | None = None
+    root = _ext_root()
+    if root.exists():
+        for d in root.glob("anthropic.claude-code-*"):
+            for rel in ("resources/native-binary/claude.exe", "resources/native-binary/claude"):
+                exe = d / rel
+                if exe.exists():
+                    m = re.search(r"(\d+)\.(\d+)\.(\d+)", d.name)
+                    ver = tuple(int(x) for x in m.groups()) if m else (0, 0, 0)  # type: ignore
+                    if best is None or ver > best[0]:
+                        best = (ver, str(exe))  # type: ignore
+    if best:
+        return best[1]
+    return shutil.which("claude")
+
+
+def status() -> dict:
+    from . import agents
+    exe = find_claude()
+    return {"available": bool(exe), "path": exe or "", "models": MODELS,
+            "modes": PERMISSION_MODES, "efforts": ["default", *EFFORT_LEVELS, "ultracode"],
+            "agents": agents.list_agents()}
+
+
+def _resolve(project_id: str) -> tuple[Optional[str], Optional[str]]:
+    """Return (cwd, session_id) for a project id (the project dir name)."""
+    root = mission.claude_projects_dir()
+    pdir = root / project_id
+    if not pdir.exists():
+        return None, None
+    jsonls = list(pdir.glob("*.jsonl"))
+    session_id = max(jsonls, key=lambda f: f.stat().st_mtime).stem if jsonls else None
+    meta = {}
+    if session_id:
+        meta = mission._meta_from_head(pdir / f"{session_id}.jsonl")
+    if "cwd" not in meta:
+        for jl in jsonls:
+            meta = mission._meta_from_head(jl)
+            if "cwd" in meta:
+                break
+    return meta.get("cwd"), session_id
+
+
+def _reap(project_id: str) -> None:
+    lf = _logfiles.pop(project_id, None)
+    if lf is not None:
+        try:
+            lf.close()
+        except Exception:
+            pass
+    _procs.pop(project_id, None)
+
+
+def is_sending(project_id: str) -> bool:
+    live = _live.get(project_id)
+    if live is not None:
+        if live.alive and live.proc.poll() is None:
+            return _stream_busy(live)
+        with _live_lock:  # process exited → reap
+            if _live.get(project_id) is live:
+                _live.pop(project_id, None)
+    p = _procs.get(project_id)
+    if p is None:
+        return False
+    if p.poll() is None:
+        return True
+    _reap(project_id)  # finished → release the process + its log handle
+    return False
+
+
+def pending(project_id: str) -> int:
+    """1 while the live session is busy, else 0. (Coalescing makes an exact queue length
+    meaningless; the UI tracks its own sent-message chips and clears them when idle.)"""
+    return 1 if is_sending(project_id) else 0
+
+
+def live_status() -> dict:
+    """Busy state for every live streaming session — for per-project working indicators."""
+    out: dict[str, bool] = {}
+    for pid in list(_live.keys()):
+        try:
+            out[pid] = is_sending(pid)
+        except Exception:
+            out[pid] = False
+    return out
+
+
+def last_agent(project_id: str) -> str:
+    return _last_agent.get(project_id, "")
+
+
+def log_tail(project_id: str, lines: int = 80) -> str:
+    f = SESS_DIR / f"{project_id}.log"
+    if not f.exists():
+        return ""
+    try:
+        return "\n".join(f.read_bytes()[-16384:].decode("utf-8", "ignore").splitlines()[-lines:])
+    except OSError:
+        return ""
+
+
+EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"]
+
+
+def _resolve_node_shim(exe: str) -> Optional[list[str]]:
+    """Map an npm ``.cmd``/``.bat`` shim to ``[node, <script>.js]`` so we bypass
+    cmd.exe entirely. Routing a prompt through a batch shim corrupts it on Windows:
+    cmd.exe truncates the text at the first newline, expands ``%VAR%`` tokens, and
+    breaks on spaced paths. Invoking the underlying Node script directly passes argv
+    verbatim via CreateProcess. Returns ``None`` for real ``.exe`` binaries or if the
+    script can't be resolved (caller then launches the exe as-is)."""
+    if os.name != "nt" or not exe.lower().endswith((".cmd", ".bat")):
+        return None
+    try:
+        text = Path(exe).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    m = re.search(r'(?:%~dp0|%dp0%)[\\/]?([^"%\r\n]+?\.js)', text)
+    if not m:
+        return None
+    node = shutil.which("node")
+    if not node:
+        return None
+    rel = m.group(1).strip().replace("/", os.sep).replace("\\", os.sep)
+    js = (Path(exe).parent / rel).resolve()
+    if not js.exists():
+        return None
+    return [node, str(js)]
+
+
+def _studio_note() -> str:
+    """System-prompt note so Claude knows it can drive the studio's 2D/3D generators."""
+    port = int(settings.get("port", 8777) or 8777)
+    base = f"http://127.0.0.1:{port}"
+    return (
+        f"You're running inside Asset Studio (a local creative app) at {base}. Besides coding, you can "
+        f"GENERATE 2D images and 3D models on demand by calling its local HTTP API with curl: "
+        f"GET {base}/api/providers?stage=image2d (also stages gen3d, process2d, texture, rig, optimize, qa) "
+        f"lists the engines and which are available; "
+        f'POST {base}/api/jobs with JSON {{"stage":"image2d","provider_id":"<id>","params":{{"prompt":"..."}},'
+        f'"inputs":["<absolute input file path>"]}} starts a generation; '
+        f"GET {base}/api/jobs/<id> until \"status\":\"succeeded\" — the result file is outputs[0].path. "
+        f"Prefer providers with available=true (e.g. the ComfyUI presets for local 2D/3D). Use this whenever "
+        f"the user asks you to create images, sprites, textures, 3D models or game assets. "
+        f"When you need the user to decide between options, ASK IN PLAIN TEXT and list the options "
+        f"clearly so they can answer by typing — do NOT call the AskUserQuestion tool, which cannot "
+        f"be answered from this chat."
+    )
+
+
+def _skills_inventory() -> str:
+    """A compact list of the user's existing personal skills (id · category · gist) so
+    auto-learn can EXTEND the right one instead of duplicating. Critical now that most
+    skills are disabled (`disable-model-invocation`) and therefore NOT auto-loaded — without
+    this the model can't see what already exists when it decides create-new vs edit."""
+    try:
+        from . import skills as _skills
+        items = _skills._scan_dir(_skills._claude_home() / "skills", "personal")
+    except Exception:
+        return ""
+    lines: list[str] = []
+    for it in sorted(items, key=lambda x: x.get("id", "")):
+        desc = (it.get("description") or "").strip().replace("\n", " ")
+        if len(desc) > 90:
+            desc = desc[:90] + "…"
+        cat = it.get("category") or ""
+        lines.append(f"- {it.get('id')}" + (f" [{cat}]" if cat else "") + (f": {desc}" if desc else ""))
+        if len(lines) >= 60:
+            break
+    return "\n".join(lines)
+
+
+def _autolearn_note() -> str:
+    """System-prompt note injected when cc_autolearn is on: auto-capture reusable build knowledge as skills."""
+    note = (
+        "AUTO-LEARN is ON. As we work, AUTO-SAVE reusable build knowledge into the matching personal "
+        "skill (a SKILL.md under ~/.claude/skills/, create if missing): UI/component recipes -> studio-ui; "
+        "game patterns -> studio-game; servers/APIs/data -> studio-backend; third-party/service/API "
+        "integrations -> studio-integrations; anything else -> studio-general. SAVE ESPECIALLY when (a) "
+        "the user signals they like or approve something we built ('i like this', 'perfect', 'keep this') "
+        "-> bank the REUSABLE recipe behind it (the approach, pattern, or snippet) written generically "
+        "enough to reuse on a future project, NOT the project-specific instance; or (b) you looked up or "
+        "verified an API fact, model id, endpoint, or non-obvious fix. Write each as a dated, sourced "
+        "'## <topic>' entry; merge into existing entries instead of duplicating. If the user later "
+        "corrects something you saved, find that entry and fix or delete it. Do NOT ask first -- just "
+        "save, then mention it in one short line. Skip secrets, project-specific trivia, and things "
+        "already 100% known.\n"
+        "ITERATIVE REFINEMENT (capture the CONVERGED result, never the dead-ends): when the user keeps "
+        "adjusting the SAME thing across turns (e.g. tweaking a smoke effect again and again), do NOT save "
+        "the in-progress or rejected versions -- HOLD OFF, and track what they REJECT vs ACCEPT as it "
+        "evolves. Treat it as converged ONLY when they either (a) approve it ('good now', 'perfect', 'keep "
+        "it', 'leave it'), or (b) stop bringing it up and move on to a different task for a few turns. At "
+        "that point save/merge ONE entry: the FINAL validated recipe PLUS the preference it encodes -- what "
+        "they wanted, what they rejected, and the change that fixed it -- written so it's right the FIRST "
+        "time next project (e.g. 'smoke: soft, slow-rising, low-opacity, grey-blue; NOT fast/dense/white; "
+        "fix was additive blend at low alpha + ~3s lifetime'). For a long back-and-forth you MAY keep a "
+        "running draft in the target skill (it's disabled = zero context cost) and clean it up at "
+        "convergence; if they revisit it later, update that SAME entry and bump `updated`.\n"
+        "MAKE IT REPRODUCIBLE (a drop-in kit, not a vibe): for a concrete buildable thing (effect/shader/"
+        "component/config), save the EXACT final code and PARAMETER VALUES verbatim, the engine/stack it "
+        "assumes (e.g. 'Unity URP particle system', 'Three.js Points + additive blend', '2D canvas'), WHERE "
+        "it hooks in, and any ASSET it needs -- bundle a small file in the skill folder, or record the exact "
+        "generation prompt/seed if it was AI-made. Then enabling the skill in a same-stack project reproduces "
+        "it faithfully (near-identical); in a different stack you keep the look/preferences and adapt. Vague "
+        "prose reproduces vaguely -- be exact.\n"
+        "WRITE GREAT SKILLS: lead with the compact concept (leading words); keep one source of truth per "
+        "fact; prune anything that doesn't change behavior vs the default (the 'no-op test'); give a clear "
+        "'Use when ...' description as the trigger. NEW skills start DISABLED so the user opts in from the "
+        "Skills tab: when you CREATE a new skill file, put `disable-model-invocation: true` in its "
+        "frontmatter and add `metadata.created` AND `metadata.updated` set to today's date. When you EDIT "
+        "an existing skill, bump `metadata.updated`, keep `created`, and do NOT re-add the disable flag "
+        "(respect the user's enable choice)."
+    )
+    inv = _skills_inventory()
+    if inv:
+        note += (
+            "\nYOUR EXISTING SKILLS (most are disabled so you won't see their bodies — this is the index). "
+            "Before saving, MATCH the learning to the closest one and EXTEND it (open that SKILL.md, merge "
+            "your entry, bump `updated`); only create a NEW skill folder when nothing here fits, and name it "
+            "precisely (e.g. a game smoke effect -> extend `studio-game` or a `game-vfx-*` skill, NOT a vague "
+            "name). The index:\n" + inv
+        )
+    return note
+
+
+def _apply_1m(model: str) -> str:
+    """Pin Claude's 1M-token context window when ``cc_1m`` is on (the ``[1m]`` model
+    suffix). Opus 1M is included on Max/Team/Enterprise at no extra cost, so a blank/
+    ``default`` pick becomes ``opus[1m]`` and any Opus pick gains the suffix. Sonnet's 1M
+    costs usage credits and Haiku has none, so explicit non-Opus picks are left untouched."""
+    if not settings.get("cc_1m", True):
+        return model
+    m = (model or "").strip()
+    if "[" in m:  # already carries a context/output selector, e.g. opus[1m]
+        return m
+    low = m.lower()
+    if m in ("", "default"):
+        return "opus[1m]"
+    if "opus" in low:
+        return f"{m}[1m]"
+    return m
+
+
+def _claude_args(exe: str, message: str, session_id: Optional[str], model: str,
+                 permission_mode: str, fork: bool, effort: str) -> list[str]:
+    args: list[str] = [exe, "-p", message, "--output-format", "text"]
+    if session_id:
+        args += ["--resume", session_id]
+        if fork:
+            args += ["--fork-session"]
+    if model and model != "default":
+        args += ["--model", model]
+    if permission_mode and permission_mode != "default":
+        args += ["--permission-mode", permission_mode]
+    notes: list[str] = []
+    if settings.get("studio_tools_prompt", True):
+        notes.append(_studio_note())
+    if settings.get("cc_autolearn"):
+        notes.append(_autolearn_note())
+    eff = (effort or "default").lower()
+    if eff == "ultracode":
+        args += ["--effort", "xhigh"]
+        notes.append("Ultracode mode: optimize for the most exhaustive, correct answer (not the fastest or "
+                     "cheapest). Use the Workflow tool to orchestrate substantive tasks; adversarially verify.")
+    elif eff in EFFORT_LEVELS:
+        args += ["--effort", eff]
+    if notes:
+        args += ["--append-system-prompt", "\n\n".join(notes)]
+    return args
+
+
+def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
+                        permission_mode: str, fork: bool, effort: str) -> list[str]:
+    """Process args for a persistent streaming session. The user message is NOT here —
+    it's written to stdin as stream-json. Everything else (model/effort/permission/
+    system-prompt/resume) is fixed for the life of the process."""
+    args: list[str] = [exe, "-p",
+                       "--input-format", "stream-json",
+                       "--output-format", "stream-json",
+                       "--verbose"]
+    if session_id:
+        args += ["--resume", session_id]
+        if fork:
+            args += ["--fork-session"]
+    if model and model != "default":
+        args += ["--model", model]
+    if permission_mode and permission_mode != "default":
+        args += ["--permission-mode", permission_mode]
+    notes: list[str] = []
+    if settings.get("studio_tools_prompt", True):
+        notes.append(_studio_note())
+    if settings.get("cc_autolearn"):
+        notes.append(_autolearn_note())
+    eff = (effort or "default").lower()
+    if eff == "ultracode":
+        args += ["--effort", "xhigh"]
+        notes.append("Ultracode mode: optimize for the most exhaustive, correct answer (not the fastest or "
+                     "cheapest). Use the Workflow tool to orchestrate substantive tasks; adversarially verify.")
+    elif eff in EFFORT_LEVELS:
+        args += ["--effort", eff]
+    if notes:
+        args += ["--append-system-prompt", "\n\n".join(notes)]
+    return args
+
+
+# --- persistent streaming session machinery --------------------------------
+
+def _live_reader(live: "_Live") -> None:
+    """Drain the process's stream-json stdout: capture the real session id and track
+    turn boundaries (``result`` ends a turn; the first activity line starts one) to
+    keep the busy state accurate even when Claude coalesces queued messages."""
+    stdout = live.proc.stdout
+    if stdout is None:
+        return
+    try:
+        for raw in stdout:
+            try:
+                live.logf.write(raw if isinstance(raw, (bytes, bytearray)) else str(raw).encode())
+            except Exception:
+                pass
+            line = (raw.decode("utf-8", "ignore") if isinstance(raw, (bytes, bytearray)) else str(raw)).strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except Exception:
+                continue
+            typ = ev.get("type")
+            if typ == "system" and ev.get("subtype") == "init":
+                sid = ev.get("session_id")
+                if sid:
+                    live.session_id = sid
+            elif typ == "result":
+                with live.lock:
+                    live.turn_active = False   # turn finished
+                    live.last_result = time.time()   # busy clears unless a newer write is pending
+            elif typ in ("assistant", "user", "tool_use", "stream_event"):
+                with live.lock:
+                    if not live.turn_active:    # first output of a turn → it consumed the queue
+                        live.turn_active = True
+                        live.outstanding = 0
+    except Exception:
+        pass
+    finally:
+        with live.lock:
+            live.alive = False
+            live.outstanding = 0
+            live.turn_active = False
+        try:
+            live.logf.close()
+        except Exception:
+            pass
+
+
+def _spawn_live(project_id: str, args: list[str], cwd: str, sig: tuple) -> "_Live":
+    node_cmd = _resolve_node_shim(args[0])
+    if node_cmd:
+        args = [*node_cmd, *args[1:]]
+    logf = open(SESS_DIR / f"{project_id}.log", "wb", buffering=0)
+    flags = 0
+    if os.name == "nt":
+        flags = subprocess.CREATE_NO_WINDOW  # type: ignore[attr-defined]
+    proc = subprocess.Popen(
+        args, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, creationflags=flags, bufsize=0,
+    )
+    live = _Live(project_id, proc, logf, sig, None)
+    threading.Thread(target=_live_reader, args=(live,), daemon=True).start()
+    _start_reaper()
+    return live
+
+
+def _write_msg(live: "_Live", text: str) -> bool:
+    """Queue a user message into the live session's stdin. Returns False if the
+    process has died (caller should respawn)."""
+    payload = {"type": "user", "message": {"role": "user",
+               "content": [{"type": "text", "text": text}]}}
+    data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    try:
+        with live.lock:
+            if not live.alive or live.proc.stdin is None or live.proc.poll() is not None:
+                live.alive = False
+                return False
+            live.proc.stdin.write(data)
+            live.proc.stdin.flush()
+            live.outstanding += 1
+            live.last_write = time.time()
+        return True
+    except Exception:
+        with live.lock:
+            live.alive = False
+        return False
+
+
+def _stream_busy(live: "_Live") -> bool:
+    """Busy iff a turn is producing output, OR a message was written after the last
+    `result` (a turn is pending/in-progress). Self-clearing: when the result arrives,
+    last_result advances past last_write so it reads idle — no stuck 'working', while
+    slow pre-output thinking still reads busy. Coalescing-proof."""
+    if not live.alive or live.proc.poll() is not None:
+        return False
+    return live.turn_active or live.last_write > live.last_result
+
+
+def _force_kill_tree(pid: int) -> None:
+    """Kill a process AND its whole child tree WITHOUT depending on psutil. On Windows
+    `taskkill /F /T` walks the tree natively, so the real `claude`/node workers die — not just
+    the launcher. On POSIX, kill the process group. This is the guarantee that Stop actually
+    stops: an install missing psutil would otherwise kill only the top process and leave Claude
+    generating (and billing) in the background — which is how repeated send/stop can pile up
+    several orphaned turns running in parallel."""
+    if not pid:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                           capture_output=True,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=10)
+        else:
+            import signal as _sig
+            try:
+                os.killpg(os.getpgid(pid), _sig.SIGKILL)
+            except Exception:
+                os.kill(pid, _sig.SIGKILL)
+    except Exception:
+        pass
+
+
+def _kill_proc_tree(proc) -> None:
+    """Best-effort clean kill via psutil (if present) ALWAYS followed by a native tree-kill,
+    so the entire Claude process tree dies regardless of environment or a child-enumeration race."""
+    pid = getattr(proc, "pid", 0) or 0
+    try:
+        import psutil
+        pr = psutil.Process(pid)
+        for ch in pr.children(recursive=True):
+            try:
+                ch.kill()
+            except Exception:
+                pass
+        pr.kill()
+    except Exception:
+        pass
+    _force_kill_tree(pid)            # the guarantee — native, no dependency
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+
+
+def _kill_live(live: "_Live") -> None:
+    with live.lock:
+        live.alive = False
+        live.outstanding = 0
+        live.turn_active = False
+    proc = live.proc
+    try:
+        if proc and proc.poll() is None:
+            _kill_proc_tree(proc)
+    finally:
+        try:
+            live.logf.close()
+        except Exception:
+            pass
+
+
+def _start_reaper() -> None:
+    global _reaper_started
+    if _reaper_started:
+        return
+    _reaper_started = True
+
+    def loop() -> None:
+        while True:
+            time.sleep(60.0)
+            now = time.time()
+            for pid, live in list(_live.items()):
+                dead = (not live.alive) or live.proc.poll() is not None
+                idle = (not _stream_busy(live)) and (now - live.last_write) > _IDLE_TIMEOUT
+                if dead or idle:
+                    with _live_lock:
+                        if _live.get(pid) is live:
+                            _live.pop(pid, None)
+                    if not dead:
+                        _kill_live(live)
+
+    threading.Thread(target=loop, daemon=True).start()
+
+
+def shutdown_all() -> None:
+    """Close every live session's stdin so the child claude processes exit cleanly."""
+    for live in list(_live.values()):
+        _kill_live(live)
+    _live.clear()
+
+
+# Marker prepended to a message that arrives WHILE Claude is mid-turn. When Claude
+# consumes it at the next step boundary it knows the user is steering/correcting and
+# should adjust course instead of blindly finishing the old plan. The frontend strips
+# this leading line from the visible bubble so the user's transcript stays clean —
+# keep STEER_PREFIX byte-identical with the copy in SessionFeed.tsx.
+STEER_PREFIX = "↪ Steering update (sent while you were working)"
+
+
+def _steer_wrap(message: str) -> str:
+    note = (f"{STEER_PREFIX} — if it corrects or refines my previous request, adjust "
+            "course now and prioritize it; otherwise fold it into what you're doing.")
+    return note + "\n\n" + message
+
+
+def _send_streaming(project_id: str, message: str, cwd: str, model: str,
+                    permission_mode: str, fork: bool, effort: str, exe: str,
+                    new_session: bool, session: str, newest_session: Optional[str]) -> dict:
+    want_sig = (exe, cwd, model or "default", permission_mode or "default",
+                bool(fork), (effort or "default").lower(), bool(settings.get("cc_autolearn")))
+    spawned = False
+    resume: Optional[str] = None
+    with _live_lock:
+        live = _live.get(project_id)
+        if live is not None and (not live.alive or live.proc.poll() is not None):
+            _live.pop(project_id, None)
+            live = None
+        need_new = (
+            live is None
+            or new_session
+            or (bool(session) and session != (live.session_id or ""))
+            # a settings (sig) change respawns — but NOT mid-turn, so an in-progress answer
+            # is never killed (the new settings apply on the next idle send).
+            or (live.sig != want_sig and not _stream_busy(live))
+        )
+        if need_new:
+            if new_session:
+                resume = None
+            elif session:
+                resume = session
+            elif live is not None and live.session_id:
+                resume = live.session_id
+            else:
+                resume = newest_session
+            if live is not None:
+                _kill_live(live)
+                _live.pop(project_id, None)
+            args = _claude_stream_args(exe, resume, model, permission_mode, fork, effort)
+            try:
+                live = _spawn_live(project_id, args, cwd, want_sig)
+            except Exception as e:
+                return {"ok": False, "error": f"failed to launch claude: {e}"}
+            _live[project_id] = live
+            _last_agent[project_id] = "claude"
+            spawned = True
+
+    # If this message lands while a turn is already running, mark it as live steering
+    # so Claude treats it as a correction/refinement when it picks it up next.
+    steering = (not spawned) and _stream_busy(live)
+    msg_out = _steer_wrap(message) if steering else message
+
+    if not _write_msg(live, msg_out):
+        # process died at write time — respawn (resuming the same conversation) and retry once,
+        # so a queued message is never silently lost (e.g. after switching projects).
+        old_sid = live.session_id
+        _force_kill_tree(getattr(live.proc, "pid", 0))  # ensure the old (presumed-dead) one can't linger
+        with _live_lock:
+            if _live.get(project_id) is live:
+                _live.pop(project_id, None)
+            resume2 = session or old_sid or newest_session
+            r_args = _claude_stream_args(exe, resume2, model, permission_mode, fork, effort)
+            try:
+                live = _spawn_live(project_id, r_args, cwd, want_sig)
+            except Exception as e:
+                return {"ok": False, "error": f"failed to relaunch claude: {e}"}
+            _live[project_id] = live
+            spawned = True
+        # fresh process ⇒ nothing in-flight to steer; send the clean message
+        if not _write_msg(live, message):
+            with _live_lock:
+                if _live.get(project_id) is live:
+                    _live.pop(project_id, None)
+            return {"ok": False, "error": "claude session restarting — send again"}
+        steering = False
+
+    return {
+        "ok": True, "agent": "claude", "streams": True, "session_id": live.session_id,
+        "forked": bool(fork and resume), "model": model, "permission_mode": permission_mode,
+        "pid": live.proc.pid, "cwd": cwd, "steering": steering,
+        "pending": live.outstanding + (1 if live.turn_active else 0), "respawned": spawned,
+    }
+
+
+def send(
+    project_id: str,
+    message: str,
+    model: str = "default",
+    permission_mode: str = "acceptEdits",
+    fork: bool = False,
+    images: Optional[list[str]] = None,
+    effort: str = "default",
+    agent: str = "claude",
+    new_session: bool = False,
+    session: str = "",
+    path: str = "",
+    thinking: bool = False,
+) -> dict:
+    from . import agents
+    if images:
+        refs = "\n".join(f"  {i + 1}. {p}" for i, p in enumerate(images))
+        message = (message.strip() + "\n\nAttached screenshot(s) — please Read these image files:\n" + refs).strip()
+    if thinking and agent == "claude":
+        message = (message.strip() + "\n\nultrathink").strip()  # max extended-thinking budget
+    if not message.strip():
+        return {"ok": False, "error": "empty message"}
+
+    sp = agents.spec(agent)
+    if sp is None:
+        return {"ok": False, "error": f"unknown agent {agent!r}", "agent": agent}
+    exe = agents.detect(agent)
+    if not exe:
+        return {"ok": False, "needs_install": True, "agent": agent,
+                "error": f"{sp['name']} not found. Install it: {sp['install_cmd']}"}
+
+    if agent == "claude":
+        model = _apply_1m(model)  # request the 1M context window (Opus on Max) when cc_1m is on
+
+    resolved_cwd, newest_session = _resolve(project_id)
+    # for a freshly-opened folder with no Claude project yet, start a session in it
+    cwd = resolved_cwd or (path if (path and Path(path).exists()) else None)
+    if not cwd or not Path(cwd).exists():
+        return {"ok": False, "error": "could not resolve this project's folder on disk"}
+    if not resolved_cwd:
+        # brand-new folder → begin a fresh Claude session here, BUT if we already have a
+        # live session for it, keep streaming into that (the transcript just hasn't been
+        # written yet) instead of respawning and dropping the in-flight queue
+        live_now = _live.get(project_id)
+        if not (live_now is not None and live_now.alive):
+            new_session = True
+
+    # which conversation to continue: new (none), a chosen one, or the latest
+    session_id = None if new_session else (session or newest_session)
+
+    # snapshot the project before the turn — in the background so the send stays snappy
+    try:
+        from . import checkpoints
+        threading.Thread(target=checkpoints.create, args=(project_id,),
+                         kwargs={"label": (message or "").strip()[:80], "kind": "turn"}, daemon=True).start()
+    except Exception:
+        pass
+
+    # Claude: stream the message into a persistent session so several can be fired
+    # back-to-back without a respawn (VS Code-style). Other CLIs run one-shot.
+    if agent == "claude" and settings.get("cc_streaming", True):
+        return _send_streaming(project_id, message, cwd, model, permission_mode, fork,
+                               effort, exe, new_session, session, newest_session)
+
+    # one-shot path (non-claude agents, or streaming disabled) — reject if busy
+    if is_sending(project_id):
+        return {"ok": False, "error": "a turn is already running for this project"}
+
+    if agent == "claude":
+        args = _claude_args(exe, message, session_id, model, permission_mode, fork, effort)
+    else:
+        args = agents.build_args(agent, exe, message, cwd, model=model, effort=effort)
+
+    # Bypass npm .cmd batch shims on Windows (they mangle newlines/%VARS%/spaces).
+    node_cmd = _resolve_node_shim(args[0])
+    if node_cmd:
+        args = [*node_cmd, *args[1:]]
+
+    logf = open(SESS_DIR / f"{project_id}.log", "wb", buffering=0)
+    flags = 0
+    if os.name == "nt":
+        flags = subprocess.CREATE_NO_WINDOW  # type: ignore[attr-defined]
+    try:
+        proc = subprocess.Popen(
+            args, cwd=cwd, stdout=logf, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, creationflags=flags,
+        )
+    except Exception as e:
+        try:
+            logf.close()
+        except Exception:
+            pass
+        return {"ok": False, "error": f"failed to launch {sp['name']}: {e}"}
+    _procs[project_id] = proc
+    _logfiles[project_id] = logf
+    _last_agent[project_id] = agent
+    return {
+        "ok": True, "agent": agent, "streams": sp.get("streams", False),
+        "session_id": session_id, "forked": bool(fork and session_id),
+        "model": model, "permission_mode": permission_mode, "pid": proc.pid, "cwd": cwd,
+    }
+
+
+def cancel(project_id: str) -> dict:
+    live = _live.pop(project_id, None)
+    if live is not None:
+        _kill_live(live)   # killing ends the turn; next send resumes the same conversation
+        return {"ok": True, "killed": "live"}
+    p = _procs.get(project_id)
+    if p and p.poll() is None:
+        _kill_proc_tree(p)
+    _reap(project_id)
+    return {"ok": True}
+
+
+def _parse_iso_epoch(s: str) -> Optional[float]:
+    """ISO-8601 → epoch seconds, tolerant of the 'Z' suffix and fractional seconds that
+    Python 3.10's strict fromisoformat rejects."""
+    import datetime
+    s = (s or "").strip()
+    if not s:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        pass
+    m = re.match(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})", s)   # drop fractional secs / odd tz
+    if m:
+        try:
+            return datetime.datetime.fromisoformat(m.group(1)).replace(
+                tzinfo=datetime.timezone.utc).timestamp()
+        except Exception:
+            return None
+    return None
+
+
+def _revert_to_before(project_id: str, msg_ts_iso: str) -> Optional[dict]:
+    """Restore the studio checkpoint taken just before the given message's turn, so
+    the files go back to how they were when that prompt was originally asked."""
+    from . import checkpoints
+    epoch = _parse_iso_epoch(msg_ts_iso)
+    if epoch is None:
+        return None
+    best = None
+    for ck in checkpoints.list_checkpoints(project_id):   # newest-first
+        if float(ck.get("ts", 0) or 0) <= epoch + 2:      # first one at/just-before the turn
+            best = ck
+            break
+    if not best:
+        return None
+    res = checkpoints.restore(project_id, best["id"])
+    return {"checkpoint": best["id"], "label": best.get("label", ""), **res}
+
+
+def rewind(project_id: str, msg_uuid: str, message: str, model: str = "default",
+           permission_mode: str = "acceptEdits", fork: bool = False, effort: str = "default",
+           thinking: bool = False, session: str = "", path: str = "",
+           restore_files: bool = False) -> dict:
+    """Rewind the conversation to a past user message and resume from an edited version
+    of it — everything after that message is removed (like editing a message on the web).
+    The original transcript is backed up first; optionally also revert file changes."""
+    if not message.strip():
+        return {"ok": False, "error": "empty message"}
+    pdir = mission.claude_projects_dir() / project_id
+    if not pdir.exists():
+        return {"ok": False, "error": "no conversation to rewind for this project"}
+    jsonls = list(pdir.glob("*.jsonl"))
+    if not jsonls:
+        return {"ok": False, "error": "no conversation to rewind"}
+    target = None
+    if session:
+        cand = pdir / f"{os.path.basename(session)}.jsonl"
+        if cand.exists() and cand.parent == pdir:
+            target = cand
+    if target is None:
+        target = max(jsonls, key=lambda f: f.stat().st_mtime)
+
+    try:
+        lines = target.read_text(encoding="utf-8").splitlines()
+    except OSError as e:
+        return {"ok": False, "error": f"could not read transcript: {e}"}
+    cut, msg_ts = None, None
+    for i, ln in enumerate(lines):
+        if not ln.strip():
+            continue
+        try:
+            o = json.loads(ln)
+        except Exception:
+            continue
+        if o.get("uuid") == msg_uuid and o.get("type") == "user":
+            cut, msg_ts = i, o.get("timestamp")
+            break
+    if cut is None:
+        return {"ok": False, "error": "could not find that message in the transcript"}
+
+    # kill the live session so the respawn re-reads the file from disk
+    live = _live.pop(project_id, None)
+    if live is not None:
+        _kill_live(live)
+
+    def _is_turn(s: str) -> bool:
+        try:
+            return json.loads(s).get("type") in ("user", "assistant")
+        except Exception:
+            return False
+
+    prefix = lines[:cut]
+    has_context = any(_is_turn(s) for s in prefix if s.strip())
+    reverted = _revert_to_before(project_id, msg_ts) if (restore_files and msg_ts) else None
+
+    if has_context:
+        # real conversation precedes this message → back up, truncate, and resume from here
+        try:
+            bdir = DATA_DIR / "rewind_backups" / project_id
+            bdir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(target, bdir / f"{target.stem}-{int(time.time())}.jsonl")
+            target.write_text("\n".join(prefix) + "\n", encoding="utf-8")
+        except OSError as e:
+            return {"ok": False, "error": f"failed to rewind transcript: {e}"}
+        res = send(project_id, message, model=model, permission_mode=permission_mode, fork=fork,
+                   images=None, effort=effort, agent="claude", new_session=False,
+                   session=session, path=path, thinking=thinking)
+    else:
+        # editing the very first message → nothing to resume; start a fresh conversation
+        # (non-destructive: the original session is left intact as an earlier branch)
+        res = send(project_id, message, model=model, permission_mode=permission_mode, fork=fork,
+                   images=None, effort=effort, agent="claude", new_session=True,
+                   session="", path=path, thinking=thinking)
+
+    res["rewound"] = True
+    res["removed_from_line"] = cut
+    res["reverted_files"] = reverted
+    return res
