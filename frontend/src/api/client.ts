@@ -186,6 +186,8 @@ export const api = {
   sessionSending: (projectId: string) =>
     req<{ sending: boolean; pending?: number }>(`/api/mission/projects/${encodeURIComponent(projectId)}/sending`),
   liveStatus: () => req<{ statuses: Record<string, boolean> }>("/api/mission/live-status"),
+  liveState: (projectId: string) =>
+    req<{ working: boolean; tokens: number; activity: string; elapsed: number }>(`/api/mission/projects/${encodeURIComponent(projectId)}/live`),
   sessionAgentLog: (projectId: string, lines = 120) =>
     req<{ id: string; log: string; sending: boolean }>(`/api/mission/projects/${encodeURIComponent(projectId)}/agent-log?lines=${lines}`),
   sessionCancel: (projectId: string) =>

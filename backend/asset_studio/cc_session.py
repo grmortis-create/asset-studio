@@ -51,7 +51,9 @@ class _Live:
     activity of a turn zeroes ``outstanding``. Busy = turn_active or outstanding > 0 —
     no timeouts, so it survives both message-coalescing and slow turns."""
     __slots__ = ("project_id", "proc", "logf", "sig", "session_id",
-                 "outstanding", "turn_active", "lock", "alive", "last_write", "last_result")
+                 "outstanding", "turn_active", "lock", "alive", "last_write", "last_result",
+                 # live progress (from --include-partial-messages): real-time tokens + activity
+                 "turn_committed", "cur_tokens", "cur_chars", "activity", "turn_started")
 
     def __init__(self, project_id: str, proc: subprocess.Popen, logf, sig: tuple,
                  session_id: Optional[str]):
@@ -66,6 +68,11 @@ class _Live:
         self.alive = True
         self.last_write = time.time()
         self.last_result = 0.0
+        self.turn_committed = 0      # output tokens from completed messages this turn
+        self.cur_tokens = 0          # running output tokens of the message generating right now
+        self.cur_chars = 0           # chars streamed this message (live token estimate = chars//4)
+        self.activity = ""           # what Claude is doing this instant (Thinking / Editing …)
+        self.turn_started = 0.0      # epoch when the current turn began (for a live elapsed timer)
 
 MODELS = ["default", "opus", "sonnet", "haiku"]
 PERMISSION_MODES = ["default", "plan", "acceptEdits", "bypassPermissions"]
@@ -360,6 +367,7 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
     args: list[str] = [exe, "-p",
                        "--input-format", "stream-json",
                        "--output-format", "stream-json",
+                       "--include-partial-messages",  # live token + activity deltas as Claude generates
                        "--verbose"]
     if session_id:
         args += ["--resume", session_id]
@@ -387,6 +395,109 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
 
 
 # --- persistent streaming session machinery --------------------------------
+
+# Friendly verbs for the live activity line ("Editing Workspace.tsx", "Running: npm build").
+_TOOL_VERB = {
+    "Edit": "Editing", "MultiEdit": "Editing", "Write": "Writing", "NotebookEdit": "Editing notebook",
+    "Read": "Reading", "Bash": "Running command", "PowerShell": "Running command",
+    "Grep": "Searching", "Glob": "Finding files", "Task": "Delegating to a subagent",
+    "Agent": "Delegating to a subagent", "WebFetch": "Reading the web", "WebSearch": "Searching the web",
+    "TodoWrite": "Planning", "Skill": "Running a skill", "ExitPlanMode": "Finishing the plan",
+}
+
+
+def _activity_for_block(cb: dict) -> str:
+    """Live activity the instant a content block STARTS (name only — input streams later)."""
+    t = cb.get("type")
+    if t == "thinking":
+        return "Thinking"
+    if t == "text":
+        return "Writing"
+    if t == "tool_use":
+        return _TOOL_VERB.get(cb.get("name") or "", f"Using {cb.get('name') or 'a tool'}")
+    return "Working"
+
+
+def _activity_from_content(content) -> str:
+    """A richer activity from a COMPLETED assistant message (enriched with file/command)."""
+    if not isinstance(content, list):
+        return ""
+    for b in reversed(content):
+        if not isinstance(b, dict):
+            continue
+        bt = b.get("type")
+        if bt == "tool_use":
+            name = b.get("name") or "tool"
+            verb = _TOOL_VERB.get(name, f"Using {name}")
+            inp = b.get("input") or {}
+            if name in ("Bash", "PowerShell"):
+                cmd = inp.get("command")
+                if isinstance(cmd, str) and cmd.strip():
+                    return f"Running: {cmd.strip().splitlines()[0][:42]}"
+            detail = inp.get("file_path") or inp.get("path") or inp.get("pattern") or inp.get("notebook_path")
+            if isinstance(detail, str) and detail:
+                base = os.path.basename(detail.rstrip("/\\")) or detail
+                return f"{verb} {base}"[:52]
+            return verb
+        if bt == "thinking":
+            return "Thinking"
+        if bt == "text":
+            return "Writing"
+    return ""
+
+
+def _live_progress(live: "_Live", typ: str, ev: dict) -> None:
+    """Update the live token count + current-activity from one stream event (lock held).
+
+    Token accounting: the per-message FINAL count lives in `message_delta.usage.output_tokens`
+    (the `assistant` event's usage is only a partial snapshot), so we track `cur_tokens` from
+    message_delta and BANK it into `turn_committed` on `message_stop` — accumulating correctly
+    across a multi-message turn (think → tool → text …)."""
+    try:
+        if typ == "assistant":
+            act = _activity_from_content((ev.get("message") or {}).get("content"))
+            if act:
+                live.activity = act          # use the assistant entry for ACTIVITY only
+        elif typ == "stream_event":
+            e = ev.get("event") or {}
+            et = e.get("type")
+            if et == "message_start":
+                live.cur_chars = 0
+                live.cur_tokens = int(((e.get("message") or {}).get("usage") or {}).get("output_tokens", 0) or 0)
+            elif et == "content_block_start":
+                live.activity = _activity_for_block(e.get("content_block") or {})
+            elif et == "content_block_delta":
+                # text/thinking streams here with NO token count → estimate live as chars//4
+                d = e.get("delta") or {}
+                txt = d.get("text") or d.get("thinking") or d.get("partial_json") or ""
+                if txt:
+                    live.cur_chars += len(txt)
+                    live.cur_tokens = max(live.cur_tokens, live.cur_chars // 4)
+            elif et == "message_delta":
+                u = e.get("usage") or {}
+                if u.get("output_tokens") is not None:
+                    live.cur_tokens = int(u.get("output_tokens") or 0)   # snap to the EXACT count
+            elif et == "message_stop":
+                live.turn_committed += live.cur_tokens   # message done → bank the exact count
+                live.cur_tokens = 0
+                live.cur_chars = 0
+    except Exception:
+        pass
+
+
+def live_state(project_id: str) -> dict:
+    """Instant live progress (real-time tokens + current activity + elapsed) read straight
+    from the live session — no transcript parse, so it updates the moment Claude does."""
+    live = _live.get(project_id)
+    if live is None or not live.alive:
+        return {"working": False, "tokens": 0, "activity": "", "elapsed": 0.0}
+    with live.lock:
+        busy = bool(live.turn_active or live.last_write > live.last_result)
+        tokens = live.turn_committed + live.cur_tokens
+        activity = live.activity if busy else ""
+        elapsed = (time.time() - live.turn_started) if (busy and live.turn_started) else 0.0
+    return {"working": busy, "tokens": int(tokens), "activity": activity, "elapsed": round(elapsed, 1)}
+
 
 def _live_reader(live: "_Live") -> None:
     """Drain the process's stream-json stdout: capture the real session id and track
@@ -417,11 +528,15 @@ def _live_reader(live: "_Live") -> None:
                 with live.lock:
                     live.turn_active = False   # turn finished
                     live.last_result = time.time()   # busy clears unless a newer write is pending
+                    live.turn_committed += live.cur_tokens   # bank any uncommitted live tokens
+                    live.cur_tokens = 0
+                    live.activity = ""
             elif typ in ("assistant", "user", "tool_use", "stream_event"):
                 with live.lock:
                     if not live.turn_active:    # first output of a turn → it consumed the queue
                         live.turn_active = True
-                        live.outstanding = 0
+                        live.outstanding = 0    # (live token/timer counters were set at write time)
+                    _live_progress(live, typ, ev)
     except Exception:
         pass
     finally:
@@ -468,6 +583,11 @@ def _write_msg(live: "_Live", text: str) -> bool:
             live.proc.stdin.flush()
             live.outstanding += 1
             live.last_write = time.time()
+            if not live.turn_active:                 # starting a turn → begin the live timer NOW,
+                live.turn_started = live.last_write   # so "Thinking… 3s" shows during the pre-output
+                live.activity = "Thinking"            # load phase, before any tokens stream
+                live.turn_committed = 0
+                live.cur_tokens = 0
         return True
     except Exception:
         with live.lock:

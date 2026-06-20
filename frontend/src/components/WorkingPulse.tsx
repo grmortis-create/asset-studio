@@ -3,60 +3,85 @@ import { Bot } from "lucide-react";
 import { api } from "../api/client";
 import { cls } from "./ui";
 
-// Cycling gerunds, like the Claude Code CLI spinner ("Generating…", "Pondering…").
-const WORDS = ["Working", "Generating", "Thinking", "Determining", "Pondering", "Crafting", "Computing", "Reasoning"];
+const fmtTok = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+const fmtTime = (s: number) => (s >= 60 ? `${Math.floor(s / 60)}m ${Math.floor(s % 60)}s` : `${s.toFixed(0)}s`);
 
-// Shows a live "it's actively generating right now" pulse for a Claude Code
-// session — including sessions you started in VS Code (detected from the
-// transcript being written this second) — plus the number of subagents running.
-// Pass `working` directly (card), or a `projectId` to self-poll (Workspace header).
+// Live "what Claude is doing right now" pulse for a Claude Code session. With a
+// `projectId` it polls /live fast and shows the REAL current activity (Thinking /
+// Editing X / Running …), a ticking elapsed timer, and tokens that update as Claude
+// generates (from --include-partial-messages) — not a delayed per-block guess.
 export function WorkingPulse({ working, projectId, className }: {
   working?: boolean; projectId?: string; className?: string;
 }) {
   const [live, setLive] = useState<boolean>(!!working);
-  const [agents, setAgents] = useState(0);
   const [tokens, setTokens] = useState(0);
-  const [wi, setWi] = useState(0);
-  const [spawn, setSpawn] = useState(0);          // bumped when a new subagent appears
+  const [activity, setActivity] = useState("");
+  const [agents, setAgents] = useState(0);
+  const [spawn, setSpawn] = useState(0);
+  const [, setTick] = useState(0);           // forces re-render so the elapsed timer ticks
   const prevAgents = useRef(0);
-  const seed = useRef(Math.floor((projectId || "x").length * 1.7));
+  const baseElapsed = useRef(0);             // backend `elapsed` captured at the last poll
+  const baseAt = useRef(0);                  // performance.now() at the last poll (for smoothing)
 
+  // fast live poll: tokens + activity + elapsed (instant, reads the live session directly)
   useEffect(() => {
     if (projectId === undefined) { setLive(!!working); return; }
     let alive = true;
+    let timer = 0;
+    const loop = async () => {
+      const s = await api.liveState(projectId).catch(() => null);
+      if (!alive) return;
+      if (s) {
+        setLive(s.working);
+        setTokens(s.tokens || 0);
+        setActivity(s.activity || "");
+        baseElapsed.current = s.elapsed || 0;
+        baseAt.current = performance.now();
+      }
+      timer = window.setTimeout(loop, s && s.working ? 600 : 1500);  // snappy while working
+    };
+    loop();
+    return () => { alive = false; window.clearTimeout(timer); };
+  }, [working, projectId]);
+
+  // separate, slower poll just for the subagent count
+  useEffect(() => {
+    if (projectId === undefined) return;
+    let alive = true;
     const f = () => api.missionContext(projectId).then((c) => {
       if (!alive) return;
-      setLive(!!c.working);
       const n = c.agents_active || 0;
-      if (n > prevAgents.current) setSpawn((s) => s + 1);  // an agent just spawned
+      if (n > prevAgents.current) setSpawn((x) => x + 1);
       prevAgents.current = n;
       setAgents(n);
-      setTokens(c.tokens || 0);
     }).catch(() => {});
     f();
     const iv = window.setInterval(f, 4000);
     return () => { alive = false; window.clearInterval(iv); };
-  }, [working, projectId]);
+  }, [projectId]);
 
+  // smooth ticking clock while live, so the elapsed timer moves between polls
   useEffect(() => {
     if (!live) return;
-    const iv = window.setInterval(() => setWi((i) => i + 1), 1600);
+    const iv = window.setInterval(() => setTick((n) => n + 1), 250);
     return () => window.clearInterval(iv);
   }, [live]);
 
   if (!live && agents < 1) return null;
-  const word = WORDS[(seed.current + wi) % WORDS.length];
+  const hasLive = projectId !== undefined;
+  const elapsed = live && baseAt.current ? baseElapsed.current + (performance.now() - baseAt.current) / 1000 : 0;
   return (
     <span className={cls("inline-flex items-center gap-2 text-[11px] whitespace-nowrap", className)}
-      title="This session is generating right now">
+      title="Live — what Claude is doing right now">
       {live && (
         <span className="inline-flex items-center gap-1.5 text-brand">
           <span className="relative flex h-2 w-2 shrink-0">
             <span className="absolute inline-flex h-full w-full rounded-full bg-brand opacity-60 animate-ping" />
             <span className="relative inline-flex h-2 w-2 rounded-full bg-brand" />
           </span>
-          {word}<span className="animate-pulse">…</span>
-          {tokens > 0 && <span className="text-muted font-mono">· {tokens >= 1000 ? `${(tokens / 1000).toFixed(1)}k` : tokens} tokens</span>}
+          <span className="font-medium">{activity || "Working"}</span><span className="animate-pulse">…</span>
+          {hasLive && elapsed > 0 && <span className="text-muted/70 font-mono">· {fmtTime(elapsed)}</span>}
+          {hasLive && tokens > 0 && <span className="text-muted font-mono">· {fmtTok(tokens)} tok</span>}
         </span>
       )}
       {agents >= 1 && (

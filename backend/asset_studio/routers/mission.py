@@ -97,6 +97,14 @@ def live_status():
     return {"statuses": cc_session.live_status()}
 
 
+@router.get("/projects/{project_id}/live")
+def project_live(project_id: str):
+    """Instant live progress for the working indicator: real-time output tokens + the current
+    activity (Thinking / Editing X / Running …) + elapsed seconds this turn. Reads the live
+    session directly so it ticks the moment Claude generates — no transcript-poll lag."""
+    return {"id": project_id, **cc_session.live_state(project_id)}
+
+
 @router.get("/projects/{project_id}/agent-log")
 def agent_log(project_id: str, lines: int = 120):
     """Tail of the headless agent's stdout (for non-claude agents whose output
