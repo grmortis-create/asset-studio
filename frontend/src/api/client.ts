@@ -244,6 +244,14 @@ export const api = {
   workflowAgent: (projectId: string, runId: string, agentId: string) =>
     req<{ events: WorkflowAgentEvent[]; file?: string; error?: string }>(
       `/api/workflows/${encodeURIComponent(projectId)}/${encodeURIComponent(runId)}/agent/${encodeURIComponent(agentId)}`),
+
+  // --- Claude login state + in-app re-login (when auth fails with a 401) ---
+  claudeAuth: () =>
+    req<{ ok: boolean; needs_login: boolean; logged_in: boolean; reason: string; source: string; since?: number | null; plan: string; expires_at?: number | null }>("/api/auth/claude"),
+  claudeLogin: () =>
+    req<{ ok: boolean; error?: string; command?: string }>("/api/auth/claude/login", { method: "POST" }),
+  claudeRecheck: () =>
+    req<{ ok: boolean; needs_login: boolean; logged_in: boolean; reason: string }>("/api/auth/claude/recheck", { method: "POST" }),
   compare: (body: any) =>
     req<AgentRun>("/api/agent/compare", { method: "POST", body: JSON.stringify(body) }),
 };

@@ -24,6 +24,7 @@ from typing import Optional
 
 from .config import DATA_DIR, settings
 from . import mission
+from . import claude_auth
 
 SESS_DIR = DATA_DIR / "sessions"
 SESS_DIR.mkdir(parents=True, exist_ok=True)
@@ -586,6 +587,17 @@ def _live_reader(live: "_Live") -> None:
                     live.cur_kind = ""
                     live.compacting = False
                     live.activity = ""
+                # detect a Claude auth failure (401) in this turn's result → prompt re-login;
+                # a clean (non-error) result means auth is working, so clear any stale flag
+                try:
+                    if ev.get("is_error") or str(ev.get("subtype") or "").startswith("error"):
+                        blob = json.dumps(ev.get("result") or ev.get("errors") or ev.get("error") or "")
+                        if claude_auth.AUTH_ERR_RE.search(blob):
+                            claude_auth.report_error("session", "Claude login failed during a turn (401). Log in again to continue.")
+                    else:
+                        claude_auth.report_ok("session")
+                except Exception:
+                    pass
             elif typ in ("assistant", "user", "tool_use", "stream_event"):
                 with live.lock:
                     if not live.turn_active:    # first output of a turn → it consumed the queue

@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import ClaudeLoginModal from "./components/ClaudeLoginModal";
 import StatusBar from "./components/StatusBar";
 import Toasts from "./components/Toasts";
 import TopNav from "./components/TopNav";
@@ -77,6 +78,7 @@ export default function App() {
       )}
       <UpdateBanner />
       <Toasts />
+      <ClaudeLoginModal />
     </div>
   );
 }

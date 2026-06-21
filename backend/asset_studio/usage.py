@@ -85,6 +85,11 @@ def compute(force: bool = False) -> dict:
         _RETRY_AFTER["ts"] = time.time() + wait
         return _fallback(plan, "usage API rate-limited — showing last known values")
     if r.status_code == 401:
+        try:
+            from . import claude_auth
+            claude_auth.report_error("usage", "Your Claude login expired (401). Log in again to keep using Claude Code.")
+        except Exception:
+            pass
         return _fallback(plan, "Claude credentials expired — open Claude Code once to refresh, then retry.")
     if r.status_code != 200:
         return _fallback(plan, f"usage API returned HTTP {r.status_code}")
@@ -121,6 +126,11 @@ def compute(force: bool = False) -> dict:
     }
     _RETRY_AFTER["ts"] = 0.0      # healthy again — clear any backoff
     _GOOD["data"] = data
+    try:
+        from . import claude_auth
+        claude_auth.report_ok("usage")   # a real account call succeeded → auth is good
+    except Exception:
+        pass
     return _store(data)
 
 
