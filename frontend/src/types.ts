@@ -465,3 +465,29 @@ export interface ChatConvo { id: string; title: string; model: string; updated: 
 export interface ChatAttachment { name: string; orig: string; kind: string; url: string; }
 export interface ChatMessage { role: "user" | "assistant" | "system"; content: string; ts?: number; model?: string; attachments?: ChatAttachment[]; }
 export interface ChatConvoFull { id: string; title: string; model: string; created: number; updated: number; messages: ChatMessage[]; }
+
+// --- Workflows (the Workflow tool's multi-agent runs) ---
+export type WfState = "running" | "done" | "error" | "queued";
+export interface WorkflowPhase {
+  index: number; title: string; detail: string;
+  agentCount: number; done: number; error: number; running: number;
+  state: "pending" | "running" | "done";
+}
+export interface WorkflowAgent {
+  index: number; agentId: string; label: string; phaseIndex: number; phaseTitle: string;
+  model: string; state: WfState; rawState: string;
+  tokens: number; toolCalls: number; durationMs: number;
+  lastTool: string; lastToolSummary: string; promptPreview: string; resultPreview: string;
+  startedAt?: number; queuedAt?: number; lastProgressAt?: number; attempt: number;
+}
+export interface WorkflowRun {
+  runId: string; project_id: string; project_name: string; name: string; task: string;
+  description: string; status: string; live: boolean; agentCount: number;
+  done: number; error: number; running: number; phaseCount: number; curPhase: number;
+  totalTokens: number; totalToolCalls: number; durationMs: number; startMs: number; updatedMs: number; errorMsg: string;
+}
+export interface WorkflowDetail extends WorkflowRun {
+  phases: WorkflowPhase[]; agents: WorkflowAgent[]; logs: string[];
+  defaultModel: string; scriptName: string; taskFull: string; summary: string; result: string;
+}
+export interface WorkflowAgentEvent { kind: "thinking" | "text" | "tool"; text: string; tool?: string; verb?: string; }

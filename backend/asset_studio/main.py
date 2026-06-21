@@ -27,6 +27,7 @@ from .routers import setup as setup_router
 from .routers import skills as skills_router
 from .routers import uploads as uploads_router
 from .routers import workspace as workspace_router
+from .routers import workflows as workflows_router
 from .routers import ws
 from .system_stats import collect
 
@@ -42,7 +43,8 @@ app.add_middleware(
 for r in (system.router, providers.router, jobs.router, catalog.router,
           settings_router.router, agent.router, mission.router,
           services_router.router, setup_router.router, skills_router.router,
-          uploads_router.router, workspace_router.router, chat_router.router, ws.router):
+          uploads_router.router, workspace_router.router, chat_router.router,
+          workflows_router.router, ws.router):
     app.include_router(r)
 
 

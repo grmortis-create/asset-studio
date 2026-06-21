@@ -10,6 +10,7 @@ import { Gauge } from "lucide-react";
 import Dashboard from "./pages/Dashboard";
 import MissionControl from "./pages/MissionControl";
 import Workspace from "./pages/Workspace";
+import Workflows from "./pages/Workflows";
 import AskAI from "./pages/AskAI";
 import ImageStudio from "./pages/ImageStudio";
 import Studio2D from "./pages/Studio2D";
@@ -27,6 +28,7 @@ const PAGES: Record<string, React.FC> = {
   dashboard: Dashboard,
   mission: MissionControl,
   workspace: Workspace,
+  workflows: Workflows,
   chat: AskAI,
   image: ImageStudio,
   studio2d: Studio2D,
@@ -52,7 +54,7 @@ export default function App() {
     return () => window.removeEventListener("popstate", onPop);
   }, []);
   const fullWidth = tab === "mission"; // canvas tab uses the whole window
-  const fullBleed = tab === "workspace" || tab === "chat"; // these manage their own full-window layout
+  const fullBleed = tab === "workspace" || tab === "chat" || tab === "workflows"; // these manage their own full-window layout
   return (
     <div className="h-screen flex flex-col bg-bg text-text">
       <TopNav />

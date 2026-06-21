@@ -11,6 +11,9 @@ import type {
   ServiceStatus,
   StageType,
   SystemStats,
+  WorkflowRun,
+  WorkflowDetail,
+  WorkflowAgentEvent,
 } from "../types";
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
@@ -232,6 +235,15 @@ export const api = {
       body: JSON.stringify(goal),
     }),
   agentRunStatus: (id: string) => req<AgentRun>(`/api/agent/runs/${id}`),
+
+  // --- Workflows (the Workflow tool's multi-agent runs) ---
+  workflows: (limit = 80) =>
+    req<{ workflows: WorkflowRun[]; live: number; total: number }>(`/api/workflows?limit=${limit}`),
+  workflow: (projectId: string, runId: string) =>
+    req<WorkflowDetail>(`/api/workflows/${encodeURIComponent(projectId)}/${encodeURIComponent(runId)}`),
+  workflowAgent: (projectId: string, runId: string, agentId: string) =>
+    req<{ events: WorkflowAgentEvent[]; file?: string; error?: string }>(
+      `/api/workflows/${encodeURIComponent(projectId)}/${encodeURIComponent(runId)}/agent/${encodeURIComponent(agentId)}`),
   compare: (body: any) =>
     req<AgentRun>("/api/agent/compare", { method: "POST", body: JSON.stringify(body) }),
 };

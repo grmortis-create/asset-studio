@@ -6,6 +6,7 @@ export type TabId =
   | "dashboard"
   | "mission"
   | "workspace"
+  | "workflows"
   | "chat"
   | "image"
   | "studio2d"
@@ -75,7 +76,7 @@ interface AppState {
 let toastSeq = 1;
 
 const TAB_SLUGS: TabId[] = [
-  "dashboard", "mission", "workspace", "chat", "image", "studio2d", "studio3d", "texture", "rig",
+  "dashboard", "mission", "workspace", "workflows", "chat", "image", "studio2d", "studio3d", "texture", "rig",
   "pipeline", "catalog", "jobs", "compare", "servers", "settings",
 ];
 export function tabFromPath(): TabId {
