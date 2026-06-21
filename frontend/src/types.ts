@@ -340,6 +340,7 @@ export interface ContextInfo {
   ctx_pct?: number;
   ctx_remaining?: number;
   just_compacted?: boolean;
+  compacting?: boolean;     // a /compact is running right now (can take minutes)
   awaiting_input?: boolean;
   working?: boolean;
   agents_active?: number;
@@ -457,3 +458,10 @@ export const STAGES: { id: StageType; label: string }[] = [
   { id: "optimize", label: "Optimize" },
   { id: "qa", label: "QA" },
 ];
+
+// --- Ask AI (OpenRouter multi-model chat) ---
+export interface ChatModel { id: string; name: string; free: boolean; context: number; in_price?: string; out_price?: string; }
+export interface ChatConvo { id: string; title: string; model: string; updated: number; messages: number; }
+export interface ChatAttachment { name: string; orig: string; kind: string; url: string; }
+export interface ChatMessage { role: "user" | "assistant" | "system"; content: string; ts?: number; model?: string; attachments?: ChatAttachment[]; }
+export interface ChatConvoFull { id: string; title: string; model: string; created: number; updated: number; messages: ChatMessage[]; }

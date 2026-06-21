@@ -9,6 +9,7 @@ const TABS: { id: TabId; label: string; short?: string }[] = [
   { id: "dashboard", label: "Dashboard" },
   { id: "mission", label: "Mission Control", short: "Control" },
   { id: "workspace", label: "Workspace" },
+  { id: "chat", label: "Ask AI" },
   { id: "image", label: "Image" },
   { id: "studio2d", label: "2D Studio", short: "2D" },
   { id: "studio3d", label: "3D Studio", short: "3D" },

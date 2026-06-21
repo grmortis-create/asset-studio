@@ -53,7 +53,11 @@ class _Live:
     __slots__ = ("project_id", "proc", "logf", "sig", "session_id",
                  "outstanding", "turn_active", "lock", "alive", "last_write", "last_result",
                  # live progress (from --include-partial-messages): real-time tokens + activity
-                 "turn_committed", "cur_tokens", "cur_chars", "activity", "turn_started")
+                 "turn_committed", "cur_tokens", "cur_chars", "activity", "turn_started",
+                 # live streaming of the visible answer + the per-block token baseline + block kind
+                 "cur_text", "cur_block_base", "cur_kind",
+                 # True while the current turn is a /compact (so the UI shows "Compacting…")
+                 "compacting")
 
     def __init__(self, project_id: str, proc: subprocess.Popen, logf, sig: tuple,
                  session_id: Optional[str]):
@@ -70,9 +74,13 @@ class _Live:
         self.last_result = 0.0
         self.turn_committed = 0      # output tokens from completed messages this turn
         self.cur_tokens = 0          # running output tokens of the message generating right now
-        self.cur_chars = 0           # chars streamed this message (live token estimate = chars//4)
+        self.cur_chars = 0           # chars streamed this block (live token estimate = chars//4)
         self.activity = ""           # what Claude is doing this instant (Thinking / Editing …)
         self.turn_started = 0.0      # epoch when the current turn began (for a live elapsed timer)
+        self.cur_text = ""           # the visible answer text streaming RIGHT NOW (text_delta)
+        self.cur_block_base = 0      # cur_tokens banked when this content block started
+        self.cur_kind = ""           # current content-block type: thinking / text / tool_use
+        self.compacting = False      # this turn is a /compact — show "Compacting…" not "Working…"
 
 MODELS = ["default", "opus", "sonnet", "haiku"]
 PERMISSION_MODES = ["default", "plan", "acceptEdits", "bypassPermissions"]
@@ -447,12 +455,21 @@ def _activity_from_content(content) -> str:
 
 
 def _live_progress(live: "_Live", typ: str, ev: dict) -> None:
-    """Update the live token count + current-activity from one stream event (lock held).
+    """Update the live token count, the streaming answer text, and the current activity from
+    one stream event (lock held).
 
-    Token accounting: the per-message FINAL count lives in `message_delta.usage.output_tokens`
-    (the `assistant` event's usage is only a partial snapshot), so we track `cur_tokens` from
-    message_delta and BANK it into `turn_committed` on `message_stop` — accumulating correctly
-    across a multi-message turn (think → tool → text …)."""
+    Tokens — the per-message FINAL count lives in `message_delta.usage.output_tokens` (the
+    `assistant` event's usage is only a partial snapshot), so we track `cur_tokens` live and BANK
+    it into `turn_committed` on `message_stop` — accumulating across a multi-message turn
+    (think → tool → text …). LIVE estimates while a block streams:
+      • thinking — the CLI REDACTS the prose (`thinking` is ""), but every `thinking_delta`
+        carries `estimated_tokens` (a running estimate for the block), so the counter ticks up
+        DURING the think instead of jumping only at the end.
+      • text / tool input — estimate as chars//4 from the streamed bytes.
+    `cur_block_base` locks in earlier blocks' tokens so each block's estimate ADDS on top.
+
+    Text — `text_delta` carries the real visible answer; we append it to `cur_text` so the UI can
+    show the answer being written live (thinking stays hidden because the CLI doesn't expose it)."""
     try:
         if typ == "assistant":
             act = _activity_from_content((ev.get("message") or {}).get("content"))
@@ -463,16 +480,40 @@ def _live_progress(live: "_Live", typ: str, ev: dict) -> None:
             et = e.get("type")
             if et == "message_start":
                 live.cur_chars = 0
+                live.cur_text = ""
+                live.cur_kind = ""
                 live.cur_tokens = int(((e.get("message") or {}).get("usage") or {}).get("output_tokens", 0) or 0)
+                live.cur_block_base = live.cur_tokens
             elif et == "content_block_start":
-                live.activity = _activity_for_block(e.get("content_block") or {})
+                cb = e.get("content_block") or {}
+                live.cur_kind = cb.get("type") or ""
+                live.activity = _activity_for_block(cb)
+                live.cur_block_base = live.cur_tokens   # subsequent estimates add on top of prior blocks
+                live.cur_chars = 0
             elif et == "content_block_delta":
-                # text/thinking streams here with NO token count → estimate live as chars//4
                 d = e.get("delta") or {}
-                txt = d.get("text") or d.get("thinking") or d.get("partial_json") or ""
-                if txt:
-                    live.cur_chars += len(txt)
-                    live.cur_tokens = max(live.cur_tokens, live.cur_chars // 4)
+                dt = d.get("type")
+                if dt == "thinking_delta":
+                    # thinking prose is REDACTED in headless (`thinking` is ""), but each delta carries
+                    # a PER-DELTA `estimated_tokens` (~50–150), so SUM them for a live thinking-token
+                    # count that climbs as it reasons (≈ the exact count, snapped at message_delta).
+                    est = d.get("estimated_tokens")
+                    if est:
+                        live.cur_tokens += int(est)
+                    th = d.get("thinking") or ""         # usually "" in headless; stream it if ever present
+                    if th:
+                        live.cur_text += th
+                elif dt == "text_delta":
+                    t = d.get("text") or ""
+                    if t:
+                        live.cur_text += t               # the visible answer, live
+                        live.cur_chars += len(t)
+                        live.cur_tokens = max(live.cur_tokens, live.cur_block_base + live.cur_chars // 4)
+                elif dt == "input_json_delta":
+                    pj = d.get("partial_json") or ""     # tool args (counts toward tokens, not shown)
+                    if pj:
+                        live.cur_chars += len(pj)
+                        live.cur_tokens = max(live.cur_tokens, live.cur_block_base + live.cur_chars // 4)
             elif et == "message_delta":
                 u = e.get("usage") or {}
                 if u.get("output_tokens") is not None:
@@ -481,6 +522,9 @@ def _live_progress(live: "_Live", typ: str, ev: dict) -> None:
                 live.turn_committed += live.cur_tokens   # message done → bank the exact count
                 live.cur_tokens = 0
                 live.cur_chars = 0
+                live.cur_block_base = 0
+                live.cur_text = ""    # the completed message now lands in the transcript the feed tails
+                live.cur_kind = ""
     except Exception:
         pass
 
@@ -490,13 +534,21 @@ def live_state(project_id: str) -> dict:
     from the live session — no transcript parse, so it updates the moment Claude does."""
     live = _live.get(project_id)
     if live is None or not live.alive:
-        return {"working": False, "tokens": 0, "activity": "", "elapsed": 0.0}
+        return {"working": False, "tokens": 0, "activity": "", "elapsed": 0.0, "text": "", "kind": ""}
     with live.lock:
         busy = bool(live.turn_active or live.last_write > live.last_result)
+        compacting = bool(live.compacting) and busy
         tokens = live.turn_committed + live.cur_tokens
-        activity = live.activity if busy else ""
+        # while compacting, the label is fixed ("Compacting…") — it's one long internal op, not the
+        # usual Thinking/Editing/Writing steps — so the UI can show a clear "this isn't frozen" state
+        activity = ("Compacting the conversation" if compacting else live.activity) if busy else ""
         elapsed = (time.time() - live.turn_started) if (busy and live.turn_started) else 0.0
-    return {"working": busy, "tokens": int(tokens), "activity": activity, "elapsed": round(elapsed, 1)}
+        # the answer being typed right now — cap to the tail so a long reply stays a small payload
+        # (the full text lands in the transcript when the message completes)
+        text = "" if compacting else (live.cur_text[-6000:] if busy else "")
+        kind = live.cur_kind if busy else ""
+    return {"working": busy, "tokens": int(tokens), "activity": activity, "compacting": compacting,
+            "elapsed": round(elapsed, 1), "text": text, "kind": kind}
 
 
 def _live_reader(live: "_Live") -> None:
@@ -530,6 +582,9 @@ def _live_reader(live: "_Live") -> None:
                     live.last_result = time.time()   # busy clears unless a newer write is pending
                     live.turn_committed += live.cur_tokens   # bank any uncommitted live tokens
                     live.cur_tokens = 0
+                    live.cur_text = ""
+                    live.cur_kind = ""
+                    live.compacting = False
                     live.activity = ""
             elif typ in ("assistant", "user", "tool_use", "stream_event"):
                 with live.lock:
@@ -568,7 +623,13 @@ def _spawn_live(project_id: str, args: list[str], cwd: str, sig: tuple) -> "_Liv
     return live
 
 
-def _write_msg(live: "_Live", text: str) -> bool:
+def _is_compact_cmd(message: str) -> bool:
+    """The studio runs /compact by sending it as a normal message, so a turn whose prompt is
+    /compact is a compaction — flag it so the UI can show 'Compacting…' (it can take minutes)."""
+    return (message or "").strip().lower().startswith("/compact")
+
+
+def _write_msg(live: "_Live", text: str, compact: bool = False) -> bool:
     """Queue a user message into the live session's stdin. Returns False if the
     process has died (caller should respawn)."""
     payload = {"type": "user", "message": {"role": "user",
@@ -588,6 +649,11 @@ def _write_msg(live: "_Live", text: str) -> bool:
                 live.activity = "Thinking"            # load phase, before any tokens stream
                 live.turn_committed = 0
                 live.cur_tokens = 0
+                live.cur_chars = 0
+                live.cur_block_base = 0
+                live.cur_text = ""
+                live.cur_kind = ""
+                live.compacting = compact             # show "Compacting…" for the whole /compact turn
         return True
     except Exception:
         with live.lock:
@@ -756,8 +822,9 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
     # so Claude treats it as a correction/refinement when it picks it up next.
     steering = (not spawned) and _stream_busy(live)
     msg_out = _steer_wrap(message) if steering else message
+    is_compact = _is_compact_cmd(message) and not steering
 
-    if not _write_msg(live, msg_out):
+    if not _write_msg(live, msg_out, compact=is_compact):
         # process died at write time — respawn (resuming the same conversation) and retry once,
         # so a queued message is never silently lost (e.g. after switching projects).
         old_sid = live.session_id
@@ -774,7 +841,7 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
             _live[project_id] = live
             spawned = True
         # fresh process ⇒ nothing in-flight to steer; send the clean message
-        if not _write_msg(live, message):
+        if not _write_msg(live, message, compact=_is_compact_cmd(message)):
             with _live_lock:
                 if _live.get(project_id) is live:
                     _live.pop(project_id, None)

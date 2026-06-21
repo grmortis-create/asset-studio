@@ -47,7 +47,9 @@ export function ContextMeter({ data, projectId, className, onCompact, refreshSig
         <div className={cls("h-full transition-all", col)} style={{ width: `${pct}%` }} />
       </div>
       <span className={cls("font-mono", txt)}>{est ? "~" : ""}{ctx.ctx_pct}%</span>
-      {est ? (
+      {ctx.compacting ? (
+        <span className="text-warn font-medium" title="Compacting the conversation now — this can take a few minutes.">· Compacting…</span>
+      ) : est ? (
         <span className="text-ok/70">· compacted</span>
       ) : onCompact ? (
         <button onClick={onCompact} title="Run /compact now to summarize & free up the context window"

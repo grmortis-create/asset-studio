@@ -187,7 +187,27 @@ export const api = {
     req<{ sending: boolean; pending?: number }>(`/api/mission/projects/${encodeURIComponent(projectId)}/sending`),
   liveStatus: () => req<{ statuses: Record<string, boolean> }>("/api/mission/live-status"),
   liveState: (projectId: string) =>
-    req<{ working: boolean; tokens: number; activity: string; elapsed: number }>(`/api/mission/projects/${encodeURIComponent(projectId)}/live`),
+    req<{ working: boolean; tokens: number; activity: string; elapsed: number; text: string; kind: string; compacting: boolean }>(`/api/mission/projects/${encodeURIComponent(projectId)}/live`),
+
+  // --- Ask AI (OpenRouter multi-model chat) ---
+  chatKey: () => req<{ has_key: boolean }>("/api/chat/key"),
+  chatSetKey: (key: string) => req<{ ok: boolean; has_key: boolean }>("/api/chat/key", { method: "POST", body: JSON.stringify({ key }) }),
+  chatModels: (force = false) =>
+    req<{ ok: boolean; has_key: boolean; error?: string; models: import("../types").ChatModel[] }>(`/api/chat/models${force ? "?force=true" : ""}`),
+  chatConversations: () => req<{ conversations: import("../types").ChatConvo[] }>("/api/chat/conversations"),
+  chatNewConversation: (model: string, title = "") =>
+    req<import("../types").ChatConvoFull>("/api/chat/conversations", { method: "POST", body: JSON.stringify({ model, title }) }),
+  chatGetConversation: (cid: string) => req<import("../types").ChatConvoFull>(`/api/chat/conversations/${encodeURIComponent(cid)}`),
+  chatDeleteConversation: (cid: string) => req<{ ok: boolean }>(`/api/chat/conversations/${encodeURIComponent(cid)}`, { method: "DELETE" }),
+  chatRenameConversation: (cid: string, title: string) =>
+    req<import("../types").ChatConvoFull>(`/api/chat/conversations/${encodeURIComponent(cid)}`, { method: "PATCH", body: JSON.stringify({ title }) }),
+  chatUpload: async (file: File): Promise<import("../types").ChatAttachment> => {
+    const fd = new FormData(); fd.append("file", file);
+    const r = await fetch("/api/chat/upload", { method: "POST", body: fd });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || "upload failed");
+    return r.json();
+  },
+  chatFileUrl: (name: string) => `/api/chat/file?name=${encodeURIComponent(name)}`,
   sessionAgentLog: (projectId: string, lines = 120) =>
     req<{ id: string; log: string; sending: boolean }>(`/api/mission/projects/${encodeURIComponent(projectId)}/agent-log?lines=${lines}`),
   sessionCancel: (projectId: string) =>

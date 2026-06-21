@@ -755,6 +755,11 @@ def project_context(project_id: str) -> dict:
     info["working"] = _is_working(tail, newest.stat().st_mtime, awaiting, project_id)
     info["agents_active"] = _active_agent_count(pdir)
     info["tokens"] = _turn_tokens(tail)
+    try:   # lazy (cc_session imports mission) — flag a /compact in progress for the meter
+        from . import cc_session
+        info["compacting"] = bool(cc_session.live_state(project_id).get("compacting"))
+    except Exception:
+        info["compacting"] = False
     return info
 
 

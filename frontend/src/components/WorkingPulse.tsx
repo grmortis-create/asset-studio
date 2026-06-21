@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Bot } from "lucide-react";
+import { Bot, PackageOpen } from "lucide-react";
 import { api } from "../api/client";
 import { cls } from "./ui";
 
@@ -16,6 +16,7 @@ export function WorkingPulse({ working, projectId, className }: {
   const [live, setLive] = useState<boolean>(!!working);
   const [tokens, setTokens] = useState(0);
   const [activity, setActivity] = useState("");
+  const [compacting, setCompacting] = useState(false);
   const [agents, setAgents] = useState(0);
   const [spawn, setSpawn] = useState(0);
   const [, setTick] = useState(0);           // forces re-render so the elapsed timer ticks
@@ -35,6 +36,7 @@ export function WorkingPulse({ working, projectId, className }: {
         setLive(s.working);
         setTokens(s.tokens || 0);
         setActivity(s.activity || "");
+        setCompacting(!!s.compacting);
         baseElapsed.current = s.elapsed || 0;
         baseAt.current = performance.now();
       }
@@ -70,6 +72,17 @@ export function WorkingPulse({ working, projectId, className }: {
   if (!live && agents < 1) return null;
   const hasLive = projectId !== undefined;
   const elapsed = live && baseAt.current ? baseElapsed.current + (performance.now() - baseAt.current) / 1000 : 0;
+  // /compact is one long internal op (can take minutes) — show a clear, distinct "not frozen"
+  // state with a ticking timer instead of the usual Thinking/Editing pulse.
+  if (live && compacting)
+    return (
+      <span className={cls("inline-flex items-center gap-1.5 text-[11px] whitespace-nowrap text-warn", className)}
+        title="Compacting the conversation — summarizing the history to free up the context window. This can take a few minutes; it isn't frozen.">
+        <PackageOpen size={12} className="shrink-0 animate-pulse" />
+        <span className="font-medium">Compacting the conversation</span><span className="animate-pulse">…</span>
+        {elapsed > 0 && <span className="text-warn/70 font-mono">· {fmtTime(elapsed)}</span>}
+      </span>
+    );
   return (
     <span className={cls("inline-flex items-center gap-2 text-[11px] whitespace-nowrap", className)}
       title="Live — what Claude is doing right now">

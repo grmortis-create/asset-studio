@@ -24,6 +24,14 @@ let win = null;
 let tray = null;
 let isQuitting = false;
 
+// Stable Windows app identity. The taskbar groups a running window under a pinned
+// shortcut ONLY when their AppUserModelIDs match — so we set the same id here that the
+// shortcut carries (see "Create Desktop Shortcut.ps1"). Without it, Windows spawns a
+// separate, un-pinnable electron.exe button; with it, "Pin to taskbar" works and the
+// pin relaunches the full app.
+const APP_ID = "AssetStudio";
+if (process.platform === "win32") app.setAppUserModelId(APP_ID);
+
 // ---- persisted launcher prefs (LAN / start-on-login) ----------------------
 function cfgPath() { return path.join(app.getPath("userData"), "launcher.json"); }
 function loadCfg() {

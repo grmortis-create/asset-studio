@@ -29,8 +29,11 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
 }) {
   const [events, setEvents] = useState<FeedEvent[]>([]);
   const [working, setWorking] = useState(false);
-  const [tokens, setTokens] = useState(0);
   const [agents, setAgents] = useState(0);
+  // the answer Claude is typing RIGHT NOW, streamed live from the session (not the transcript,
+  // which only lands when a message COMPLETES) — so you watch it being written, token by token.
+  const [liveText, setLiveText] = useState("");
+  const [liveWorking, setLiveWorking] = useState(false);
   const [agent, setAgent] = useState("");
   const [agentOut, setAgentOut] = useState("");
   const [limit, setLimit] = useState(150);
@@ -95,13 +98,12 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
   }, [feedJump, events, id, limit]);
 
   useEffect(() => {
-    if (!id || fresh) { setEvents([]); setWorking(false); setTokens(0); setAgents(0); setAgentOut(""); return; }
+    if (!id || fresh) { setEvents([]); setWorking(false); setAgents(0); setAgentOut(""); return; }
     let alive = true;
     const load = () => api.missionFeed(id, limit, session).then((r) => {
       if (!alive || rewinding.current) return;   // don't overwrite the optimistic rewind state
       setEvents(r.lines || []);
       setWorking(!!r.working);
-      setTokens(r.tokens || 0);
       setAgents(r.agents_active || 0);
       setAgent(r.agent || "");
       // non-claude agents (Codex/Gemini/…) stream raw stdout — show it inline,
@@ -114,6 +116,23 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
     const iv = window.setInterval(load, delay);
     return () => { alive = false; window.clearInterval(iv); };
   }, [id, active, fast, limit, working, session, fresh]);
+
+  // Live stream poll: the visible answer being written THIS instant + whether a turn is live.
+  // Reads the in-memory session (not the transcript) so the text appears as Claude types it,
+  // and keeps polling while idle so a new turn's first words show up the moment they start.
+  useEffect(() => {
+    if (!id || fresh) { setLiveText(""); setLiveWorking(false); return; }
+    let alive = true;
+    let timer = 0;
+    const loop = async () => {
+      const s = await api.liveState(id).catch(() => null);
+      if (!alive) return;
+      if (s) { setLiveText(s.working ? (s.text || "") : ""); setLiveWorking(!!s.working); }
+      timer = window.setTimeout(loop, s && s.working ? 450 : 1600);  // ~2 fps while writing
+    };
+    loop();
+    return () => { alive = false; window.clearTimeout(timer); };
+  }, [id, fresh]);
 
   // a freshly-opened conversation (switched workspace/session) starts pinned to the bottom
   useEffect(() => { stick.current = true; }, [id, session, fresh]);
@@ -131,7 +150,7 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
       requestAnimationFrame(pin);                                  // after layout
       window.setTimeout(() => { pin(); programmatic.current = false; }, 120);   // after late content/images
     }
-  }, [events, agentOut, working, inflight]);
+  }, [events, agentOut, working, inflight, liveText]);
 
   function loadEarlier() {
     const el = ref.current;
@@ -174,6 +193,7 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
       // translateZ(0) keeps the scroller on one stable GPU layer so text AA doesn't
       // flip subpixel↔grayscale mid-scroll (the "letters get darker" flicker on a
       // monitor with a custom DPI scale); backfaceVisibility hardens it further.
+      data-feed-scroll
       style={{ fontSize: font, lineHeight: 1.5, transform: "translateZ(0)", backfaceVisibility: "hidden" }}
       className={cls("flex-1 min-h-0 overflow-y-auto bg-bg p-2", className)}
     >
@@ -218,18 +238,47 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
           <pre className="px-2 pb-2 overflow-x-auto whitespace-pre-wrap break-words text-text/85 font-mono">{agentOut}</pre>
         </div>
       )}
-      {(working || agents >= 1) && (
+      {/* the answer being written THIS moment — streamed live, before it lands in the transcript.
+          (Thinking stays hidden: the CLI redacts it; you still see its live token count below.) */}
+      {liveText && (
+        <div className="relative pl-5 py-[3px]">
+          <span className="absolute left-0 top-[7px] h-2.5 w-2.5 rounded-full ring-2 ring-bg bg-brand animate-pulse" />
+          <div className="border-l-2 border-brand/60 pl-2 text-text/90" title="Answer being written live">
+            <Markdown text={liveText} />
+            <span className="inline-block w-[3px] h-[1.05em] bg-brand/80 ml-0.5 align-text-bottom animate-pulse" />
+          </div>
+        </div>
+      )}
+      {(working || liveWorking || agents >= 1) && (
         <div className="mt-1.5 pl-1 flex items-center gap-2 flex-wrap">
-          <WorkingPulse working={working} />
-          {working && tokens > 0 && (
-            <span className="text-[0.85em] text-muted font-mono">· {fmtTokens(tokens)} tokens</span>
-          )}
-          {agents >= 1 && (
-            <span className="text-[0.85em] text-brand inline-flex items-center gap-1"><Bot size={11} /> {agents} {agents === 1 ? "agent" : "agents"} working</span>
-          )}
+          {/* projectId → real-time activity + live tokens (ticks DURING thinking) + elapsed + agents */}
+          <WorkingPulse working={working || liveWorking} projectId={id} />
         </div>
       )}
     </div>
+  );
+}
+
+// A "watch live" command Claude mentions (e.g. `/workflows`). You can't type slash-commands in
+// the Studio like a terminal, so clicking this scrolls the feed to the work running now — where
+// the live tokens, the answer being written, and the active-agent count all update in real time.
+function WatchChip({ label }: { label: string }) {
+  return (
+    <button
+      onClick={(e) => {
+        e.stopPropagation();
+        const sc = e.currentTarget.closest("[data-feed-scroll]") as HTMLElement | null;
+        sc?.scrollTo({ top: sc.scrollHeight, behavior: "smooth" });
+      }}
+      title="Watch live — jump to the work running now (live tokens, the answer being written, and active agents update below)"
+      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-brand/15 hover:bg-brand/25 ring-1 ring-brand/30 text-brand font-mono text-[0.9em] align-baseline transition-colors"
+    >
+      <span className="relative flex h-1.5 w-1.5 shrink-0">
+        <span className="absolute inline-flex h-full w-full rounded-full bg-brand opacity-60 animate-ping" />
+        <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-brand" />
+      </span>
+      {label}
+    </button>
   );
 }
 
@@ -259,7 +308,15 @@ function parseInline(text: string): React.ReactNode[] {
   while ((m = re.exec(text)) !== null) {
     if (m.index > last) nodes.push(text.slice(last, m.index));
     const tok = m[0];
-    if (m[1]) nodes.push(<code key={k++} className="px-1 py-0.5 rounded bg-panel2 text-accent font-mono text-[0.92em]">{tok.slice(1, -1)}</code>);
+    if (m[1]) {
+      const inner = tok.slice(1, -1);
+      // a backticked "watch live" command (e.g. `/workflows`) becomes a real clickable chip that
+      // jumps to the running work below — since in the Studio you can't type it like in a terminal.
+      if (/^\/(workflows?|agents)\b/i.test(inner.trim()))
+        nodes.push(<WatchChip key={k++} label={inner} />);
+      else
+        nodes.push(<code key={k++} className="px-1 py-0.5 rounded bg-panel2 text-accent font-mono text-[0.92em]">{inner}</code>);
+    }
     else if (m[2]) nodes.push(<strong key={k++} className="font-semibold text-text">{parseInline(tok.slice(2, -2))}</strong>);
     else if (m[3]) nodes.push(<a key={k++} href={tok} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()} className="text-brand underline decoration-brand/40 hover:decoration-brand break-all">{tok}</a>);
     else if (m[4]) nodes.push(<em key={k++}>{tok.slice(1, -1)}</em>);
