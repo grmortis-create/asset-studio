@@ -1,79 +1,102 @@
-# Asset Studio - one-time setup (idempotent): checks prerequisites, builds the
-# backend venv + deps, installs frontend deps, and builds the UI. Safe to re-run.
+# Asset Studio - one setup that fixes everything (idempotent + self-healing).
+# Stops any running instance, (re)builds a working Python venv, installs + VERIFIES the backend,
+# installs frontend deps + builds the UI, verifying each step with a clear message on failure.
+# Safe to re-run anytime. Pass -Yes to skip the optional-AI-pack prompt and the final pause.
+param([switch]$Yes)
+
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
+$backend = Join-Path $root "backend"
+$frontend = Join-Path $root "frontend"
+$venvDir = Join-Path $backend ".venv"
+$venvPy = Join-Path $venvDir "Scripts\python.exe"
+$feMods = Join-Path $frontend "node_modules"
 
-function Fail($msg) {
-    Write-Host ""
-    Write-Host $msg -ForegroundColor Red
-    Write-Host ""
-    Read-Host "Press Enter to close"
-    exit 1
-}
+function Fail($msg) { Write-Host ""; Write-Host ("[X] " + $msg) -ForegroundColor Red; Write-Host ""; if (-not $Yes) { Read-Host "Press Enter to close" }; exit 1 }
+function Step($msg) { Write-Host ("==> " + $msg) -ForegroundColor Cyan }
+function Good($msg) { Write-Host ("[ok] " + $msg) -ForegroundColor Green }
 
 try {
-    Write-Host "== Asset Studio setup ==" -ForegroundColor Cyan
+    Write-Host ""
+    Write-Host "===== Asset Studio - setup / repair =====" -ForegroundColor Cyan
 
-    # --- prerequisites -----------------------------------------------------
+    # 0) stop any running instance so nothing is file-locked and port 8777 is free
+    Step "Stopping any running Asset Studio instance..."
+    $stop = @()
+    $stop += Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -and $_.CommandLine.Contains("asset_studio.main") }
+    $stop += Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+        Where-Object { ($_.Name -eq "node.exe" -or $_.Name -eq "electron.exe") -and $_.CommandLine -and $_.CommandLine.Contains($feMods) }
+    foreach ($p in $stop) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+    if ($stop.Count -gt 0) { Start-Sleep -Milliseconds 1000 }
+
+    # 1) prerequisites: Python 3.10+ and Node.js
+    Step "Checking Python and Node..."
     $py = $null
     foreach ($c in @("python", "py")) { if (Get-Command $c -ErrorAction SilentlyContinue) { $py = $c; break } }
-    if (-not $py) { Fail "Python not found. Install Python 3.10+ from https://www.python.org/downloads/ (tick 'Add python.exe to PATH'), then run this again." }
-    if (-not (Get-Command npm -ErrorAction SilentlyContinue)) { Fail "Node.js not found. Install the LTS from https://nodejs.org/, then run this again." }
-    Write-Host ("Python: " + (& $py --version 2>&1)) -ForegroundColor Green
-    Write-Host ("Node:   " + (node --version)) -ForegroundColor Green
-
-    # --- backend venv + deps ----------------------------------------------
-    $backend = Join-Path $root "backend"
-    $venvPy = Join-Path $backend ".venv\Scripts\python.exe"
-    if (-not (Test-Path $venvPy)) {
-        Write-Host "Creating Python virtual environment..." -ForegroundColor Yellow
-        & $py -m venv (Join-Path $backend ".venv")
+    if (-not $py) { Fail "Python 3.10+ not found. Install it from https://www.python.org/downloads/ (tick 'Add python.exe to PATH'), then run this again." }
+    $pyVer = (& $py -c "import sys;print('%d.%d'%sys.version_info[:2])" 2>$null)
+    if (-not $pyVer) { Fail "Python is installed but will not run. Reinstall Python 3.10+ and tick 'Add python.exe to PATH'." }
+    $parts = $pyVer.Split('.')
+    if ([int]$parts[0] -lt 3 -or ([int]$parts[0] -eq 3 -and [int]$parts[1] -lt 10)) {
+        Fail ("Python " + $pyVer + " is too old - Asset Studio needs 3.10 or newer. Get it from https://www.python.org/downloads/.")
     }
-    Write-Host "Installing backend dependencies (a few minutes the first time)..." -ForegroundColor Yellow
+    Good ("Python " + $pyVer)
+    if (-not (Get-Command npm -ErrorAction SilentlyContinue)) { Fail "Node.js not found. Install the LTS from https://nodejs.org/, then run this again." }
+    Good ("Node " + (node --version))
+
+    # 2) Python venv - create it, or REBUILD it if the existing one is broken/incomplete
+    $venvGood = $false
+    if (Test-Path $venvPy) {
+        try { & $venvPy -c "import ensurepip" 2>$null; if ($LASTEXITCODE -eq 0) { $venvGood = $true } } catch {}
+    }
+    if (-not $venvGood) {
+        if (Test-Path $venvDir) {
+            Step "The Python environment is missing pieces - rebuilding it..."
+            try { Remove-Item $venvDir -Recurse -Force }
+            catch { Fail "Could not replace the old environment - is Asset Studio still open? Close it (tray icon -> Quit) and run this again." }
+        }
+        else { Step "Creating the Python environment..." }
+        & $py -m venv $venvDir
+        if (-not (Test-Path $venvPy)) { Fail "Could not create the Python environment. Reinstall Python 3.10+ and run this again." }
+    }
+    Good "Python environment ready."
+
+    # 3) backend dependencies
+    Step "Installing backend dependencies (can take a few minutes the first time)..."
     & $venvPy -m pip install --upgrade pip --quiet
     & $venvPy -m pip install -r (Join-Path $backend "requirements.txt")
-    Write-Host "Backend ready." -ForegroundColor Green
-    Write-Host "  (optional GPU/3D backends: $venvPy -m pip install -r backend/requirements-optional.txt)" -ForegroundColor DarkGray
+    if ($LASTEXITCODE -ne 0) { Fail "Installing backend dependencies failed (see the pip messages above). Check your internet connection and run this again." }
+    Good "Backend dependencies installed."
 
-    # --- frontend deps + build --------------------------------------------
-    $frontend = Join-Path $root "frontend"
-    Push-Location $frontend
-    if (-not (Test-Path (Join-Path $frontend "node_modules"))) {
-        Write-Host "Installing frontend dependencies (npm install)..." -ForegroundColor Yellow
-        npm install --no-fund --no-audit
-    }
-    Write-Host "Building the app..." -ForegroundColor Yellow
-    npm run build
+    # 4) VERIFY the backend actually imports - this is exactly what 'Backend didn't start' means
+    Step "Verifying the backend loads..."
+    Push-Location $backend
+    $eap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+    $probe = (& $venvPy -c "import asset_studio.main; print('IMPORT_OK')" 2>&1 | Out-String)
+    $probeCode = $LASTEXITCODE
+    $ErrorActionPreference = $eap
     Pop-Location
-    if (-not (Test-Path (Join-Path $frontend "dist\index.html"))) { Fail "UI build did not produce frontend/dist. Check the npm output above." }
-    Write-Host "Frontend ready." -ForegroundColor Green
-
-    # --- Claude Code CLI (optional but needed to drive sessions) -----------
-    if (-not (Get-Command claude -ErrorAction SilentlyContinue)) {
+    if ($probeCode -ne 0 -or $probe -notmatch "IMPORT_OK") {
         Write-Host ""
-        Write-Host "NOTE: Claude Code CLI not found. To send/run sessions, install it once:" -ForegroundColor Yellow
-        Write-Host "    npm install -g @anthropic-ai/claude-code" -ForegroundColor Yellow
-        Write-Host "  then run:  claude   (and log in)." -ForegroundColor Yellow
-    } else {
-        Write-Host ("Claude CLI: " + (Get-Command claude).Source) -ForegroundColor Green
+        Write-Host $probe.Trim() -ForegroundColor Red
+        Fail "The backend could not load (error above). Run this setup again; if it still fails, send me that red text."
     }
+    Good "Backend loads cleanly."
 
-    # --- optional AI pack --------------------------------------------------
-    Write-Host ""
-    Write-Host "The studio + Claude features are ready now." -ForegroundColor Green
-    $ai = Read-Host "Also install the local AI pack? (background removal + optional GPU image/3D stack) [y/N]"
-    if ($ai -match '^(y|yes)$') {
-        $aipack = Join-Path $root "Install AI Pack.ps1"
-        if (Test-Path $aipack) { & $aipack -NoPause }
-        else { Write-Host "Install AI Pack.ps1 not found - skipping." -ForegroundColor Yellow }
-    } else {
-        Write-Host "Skipped. Run 'Install AI Pack.ps1' anytime (right-click -> Run with PowerShell)." -ForegroundColor DarkGray
-    }
+    # 5) frontend dependencies + build (the UI is a pre-built bundle, so it must be rebuilt)
+    Push-Location $frontend
+    Step "Installing / updating the UI dependencies..."
+    npm install --no-fund --no-audit
+    if ($LASTEXITCODE -ne 0) { Pop-Location; Fail "npm install failed (see output above). Check Node.js / your internet, then run this again." }
+    Step "Building the UI..."
+    npm run build
+    $buildCode = $LASTEXITCODE
+    Pop-Location
+    if ($buildCode -ne 0 -or -not (Test-Path (Join-Path $frontend "dist\index.html"))) { Fail "Building the UI failed (see output above)." }
+    Good "UI built."
 
-    # --- bundled Claude skills -> ~/.claude/skills ------------------------
-    # Curated knowledge skills ship with the repo. They install DISABLED by default
-    # (disable-model-invocation) so they cost no tokens until you enable them in the
-    # studio's Skills tab. Existing skills of the same name are left untouched.
+    # 6) bundled Claude skills -> ~/.claude/skills (disabled by default; enable in the Skills tab)
     $bundled = Join-Path $root "skills"
     if (Test-Path $bundled) {
         $skillsDest = Join-Path $env:USERPROFILE ".claude\skills"
@@ -83,12 +106,33 @@ try {
             $d = Join-Path $skillsDest $s.Name
             if (-not (Test-Path $d)) { Copy-Item $s.FullName $d -Recurse; $added++ }
         }
-        Write-Host ("Bundled skills: installed $added new (disabled by default - enable in the Skills tab).") -ForegroundColor Green
+        Good ("Bundled skills: " + $added + " new installed (disabled by default).")
+    }
+
+    # 7) Claude Code CLI note (needed to drive AI sessions)
+    if (-not (Get-Command claude -ErrorAction SilentlyContinue)) {
+        Write-Host ""
+        Write-Host "NOTE: Claude Code CLI not found. To run AI sessions, install it once:" -ForegroundColor Yellow
+        Write-Host "    npm install -g @anthropic-ai/claude-code" -ForegroundColor Yellow
+        Write-Host "  then run 'claude' once and log in." -ForegroundColor Yellow
+    }
+
+    # 8) optional local AI pack
+    if (-not $Yes) {
+        Write-Host ""
+        $ai = Read-Host "Also install the optional local AI pack (background removal + GPU image/3D)? [y/N]"
+        if ($ai -match '^(y|yes)$') {
+            $aipack = Join-Path $root "Install AI Pack.ps1"
+            if (Test-Path $aipack) { & $aipack -NoPause } else { Write-Host "Install AI Pack.ps1 not found - skipping." -ForegroundColor Yellow }
+        }
     }
 
     Write-Host ""
-    Write-Host "Setup complete." -ForegroundColor Cyan
+    Good "Setup complete - Asset Studio is ready."
+    Write-Host "    Launch it with 'Asset Studio.vbs' (or the desktop shortcut)." -ForegroundColor Green
+    Write-Host ""
+    if (-not $Yes) { Read-Host "Press Enter to close" }
 }
 catch {
-    Fail ("Setup failed: " + $_.Exception.Message)
+    Fail ("Setup hit an error: " + $_.Exception.Message)
 }
