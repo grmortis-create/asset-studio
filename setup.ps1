@@ -62,11 +62,17 @@ try {
     }
     Good "Python environment ready."
 
-    # 3) backend dependencies
+    # 3) backend dependencies (prefer prebuilt wheels so nothing has to compile from source)
     Step "Installing backend dependencies (can take a few minutes the first time)..."
     & $venvPy -m pip install --upgrade pip --quiet
-    & $venvPy -m pip install -r (Join-Path $backend "requirements.txt")
-    if ($LASTEXITCODE -ne 0) { Fail "Installing backend dependencies failed (see the pip messages above). Check your internet connection and run this again." }
+    & $venvPy -m pip install --prefer-binary -r (Join-Path $backend "requirements.txt")
+    if ($LASTEXITCODE -ne 0) {
+        Fail ("Installing backend dependencies failed (see the pip messages above). " +
+              "If it mentions a COMPILER or 'building from source' (e.g. for numpy/scipy), your Python " +
+              "(" + $pyVer + ") is too new for a prebuilt download - install Python 3.12 from " +
+              "https://www.python.org/downloads/ (tick 'Add python.exe to PATH'), delete backend\.venv, " +
+              "and run this again. Otherwise check your internet connection and re-run.")
+    }
     Good "Backend dependencies installed."
 
     # 4) VERIFY the backend actually imports - this is exactly what 'Backend didn't start' means

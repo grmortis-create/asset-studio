@@ -23,7 +23,7 @@ if (Test-Path (Join-Path $root '.git')) {
 $venvPy = Join-Path $root 'backend\.venv\Scripts\python.exe'
 if (Test-Path $venvPy) {
   Write-Host 'Refreshing backend dependencies...' -ForegroundColor Cyan
-  & $venvPy -m pip install -q -r (Join-Path $root 'backend\requirements.txt')
+  & $venvPy -m pip install -q --prefer-binary -r (Join-Path $root 'backend\requirements.txt')
 } else {
   Write-Host 'Backend venv not found - run setup.ps1 first (it creates the venv + installs deps).' -ForegroundColor Yellow
 }
