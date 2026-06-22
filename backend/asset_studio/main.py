@@ -121,14 +121,19 @@ async def _shutdown():
 if FRONTEND_DIST.exists():
     app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIST / "assets")), name="assets")
 
+    # index.html must NEVER be cached, or Electron/the browser keeps loading an OLD bundle after a
+    # rebuild (the hashed files under /assets are content-addressed, so those stay cacheable).
+    # Without this, freshly built UI (e.g. the Workflows / Ask AI tabs) only showed after a Ctrl+R.
+    _NO_CACHE = {"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0"}
+
     @app.get("/{full_path:path}", include_in_schema=False)
     def spa(full_path: str):
         if full_path.startswith("api") or full_path.startswith("ws"):
             raise HTTPException(404, "not found")
         candidate = FRONTEND_DIST / full_path
-        if full_path and candidate.is_file():
+        if full_path and full_path != "index.html" and candidate.is_file():
             return FileResponse(candidate)
-        return FileResponse(FRONTEND_DIST / "index.html")
+        return FileResponse(FRONTEND_DIST / "index.html", headers=_NO_CACHE)
 
 
 def main():

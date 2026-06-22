@@ -158,6 +158,8 @@ async function createWindow() {
     win.webContents.openDevTools({ mode: "detach" });
   } else {
     const ok = await ensureBackend();
+    // flush any stale HTTP cache so a rebuilt UI loads immediately (no manual Ctrl+R needed)
+    try { await win.webContents.session.clearCache(); } catch { /* ignore */ }
     await win.loadURL(ok ? BACKEND_ORIGIN : ERROR_HTML);
   }
   if (!win.isVisible() || win.isMinimized()) focusFront();
