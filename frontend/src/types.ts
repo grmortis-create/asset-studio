@@ -491,3 +491,11 @@ export interface WorkflowDetail extends WorkflowRun {
   defaultModel: string; scriptName: string; taskFull: string; summary: string; result: string;
 }
 export interface WorkflowAgentEvent { kind: "thinking" | "text" | "tool"; text: string; tool?: string; verb?: string; }
+
+// --- Scheduled (delayed) messages to Claude Code ---
+export interface ScheduledJob {
+  id: string; project_id: string; path: string; root_name: string; message: string;
+  send_at: number; created_at: number; model: string; permission_mode: string; effort: string;
+  fork: boolean; thinking: boolean; agent: string; new_session: boolean; session: string;
+  images: string[]; status: "pending" | "sending" | "sent" | "failed"; error: string; sent_at?: number | null;
+}

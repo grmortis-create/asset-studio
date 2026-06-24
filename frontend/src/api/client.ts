@@ -189,6 +189,12 @@ export const api = {
   sessionSending: (projectId: string) =>
     req<{ sending: boolean; pending?: number }>(`/api/mission/projects/${encodeURIComponent(projectId)}/sending`),
   liveStatus: () => req<{ statuses: Record<string, boolean> }>("/api/mission/live-status"),
+
+  // scheduled (delayed) messages
+  scheduledList: () => req<{ jobs: import("../types").ScheduledJob[] }>("/api/mission/scheduled"),
+  scheduleCreate: (body: { project_id: string; path?: string; root_name?: string; message: string; send_at: number; model?: string; permission_mode?: string; effort?: string; fork?: boolean; thinking?: boolean; agent?: string; new_session?: boolean; session?: string; images?: string[] }) =>
+    req<import("../types").ScheduledJob>("/api/mission/scheduled", { method: "POST", body: JSON.stringify(body) }),
+  scheduleCancel: (id: string) => req<{ ok: boolean }>(`/api/mission/scheduled/${encodeURIComponent(id)}`, { method: "DELETE" }),
   liveState: (projectId: string) =>
     req<{ working: boolean; tokens: number; activity: string; elapsed: number; text: string; kind: string; compacting: boolean }>(`/api/mission/projects/${encodeURIComponent(projectId)}/live`),
 

@@ -157,6 +157,42 @@ def cancel_send(project_id: str):
     return cc_session.cancel(project_id)
 
 
+# --- scheduled (delayed) messages -------------------------------------------
+class ScheduleBody(BaseModel):
+    project_id: str
+    path: str = ""
+    root_name: str = ""
+    message: str
+    send_at: float                 # epoch seconds at which to send
+    model: str = "default"
+    permission_mode: str = "acceptEdits"
+    effort: str = "default"
+    fork: bool = False
+    thinking: bool = False
+    agent: str = "claude"
+    new_session: bool = False
+    session: str = ""
+    images: list[str] = []
+
+
+@router.get("/scheduled")
+def scheduled_list():
+    from .. import scheduled
+    return {"jobs": scheduled.list_jobs()}
+
+
+@router.post("/scheduled")
+def scheduled_create(body: ScheduleBody):
+    from .. import scheduled
+    return scheduled.create_job(body.model_dump())
+
+
+@router.delete("/scheduled/{job_id}")
+def scheduled_cancel(job_id: str):
+    from .. import scheduled
+    return {"ok": scheduled.cancel_job(job_id)}
+
+
 class RewindBody(BaseModel):
     uuid: str
     message: str

@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  AtSign, Bot, Brain, Check, ChevronDown, Copy, ExternalLink, FileText, GraduationCap, Hash,
+  AtSign, Bot, Brain, Check, ChevronDown, Clock, Copy, ExternalLink, FileText, GraduationCap, Hash,
   Loader2, Paperclip, Send, SlidersHorizontal, Square, Terminal, X,
 } from "lucide-react";
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
-import type { AgentInfo, SearchEntry, SlashCommand } from "../types";
+import type { AgentInfo, ScheduledJob, SearchEntry, SlashCommand, WorkspaceRoot } from "../types";
 import { cls } from "./ui";
 
 const MODELS: [string, string][] = [["default", "Default"], ["opus", "Opus 4.8"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]];
@@ -14,6 +14,7 @@ const MODES = ["default", "plan", "acceptEdits", "bypassPermissions"];
 // stable empty reference — returning a fresh [] from a zustand selector makes
 // useSyncExternalStore loop forever (blank screen). Always fall back to this.
 const EMPTY_INFLIGHT: { full: string; images: string[] }[] = [];
+const SCHED_PRESETS: [number, string][] = [[5, "5m"], [15, "15m"], [30, "30m"], [60, "1h"], [120, "2h"], [240, "4h"]];
 
 type Trigger = { type: "file" | "slash"; query: string; start: number } | null;
 
@@ -52,6 +53,14 @@ export function ChatComposer({
   const [images, setImages] = useState<string[]>([]);
   const [files, setFiles] = useState<string[]>([]);
   const [dropping, setDropping] = useState(false);
+
+  // scheduled (delayed) send
+  const [schedOpen, setSchedOpen] = useState(false);
+  const [schedMin, setSchedMin] = useState(30);
+  const [schedTarget, setSchedTarget] = useState("");   // "" = current workspace
+  const [roots, setRoots] = useState<WorkspaceRoot[]>([]);
+  const [sched, setSched] = useState<ScheduledJob[]>([]);
+  const pendingCount = sched.filter((j) => j.status === "pending").length;
 
   // autocomplete (@file / /slash)
   const [trigger, setTrigger] = useState<Trigger>(null);
@@ -232,6 +241,32 @@ export function ChatComposer({
     dispatch(payload);   // fire now — Claude queues it; no waiting for the previous turn
   }
   async function stop() { await api.sessionCancel(projectId).catch(() => {}); done(); }
+
+  // ---- scheduled (delayed) send ----
+  const loadSched = () => api.scheduledList().then((r) => setSched(r.jobs || [])).catch(() => {});
+  const loadRoots = () => api.wsRoots().then(setRoots).catch(() => {});
+  function scheduleSend() {
+    const text = msg.trim();
+    if (!text) { toast("Write a prompt first, then schedule it.", "warn"); return; }
+    let full = text;
+    if (files.length) full += "\n\nReferenced files — please Read:\n" + files.map((f, i) => `  ${i + 1}. ${f}`).join("\n");
+    const tgt = schedTarget ? roots.find((r) => r.id === schedTarget) : null;
+    const send_at = Date.now() / 1000 + Math.max(1, schedMin) * 60;
+    api.scheduleCreate({
+      project_id: tgt ? tgt.id : projectId, path: tgt ? tgt.path : (rootPath || ""),
+      root_name: tgt ? tgt.name : (rootName || "this workspace"),
+      message: full, send_at, model, permission_mode: mode, effort, fork, thinking,
+      agent: agentId, new_session: newSession, session, images: [...images],
+    }).then(() => {
+      toast(`Scheduled for ${fmtClock(send_at * 1000)} → ${tgt ? tgt.name : (rootName || "this workspace")}`, "ok");
+      setMsg(""); setImages([]); setFiles([]); setSchedOpen(false);
+      loadSched();
+    }).catch((e: any) => toast(e.message || "schedule failed", "danger"));
+  }
+  function cancelSched(id: string) { api.scheduleCancel(id).then(() => loadSched()).catch(() => {}); }
+
+  // keep the scheduled badge fresh (jobs fire on their own on the backend)
+  useEffect(() => { loadSched(); const iv = window.setInterval(loadSched, 30000); return () => window.clearInterval(iv); }, []);
   function toggleAutolearn() {
     const v = !autolearn;
     setAutolearn(v); localStorage.setItem("cc-autolearn", v ? "1" : "0");
@@ -357,6 +392,55 @@ export function ChatComposer({
         </div>
       )}
 
+      {/* schedule popover — set a delay + target workspace; the backend fires it via send() */}
+      {schedOpen && (
+        <div className="absolute bottom-full right-2 mb-1 z-40 card p-2.5 w-72 space-y-2 text-xs shadow-card">
+          <div className="flex items-center gap-1.5 font-semibold text-text"><Clock size={13} className="text-brand" /> Schedule this prompt</div>
+          <div>
+            <label className="label !mb-1">Send in</label>
+            <div className="flex flex-wrap gap-1">
+              {SCHED_PRESETS.map(([m, l]) => (
+                <button key={m} onClick={() => setSchedMin(m)}
+                  className={cls("px-2 py-1 rounded-md border text-[11px]", schedMin === m ? "border-brand bg-brand/15 text-brand" : "border-line hover:bg-panel2 text-muted")}>{l}</button>
+              ))}
+            </div>
+            <div className="flex items-center gap-1.5 mt-1.5">
+              <input type="number" min={1} value={schedMin}
+                onChange={(e) => setSchedMin(Math.max(1, Number(e.target.value) || 1))}
+                className="input !py-1 w-16 text-xs" />
+              <span className="text-muted">minutes from now</span>
+            </div>
+            <div className="text-[11px] text-muted mt-1">&rarr; sends at <b className="text-text">{fmtClock(Date.now() + schedMin * 60000)}</b></div>
+          </div>
+          <div>
+            <label className="label !mb-1">Workspace</label>
+            <select className="input !py-1 text-xs w-full" value={schedTarget} onChange={(e) => setSchedTarget(e.target.value)}>
+              <option value="">{rootName || "Current"} (current)</option>
+              {roots.filter((r) => r.id !== projectId).map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+            </select>
+          </div>
+          <button className="btn-primary w-full !py-1.5 text-xs inline-flex items-center justify-center gap-1" onClick={scheduleSend} disabled={!msg.trim()}>
+            <Clock size={13} /> Schedule send
+          </button>
+          {pendingCount > 0 && (
+            <div className="border-t border-line pt-1.5 space-y-1 max-h-44 overflow-auto">
+              <div className="text-[10px] text-muted uppercase tracking-wide">Scheduled ({pendingCount})</div>
+              {sched.filter((j) => j.status === "pending").map((j) => (
+                <div key={j.id} className="flex items-center gap-1.5 bg-panel2/50 rounded px-1.5 py-1">
+                  <Clock size={10} className="text-brand shrink-0" />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-text/85">{j.message.split("\n")[0]}</div>
+                    <div className="text-[10px] text-muted/70 truncate">{j.root_name || "workspace"} &middot; {fmtClock(j.send_at * 1000)}</div>
+                  </div>
+                  <button onClick={() => cancelSched(j.id)} className="text-muted hover:text-danger shrink-0" title="Cancel"><X size={11} /></button>
+                </div>
+              ))}
+            </div>
+          )}
+          {!msg.trim() && <p className="text-[10px] text-muted/70">Type a prompt above first, then schedule it.</p>}
+        </div>
+      )}
+
       {/* in-flight messages — ALL already delivered into the live session; these drain as Claude answers */}
       {inflight.length > 0 && (
         <div className="flex flex-col gap-1 mb-2">
@@ -422,6 +506,12 @@ export function ChatComposer({
         {sending && (
           <button className={cls(btn, "text-danger border border-danger/40 bg-danger/10")} onClick={stop} title="Stop the current turn"><Square size={15} /></button>
         )}
+        {/* schedule this prompt to send later */}
+        <button className={cls(btn, "relative", schedOpen && "!text-brand !border-brand/50 !bg-brand/10")} title="Schedule this prompt to send later"
+          onClick={() => { setSchedOpen((v) => !v); setCfg(false); setAgentMenu(false); if (!schedOpen) { loadRoots(); loadSched(); } }}>
+          <Clock size={15} />
+          {pendingCount > 0 && <span className="absolute -top-1 -right-1 min-w-[14px] h-[14px] px-0.5 rounded-full bg-brand text-[9px] text-white flex items-center justify-center font-semibold">{pendingCount}</span>}
+        </button>
         <button className={sendBtn} onClick={send} disabled={!msg.trim() && images.length === 0 && files.length === 0}
           title={!agentAvail ? `Install ${agent?.name} first` : sending ? "Send now (Claude picks it up after the current step)" : "Send"}><Send size={15} /></button>
       </div>
@@ -435,6 +525,15 @@ export function ChatComposer({
       )}
     </div>
   );
+}
+
+function fmtClock(ms: number) {
+  const d = new Date(ms);
+  const start = new Date(); start.setHours(0, 0, 0, 0);
+  const sameDay = ms >= start.getTime() && ms < start.getTime() + 86400000;
+  return sameDay
+    ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    : d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 }
 
 function menuHint(agentId: string, name?: string, rootName?: string) {
