@@ -139,11 +139,15 @@ class JobQueue:
         )
 
         loop = asyncio.get_running_loop()
+        from .. import gpu_memory
+        gpu_memory.note_busy_start()
         try:
             assets: list[Asset] = await loop.run_in_executor(None, provider.run, ctx)
         except Exception:
             self._finish(job, JobStatus.failed, error=traceback.format_exc())
             return
+        finally:
+            gpu_memory.note_busy_end()
 
         if job.id in self._cancel:
             self._finish(job, JobStatus.canceled, error="canceled")

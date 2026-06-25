@@ -93,6 +93,21 @@ class TripoSRProvider(Provider):
             return False, "pip install PyMCubes (mesh extraction without a compiler)."
         return True, ""
 
+    def unload(self) -> None:
+        """Drop the cached TripoSR model + rembg session so idle VRAM returns to ~0."""
+        had = _STATE.get("tsr") is not None or _STATE.get("rembg") is not None
+        _STATE["tsr"] = None
+        _STATE["rembg"] = None
+        if had:
+            import gc
+            gc.collect()
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+
     def run(self, ctx: JobContext) -> list:
         import torch
         from PIL import Image

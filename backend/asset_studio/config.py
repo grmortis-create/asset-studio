@@ -85,6 +85,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "currency": "USD",
     "web_size_budget_kb": 5000,
     "telemetry": False,
+    # drop cached GPU models after this many idle seconds so idle VRAM ~= 0 (0 = never release)
+    "gpu_idle_release_seconds": 90,
     # local model servers Asset Studio can launch on demand (user fills in commands)
     "auto_start_services": True,
     "services": {},          # per-service overrides: {id: {command, cwd, autostart, health_url, port}}

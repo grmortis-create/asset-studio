@@ -54,3 +54,17 @@ def info():
         "host": settings.get("host"),
         "port": settings.get("port"),
     }
+
+
+@router.get("/gpu")
+def gpu_status():
+    """Live VRAM usage + how long until idle models are auto-released."""
+    from .. import gpu_memory
+    return gpu_memory.vram_status()
+
+
+@router.post("/free-gpu")
+def free_gpu():
+    """Drop cached GPU models now and empty the CUDA allocator (manual reclaim)."""
+    from .. import gpu_memory
+    return gpu_memory.free_now("manual", force=True)

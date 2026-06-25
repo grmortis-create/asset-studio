@@ -251,6 +251,12 @@ class Provider(ABC):
         """Do the work; return produced assets. Use ctx.progress()/ctx.log()."""
         raise NotImplementedError
 
+    def unload(self) -> None:
+        """Release any cached model / GPU memory held between jobs. The idle
+        GPU-memory reaper (:mod:`asset_studio.gpu_memory`) calls this after a
+        period of inactivity. Default: nothing cached, nothing to do."""
+        return None
+
 
 # Re-exported for adapter convenience
 __all__ = [
