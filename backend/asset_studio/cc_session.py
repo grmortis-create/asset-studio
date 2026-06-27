@@ -953,6 +953,16 @@ def send(
     except Exception:
         pass
 
+    # Graphify toggle: keep this workspace's code knowledge-graph fresh in the background so
+    # Claude can query it instead of grepping. Code-only (AST) → zero tokens/Claude usage;
+    # debounced + rate-limited + non-blocking, so it never delays the send.
+    if agent == "claude" and settings.get("cc_graphify"):
+        try:
+            from . import graphify_index
+            graphify_index.refresh(cwd)
+        except Exception:
+            pass
+
     # Claude: stream the message into a persistent session so several can be fired
     # back-to-back without a respawn (VS Code-style). Other CLIs run one-shot.
     if agent == "claude" and settings.get("cc_streaming", True):
