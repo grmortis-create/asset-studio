@@ -472,6 +472,14 @@ export default function Workspace() {
           ]),
           ...(clip ? [{ label: `Paste "${clip.name}"`, icon: ClipboardPaste, on: () => ctxPaste(destDir) }] : []),
           { label: "Copy Path", icon: Copy, on: () => { navigator.clipboard?.writeText(e.path); toast("Path copied", "info"); } },
+          ...(isRoot ? (() => {
+            const root = roots.find((r) => wsNorm(r.path) === wsNorm(e.path));
+            return [
+              { label: "Open in new window", icon: AppWindow, on: () => detachWorkspace(e.path) },
+              ...(root ? [{ label: pinned.includes(wsNorm(root.path)) ? "Unpin from quick list" : "Pin to quick list", icon: Pin, on: () => togglePin(root) }] : []),
+              ...(root ? [{ label: "Remove from workspace", icon: X, on: () => removeRoot(root), danger: true }] : []),
+            ];
+          })() : []),
           ...(isRoot ? [] : [
             { label: "Rename…", icon: Pencil, on: () => ctxRename(e) },
             { label: "Delete", icon: Trash2, on: () => ctxDelete(e), danger: true },
@@ -531,6 +539,7 @@ export default function Workspace() {
                 const st = wsStatus(r.id);
                 return (
                 <button key={r.path} onClick={() => setActiveRoot(r)} title={r.path}
+                  onContextMenu={(e) => { e.preventDefault(); openRootMenu(r, e.clientX, e.clientY); }}
                   className={cls("w-full flex items-center gap-1.5 px-2 py-1 rounded text-xs text-left",
                     activeRoot?.path === r.path ? "bg-brand/15 text-text" : "text-muted hover:bg-panel2 hover:text-text")}>
                   <Folder size={13} className="text-warn shrink-0" />

@@ -322,6 +322,25 @@ def _autolearn_note() -> str:
     return note
 
 
+def _graphify_note() -> str:
+    """System-prompt note injected when cc_graphify is on: prefer the graphify knowledge-graph."""
+    return (
+        "GRAPHIFY is enabled for this project. A queryable code knowledge-graph is available: PREFER it "
+        "over broad grepping/reading to locate code, symbols, and how things connect (far cheaper on "
+        "context). Build or refresh it with the graphify skill / `graphify` CLI when useful, then query it "
+        "(`graphify explain \"<node>\"`, `graphify path \"A\" \"B\"`, or read graphify-out/graph.json). Fall "
+        "back to ripgrep when the graph doesn't cover it OR the `graphify` command isn't installed."
+    )
+
+
+def _memory_off_note() -> str:
+    """Injected when cc_memory is OFF: don't read/use/update the persistent auto-memory."""
+    return (
+        "PERSISTENT MEMORY IS DISABLED this session: do NOT read, rely on, or update the auto-memory "
+        "(MEMORY.md / the memory directory). Treat it as off and don't save new memories."
+    )
+
+
 def _apply_1m(model: str) -> str:
     """Pin Claude's 1M-token context window when ``cc_1m`` is on (the ``[1m]`` model
     suffix). Opus 1M is included on Max/Team/Enterprise at no extra cost, so a blank/
@@ -356,6 +375,10 @@ def _claude_args(exe: str, message: str, session_id: Optional[str], model: str,
         notes.append(_studio_note())
     if settings.get("cc_autolearn"):
         notes.append(_autolearn_note())
+    if settings.get("cc_graphify"):
+        notes.append(_graphify_note())
+    if not settings.get("cc_memory", True):
+        notes.append(_memory_off_note())
     eff = (effort or "default").lower()
     if eff == "ultracode":
         args += ["--effort", "xhigh"]
@@ -391,6 +414,10 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
         notes.append(_studio_note())
     if settings.get("cc_autolearn"):
         notes.append(_autolearn_note())
+    if settings.get("cc_graphify"):
+        notes.append(_graphify_note())
+    if not settings.get("cc_memory", True):
+        notes.append(_memory_off_note())
     eff = (effort or "default").lower()
     if eff == "ultracode":
         args += ["--effort", "xhigh"]

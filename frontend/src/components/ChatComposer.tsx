@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  AtSign, Bot, Brain, Check, ChevronDown, Clock, Copy, ExternalLink, FileText, GraduationCap, Hash,
-  Loader2, Paperclip, Send, SlidersHorizontal, Square, Terminal, X,
+  AtSign, Bot, Brain, Check, ChevronDown, Clock, Copy, Database, ExternalLink, FileText, GraduationCap, Hash,
+  Loader2, Network, Paperclip, Send, SlidersHorizontal, Square, Terminal, X,
 } from "lucide-react";
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
@@ -47,6 +47,8 @@ export function ChatComposer({
   const [fork, setFork] = useState(() => localStorage.getItem("cc-fork") === "1");
   const [thinking, setThinking] = useState(() => localStorage.getItem("cc-thinking") === "1");
   const [autolearn, setAutolearn] = useState(() => localStorage.getItem("cc-autolearn") !== "0");
+  const [memory, setMemory] = useState(() => localStorage.getItem("cc-memory") !== "0");
+  const [graphify, setGraphify] = useState(() => localStorage.getItem("cc-graphify") === "1");
   const [agentId, setAgentId] = useState(() => localStorage.getItem("cc-agent") || "claude");
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   const [slash, setSlash] = useState<SlashCommand[]>([]);
@@ -273,6 +275,18 @@ export function ChatComposer({
     api.updateSettings({ cc_autolearn: v }).catch(() => {});
     toast(v ? "Auto-learn on — I'll save validated learnings as skills (studio-ui/game/backend/general)" : "Auto-learn off", v ? "ok" : "info");
   }
+  function toggleMemory() {
+    const v = !memory;
+    setMemory(v); localStorage.setItem("cc-memory", v ? "1" : "0");
+    api.updateSettings({ cc_memory: v }).catch(() => {});
+    toast(v ? "Memory ON — I'll read & update the project memory" : "Memory OFF — I won't read or update memory.md (takes effect next message)", v ? "ok" : "info");
+  }
+  function toggleGraphify() {
+    const v = !graphify;
+    setGraphify(v); localStorage.setItem("cc-graphify", v ? "1" : "0");
+    api.updateSettings({ cc_graphify: v }).catch(() => {});
+    toast(v ? "Graphify ON — I'll use the code knowledge-graph for search (takes effect next message)" : "Graphify OFF", v ? "ok" : "info");
+  }
 
   // switching projects (the Workspace reuses one composer) — reset & re-derive real state
   useEffect(() => {
@@ -349,6 +363,28 @@ export function ChatComposer({
                 <span className="block text-[10px] text-muted/70 leading-tight">force max thinking each message</span>
               </span>
               <span className={cls("ml-auto flex items-center h-5 w-9 rounded-full transition-colors px-0.5 shrink-0", thinking ? "bg-brand-600 justify-end" : "bg-line justify-start")}>
+                <span className="h-4 w-4 rounded-full bg-white shadow" />
+              </span>
+            </button>
+            {/* memory.md on/off — when off, I'm told not to read/use/update the persistent memory */}
+            <button className="w-full flex items-center gap-2 rounded-md border border-line bg-panel2/40 px-2 py-1.5 hover:bg-panel2" onClick={toggleMemory}>
+              <Database size={14} className={cls("shrink-0", memory ? "text-brand" : "text-muted/60")} />
+              <span className="text-left">
+                <span className={cls("block text-xs font-medium", !memory && "text-muted")}>Memory.md</span>
+                <span className="block text-[10px] text-muted/70 leading-tight">read &amp; update persistent memory</span>
+              </span>
+              <span className={cls("ml-auto flex items-center h-5 w-9 rounded-full transition-colors px-0.5 shrink-0", memory ? "bg-brand-600 justify-end" : "bg-line justify-start")}>
+                <span className="h-4 w-4 rounded-full bg-white shadow" />
+              </span>
+            </button>
+            {/* graphify — prefer the code knowledge-graph over broad grep (cheaper context) */}
+            <button className="w-full flex items-center gap-2 rounded-md border border-line bg-panel2/40 px-2 py-1.5 hover:bg-panel2" onClick={toggleGraphify}>
+              <Network size={14} className={cls("shrink-0", graphify ? "text-brand" : "text-muted/60")} />
+              <span className="text-left">
+                <span className={cls("block text-xs font-medium", !graphify && "text-muted")}>Graphify</span>
+                <span className="block text-[10px] text-muted/70 leading-tight">search via the code knowledge-graph</span>
+              </span>
+              <span className={cls("ml-auto flex items-center h-5 w-9 rounded-full transition-colors px-0.5 shrink-0", graphify ? "bg-brand-600 justify-end" : "bg-line justify-start")}>
                 <span className="h-4 w-4 rounded-full bg-white shadow" />
               </span>
             </button>
@@ -497,7 +533,8 @@ export function ChatComposer({
           className={cls("input flex-1 resize-none font-sans", compact ? "text-xs !py-2" : "text-sm")}
           style={{ minHeight: minH, maxHeight: maxH }}
           placeholder={sending ? "working… type & Enter to send another (it'll be picked up next)" : menuHint(agentId, agent?.name, rootName)}
-          value={msg} onPaste={onPaste} onChange={onChange} onKeyDown={onKeyDown} />
+          value={msg} onPaste={onPaste} onChange={onChange} onKeyDown={onKeyDown}
+          onFocus={() => { setCfg(false); setAgentMenu(false); setSchedOpen(false); }} />
         <label className={cls(btn, "cursor-pointer", !rootPath && "opacity-40 pointer-events-none")} title="Attach image (or drag & drop / paste)">
           <Paperclip size={15} />
           <input type="file" accept="image/*" multiple className="hidden"

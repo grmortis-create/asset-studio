@@ -115,6 +115,21 @@ try {
         Good ("Bundled skills: " + $added + " new installed (disabled by default).")
     }
 
+    # 6b) graphify - code knowledge-graph CLI + Claude Code skill (powers the Graphify chat toggle)
+    Step "Installing graphify (knowledge-graph for the Graphify toggle)..."
+    $gOK = $false
+    try {
+        $gbin = Join-Path $env:USERPROFILE ".local\bin\graphify.exe"
+        if (-not (Test-Path $gbin)) {
+            & $py -m pip install --user --quiet --upgrade pipx 2>&1 | Out-Null
+            & $py -m pipx install graphifyy 2>&1 | Out-Null
+            & $py -m pipx ensurepath 2>&1 | Out-Null
+        }
+        if (Test-Path $gbin) { & $gbin install --platform claude 2>&1 | Out-Null; $gOK = $true }
+    } catch {}
+    if ($gOK) { Good "graphify ready (turn it on with the Graphify toggle in the chat settings)." }
+    else { Write-Host "  graphify not installed (optional) - the Graphify toggle falls back to ripgrep." -ForegroundColor Yellow }
+
     # 7) Claude Code CLI note (needed to drive AI sessions)
     if (-not (Get-Command claude -ErrorAction SilentlyContinue)) {
         Write-Host ""
