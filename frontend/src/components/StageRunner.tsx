@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, CheckCircle2, Loader2, Play, PlugZap, Sparkles } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Loader2, Play, PlugZap, Sparkles, Square } from "lucide-react";
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
 import type { Asset, Job, ProviderInfo, ServiceStatus, StageType } from "../types";
@@ -37,6 +37,7 @@ export default function StageRunner({
   const [busy, setBusy] = useState(false);
   const [service, setService] = useState<ServiceStatus | null>(null);
   const [startingSvc, setStartingSvc] = useState(false);
+  const [providerReload, setProviderReload] = useState(0); // bump to re-check provider availability
 
   const liveJob = useStore((s) => (jobId ? s.jobs[jobId] : undefined)) as Job | undefined;
   const recentLen = useStore((s) => s.recentAssets.length);
@@ -64,9 +65,25 @@ export default function StageRunner({
     try {
       const st = await api.startService(service.id, true);
       setService(st);
+      setProviderReload((n) => n + 1); // provider should flip to available once the server is up
       toast(st.reachable ? `${st.name} is running` : st.last_error || `Could not start ${st.name}`, st.reachable ? "ok" : "danger");
     } catch (e: any) {
       toast(`Start failed: ${e.message}`, "danger");
+    } finally {
+      setStartingSvc(false);
+    }
+  }
+
+  async function stopServer() {
+    if (!service) return;
+    setStartingSvc(true);
+    try {
+      const st = await api.stopService(service.id);
+      setService(st);
+      setProviderReload((n) => n + 1); // provider goes unavailable; GPU memory is released
+      toast(`${st.name} stopped — GPU memory freed`, "ok");
+    } catch (e: any) {
+      toast(`Stop failed: ${e.message}`, "danger");
     } finally {
       setStartingSvc(false);
     }
@@ -84,9 +101,14 @@ export default function StageRunner({
     }
   }, [liveJob?.status]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Allow Generate when the provider is available, OR when it's a local provider whose
+  // server is merely stopped-but-configured (the job auto-starts it before running).
   const canRun = useMemo(
-    () => provider?.available && (!inputRequired || inputs.length > 0) && !busy,
-    [provider, inputs, inputRequired, busy]
+    () =>
+      (provider?.available || (provider?.kind === "local" && !!service?.configured)) &&
+      (!inputRequired || inputs.length > 0) &&
+      !busy,
+    [provider, inputs, inputRequired, busy, service]
   );
 
   async function run() {
@@ -122,7 +144,7 @@ export default function StageRunner({
         </div>
 
         <Section title="Provider" desc="Free/local or paid API — switch any time">
-          <ProviderPicker stage={stage} onChange={setProvider} />
+          <ProviderPicker stage={stage} value={provider?.id} reloadKey={providerReload} onChange={setProvider} />
         </Section>
 
         {service && (
@@ -141,23 +163,32 @@ export default function StageRunner({
               <div className="font-medium truncate">{service.name}</div>
               <div className="text-xs text-muted">
                 {service.reachable
-                  ? "server running — ready"
+                  ? "server running — ready · stop it to free GPU memory"
                   : service.configured
-                  ? "not running · auto-starts when you Generate"
+                  ? "not running · click Start, or just Generate (auto-starts)"
                   : "no launch command set"}
               </div>
             </div>
-            {!service.reachable &&
-              (service.configured ? (
-                <button className="btn text-xs" onClick={startServer} disabled={startingSvc}>
-                  {startingSvc ? <Loader2 size={13} className="animate-spin" /> : <PlugZap size={13} />}
-                  {startingSvc ? "Starting…" : "Start now"}
-                </button>
-              ) : (
-                <button className="btn text-xs" onClick={() => setTab("servers")}>
-                  <PlugZap size={13} /> Configure
-                </button>
-              ))}
+            {service.reachable ? (
+              <button
+                className="btn text-xs"
+                onClick={stopServer}
+                disabled={startingSvc}
+                title="Stop this server to free GPU memory (VRAM)"
+              >
+                {startingSvc ? <Loader2 size={13} className="animate-spin" /> : <Square size={13} />}
+                {startingSvc ? "Stopping…" : "Stop · free VRAM"}
+              </button>
+            ) : service.configured ? (
+              <button className="btn text-xs" onClick={startServer} disabled={startingSvc}>
+                {startingSvc ? <Loader2 size={13} className="animate-spin" /> : <PlugZap size={13} />}
+                {startingSvc ? "Starting…" : "Start now"}
+              </button>
+            ) : (
+              <button className="btn text-xs" onClick={() => setTab("servers")}>
+                <PlugZap size={13} /> Configure
+              </button>
+            )}
           </div>
         )}
 

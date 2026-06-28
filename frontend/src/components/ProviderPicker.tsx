@@ -24,7 +24,13 @@ export default function ProviderPicker({
   useEffect(() => {
     api.providers(stage).then((ps) => {
       setProviders(ps);
-      const initial = ps.find((p) => p.id === value) || ps.find((p) => p.available) || ps[0];
+      // Keep the user's current pick across a reloadKey bump (e.g. after starting/stopping
+      // its server) so availability refreshes without jumping to another provider.
+      const initial =
+        ps.find((p) => p.id === sel) ||
+        ps.find((p) => p.id === value) ||
+        ps.find((p) => p.available) ||
+        ps[0];
       if (initial) {
         setSel(initial.id);
         setKind(initial.kind);
@@ -67,10 +73,12 @@ export default function ProviderPicker({
         </div>
       </div>
 
+      {/* Every provider stays selectable — picking a stopped-server one (e.g. ComfyUI 3D)
+          reveals its Start control below instead of being a dead, greyed-out row. */}
       <select className="input" value={sel} onChange={(e) => selectProvider(e.target.value)}>
         {inKind.length === 0 && <option>— none —</option>}
         {inKind.map((p) => (
-          <option key={p.id} value={p.id} disabled={!p.available}>
+          <option key={p.id} value={p.id}>
             {p.name} {p.available ? `· ${p.cost_hint}` : "· unavailable"}
           </option>
         ))}
