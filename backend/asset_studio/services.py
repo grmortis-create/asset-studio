@@ -61,12 +61,15 @@ def _default_specs() -> list[ServiceSpec]:
     comfy = _tool("comfyui_url", "http://127.0.0.1:8188").rstrip("/")
     trellis = _tool("trellis_url", "http://127.0.0.1:7860").rstrip("/")
     hunyuan = _tool("hunyuan_url", "http://127.0.0.1:8080").rstrip("/")
+    comfy_cmd, comfy_cwd = _detect_comfyui(_port_of(comfy))
     return [
         ServiceSpec(
-            id="comfyui", name="ComfyUI (SDXL/Flux/Qwen, TRELLIS2 texture)",
+            id="comfyui", name="ComfyUI (SDXL/Flux/Qwen, Hunyuan3D, TRELLIS2 texture)",
             health_url=f"{comfy}/system_stats", port=_port_of(comfy),
-            powers=["comfyui", "trellis-texture"],
-            docs="In Settings set the launch command, e.g.  python main.py --port 8188  with cwd = your ComfyUI folder.",
+            command=comfy_cmd, cwd=comfy_cwd,
+            powers=["comfyui", "comfyui-3d", "trellis-texture"],
+            docs=("Auto-detected your ComfyUI install — just press Start. If it's elsewhere, set the "
+                  "launch command (e.g.  python main.py --port 8188) + its folder below."),
         ),
         ServiceSpec(
             id="trellis", name="TRELLIS / TRELLIS2 server",
@@ -90,6 +93,53 @@ def _port_of(url: str) -> Optional[int]:
         return None
 
 
+def _find_python(comfy_dir: Path) -> str:
+    """Pick the interpreter that runs this ComfyUI (its own venv first)."""
+    cands = [
+        comfy_dir / "venv" / "Scripts" / "python.exe",
+        comfy_dir / ".venv" / "Scripts" / "python.exe",
+        comfy_dir.parent / "python_embeded" / "python.exe",   # ComfyUI_windows_portable
+        comfy_dir / "venv" / "bin" / "python",
+        comfy_dir / ".venv" / "bin" / "python",
+    ]
+    for c in cands:
+        try:
+            if c.exists():
+                return str(c)
+        except OSError:
+            pass
+    return "python"
+
+
+def _detect_comfyui(port: Optional[int]) -> tuple[str, str]:
+    """Best-effort: locate a local ComfyUI install and build a launch command so
+    the Start button (and auto-start-on-Generate) work out of the box. A command
+    the user saved in Settings always overrides this (see ServiceManager.specs)."""
+    home = Path.home()
+    cands: list[Path] = []
+    custom = (settings.get("tools", {}) or {}).get("comfyui_dir", "")
+    if custom:
+        cands.append(Path(custom))
+    cands += [
+        home / "ComfyUI",
+        home / "ComfyUI_windows_portable" / "ComfyUI",
+        home / "Documents" / "ComfyUI",
+        Path("C:/ComfyUI"),
+    ]
+    for d in cands:
+        try:
+            if not (d / "main.py").exists():
+                continue
+        except OSError:
+            continue
+        py = _find_python(d)
+        p = port or 8188
+        # --use-split-cross-attention keeps an 8GB card alive; --preview-method auto matches the user's run script.
+        cmd = f'"{py}" -s main.py --use-split-cross-attention --preview-method auto --port {p}'
+        return cmd, str(d)
+    return "", ""
+
+
 class ServiceManager:
     def __init__(self):
         self._procs: dict[str, subprocess.Popen] = {}
@@ -101,7 +151,14 @@ class ServiceManager:
         for spec in _default_specs():
             ov = overrides.get(spec.id, {})
             data = spec.model_dump()
-            data.update({k: v for k, v in ov.items() if v is not None})
+            for k, v in ov.items():
+                if v is None:
+                    continue
+                # A blank command/cwd override (e.g. a stale Save) must NOT erase an
+                # auto-detected launch command — otherwise Start goes dead again.
+                if k in ("command", "cwd") and isinstance(v, str) and not v.strip() and data.get(k):
+                    continue
+                data[k] = v
             out.append(ServiceSpec(**data))
         # allow fully custom user services
         for sid, ov in overrides.items():
@@ -212,25 +269,61 @@ class ServiceManager:
             time.sleep(1.0)
         return False, f"{spec.name} did not become reachable within {int(timeout)}s."
 
+    @staticmethod
+    def _kill_tree(pid: Optional[int]) -> bool:
+        """Kill a process and all its children. Refuses to kill the studio itself."""
+        if not pid or pid == os.getpid():
+            return False
+        try:
+            import psutil
+
+            p = psutil.Process(pid)
+            for child in p.children(recursive=True):
+                try:
+                    child.kill()
+                except Exception:
+                    pass
+            p.kill()
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _pids_on_port(port: Optional[int]) -> set[int]:
+        """PIDs LISTENing on `port` — lets us stop a server the studio didn't spawn."""
+        pids: set[int] = set()
+        if not port:
+            return pids
+        me = os.getpid()
+        try:
+            import psutil
+
+            for c in psutil.net_connections(kind="inet"):
+                try:
+                    if (c.laddr and c.laddr.port == port and c.status == psutil.CONN_LISTEN
+                            and c.pid and c.pid != me):
+                        pids.add(c.pid)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        return pids
+
     def stop(self, sid: str) -> ServiceStatus:
+        spec = self.spec(sid)
         proc = self._procs.get(sid)
         if proc and proc.poll() is None:
-            try:
-                import psutil
-
-                p = psutil.Process(proc.pid)
-                for child in p.children(recursive=True):
-                    try:
-                        child.kill()
-                    except Exception:
-                        pass
-                p.kill()
-            except Exception:
+            if not self._kill_tree(proc.pid):
                 try:
                     proc.terminate()
                 except Exception:
                     pass
         self._procs.pop(sid, None)
+        # Also stop a server the studio didn't spawn (a .bat, a terminal, a prior run) so the
+        # Stop button works no matter who launched it.
+        if spec and spec.port and self.is_reachable(spec.health_url):
+            for pid in self._pids_on_port(spec.port):
+                self._kill_tree(pid)
         return self.status(sid)
 
     def stop_all_managed(self) -> None:

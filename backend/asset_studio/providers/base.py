@@ -59,6 +59,7 @@ class JobContext:
         workdir: Path,
         settings: dict[str, Any],
         emit: Callable[[ProgressEvent], None],
+        is_canceled: Optional[Callable[[], bool]] = None,
     ):
         self.job = job
         self.params: dict[str, Any] = job.params
@@ -67,9 +68,18 @@ class JobContext:
         self.workdir = workdir
         self.settings = settings
         self._emit = emit
+        self._is_canceled = is_canceled or (lambda: False)
         self._cost = 0.0
         self._assets: list[Asset] = []
         self._t0 = time.time()
+
+    def canceled(self) -> bool:
+        """True once the user cancels this job. Long-running provider loops (e.g.
+        the ComfyUI poll) should check this and bail out promptly so Stop works."""
+        try:
+            return bool(self._is_canceled())
+        except Exception:
+            return False
 
     # --- input helpers -----------------------------------------------------
     def first_input(self) -> Optional[str]:

@@ -183,10 +183,22 @@ def submit(http: Any, base: str, graph: dict, client_id: str) -> str:
     return pid
 
 
+def interrupt(http: Any, base: str) -> None:
+    """Ask ComfyUI to abort whatever it's running (best-effort)."""
+    try:
+        http.post(f"{base}/interrupt", timeout=5.0)
+    except Exception:
+        pass
+
+
 def wait(http: Any, base: str, prompt_id: str, ctx: Any, timeout: float = 900.0) -> dict:
     start = time.time()
     deadline = start + timeout
     while time.time() < deadline:
+        # Stop button / job cancel: tell ComfyUI to abort and bail out of the poll.
+        if getattr(ctx, "canceled", None) and ctx.canceled():
+            interrupt(http, base)
+            raise RuntimeError("canceled")
         h = http.get(f"{base}/history/{prompt_id}")
         if h.status_code == 200:
             j = h.json()

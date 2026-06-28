@@ -136,6 +136,7 @@ class JobQueue:
             workdir=workdir,
             settings=settings.all(),
             emit=bus.publish_threadsafe,
+            is_canceled=lambda: job.id in self._cancel,
         )
 
         loop = asyncio.get_running_loop()
@@ -144,7 +145,11 @@ class JobQueue:
         try:
             assets: list[Asset] = await loop.run_in_executor(None, provider.run, ctx)
         except Exception:
-            self._finish(job, JobStatus.failed, error=traceback.format_exc())
+            # A provider that bails out because the user hit Stop is a cancel, not a failure.
+            if job.id in self._cancel:
+                self._finish(job, JobStatus.canceled, error="canceled")
+            else:
+                self._finish(job, JobStatus.failed, error=traceback.format_exc())
             return
         finally:
             gpu_memory.note_busy_end()
