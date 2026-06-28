@@ -213,9 +213,21 @@ export function ChatComposer({
   }
   async function onDrop(e: React.DragEvent) {
     e.preventDefault(); setDropping(false);
+    let attached = 0;
     for (const f of Array.from(e.dataTransfer.files)) {
-      if (f.type.startsWith("image/")) await uploadBlob(f, f.name);
+      if (f.type.startsWith("image/")) { await uploadBlob(f, f.name); continue; }
+      // Any other file (3D, txt, json, glb, …): resolve its real OS path via the Electron bridge
+      // (webUtils.getPathForFile — newer Electron dropped File.path) and reference it in place;
+      // in browser mode upload the bytes into the project so Claude can read it.
+      const p = ((window as unknown as { studioBridge?: { getPathForFile?: (f: File) => string } })
+        .studioBridge?.getPathForFile?.(f) || (f as unknown as { path?: string }).path || "");
+      if (p) { setFiles((fs) => (fs.includes(p) ? fs : [...fs, p])); attached++; }
+      else if (rootPath) {
+        try { const r = await api.wsUploadFile(rootPath, f); setFiles((fs) => [...fs, r.path]); attached++; }
+        catch (err: any) { toast(`Couldn't attach ${f.name}: ${err.message}`, "danger"); }
+      } else { toast("Open a project folder first to attach files.", "warn"); }
     }
+    if (attached) toast(`Attached ${attached} file${attached > 1 ? "s" : ""}`, "ok");
   }
 
   // ---- send (messages stream into the live session right away, like VS Code) ----

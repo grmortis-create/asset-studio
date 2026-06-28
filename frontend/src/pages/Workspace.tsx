@@ -66,6 +66,7 @@ export default function Workspace() {
   const [activeRoot, setActiveRoot] = useState<WorkspaceRoot | null>(null);
   const [rootEntries, setRootEntries] = useState<TreeEntry[]>([]);
   const [reloadKey, setReloadKey] = useState(0);
+  const [wsDrag, setWsDrag] = useState(false);   // highlight the explorer while dragging files/folders over it
   const [tabs, setTabs] = useState<OpenTab[]>([]);
   const [activePath, setActivePath] = useState<string | null>(null);
   const [editorW, setEditorW] = useState(() => Number(localStorage.getItem("ws-editorW")) || 580);
@@ -556,10 +557,12 @@ export default function Workspace() {
             {showTree ? <ChevronDown size={11} /> : <ChevronRight size={11} />} Files
           </button>
           {showTree && (
-          <div className="flex-1 min-h-0 overflow-auto px-1 pb-2"
+          <div className={cls("flex-1 min-h-0 overflow-auto px-1 pb-2 relative", wsDrag && "ring-2 ring-inset ring-brand/60 bg-brand/5")}
             onContextMenu={(e) => { if (e.target === e.currentTarget && activeRoot) { e.preventDefault(); openRootMenu(activeRoot, e.clientX, e.clientY); } }}
-            onDragOver={activeRoot ? (e) => e.preventDefault() : undefined}
-            onDrop={activeRoot ? (e) => { e.preventDefault(); importDrop(activeRoot.path, e.dataTransfer); } : undefined}>
+            onDragOver={activeRoot ? (e) => { e.preventDefault(); if (!wsDrag) setWsDrag(true); } : undefined}
+            onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setWsDrag(false); }}
+            onDrop={activeRoot ? (e) => { e.preventDefault(); setWsDrag(false); importDrop(activeRoot.path, e.dataTransfer); } : undefined}>
+            {wsDrag && <div className="pointer-events-none absolute inset-x-0 bottom-1 text-center text-[10px] text-brand font-medium z-10">drop to import into {activeRoot?.name}</div>}
             {rootEntries.map((e) => <TreeNode key={e.path} entry={e} depth={0} onOpen={openFile} activePath={activePath}
               onContext={(entry, x, y) => setMenu({ entry, x, y })} onDropImport={importDrop} nonce={reloadKey} />)}
             {rootEntries.length === 0 && <div className="text-xs text-muted px-2 py-3">empty</div>}
