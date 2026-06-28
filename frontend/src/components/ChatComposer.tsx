@@ -165,7 +165,11 @@ export function ChatComposer({
     }, 120) as unknown as number;
   }, [trigger, rootPath]);
 
-  const slashHits = slash.filter((c) => c.name.slice(1).toLowerCase().startsWith((trigger?.query || "").toLowerCase())).slice(0, 10);
+  const LOCAL_AGENT_SLASH: SlashCommand[] = [
+    { name: "/codex", desc: "Run this prompt with Codex — Claude stays idle, watch it live", scope: "builtin" },
+    { name: "/claude", desc: "Run this prompt with Claude", scope: "builtin" },
+  ];
+  const slashHits = [...LOCAL_AGENT_SLASH, ...slash].filter((c) => c.name.slice(1).toLowerCase().startsWith((trigger?.query || "").toLowerCase())).slice(0, 10);
   const menuOpen = !!trigger && (trigger.type === "file" ? fileHits.length > 0 : slashHits.length > 0);
   const menuItems: { label: string; sub: string; tag?: string }[] = trigger?.type === "file"
     ? fileHits.map((f) => ({ label: f.name, sub: f.rel }))
@@ -225,13 +229,22 @@ export function ChatComposer({
       else if (Date.now() - lastSend.current > 1500) { done(); }   // settled → idle: clear the chips
     }, 600);
   }
-  async function dispatch(payload: { full: string; images: string[] }) {
+  // Per-agent saved settings — so "/codex …" uses Codex's own model/effort/approval, not Claude's.
+  function agentCfg(a: string) {
+    return {
+      model: localStorage.getItem(`cc-model-${a}`) || "default",
+      effort: localStorage.getItem(`cc-effort-${a}`) || "default",
+      mode: localStorage.getItem(`cc-mode-${a}`) || (a === "codex" ? "full-auto" : "acceptEdits"),
+    };
+  }
+  async function dispatch(payload: { full: string; images: string[] }, ov?: { agent: string; model: string; effort: string; mode: string }) {
     lastSend.current = Date.now();
     setSending(true); onSendingChange?.(true);
     startPoll();
+    const useAgent = ov?.agent || agentId;
     try {
-      const r = await api.sessionSend(projectId, { message: payload.full, model, permission_mode: mode, fork, effort, thinking, images: payload.images, agent: agentId, new_session: newSession, session, path: rootPath || "",
-        companions: companions.filter((c) => c !== agentId).map((cid) => ({ id: cid, model: compGet(cid, "model", "default"), effort: compGet(cid, "effort", "default"), permission_mode: compGet(cid, "mode", cid === "codex" ? "full-auto" : "default") })) });
+      const r = await api.sessionSend(projectId, { message: payload.full, model: ov?.model ?? model, permission_mode: ov?.mode ?? mode, fork, effort: ov?.effort ?? effort, thinking, images: payload.images, agent: useAgent, new_session: newSession, session, path: rootPath || "",
+        companions: companions.filter((c) => c !== useAgent).map((cid) => ({ id: cid, model: compGet(cid, "model", "default"), effort: compGet(cid, "effort", "default"), permission_mode: compGet(cid, "mode", cid === "codex" ? "full-auto" : "default") })) });
       if (!r.ok) {
         toast(r.error || "send failed", "danger");
         if (r.needs_install) setAgentMenu(true);
@@ -245,11 +258,32 @@ export function ChatComposer({
     }
   }
   function send() {
-    const text = msg.trim();
+    let text = msg.trim();
+    // "/codex …" or "/claude …" runs THIS prompt on that agent (one-shot). For /codex, Claude
+    // stays idle — Codex does the work and you watch it stream live in the feed below.
+    let ov: { agent: string; model: string; effort: string; mode: string } | undefined;
+    const am = text.match(/^\/(codex|claude)\b[ \t]*/i);
+    if (am) {
+      const a = am[1].toLowerCase();
+      text = text.slice(am[0].length).trim();
+      if (a !== agentId) ov = { agent: a, ...agentCfg(a) };
+      // bare "/codex" (no prompt) → just switch the active agent
+      if (!text && images.length === 0 && files.length === 0) {
+        setAgentId(a); localStorage.setItem("cc-agent", a);
+        setMsg(""); setTrigger(null);
+        return;
+      }
+    }
     if (!text && images.length === 0 && files.length === 0) return;
-    if (!agentAvail) { setAgentMenu(true); return; }
+    const effAgent = ov?.agent || agentId;
+    const effAvail = effAgent === "claude" ? !disabled : !!agents.find((x) => x.id === effAgent)?.available;
+    if (!effAvail) {
+      toast(`${effAgent} isn't ready — set it up in the agent menu first`, "warn");
+      setAgentMenu(true);
+      return;
+    }
     // /clear: clear instantly via a fresh conversation instead of round-tripping the command
-    if (agentId === "claude" && text === "/clear" && onClear) {
+    if (effAgent === "claude" && text === "/clear" && onClear) {
       setMsg(""); setImages([]); setFiles([]); setTrigger(null);
       onClear();
       return;
@@ -259,7 +293,7 @@ export function ChatComposer({
     const payload = { full, images: [...images] };
     setMsg(""); setImages([]); setFiles([]); setTrigger(null);   // clear instantly — keep typing
     pushInflight(projectId, payload);
-    dispatch(payload);   // fire now — Claude queues it; no waiting for the previous turn
+    dispatch(payload, ov);   // fire now — Claude queues it; no waiting for the previous turn
   }
   async function stop() { await api.sessionCancel(projectId).catch(() => {}); done(); }
 

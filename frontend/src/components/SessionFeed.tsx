@@ -233,11 +233,18 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
         </div>
       )}
       {agentOut && (
-        <div className="mt-2 rounded-md border border-accent/40 bg-accent/5">
-          <div className="px-2 py-1 text-[0.82em] text-accent font-semibold uppercase tracking-wide flex items-center gap-1">
-            <Bot size={12} /> {agent || "agent"} output
+        <div className="mt-2 rounded-lg border border-accent/40 bg-accent/5 overflow-hidden">
+          <div className="px-2.5 py-1.5 text-[0.82em] text-accent font-semibold uppercase tracking-wide flex items-center gap-1.5 border-b border-accent/20 bg-accent/10">
+            <Bot size={13} /> {agent || "agent"}
+            {working ? (
+              <span className="flex items-center gap-1 normal-case font-normal text-accent/80">
+                <Loader2 size={11} className="animate-spin" /> working live…
+              </span>
+            ) : (
+              <span className="normal-case font-normal text-muted">· finished</span>
+            )}
           </div>
-          <pre className="px-2 pb-2 overflow-x-auto whitespace-pre-wrap break-words text-text/85 font-mono">{agentOut}</pre>
+          <pre className="px-2.5 py-2 max-h-[60vh] overflow-auto whitespace-pre-wrap break-words text-text/85 font-mono text-[0.92em] leading-relaxed">{agentOut}</pre>
         </div>
       )}
       {/* co-agents (dual-agent mode): each one's review of Claude's turn, in the same chat */}
