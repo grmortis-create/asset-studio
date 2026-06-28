@@ -971,8 +971,9 @@ def project_feed(project_id: str, limit: int = 150, session: str = "") -> dict:
         from . import cc_session
         last_ag = cc_session.last_agent(project_id)
         agent_log = cc_session.log_tail(project_id) if (last_ag and last_ag != "claude") else ""
+        companions = cc_session.companion_state(project_id)
     except Exception:
-        last_ag, agent_log = "", ""
+        last_ag, agent_log, companions = "", "", {}
     return {
         "lines": events[-limit:],
         "working": _is_working(entries, newest.stat().st_mtime, awaiting, project_id),
@@ -980,6 +981,7 @@ def project_feed(project_id: str, limit: int = 150, session: str = "") -> dict:
         "agents_active": _active_agent_count(pdir),
         "agent": last_ag,
         "agent_log": agent_log,
+        "companions": companions,
     }
 
 

@@ -313,6 +313,7 @@ export interface FeedResponse {
   agents_active?: number;
   agent?: string;
   agent_log?: string;
+  companions?: Record<string, { text: string; ts: number; running: boolean }>;
 }
 
 export interface UsageWindow {

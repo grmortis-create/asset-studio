@@ -109,18 +109,48 @@ def list_agents() -> list[dict]:
     return out
 
 
+# Codex reasoning-effort values its CLI accepts (-c model_reasoning_effort=...).
+_CODEX_EFFORTS = {"minimal", "low", "medium", "high"}
+
+
+def _codex_effort(effort: str) -> str:
+    """Map the shared effort vocabulary onto Codex's reasoning levels ('' = leave default)."""
+    e = (effort or "default").lower()
+    if e in _CODEX_EFFORTS:
+        return e
+    if e in ("xhigh", "max", "ultracode"):
+        return "high"
+    return ""
+
+
+def _codex_approval(mode: str) -> list[str]:
+    """Map an approval/permission choice onto Codex sandbox + approval flags."""
+    m = (mode or "").lower()
+    if m in ("read-only", "readonly", "plan"):
+        return ["-s", "read-only"]
+    if m in ("yolo", "bypasspermissions", "danger-full-access"):
+        return ["--dangerously-bypass-approvals-and-sandbox"]
+    return ["--full-auto"]  # default: edit files in the workspace, low friction
+
+
 def build_args(agent_id: str, exe: str, message: str, cwd: str,
-               model: str = "default", effort: str = "default") -> list[str]:
+               model: str = "default", effort: str = "default",
+               permission_mode: str = "default") -> list[str]:
     """Build a headless one-shot command for a *non-claude* agent.
 
     Claude's command is built in :mod:`cc_session` (it has resume/effort/etc).
+    Codex gets the same controls the chat exposes: model, reasoning effort, and an
+    approval/sandbox mode.
     """
     if agent_id == "codex":
         args = [exe, "exec"]
         if model and model != "default":
             args += ["-m", model]
-        # full-auto so it can actually edit files in the project, scoped to cwd
-        args += ["--full-auto", "-C", cwd, message]
+        eff = _codex_effort(effort)
+        if eff:
+            args += ["-c", f'model_reasoning_effort="{eff}"']
+        args += _codex_approval(permission_mode)  # sandbox/approval (default: --full-auto)
+        args += ["-C", cwd, message]
         return args
     if agent_id == "gemini":
         args = [exe]

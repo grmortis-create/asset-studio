@@ -895,6 +895,98 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
     }
 
 
+# --- multi-agent ("both agents in one chat") companions ----------------------
+_companion_out: dict[str, dict] = {}   # project_id -> {agent_id: {"text","ts","running"}}
+
+
+def set_companion(project_id: str, agent: str, text: str, running: bool) -> None:
+    _companion_out.setdefault(project_id, {})[agent] = {"text": text, "ts": time.time(), "running": running}
+
+
+def companion_state(project_id: str) -> dict:
+    """Latest output of each co-agent (Codex/…) for this project — shown in the feed."""
+    return _companion_out.get(project_id, {})
+
+
+def _companion_context(project_id: str, companion_ids: list[str]) -> str:
+    """The co-agents' last outputs, appended to the primary's prompt so it 'sees' them."""
+    prev = companion_state(project_id)
+    chunks = []
+    for c in companion_ids:
+        t = ((prev.get(c) or {}).get("text") or "").strip()
+        if t and not t.startswith("("):
+            chunks.append(f"\n\n[{c} (your co-agent) wrote last turn — take it into account]:\n{t[:4000]}")
+    return "".join(chunks)
+
+
+def _last_assistant_text(project_id: str) -> str:
+    try:
+        from . import mission
+        fb = mission.project_feed(project_id, limit=40)
+        for e in reversed(fb.get("lines", []) or []):
+            if e.get("kind") == "text" and (e.get("text") or "").strip():
+                return e["text"]
+    except Exception:
+        pass
+    return ""
+
+
+def _companion_prompt(user_message: str, peer_resp: str, comp: str) -> str:
+    parts = [f"You are {comp}, collaborating with Claude in the SAME workspace and chat — you are peers "
+             f"(not a fallback). The user's message:\n{user_message}\n"]
+    if peer_resp:
+        parts.append(f"\nClaude (your co-agent) just responded:\n---\n{peer_resp[:6000]}\n---")
+    parts.append("\nReview Claude's response and the task: confirm what's correct, catch mistakes or gaps, and "
+                 "add your own perspective or a better approach. Be concise and complementary — build on it, "
+                 "don't just repeat it.")
+    return "".join(parts)
+
+
+def _run_one_companion(project_id: str, cwd: str, user_message: str, peer_resp: str,
+                       comp: str, model: str, effort: str, permission_mode: str) -> None:
+    from . import agents
+    set_companion(project_id, comp, "(reviewing…)", running=True)
+    exe = agents.detect(comp)
+    if not exe:
+        sp = agents.spec(comp) or {}
+        set_companion(project_id, comp,
+                      f"[{sp.get('name', comp)} isn't installed/logged-in here. Install it to enable review: "
+                      f"{sp.get('install_cmd', '')}]", running=False)
+        return
+    prompt = _companion_prompt(user_message, peer_resp, comp)
+    args = agents.build_args(comp, exe, prompt, cwd, model=model, effort=effort, permission_mode=permission_mode)
+    nf = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    try:
+        r = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=900, creationflags=nf)
+        text = (r.stdout or "").strip()
+        if r.returncode != 0 and (r.stderr or "").strip():
+            text = (text + "\n\n[stderr] " + r.stderr.strip()).strip()
+        set_companion(project_id, comp, text or "[no output]", running=False)
+    except subprocess.TimeoutExpired:
+        set_companion(project_id, comp, "[timed out after 15 min]", running=False)
+    except Exception as e:  # noqa: BLE001
+        set_companion(project_id, comp, f"[error running {comp}: {e}]", running=False)
+
+
+def _run_companions(project_id: str, cwd: str, user_message: str, companions: list[dict]) -> None:
+    """After Claude finishes its turn, run each co-agent to review/complement that turn."""
+    t0 = time.time()
+    while not is_sending(project_id) and time.time() - t0 < 8:
+        time.sleep(0.3)                       # wait for Claude's turn to actually start
+    t0 = time.time()
+    while is_sending(project_id) and time.time() - t0 < 900:
+        time.sleep(0.5)                       # …then for it to finish
+    time.sleep(1.0)                           # let the transcript flush
+    peer = _last_assistant_text(project_id)
+    for comp in companions:
+        cid = comp.get("id")
+        if not cid or cid == "claude":
+            continue
+        _run_one_companion(project_id, cwd, user_message, peer, cid,
+                           comp.get("model", "default"), comp.get("effort", "default"),
+                           comp.get("permission_mode", "default"))
+
+
 def send(
     project_id: str,
     message: str,
@@ -908,6 +1000,7 @@ def send(
     session: str = "",
     path: str = "",
     thinking: bool = False,
+    companions: Optional[list[dict]] = None,
 ) -> dict:
     from . import agents
     if images:
@@ -963,6 +1056,16 @@ def send(
         except Exception:
             pass
 
+    # dual-agent: run the enabled co-agents too. Prepend their last outputs so the primary
+    # 'sees' them, then after the primary's turn run each co-agent to review/complement it.
+    comps = [c for c in (companions or []) if isinstance(c, dict) and c.get("id") and c.get("id") != agent]
+    if agent == "claude" and comps:
+        user_msg = message
+        ctx = _companion_context(project_id, [c["id"] for c in comps])
+        if ctx:
+            message = message + ctx
+        threading.Thread(target=_run_companions, args=(project_id, cwd, user_msg, comps), daemon=True).start()
+
     # Claude: stream the message into a persistent session so several can be fired
     # back-to-back without a respawn (VS Code-style). Other CLIs run one-shot.
     if agent == "claude" and settings.get("cc_streaming", True):
@@ -976,7 +1079,7 @@ def send(
     if agent == "claude":
         args = _claude_args(exe, message, session_id, model, permission_mode, fork, effort)
     else:
-        args = agents.build_args(agent, exe, message, cwd, model=model, effort=effort)
+        args = agents.build_args(agent, exe, message, cwd, model=model, effort=effort, permission_mode=permission_mode)
 
     # Bypass npm .cmd batch shims on Windows (they mangle newlines/%VARS%/spaces).
     node_cmd = _resolve_node_shim(args[0])

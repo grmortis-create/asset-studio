@@ -11,6 +11,10 @@ import { cls } from "./ui";
 const MODELS: [string, string][] = [["default", "Default"], ["opus", "Opus 4.8"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]];
 const EFFORTS: [string, string][] = [["default", "Default"], ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["xhigh", "X-High"], ["max", "Max"], ["ultracode", "Ultracode"]];
 const MODES = ["default", "plan", "acceptEdits", "bypassPermissions"];
+// Codex (OpenAI) — its own model / reasoning-effort / approval vocabulary
+const CODEX_MODELS: [string, string][] = [["default", "Default"], ["gpt-5-codex", "gpt-5-codex"], ["gpt-5", "gpt-5"], ["o3", "o3"], ["o4-mini", "o4-mini"]];
+const CODEX_EFFORTS: [string, string][] = [["default", "Default"], ["minimal", "Minimal"], ["low", "Low"], ["medium", "Medium"], ["high", "High"]];
+const CODEX_APPROVALS: [string, string][] = [["full-auto", "Full-auto · edits files"], ["read-only", "Read-only · suggest"], ["yolo", "YOLO · no sandbox"]];
 // stable empty reference — returning a fresh [] from a zustand selector makes
 // useSyncExternalStore loop forever (blank screen). Always fall back to this.
 const EMPTY_INFLIGHT: { full: string; images: string[] }[] = [];
@@ -41,15 +45,22 @@ export function ChatComposer({
   const [sending, setSending] = useState(false);
   const [cfg, setCfg] = useState(false);
   const [agentMenu, setAgentMenu] = useState(false);
-  const [model, setModel] = useState(() => localStorage.getItem("cc-model") || "default");
-  const [effort, setEffort] = useState(() => localStorage.getItem("cc-effort") || "default");
-  const [mode, setMode] = useState(() => localStorage.getItem("cc-mode") || "acceptEdits");
+  const [model, setModel] = useState(() => { const a = localStorage.getItem("cc-agent") || "claude"; return localStorage.getItem(`cc-model-${a}`) || "default"; });
+  const [effort, setEffort] = useState(() => { const a = localStorage.getItem("cc-agent") || "claude"; return localStorage.getItem(`cc-effort-${a}`) || "default"; });
+  const [mode, setMode] = useState(() => { const a = localStorage.getItem("cc-agent") || "claude"; return localStorage.getItem(`cc-mode-${a}`) || (a === "codex" ? "full-auto" : "acceptEdits"); });
   const [fork, setFork] = useState(() => localStorage.getItem("cc-fork") === "1");
   const [thinking, setThinking] = useState(() => localStorage.getItem("cc-thinking") === "1");
   const [autolearn, setAutolearn] = useState(() => localStorage.getItem("cc-autolearn") !== "0");
   const [memory, setMemory] = useState(() => localStorage.getItem("cc-memory") !== "0");
   const [graphify, setGraphify] = useState(() => localStorage.getItem("cc-graphify") === "1");
   const [agentId, setAgentId] = useState(() => localStorage.getItem("cc-agent") || "claude");
+  // dual-agent: extra co-agents that run alongside the primary. They see each other's messages
+  // and review each other. Options are stored per-agent (cc-<key>-<id>) so each keeps its own.
+  const [companions, setCompanions] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem("cc-companions") || "[]"); } catch { return []; } });
+  const [compNonce, setCompNonce] = useState(0);
+  const toggleCompanion = (cid: string) => setCompanions((cs) => { const next = cs.includes(cid) ? cs.filter((x) => x !== cid) : [...cs, cid]; try { localStorage.setItem("cc-companions", JSON.stringify(next)); } catch { /* ignore */ } return next; });
+  const compGet = (cid: string, key: string, def: string) => localStorage.getItem(`cc-${key}-${cid}`) || def;
+  const compSet = (cid: string, key: string, v: string) => { localStorage.setItem(`cc-${key}-${cid}`, v); setCompNonce((n) => n + 1); };
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   const [slash, setSlash] = useState<SlashCommand[]>([]);
   const [images, setImages] = useState<string[]>([]);
@@ -91,6 +102,13 @@ export function ChatComposer({
     api.missionSlash(projectId).then((r) => setSlash(r.commands)).catch(() => {});
   }, [projectId]);
   useEffect(() => () => { [poll, searchTimer].forEach((r) => r.current && window.clearInterval(r.current)); }, []);
+  // model / effort / approval are per-agent — reload them when the selected agent changes
+  useEffect(() => {
+    setModel(localStorage.getItem(`cc-model-${agentId}`) || "default");
+    setEffort(localStorage.getItem(`cc-effort-${agentId}`) || "default");
+    setMode(localStorage.getItem(`cc-mode-${agentId}`) || (agentId === "codex" ? "full-auto" : "acceptEdits"));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agentId]);
 
   // auto-grow the textarea with its content, up to a user-adjustable cap (drag the grip)
   const minH = compact ? 34 : 56;
@@ -212,7 +230,8 @@ export function ChatComposer({
     setSending(true); onSendingChange?.(true);
     startPoll();
     try {
-      const r = await api.sessionSend(projectId, { message: payload.full, model, permission_mode: mode, fork, effort, thinking, images: payload.images, agent: agentId, new_session: newSession, session, path: rootPath || "" });
+      const r = await api.sessionSend(projectId, { message: payload.full, model, permission_mode: mode, fork, effort, thinking, images: payload.images, agent: agentId, new_session: newSession, session, path: rootPath || "",
+        companions: companions.filter((c) => c !== agentId).map((cid) => ({ id: cid, model: compGet(cid, "model", "default"), effort: compGet(cid, "effort", "default"), permission_mode: compGet(cid, "mode", cid === "codex" ? "full-auto" : "default") })) });
       if (!r.ok) {
         toast(r.error || "send failed", "danger");
         if (r.needs_install) setAgentMenu(true);
@@ -348,11 +367,11 @@ export function ChatComposer({
       {cfg && (
         <div className="absolute bottom-full left-2 mb-1 z-40 card p-2 w-60 space-y-2 text-xs shadow-card">
           <div><label className="label !mb-0.5">Model</label>
-            <select className="input !py-1 text-xs" value={model} onChange={(e) => setLS("cc-model", e.target.value, setModel)}>
-              {MODELS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
+            <select className="input !py-1 text-xs" value={model} onChange={(e) => setLS(`cc-model-${agentId}`, e.target.value, setModel)}>
+              {(agentId === "codex" ? CODEX_MODELS : MODELS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
           {agentId === "claude" && <>
             <div><label className="label !mb-0.5 flex items-center gap-1">Effort <span className="text-muted/60 font-normal normal-case">· thinking depth</span></label>
-              <select className="input !py-1 text-xs" value={effort} onChange={(e) => setLS("cc-effort", e.target.value, setEffort)}>
+              <select className="input !py-1 text-xs" value={effort} onChange={(e) => setLS(`cc-effort-${agentId}`, e.target.value, setEffort)}>
                 {EFFORTS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
             {/* extended-thinking toggle — maps to Claude Code's `ultrathink` (max thinking budget per message) */}
             <button className="w-full flex items-center gap-2 rounded-md border border-line bg-panel2/40 px-2 py-1.5 hover:bg-panel2"
@@ -389,14 +408,49 @@ export function ChatComposer({
               </span>
             </button>
             <div><label className="label !mb-0.5">Permission mode</label>
-              <select className="input !py-1 text-xs" value={mode} onChange={(e) => setLS("cc-mode", e.target.value, setMode)}>
+              <select className="input !py-1 text-xs" value={mode} onChange={(e) => setLS(`cc-mode-${agentId}`, e.target.value, setMode)}>
                 {MODES.map((m) => <option key={m} value={m}>{m}</option>)}</select></div>
             <label className="flex items-center gap-1.5 cursor-pointer text-muted">
               <input type="checkbox" checked={fork} onChange={(e) => { setFork(e.target.checked); localStorage.setItem("cc-fork", e.target.checked ? "1" : "0"); }} /> new session (fork)
             </label>
             <p className="text-[10px] text-muted/70 leading-snug"><b>Effort</b> = how hard Claude thinks every turn. The <b>Thinking</b> toggle adds Claude Code's <code>ultrathink</code> (maximum thinking budget) on top, per message. Ultracode = X-High + the Workflow tool.</p>
           </>}
-          {agentId !== "claude" && <p className="text-[10px] text-muted/70 leading-snug">{agent?.note}</p>}
+          {agentId === "codex" && <>
+            <div><label className="label !mb-0.5 flex items-center gap-1">Effort <span className="text-muted/60 font-normal normal-case">· reasoning</span></label>
+              <select className="input !py-1 text-xs" value={effort} onChange={(e) => setLS(`cc-effort-${agentId}`, e.target.value, setEffort)}>
+                {CODEX_EFFORTS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
+            <div><label className="label !mb-0.5">Approval / sandbox</label>
+              <select className="input !py-1 text-xs" value={mode} onChange={(e) => setLS(`cc-mode-${agentId}`, e.target.value, setMode)}>
+                {CODEX_APPROVALS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
+            <p className="text-[10px] text-muted/70 leading-snug">Codex runs <code>codex exec</code> here with these flags. {agent?.note}</p>
+          </>}
+          {agentId !== "claude" && agentId !== "codex" && <p className="text-[10px] text-muted/70 leading-snug">{agent?.note}</p>}
+          {companions.filter((c) => c !== agentId).length > 0 && (
+            <div className="border-t border-line pt-1.5 mt-0.5 space-y-2" key={`comp-${compNonce}`}>
+              <div className="text-[10px] text-muted uppercase tracking-wide">Co-agents · run together &amp; review each other</div>
+              {companions.filter((c) => c !== agentId).map((cid) => { const ca = agents.find((a) => a.id === cid); return (
+                <div key={cid} className="space-y-1">
+                  <div className="text-[11px] font-medium text-text flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full shrink-0" style={{ background: ca?.color || "#888" }} /> {ca?.name || cid}
+                    {ca && !ca.available && <span className="chip text-[9px] text-muted ml-1">not installed</span>}
+                  </div>
+                  <select className="input !py-1 text-xs w-full" value={compGet(cid, "model", "default")} onChange={(e) => compSet(cid, "model", e.target.value)}>
+                    {(cid === "codex" ? CODEX_MODELS : MODELS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                  </select>
+                  {cid === "codex" && (
+                    <div className="flex gap-1">
+                      <select className="input !py-1 text-xs flex-1" title="reasoning effort" value={compGet(cid, "effort", "default")} onChange={(e) => compSet(cid, "effort", e.target.value)}>
+                        {CODEX_EFFORTS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                      </select>
+                      <select className="input !py-1 text-xs flex-1" title="approval / sandbox" value={compGet(cid, "mode", "full-auto")} onChange={(e) => compSet(cid, "mode", e.target.value)}>
+                        {CODEX_APPROVALS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                      </select>
+                    </div>
+                  )}
+                </div>
+              ); })}
+            </div>
+          )}
         </div>
       )}
 
@@ -410,9 +464,17 @@ export function ChatComposer({
                 <span className="h-2.5 w-2.5 rounded-full shrink-0" style={{ background: a.color }} />
                 <button className="font-medium hover:text-brand disabled:opacity-50" disabled={!a.available}
                   onClick={() => { setLS("cc-agent", a.id, setAgentId); setAgentMenu(false); }}>{a.name}</button>
-                {a.available
-                  ? <span className="chip ml-auto text-ok text-[9px]"><Check size={9} /> installed</span>
-                  : <span className="chip ml-auto text-muted text-[9px]">not installed</span>}
+                <div className="ml-auto flex items-center gap-1.5 shrink-0">
+                  {a.id !== agentId && (
+                    <label className="flex items-center gap-1 text-[10px] text-muted cursor-pointer"
+                      title="Run together with the primary agent — they see & review each other's messages">
+                      <input type="checkbox" checked={companions.includes(a.id)} onChange={() => toggleCompanion(a.id)} /> co-run
+                    </label>
+                  )}
+                  {a.available
+                    ? <span className="chip text-ok text-[9px]"><Check size={9} /> installed</span>
+                    : <span className="chip text-muted text-[9px]">not installed</span>}
+                </div>
               </div>
               {!a.available && (
                 <div className="mt-1 flex items-center gap-1 pl-4">
@@ -514,9 +576,10 @@ export function ChatComposer({
 
       <div className="flex items-end gap-1.5">
         {/* agent picker button */}
-        <button className={cls(btn, "relative")} title={`Agent: ${agent?.name || agentId}`} onClick={() => { setAgentMenu((v) => !v); setCfg(false); }}>
+        <button className={cls(btn, "relative")} title={`Agent: ${agent?.name || agentId}${companions.filter((c) => c !== agentId).length ? ` + ${companions.filter((c) => c !== agentId).join(", ")} (co-run)` : ""}`} onClick={() => { setAgentMenu((v) => !v); setCfg(false); }}>
           <Bot size={15} />
           <span className="absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full border border-panel" style={{ background: agent?.color || "#888" }} />
+          {companions.filter((c) => c !== agentId).length > 0 && <span className="absolute -top-1 -right-1 min-w-[14px] h-[14px] px-0.5 rounded-full bg-accent text-[9px] text-white flex items-center justify-center font-semibold">+{companions.filter((c) => c !== agentId).length}</span>}
         </button>
         {/* settings */}
         <button className={btn} title={`${model}${agentId === "claude" ? ` · ${effort} · ${mode}` : ""}`} onClick={() => { setCfg((v) => !v); setAgentMenu(false); }}>

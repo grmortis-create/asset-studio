@@ -82,13 +82,15 @@ class SendBody(BaseModel):
     session: str = ""
     path: str = ""
     thinking: bool = False
+    companions: list[dict] = []   # co-agents to run alongside (each: {id, model, effort, permission_mode})
 
 
 @router.post("/projects/{project_id}/send")
 def send_message(project_id: str, body: SendBody):
     return cc_session.send(project_id, body.message, body.model, body.permission_mode,
                            body.fork, body.images, body.effort, body.agent,
-                           body.new_session, body.session, body.path, body.thinking)
+                           body.new_session, body.session, body.path, body.thinking,
+                           companions=body.companions)
 
 
 @router.get("/live-status")

@@ -36,6 +36,7 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
   const [liveWorking, setLiveWorking] = useState(false);
   const [agent, setAgent] = useState("");
   const [agentOut, setAgentOut] = useState("");
+  const [companions, setCompanions] = useState<Record<string, { text: string; ts: number; running: boolean }>>({});
   const [limit, setLimit] = useState(150);
   const missionFont = useStore((s) => s.missionFont);
   const font = fontProp ?? missionFont;
@@ -98,7 +99,7 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
   }, [feedJump, events, id, limit]);
 
   useEffect(() => {
-    if (!id || fresh) { setEvents([]); setWorking(false); setAgents(0); setAgentOut(""); return; }
+    if (!id || fresh) { setEvents([]); setWorking(false); setAgents(0); setAgentOut(""); setCompanions({}); return; }
     let alive = true;
     const load = () => api.missionFeed(id, limit, session).then((r) => {
       if (!alive || rewinding.current) return;   // don't overwrite the optimistic rewind state
@@ -109,6 +110,7 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
       // non-claude agents (Codex/Gemini/…) stream raw stdout — show it inline,
       // correctly attributed to whichever agent actually last ran in this project.
       setAgentOut((r.agent_log || "").trim());
+      setCompanions(r.companions || {});
     }).catch(() => {});
     load();
     // as close to instant as polling allows while generating; back off when idle/deep history
@@ -238,6 +240,15 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
           <pre className="px-2 pb-2 overflow-x-auto whitespace-pre-wrap break-words text-text/85 font-mono">{agentOut}</pre>
         </div>
       )}
+      {/* co-agents (dual-agent mode): each one's review of Claude's turn, in the same chat */}
+      {Object.entries(companions).map(([cid, c]) => (c && c.text ? (
+        <div key={cid} className="mt-2 rounded-md border border-accent/40 bg-accent/5">
+          <div className="px-2 py-1 text-[0.82em] text-accent font-semibold uppercase tracking-wide flex items-center gap-1">
+            <Bot size={12} /> {cid} · co-agent {c.running && <Loader2 size={11} className="animate-spin" />}
+          </div>
+          <pre className="px-2 pb-2 overflow-x-auto whitespace-pre-wrap break-words text-text/85 font-mono">{c.text}</pre>
+        </div>
+      ) : null))}
       {/* the answer being written THIS moment — streamed live, before it lands in the transcript.
           (Thinking stays hidden: the CLI redacts it; you still see its live token count below.) */}
       {liveText && (
