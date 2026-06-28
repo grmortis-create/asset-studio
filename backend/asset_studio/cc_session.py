@@ -323,13 +323,18 @@ def _autolearn_note() -> str:
 
 
 def _graphify_note() -> str:
-    """System-prompt note injected when cc_graphify is on: prefer the graphify knowledge-graph."""
+    """System-prompt note injected when cc_graphify is on: prefer the graphify knowledge-graph,
+    and SELF-HEAL — install graphify if this machine doesn't have it yet (so the toggle works on
+    a fresh PC even when setup couldn't install it)."""
     return (
-        "GRAPHIFY is enabled for this project. A queryable code knowledge-graph is available: PREFER it "
-        "over broad grepping/reading to locate code, symbols, and how things connect (far cheaper on "
-        "context). Build or refresh it with the graphify skill / `graphify` CLI when useful, then query it "
-        "(`graphify explain \"<node>\"`, `graphify path \"A\" \"B\"`, or read graphify-out/graph.json). Fall "
-        "back to ripgrep when the graph doesn't cover it OR the `graphify` command isn't installed."
+        "GRAPHIFY is enabled for this project. A queryable code knowledge-graph should be used: PREFER it "
+        "over broad grepping/reading to locate code, symbols, and how things connect (far cheaper on context). "
+        "FIRST check the `graphify` CLI is installed on THIS machine (`graphify --version`). If it is NOT "
+        "installed, install it now before continuing — try in order: `python -m pipx install graphifyy` then "
+        "`python -m pipx ensurepath`; else `pipx install graphifyy`; else `pip install --user graphifyy` — then "
+        "`graphify install --platform claude`. Once available, build/refresh the graph and query it "
+        "(`graphify explain \"<node>\"`, `graphify path \"A\" \"B\"`, or read graphify-out/graph.json). Only fall "
+        "back to ripgrep if installing graphify genuinely fails."
     )
 
 

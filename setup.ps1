@@ -115,20 +115,34 @@ try {
         Good ("Bundled skills: " + $added + " new installed (disabled by default).")
     }
 
-    # 6b) graphify - code knowledge-graph CLI + Claude Code skill (powers the Graphify chat toggle)
+    # 6b) graphify - code knowledge-graph CLI + Claude Code skill (powers the Graphify chat toggle).
+    #     Self-healing: if this can't install it, the Graphify toggle tells Claude to install it on
+    #     first use, so the toggle still works on a fresh PC. pipx's install path varies per machine,
+    #     so we locate the shim several ways and VERIFY it runs.
     Step "Installing graphify (knowledge-graph for the Graphify toggle)..."
-    $gOK = $false
+    $gexe = $null
     try {
-        $gbin = Join-Path $env:USERPROFILE ".local\bin\graphify.exe"
-        if (-not (Test-Path $gbin)) {
-            & $py -m pip install --user --quiet --upgrade pipx 2>&1 | Out-Null
-            & $py -m pipx install graphifyy 2>&1 | Out-Null
-            & $py -m pipx ensurepath 2>&1 | Out-Null
+        & $py -m pip install --user --quiet --upgrade pipx 2>&1 | Out-Null
+        & $py -m pipx install graphifyy 2>&1 | Out-Null
+        & $py -m pipx ensurepath 2>&1 | Out-Null
+
+        # find the graphify shim wherever pipx actually put it on THIS machine
+        $cands = @()
+        $g = Get-Command graphify -ErrorAction SilentlyContinue
+        if ($g) { $cands += $g.Source }
+        try { $bin = (& $py -m pipx environment --value PIPX_BIN_DIR 2>$null); if ($bin) { $cands += (Join-Path $bin.Trim() "graphify.exe") } } catch {}
+        try { $vd = (& $py -m pipx environment --value PIPX_LOCAL_VENVS 2>$null); if ($vd) { $cands += (Join-Path $vd.Trim() "graphifyy\Scripts\graphify.exe") } } catch {}
+        $cands += (Join-Path $env:USERPROFILE ".local\bin\graphify.exe")
+        foreach ($c in $cands) { if ($c -and (Test-Path $c)) { $gexe = $c; break } }
+
+        if ($gexe) {
+            & $gexe install --platform claude 2>&1 | Out-Null
+            $ver = (& $gexe --version 2>$null | Out-String).Trim()
+            if (-not $ver) { $gexe = $null }   # installed but won't run -> treat as not ready
         }
-        if (Test-Path $gbin) { & $gbin install --platform claude 2>&1 | Out-Null; $gOK = $true }
     } catch {}
-    if ($gOK) { Good "graphify ready (turn it on with the Graphify toggle in the chat settings)." }
-    else { Write-Host "  graphify not installed (optional) - the Graphify toggle falls back to ripgrep." -ForegroundColor Yellow }
+    if ($gexe) { Good ("graphify ready (" + (Split-Path $gexe -Leaf) + ") - turn it on with the Graphify toggle.") }
+    else { Write-Host "  graphify not auto-installed - OK: the Graphify toggle will install it on first use." -ForegroundColor Yellow }
 
     # 7) Claude Code CLI note (needed to drive AI sessions)
     if (-not (Get-Command claude -ErrorAction SilentlyContinue)) {

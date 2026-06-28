@@ -233,20 +233,57 @@ export default function Workspace() {
   }
   // drop files/folders from Windows → import into a folder. Electron exposes the dragged
   // item's real path (server-side copy, works for folders too); browser falls back to byte upload.
+  // Browser / no-bridge fallback: recursively upload a dropped directory entry (handles folders
+  // without needing the Electron real-path bridge).
+  async function uploadEntry(entry: any, destDir: string): Promise<number> {
+    if (!entry) return 0;
+    if (entry.isFile) {
+      try {
+        const file: File = await new Promise((res, rej) => entry.file(res, rej));
+        await api.wsUploadFile(destDir, file);
+        return 1;
+      } catch { return 0; }
+    }
+    if (entry.isDirectory) {
+      let sub = `${destDir}/${entry.name}`;
+      try { const r = await api.wsMkdir(sub); sub = (r as any)?.path || sub; } catch { /* may already exist */ }
+      const reader = entry.createReader();
+      let n = 0;
+      for (;;) {  // readEntries returns in batches; loop until an empty batch
+        const batch: any[] = await new Promise((res) => reader.readEntries((e: any[]) => res(e || []), () => res([])));
+        if (!batch.length) break;
+        for (const e of batch) n += await uploadEntry(e, sub);
+      }
+      return n;
+    }
+    return 0;
+  }
   async function importDrop(destDir: string, dt: DataTransfer) {
     const files = Array.from(dt.files || []);
-    if (!files.length) return;
+    const bridge = (window as any).studioBridge?.getPathForFile;
+    const hasPath = !!bridge || files.some((f) => (f as any).path);
+    // Capture directory entries SYNCHRONOUSLY — the DataTransferItemList is invalid after an await.
+    const entries = hasPath ? [] : Array.from(dt.items || [])
+      .filter((i) => i.kind === "file").map((i) => (i as any).webkitGetAsEntry?.()).filter(Boolean);
     let ok = 0, fail = 0;
-    for (const f of files) {
-      const srcPath = ((window as any).studioBridge?.getPathForFile?.(f) || (f as any).path || "") as string;
-      try {
-        if (srcPath) await api.wsImport(srcPath, destDir);
-        else await api.wsUploadFile(destDir, f);
-        ok++;
-      } catch { fail++; }
+    if (hasPath) {
+      // Electron: copy files AND folders server-side by their real OS path (fast, exact).
+      for (const f of files) {
+        const srcPath = (bridge?.(f) || (f as any).path || "") as string;
+        try {
+          if (srcPath) await api.wsImport(srcPath, destDir);
+          else await api.wsUploadFile(destDir, f);
+          ok++;
+        } catch { fail++; }
+      }
+    } else if (entries.length) {
+      for (const en of entries) { const n = await uploadEntry(en, destDir); if (n) ok += n; else fail++; }
+    } else {
+      for (const f of files) { try { await api.wsUploadFile(destDir, f); ok++; } catch { fail++; } }
     }
     refreshTree();
-    toast(`Imported ${ok} item${ok !== 1 ? "s" : ""}${fail ? `, ${fail} failed` : ""}`, fail ? "warn" : "ok");
+    if (ok || fail) toast(`Imported ${ok} item${ok !== 1 ? "s" : ""}${fail ? `, ${fail} failed` : ""}`, fail ? "warn" : "ok");
+    else toast("Couldn't read the dropped item — try again, or use the workspace's import button.", "warn");
   }
   // open this workspace in its own window (Electron native window after the main.cjs change; browser tab otherwise)
   function detachWorkspace(rootPath?: string) {

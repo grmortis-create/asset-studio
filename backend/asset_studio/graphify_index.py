@@ -68,6 +68,22 @@ print("ok", G.number_of_nodes(), "nodes", G.number_of_edges(), "edges")
 """
 
 
+def _pipx_venvs_dir() -> Optional[Path]:
+    """Ask pipx where it keeps its venvs on THIS machine — the location varies by OS / pipx
+    version / install method, so a hardcoded path breaks on other PCs."""
+    nf = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+    for cmd in (["pipx", "environment", "--value", "PIPX_LOCAL_VENVS"],
+                ["python", "-m", "pipx", "environment", "--value", "PIPX_LOCAL_VENVS"]):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=20, creationflags=nf)
+            p = (r.stdout or "").strip()
+            if p and Path(p).exists():
+                return Path(p)
+        except Exception:
+            pass
+    return None
+
+
 def _graphify_python() -> Optional[str]:
     """Locate an interpreter that can ``import graphify`` (the pipx venv). Cached."""
     global _GPY
@@ -75,24 +91,35 @@ def _graphify_python() -> Optional[str]:
         return _GPY
     home = Path.home()
     local = Path(os.environ.get("LOCALAPPDATA", "") or (home / "AppData" / "Local"))
-    cands = [
+    cands: list[Path] = []
+    vd = _pipx_venvs_dir()                       # dynamic: wherever pipx actually put it here
+    if vd:
+        cands += [vd / "graphifyy" / "Scripts" / "python.exe", vd / "graphifyy" / "bin" / "python"]
+    cands += [
         home / "pipx" / "venvs" / "graphifyy" / "Scripts" / "python.exe",
         home / ".local" / "pipx" / "venvs" / "graphifyy" / "Scripts" / "python.exe",
         local / "pipx" / "pipx" / "venvs" / "graphifyy" / "Scripts" / "python.exe",
+        local / "pipx" / "venvs" / "graphifyy" / "Scripts" / "python.exe",
         home / "pipx" / "venvs" / "graphifyy" / "bin" / "python",
         home / ".local" / "pipx" / "venvs" / "graphifyy" / "bin" / "python",
     ]
     for c in cands:
-        if c.exists():
-            _GPY = str(c)
-            return _GPY
-    # last resort: a `graphify` on PATH means it's installed somewhere we can probe
+        try:
+            if c.exists():
+                _GPY = str(c)
+                return _GPY
+        except OSError:
+            pass
+    # last resort: a `graphify` shim on PATH → walk to its pipx venv's python
     g = shutil.which("graphify")
     if g:
-        venv_py = Path(g).resolve().parent / ("python.exe" if os.name == "nt" else "python")
-        if venv_py.exists():
-            _GPY = str(venv_py)
-            return _GPY
+        gp = Path(g).resolve()
+        for venv_py in (gp.parent / ("python.exe" if os.name == "nt" else "python"),
+                        gp.parent.parent / "venvs" / "graphifyy" / "Scripts" / "python.exe",
+                        gp.parent.parent / "venvs" / "graphifyy" / "bin" / "python"):
+            if venv_py.exists():
+                _GPY = str(venv_py)
+                return _GPY
     return None
 
 
