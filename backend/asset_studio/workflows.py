@@ -1,15 +1,17 @@
 """Workflow runs — the Workflow tool's multi-agent orchestration — for the Studio dashboard.
 
 Claude Code journals every workflow run to disk; the Studio reads those journals so it can show
-agents working through phases, live. Layout:
+agents working through phases, live. TWO on-disk shapes exist and BOTH are supported:
 
-    <project>/<session>/workflows/wf_<runId>.json                       ← the journal (this file)
-    <project>/<session>/subagents/workflows/wf_<runId>/agent-<id>.jsonl ← each agent's transcript
+  Consolidated journal — written when a run FINISHES:
+    <project>/<session>/workflows/wf_<runId>.json
+  Live, per-agent files — the only thing on disk WHILE a run is in flight:
+    <project>/<session>/subagents/workflows/wf_<runId>/agent-<id>.jsonl
+    <project>/<session>/workflows/scripts/<name>-wf_<runId>.js   (carries the workflow name)
 
-The journal carries: ``workflowName``, ``status``, ``args`` (the task), ``phases[]``,
-``workflowProgress[]`` (a snapshot of every phase + agent with state / tokens / tool activity),
-``logs[]`` (the narrator lines), ``totalTokens`` / ``totalToolCalls`` / ``durationMs`` /
-``agentCount``, plus ``summary`` and ``result``. That's everything we need to visualise a run.
+A run is "live" when its agent transcripts were touched in the last LIVE_WINDOW seconds — the same
+signal Mission Control uses — so live runs + their agents show even before the consolidated journal
+exists (mid-run there is no journal yet, which is why live agents used to vanish here).
 """
 from __future__ import annotations
 
@@ -21,10 +23,11 @@ from typing import Optional
 
 from . import mission
 
-LIVE_WINDOW = 90.0                      # journal touched within this & not finished ⇒ treat as live
+LIVE_WINDOW = 90.0                      # an agent transcript touched within this ⇒ that agent is live
 _DONE_STATUS = {"completed", "killed", "error", "failed", "canceled", "cancelled"}
 
-# parse caches: a journal is re-read only when its mtime changes (most are finished & static)
+# parse caches: a finished journal is re-read only when its mtime changes; live (journal-less) runs
+# are cheap and few, so they are re-derived from disk every call.
 _sum_cache: dict[str, tuple[float, dict]] = {}
 _name_cache: dict[str, str] = {}
 
@@ -52,19 +55,66 @@ def _project_name(pid: str, pdir: Path) -> str:
     return name
 
 
-def _iter_journal_paths():
-    """Yield (project_id, project_dir, journal_path) for every workflow journal on disk."""
+def _iter_runs():
+    """Yield (project_id, project_dir, run_id, journal|None, agent_dir|None) for every workflow run
+    — discovered from the consolidated journal AND/OR the live per-agent directory, so a run that
+    only has per-agent files (i.e. it's still running) is included."""
     root = _projects_root()
     if not root.exists():
         return
     for pdir in root.iterdir():
         if not pdir.is_dir():
             continue
-        for jp in pdir.glob("*/workflows/wf_*.json"):   # <session>/workflows/wf_<id>.json
-            yield pdir.name, pdir, jp
+        runs: dict[str, dict] = {}
+        try:
+            for jp in pdir.glob("*/workflows/wf_*.json"):           # finished-run journal
+                runs.setdefault(jp.stem, {})["journal"] = jp
+            for ad in pdir.glob("*/subagents/workflows/wf_*"):      # live per-agent dir
+                if ad.is_dir():
+                    runs.setdefault(ad.name, {})["agent_dir"] = ad
+        except OSError:
+            continue
+        for rid, p in runs.items():
+            yield pdir.name, pdir, rid, p.get("journal"), p.get("agent_dir")
 
 
-# --- parsing ----------------------------------------------------------------
+def _run_agent_dir(pdir: Path, run_id: str) -> Optional[Path]:
+    safe = "".join(c for c in run_id if c.isalnum() or c in "-_")
+    try:
+        for ad in pdir.glob(f"*/subagents/workflows/{safe}"):
+            if ad.is_dir():
+                return ad
+    except OSError:
+        pass
+    return None
+
+
+def _find_journal(pdir: Path, run_id: str) -> Optional[Path]:
+    safe = "".join(c for c in run_id if c.isalnum() or c in "-_")
+    try:
+        for jp in pdir.glob("*/workflows/wf_*.json"):
+            if jp.stem in (safe, f"wf_{safe}") or jp.stem.endswith(safe):
+                return jp
+    except OSError:
+        pass
+    return None
+
+
+def _scripts_name(pdir: Path, run_id: str) -> str:
+    """Workflow name from <session>/workflows/scripts/<name>-wf_<id>.js (live runs have no journal)."""
+    safe = "".join(c for c in run_id if c.isalnum() or c in "-_")
+    try:
+        for sp in pdir.glob(f"*/workflows/scripts/*{safe}*.js"):
+            nm = sp.stem
+            cut = nm.rfind("-wf_")
+            nm = nm[:cut] if cut > 0 else nm
+            return nm.strip() or "workflow"
+    except OSError:
+        pass
+    return "workflow"
+
+
+# --- parsing: consolidated journal ------------------------------------------
 def _norm_state(s: Optional[str]) -> str:
     s = (s or "").lower()
     if s in ("done", "complete", "completed", "success", "succeeded"):
@@ -90,10 +140,7 @@ def _start_ms(d: dict) -> int:
 
 
 def _agents_from_progress(wp: list) -> list[dict]:
-    """Flatten workflowProgress agent entries → one clean record per agent (latest state).
-
-    workflowProgress is a snapshot list mixing ``workflow_phase`` and ``workflow_agent`` entries;
-    we keep the LAST entry per agentId so an append-only log collapses to the current state."""
+    """Flatten workflowProgress agent entries → one clean record per agent (latest state)."""
     by_id: dict[str, dict] = {}
     order: list[str] = []
     for e in wp or []:
@@ -131,10 +178,7 @@ def _agents_from_progress(wp: list) -> list[dict]:
 
 
 def _phases(d: dict, agents: list[dict]) -> list[dict]:
-    """Phase rows (title + detail + roll-up of their agents' state) for the pipeline view.
-
-    Uses the script's declared ``phases`` when present; otherwise synthesises them from the
-    distinct phases the agents reported (single-phase scripts declare none)."""
+    """Phase rows (title + detail + roll-up of their agents' state) for the pipeline view."""
     raw = d.get("phases") or []
     rows: list[dict] = []
     if raw:
@@ -172,7 +216,76 @@ def _task_str(d: dict, limit: int = 0) -> str:
     return s[:limit] if limit else s
 
 
-def _summarize(pid: str, pdir: Path, jp: Path, full: bool = False) -> Optional[dict]:
+# --- parsing: live per-agent transcripts ------------------------------------
+def _agent_label(af: Path) -> str:
+    """A short label for a workflow agent = its first user prompt (first line of its jsonl)."""
+    try:
+        with af.open("r", encoding="utf-8", errors="ignore") as fh:
+            first = fh.readline()
+        o = json.loads(first)
+        c = (o.get("message") or {}).get("content")
+        if isinstance(c, list):
+            for b in c:
+                if isinstance(b, dict) and b.get("type") == "text" and (b.get("text") or "").strip():
+                    return b["text"].strip()[:140]
+        elif isinstance(c, str) and c.strip():
+            return c.strip()[:140]
+        if o.get("slug"):
+            return str(o["slug"])[:140]
+    except Exception:
+        pass
+    return af.stem.replace("agent-", "")[:12]
+
+
+def _dir_liveness(ad: Optional[Path], now: float) -> tuple[bool, int, float]:
+    """(is_live, running_count, newest_mtime) from a run's agent transcripts (mtime = activity)."""
+    if not ad:
+        return (False, 0, 0.0)
+    newest = 0.0
+    running = 0
+    try:
+        for af in ad.glob("agent-*.jsonl"):
+            try:
+                mt = af.stat().st_mtime
+            except OSError:
+                continue
+            newest = max(newest, mt)
+            if (now - mt) < LIVE_WINDOW:
+                running += 1
+    except OSError:
+        pass
+    return (running > 0, running, newest)
+
+
+def _agents_from_dir(ad: Path, now: float) -> list[dict]:
+    """Build the agent list straight from per-agent transcripts (live runs have no journal)."""
+    agents: list[dict] = []
+    try:
+        files = sorted(ad.glob("agent-*.jsonl"))
+    except OSError:
+        files = []
+    for i, af in enumerate(files):
+        try:
+            mt = af.stat().st_mtime
+        except OSError:
+            continue
+        running = (now - mt) < LIVE_WINDOW
+        label = _agent_label(af)
+        agents.append({
+            "index": i, "agentId": af.stem.replace("agent-", ""), "label": label,
+            "phaseIndex": 0, "phaseTitle": "", "model": "",
+            "state": "running" if running else "done",
+            "rawState": "running" if running else "done",
+            "tokens": 0, "toolCalls": 0, "durationMs": 0,
+            "lastTool": "", "lastToolSummary": "", "promptPreview": label, "resultPreview": "",
+            "startedAt": None, "queuedAt": None, "lastProgressAt": int(mt * 1000), "attempt": 1,
+        })
+    return agents
+
+
+def _summarize(pid: str, pdir: Path, jp: Path, agent_dir: Optional[Path], full: bool = False) -> Optional[dict]:
+    """Summary from the consolidated journal, with live state overlaid from the agent transcripts
+    when the run is still in flight (a journal can be written before the run truly finishes)."""
     try:
         d = json.loads(jp.read_text(encoding="utf-8"))
     except Exception:
@@ -190,6 +303,13 @@ def _summarize(pid: str, pdir: Path, jp: Path, full: bool = False) -> Optional[d
     err = sum(1 for a in agents if a["state"] == "error")
     running = sum(1 for a in agents if a["state"] == "running")
     live = (status == "running") or (status not in _DONE_STATUS and (now - mtime) < LIVE_WINDOW)
+    # Overlay live activity from the per-agent transcripts for non-finished runs.
+    if status not in _DONE_STATUS:
+        d_live, d_running, d_newest = _dir_liveness(agent_dir, now)
+        if d_live:
+            live = True
+            running = max(running, d_running)
+            mtime = max(mtime, d_newest)
     cur_phase = max([a.get("phaseIndex") or 0 for a in agents], default=0)
     out = {
         "runId": run_id,
@@ -224,47 +344,84 @@ def _summarize(pid: str, pdir: Path, jp: Path, full: bool = False) -> Optional[d
     return out
 
 
+def _summarize_dir(pid: str, pdir: Path, run_id: str, ad: Path, full: bool = False) -> dict:
+    """Summary for a run that has only per-agent transcripts (i.e. it's running, no journal yet)."""
+    now = time.time()
+    agents = _agents_from_dir(ad, now)
+    phases = _phases({}, agents)
+    is_live, running, newest = _dir_liveness(ad, now)
+    done = sum(1 for a in agents if a["state"] == "done")
+    out = {
+        "runId": run_id,
+        "project_id": pid,
+        "project_name": _project_name(pid, pdir),
+        "name": _scripts_name(pdir, run_id),
+        "task": "",
+        "description": "",
+        "status": "running" if is_live else "done",
+        "live": bool(is_live),
+        "agentCount": len(agents),
+        "done": done, "error": 0, "running": running,
+        "phaseCount": len(phases), "curPhase": 0,
+        "totalTokens": 0, "totalToolCalls": 0, "durationMs": 0,
+        "startMs": 0,
+        "updatedMs": int(newest * 1000),
+        "errorMsg": "",
+    }
+    if full:
+        out["phases"] = phases
+        out["agents"] = agents
+        out["logs"] = []
+        out["defaultModel"] = ""
+        out["scriptName"] = ""
+        out["taskFull"] = ""
+        out["summary"] = ""
+        out["result"] = ""
+    return out
+
+
 # --- public api -------------------------------------------------------------
 def list_workflows(limit: int = 80) -> dict:
-    """Every workflow run (live first, then most-recent). Cheap: a journal is only re-parsed
-    when its mtime changes, so polling this is fine even with a big run history."""
+    """Every workflow run (live first, then most-recent). Finished runs are cached by mtime;
+    live (journal-less) runs are re-derived from disk each call so their agents tick in real time."""
     items: list[dict] = []
-    for pid, pdir, jp in _iter_journal_paths():
-        try:
-            mt = jp.stat().st_mtime
-        except OSError:
-            continue
-        key = str(jp)
-        cached = _sum_cache.get(key)
-        if cached and cached[0] == mt:
-            s = cached[1]
-        else:
-            s = _summarize(pid, pdir, jp, full=False)
-            if s is None:
+    for pid, pdir, rid, jp, ad in _iter_runs():
+        if jp is not None:
+            try:
+                mt = jp.stat().st_mtime
+            except OSError:
                 continue
-            _sum_cache[key] = (mt, s)
-        items.append(s)
+            key = str(jp)
+            cached = _sum_cache.get(key)
+            # only re-stat the agent dir for a possibly-live journal (recent mtime); finished runs
+            # short-circuit via the cache so polling stays cheap across a big history.
+            recent = (time.time() - mt) < LIVE_WINDOW
+            if cached and cached[0] == mt and not recent:
+                s = cached[1]
+            else:
+                s = _summarize(pid, pdir, jp, ad if recent else None, full=False)
+                if s is None:
+                    continue
+                _sum_cache[key] = (mt, s)
+            items.append(s)
+        elif ad is not None:
+            items.append(_summarize_dir(pid, pdir, rid, ad, full=False))
     items.sort(key=lambda x: (not x["live"], -(x.get("updatedMs") or 0)))
     return {"workflows": items[:limit], "live": sum(1 for x in items if x["live"]), "total": len(items)}
 
 
-def _find_journal(project_id: str, run_id: str) -> Optional[Path]:
+def get_workflow(project_id: str, run_id: str) -> Optional[dict]:
     root = _projects_root()
-    pdir = (root / project_id)
+    pdir = root / project_id
     if not pdir.exists():
         return None
-    safe = "".join(c for c in run_id if c.isalnum() or c in "-_")
-    for jp in pdir.glob("*/workflows/wf_*.json"):
-        if jp.stem in (safe, f"wf_{safe}") or jp.stem.endswith(safe):
-            return jp
+    jp = _find_journal(pdir, run_id)
+    ad = _run_agent_dir(pdir, run_id)
+    if jp is not None:
+        return _summarize(project_id, pdir, jp, ad, full=True)
+    if ad is not None:
+        return _summarize_dir(project_id, pdir, run_id, ad, full=True)
     return None
-
-
-def get_workflow(project_id: str, run_id: str) -> Optional[dict]:
-    jp = _find_journal(project_id, run_id)
-    if jp is None:
-        return None
-    return _summarize(project_id, jp.parent.parent.parent, jp, full=True)
 
 
 # --- peek into a single agent's transcript ---------------------------------
@@ -274,18 +431,21 @@ _TOOL_VERB = {"Edit": "Edited", "MultiEdit": "Edited", "Write": "Wrote", "Read":
               "StructuredOutput": "Returned result"}
 
 
-def _agent_dir(jp: Path, run_id: str) -> Path:
-    return jp.parent.parent / "subagents" / "workflows" / run_id
-
-
 def agent_tail(project_id: str, run_id: str, agent_id: str, kb: int = 80) -> dict:
     """A compact, human-readable timeline of what one workflow agent actually did
     (thinking snippets, tool calls, and its text) — for the click-to-expand agent view."""
-    jp = _find_journal(project_id, run_id)
-    if jp is None:
-        return {"events": [], "error": "workflow not found"}
+    root = _projects_root()
+    pdir = root / project_id
+    if not pdir.exists():
+        return {"events": [], "error": "project not found"}
+    d = _run_agent_dir(pdir, run_id)
+    if d is None:
+        jp = _find_journal(pdir, run_id)
+        if jp is not None:
+            d = jp.parent.parent / "subagents" / "workflows" / jp.stem
+    if d is None or not d.exists():
+        return {"events": [], "error": "agent transcript not found"}
     safe = "".join(c for c in agent_id if c.isalnum() or c in "-_")
-    d = _agent_dir(jp, jp.stem)
     af = None
     for cand in (d / f"agent-{safe}.jsonl", d / f"{safe}.jsonl"):
         if cand.exists():
