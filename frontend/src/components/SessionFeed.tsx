@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { Bot, Brain, CornerDownRight, Globe, HelpCircle, ListChecks, Loader2, Pencil, RotateCcw, Search, Terminal, Wrench, X } from "lucide-react";
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
@@ -384,7 +384,7 @@ function parseInline(text: string): React.ReactNode[] {
   return nodes;
 }
 
-function Markdown({ text }: { text: string }) {
+const Markdown = memo(function Markdown({ text }: { text: string }) {
   const lines = (text || "").split("\n");
   return (
     <div className="space-y-0.5">
@@ -402,7 +402,7 @@ function Markdown({ text }: { text: string }) {
       })}
     </div>
   );
-}
+});
 
 function Expandable({ text, max = 240, className }: { text: string; max?: number; className?: string }) {
   const [open, setOpen] = useState(false);
@@ -514,7 +514,7 @@ function PendingRow({ text, queued }: { text: string; queued: boolean }) {
   );
 }
 
-function EventRow({ e, onAnswer, onRewind }: { e: FeedEvent; onAnswer?: (t: string) => void; onRewind?: (uuid: string, text: string, restoreFiles: boolean) => void }) {
+const EventRow = memo(function EventRow({ e, onAnswer, onRewind }: { e: FeedEvent; onAnswer?: (t: string) => void; onRewind?: (uuid: string, text: string, restoreFiles: boolean) => void }) {
   return (
     <div className="relative pl-5 py-[3px]">
       <span className="absolute left-0 top-[7px] h-2.5 w-2.5 rounded-full ring-2 ring-bg" style={{ background: kindColor(e) }} />
@@ -522,7 +522,17 @@ function EventRow({ e, onAnswer, onRewind }: { e: FeedEvent; onAnswer?: (t: stri
       <EventBody e={e} onAnswer={onAnswer} onRewind={onRewind} />
     </div>
   );
-}
+}, (a, b) => {
+  // Skip re-rendering a row whose content is unchanged — the feed replaces the WHOLE events array
+  // every ~300ms poll while Claude works, which was re-parsing every message's markdown each time.
+  // diff/todos/options are fresh objects per poll so those rows still update; the heavy text/answer
+  // rows (the bulk) are skipped. Callbacks are behaviourally stable within a session, so ignore them.
+  const x = a.e, y = b.e;
+  return x.kind === y.kind && x.ts === y.ts && x.text === y.text && x.tokens === y.tokens
+    && x.ok === y.ok && x.id === y.id && x.tool === y.tool && x.title === y.title
+    && x.subtitle === y.subtitle && x.command === y.command && x.icon === y.icon
+    && x.diff === y.diff && x.todos === y.todos && x.options === y.options;
+});
 
 function Ts({ ts }: { ts: string }) {
   return <span className="text-muted/40 text-[0.82em] mr-1 select-none font-mono">{ts}</span>;
