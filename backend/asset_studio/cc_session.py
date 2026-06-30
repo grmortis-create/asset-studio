@@ -657,8 +657,11 @@ def _spawn_live(project_id: str, args: list[str], cwd: str, sig: tuple) -> "_Liv
     flags = 0
     if os.name == "nt":
         flags = subprocess.CREATE_NO_WINDOW  # type: ignore[attr-defined]
+    # Private marker so cleanup_orphans() can recognise OUR live streams (and never the user's IDE
+    # or hand-run `claude`) and reap ones left behind by a crashed/killed previous backend.
+    env = {**os.environ, "ASSET_STUDIO_CC": "1"}
     proc = subprocess.Popen(
-        args, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        args, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, creationflags=flags, bufsize=0,
     )
     live = _Live(project_id, proc, logf, sig, None)
@@ -805,6 +808,36 @@ def shutdown_all() -> None:
     for live in list(_live.values()):
         _kill_live(live)
     _live.clear()
+
+
+def cleanup_orphans() -> int:
+    """Kill live-session claude streams left over from a PREVIOUS backend (a crash or a hard
+    supervisor-kill skips the graceful shutdown, so on Windows the child claude processes orphan).
+    A duplicate stream on the same project doubles its API calls — that's what burned the rate
+    limit (429) and broke a workspace after a restart. Matched by our private env marker so the
+    user's own IDE / hand-run `claude` are never touched. Called once on startup, before any new
+    session is spawned."""
+    killed = 0
+    try:
+        import psutil
+    except Exception:
+        return 0
+    me = os.getpid()
+    for p in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            if p.pid == me:
+                continue
+            cl = " ".join(p.info.get("cmdline") or [])
+            if "stream-json" not in cl:        # only the persistent live-stream claude processes
+                continue
+            if p.environ().get("ASSET_STUDIO_CC") == "1":   # ...and only OURS
+                p.kill()
+                killed += 1
+        except Exception:
+            continue
+    if killed:
+        print(f"[cc_session] reaped {killed} orphaned live session(s) from a previous backend run")
+    return killed
 
 
 # Marker prepended to a message that arrives WHILE Claude is mid-turn. When Claude

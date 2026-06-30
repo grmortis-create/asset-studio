@@ -85,6 +85,14 @@ async def _availability_warmer():
 
 @app.on_event("startup")
 async def _startup():
+    # Reap live claude streams orphaned by a previous backend (crash / hard restart) BEFORE serving:
+    # a leftover duplicate on a project doubles its API calls and burns the rate limit (429), which
+    # is what broke a workspace after a restart. Off the loop — it scans processes.
+    try:
+        from . import cc_session
+        await asyncio.get_running_loop().run_in_executor(None, cc_session.cleanup_orphans)
+    except Exception:
+        pass
     await queue.start()
     # mark jobs left 'running'/'queued' by a previous process as failed
     try:
