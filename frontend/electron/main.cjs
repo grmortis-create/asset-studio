@@ -23,6 +23,9 @@ let backendProc = null;
 let win = null;
 let tray = null;
 let isQuitting = false;
+let restarting = false;      // true during an intentional restart (tray / LAN toggle)
+let downSince = 0;           // when the watchdog first saw the backend unreachable
+let watchdog = null;
 
 // Stable Windows app identity. The taskbar groups a running window under a pinned
 // shortcut ONLY when their AppUserModelIDs match — so we set the same id here that the
@@ -56,17 +59,76 @@ function pythonExe() {
     : path.join(b, ".venv", "bin", "python");
 }
 
+function backendLogFd() {
+  // Capture the backend's stdout+stderr so a crash is actually diagnosable (it used to be
+  // discarded with stdio:"ignore", so we never knew WHY it died).
+  try {
+    const dir = path.join(path.resolve(__dirname, "..", ".."), "data");
+    fs.mkdirSync(dir, { recursive: true });
+    const p = path.join(dir, "backend.log");
+    try { if (fs.statSync(p).size > 2_000_000) fs.truncateSync(p, 0); } catch { /* ignore */ }
+    return fs.openSync(p, "a");
+  } catch { return null; }
+}
+
 function spawnBackend() {
+  if (backendProc) return;                        // never double-spawn
   const env = { ...process.env, ASSET_STUDIO_PORT: String(BACKEND_PORT) };
   if (cfg.lan) env.ASSET_STUDIO_HOST = "0.0.0.0"; // serve to the local network
   try {
-    backendProc = spawn(pythonExe(), ["-m", "asset_studio.main"], {
-      cwd: backendDir(), env, stdio: "ignore", windowsHide: true,
+    const fd = backendLogFd();
+    const proc = spawn(pythonExe(), ["-m", "asset_studio.main"], {
+      cwd: backendDir(), env,
+      stdio: fd != null ? ["ignore", fd, fd] : "ignore",
+      windowsHide: true,
     });
-    backendProc.on("exit", () => { backendProc = null; });
+    backendProc = proc;
+    const startedAt = Date.now();
+    proc.on("exit", () => {
+      if (backendProc === proc) backendProc = null;   // only clear if it's still the current one
+      if (isQuitting || restarting) return;
+      // It stopped on its own → bring it straight back. Back off if it died almost instantly so a
+      // genuinely broken build doesn't hot-loop.
+      const delay = Date.now() - startedAt < 4000 ? 4000 : 500;
+      setTimeout(() => { if (!isQuitting && !restarting && !backendProc) { spawnBackend(); reloadWhenHealthy(); } }, delay);
+    });
   } catch (e) {
     console.error("Failed to spawn backend:", e);
   }
+}
+
+async function reloadWhenHealthy() {
+  // Wait for the (re)spawned backend to answer, then refresh the window so the SPA reconnects
+  // cleanly. The conversation lives on disk, so this is just your Ctrl+R — automated.
+  for (let i = 0; i < 60; i++) {
+    if (await ping(`${BACKEND_ORIGIN}/api/health`)) {
+      if (win && !win.isDestroyed()) {
+        try { await win.webContents.session.clearCache(); } catch { /* ignore */ }
+        try { await win.loadURL(BACKEND_ORIGIN); } catch { /* ignore */ }
+      }
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return false;
+}
+
+function startWatchdog() {
+  if (watchdog) return;
+  // Catch HANGS too (process alive but the event loop is blocked, so on('exit') never fires):
+  // if /api/health is unreachable for ~6s, hard-recover. With on('exit') auto-respawn, the
+  // backend can never stay down on its own — no manual restart, no Ctrl+R.
+  watchdog = setInterval(async () => {
+    if (isQuitting || restarting) return;
+    if (await ping(`${BACKEND_ORIGIN}/api/health`)) { downSince = 0; return; }
+    if (!downSince) { downSince = Date.now(); return; }
+    if (Date.now() - downSince >= 6000) {
+      downSince = 0;
+      if (backendProc) { try { backendProc.kill(); } catch { /* ignore */ } backendProc = null; }
+      spawnBackend();
+      reloadWhenHealthy();
+    }
+  }, 3000);
 }
 
 async function ensureBackend() {
@@ -84,9 +146,11 @@ function killBackend() {
 }
 
 async function restartBackend() {
+  restarting = true;
   killBackend();
   await new Promise((r) => setTimeout(r, 600));
   await ensureBackend();
+  restarting = false;
   if (win) win.reload();
 }
 
@@ -161,6 +225,7 @@ async function createWindow() {
     // flush any stale HTTP cache so a rebuilt UI loads immediately (no manual Ctrl+R needed)
     try { await win.webContents.session.clearCache(); } catch { /* ignore */ }
     await win.loadURL(ok ? BACKEND_ORIGIN : ERROR_HTML);
+    startWatchdog();   // keep the backend alive for the whole session — never let it stay down
   }
   if (!win.isVisible() || win.isMinimized()) focusFront();
 }

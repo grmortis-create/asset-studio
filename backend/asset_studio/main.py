@@ -55,10 +55,15 @@ def health():
 
 
 async def _stats_broadcaster():
-    """Push live system stats to all WS clients on an interval."""
+    """Push live system stats to all WS clients on an interval. collect() shells out to
+    nvidia-smi, which can stall for seconds under GPU load — so it MUST run OFF the event
+    loop. Calling it inline (as before) blocked every request and made the backend look
+    'offline' until a manual restart, exactly under heavy GPU use."""
+    loop = asyncio.get_running_loop()
     while True:
         try:
-            await bus.publish(ProgressEvent(type=WSEventType.stats, data=collect().model_dump()))
+            stats = await loop.run_in_executor(None, collect)
+            await bus.publish(ProgressEvent(type=WSEventType.stats, data=stats.model_dump()))
         except Exception:
             pass
         await asyncio.sleep(2.0)

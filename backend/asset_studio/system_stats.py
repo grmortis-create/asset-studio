@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import time
 from functools import lru_cache
 
 from .config import DATA_DIR
@@ -24,9 +25,19 @@ def _nvidia_smi_path() -> str | None:
     return shutil.which("nvidia-smi")
 
 
+# nvidia-smi can stall for seconds under GPU load; cache its result briefly so the 2s stats
+# broadcaster + the /system endpoints + job preflight never pile up overlapping nvidia-smi calls.
+_GPU_CACHE: dict = {"t": 0.0, "v": []}
+_GPU_TTL = 1.5
+
+
 def _gpu_stats() -> list[GPUStat]:
+    now = time.monotonic()
+    if _GPU_CACHE["t"] and (now - _GPU_CACHE["t"]) < _GPU_TTL:
+        return _GPU_CACHE["v"]
     exe = _nvidia_smi_path()
     if not exe:
+        _GPU_CACHE.update(t=now, v=[])
         return []
     query = "index,name,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw"
     try:
@@ -34,10 +45,12 @@ def _gpu_stats() -> list[GPUStat]:
             [exe, f"--query-gpu={query}", "--format=csv,noheader,nounits"],
             capture_output=True,
             text=True,
-            timeout=4,
+            timeout=3,
         )
     except Exception:
-        return []
+        # keep the last good reading on a transient stall instead of flickering to empty
+        _GPU_CACHE["t"] = now
+        return _GPU_CACHE["v"]
     gpus: list[GPUStat] = []
     for line in out.stdout.strip().splitlines():
         parts = [p.strip() for p in line.split(",")]
@@ -61,6 +74,7 @@ def _gpu_stats() -> list[GPUStat]:
                 power_w=_f(parts[6]) or None,
             )
         )
+    _GPU_CACHE.update(t=now, v=gpus)
     return gpus
 
 
