@@ -90,10 +90,13 @@ export function ChatComposer({
   const poll = useRef<number | null>(null);
   const searchTimer = useRef<number | null>(null);
   const lastSend = useRef(0);
-  const setLS = (k: string, v: string, f: (v: string) => void) => { f(v); localStorage.setItem(k, v); };
+  const setLS = (k: string, v: string, f: (v: string) => void) => { f(v); localStorage.setItem(k, v); if (k === "cc-agent") window.dispatchEvent(new Event("cc-agent")); };
 
   const agent = agents.find((a) => a.id === agentId) || null;
   const agentAvail = agent ? agent.available : agentId === "claude" ? !disabled : true;
+  // when Codex is installed, show a compact Claude|Codex switch so you pick the agent with one
+  // click (no "/codex" needed) — what you type then goes to the selected one, live in the feed.
+  const codexAvail = agents.some((a) => a.id === "codex" && a.available);
 
   useEffect(() => {
     api.missionAgents().then((r) => setAgents(r.agents)).catch(() => {});
@@ -627,6 +630,17 @@ export function ChatComposer({
           <span className="absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full border border-panel" style={{ background: agent?.color || "#888" }} />
           {companions.filter((c) => c !== agentId).length > 0 && <span className="absolute -top-1 -right-1 min-w-[14px] h-[14px] px-0.5 rounded-full bg-accent text-[9px] text-white flex items-center justify-center font-semibold">+{companions.filter((c) => c !== agentId).length}</span>}
         </button>
+        {/* quick agent switch — what you type goes to the picked agent (no "/codex" needed) */}
+        {codexAvail && (
+          <div className="inline-flex rounded-md border border-line overflow-hidden text-[11px] shrink-0 self-end" title="Pick which agent this chat sends to">
+            {(["claude", "codex"] as const).map((a) => (
+              <button key={a} type="button" onClick={() => setLS("cc-agent", a, setAgentId)}
+                className={cls("px-2 py-1.5 capitalize transition-colors", agentId === a ? "bg-brand-600 text-white" : "bg-panel2 text-muted hover:text-text")}>
+                {a}
+              </button>
+            ))}
+          </div>
+        )}
         {/* settings */}
         <button className={btn} title={`${model}${agentId === "claude" ? ` · ${effort} · ${mode}` : ""}`} onClick={() => { setCfg((v) => !v); setAgentMenu(false); }}>
           <SlidersHorizontal size={15} />

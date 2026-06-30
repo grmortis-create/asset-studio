@@ -33,6 +33,32 @@ export function ContextMeter({ data, projectId, className, onCompact, refreshSig
     return () => { alive = false; ts.forEach(window.clearTimeout); };
   }, [refreshSignal, data, projectId]);
 
+  // Which agent the chat is sending to. Codex's top-right indicator differs from Claude's — it
+  // runs each message statelessly here, so there's no growing session/context window to compact.
+  const [agentSel, setAgentSel] = useState(() => localStorage.getItem("cc-agent") || "claude");
+  useEffect(() => {
+    const read = () => setAgentSel(localStorage.getItem("cc-agent") || "claude");
+    read();
+    const onEvt = () => read();
+    window.addEventListener("cc-agent", onEvt);
+    const iv = window.setInterval(read, 2000);
+    return () => { window.removeEventListener("cc-agent", onEvt); window.clearInterval(iv); };
+  }, []);
+
+  if (agentSel && agentSel !== "claude") {
+    const model = localStorage.getItem(`cc-model-${agentSel}`) || "default";
+    const name = agentSel.charAt(0).toUpperCase() + agentSel.slice(1);
+    return (
+      <div className={cls("flex items-center gap-1.5 text-[11px] whitespace-nowrap", className)}
+        title={`You're sending to ${name}. It runs each message statelessly here — there's no growing session to auto-compact like Claude's, so no context-fill % to show.`}>
+        <span className="text-muted">agent</span>
+        <span className="font-medium text-text/85">{name}</span>
+        {model !== "default" && <span className="font-mono text-muted/70">· {model}</span>}
+        <span className="text-muted/50">· stateless</span>
+      </div>
+    );
+  }
+
   if (!ctx || !ctx.ctx_max || !ctx.ctx_used) return null;
   const pct = Math.min(100, ctx.ctx_pct || 0);
   const rem = ctx.ctx_remaining ?? 0;
