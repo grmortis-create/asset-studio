@@ -21,6 +21,19 @@ function stripSteer(t: string): string {
 }
 const firstLine = (s: string) => (s.split("\n").find((l) => l.trim()) || "").trim().slice(0, 120);
 
+// Has the just-streamed live answer now LANDED as a persisted transcript message? If so we swap
+// from the live overlay to the real message in ONE frame — no blink, no content shrink (the shrink
+// is what made the answer flash out for ~2s AND jerked the pinned view upward at the end of a turn).
+function _answerLanded(eventText: string, live: string): boolean {
+  const norm = (s: string) => s.replace(/\s+/g, " ").trim();
+  const e = norm(eventText), l = norm(live);
+  if (!l) return true;
+  if (!e) return false;                       // nothing persisted yet → keep showing the live answer
+  if (e === l) return true;
+  const lk = l.slice(0, 50);
+  return e.startsWith(lk) || e.includes(lk);  // live is a prefix/substring of the final message
+}
+
 // Live Claude Code conversation timeline (thinking, messages, edits w/ diffs,
 // commands, todos, results, questions). Shared by Mission Control + Workspace.
 export function SessionFeed({ id, active, fast, onAnswer, className, session = "", fresh = false, font: fontProp }: {
@@ -54,6 +67,9 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
   const [hlKey, setHlKey] = useState<string | null>(null);
   const handledJump = useRef<number>(-1);
   const rewinding = useRef(false);   // suppress feed reloads while a rewind truncates + restarts
+  const loadRef = useRef<() => void>(() => {});   // lets the live-stream poll pull the transcript NOW
+  const prevLiveWorking = useRef(false);          // detect the working→done edge of a turn
+  const handoffTimer = useRef<number | null>(null);
   const toast = useStore((s) => s.toast);
 
   // edit a past prompt & restart from there (like editing a message on the web): truncate
@@ -112,6 +128,7 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
       setAgentOut((r.agent_log || "").trim());
       setCompanions(r.companions || {});
     }).catch(() => {});
+    loadRef.current = load;
     load();
     // as close to instant as polling allows while generating; back off when idle/deep history
     const delay = limit > 800 ? 8000 : working ? 300 : fast ? 900 : active ? 2500 : 12000;
@@ -123,17 +140,34 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
   // Reads the in-memory session (not the transcript) so the text appears as Claude types it,
   // and keeps polling while idle so a new turn's first words show up the moment they start.
   useEffect(() => {
-    if (!id || fresh) { setLiveText(""); setLiveWorking(false); return; }
+    if (!id || fresh) { setLiveText(""); setLiveWorking(false); prevLiveWorking.current = false; return; }
     let alive = true;
     let timer = 0;
     const loop = async () => {
       const s = await api.liveState(id).catch(() => null);
       if (!alive) return;
-      if (s) { setLiveText(s.working ? (s.text || "") : ""); setLiveWorking(!!s.working); }
+      if (s) {
+        if (s.working) {
+          if (handoffTimer.current) { window.clearTimeout(handoffTimer.current); handoffTimer.current = null; }
+          setLiveText(s.text || "");
+          setLiveWorking(true);
+        } else {
+          // Turn ended: KEEP the streamed answer on screen (sticky) and pull the transcript NOW so
+          // the persisted message replaces it in one frame — no blink, no upward scroll jump. The
+          // render hides the overlay the instant the message lands; this timer is just a safety net.
+          if (prevLiveWorking.current) {
+            loadRef.current();
+            if (handoffTimer.current) window.clearTimeout(handoffTimer.current);
+            handoffTimer.current = window.setTimeout(() => setLiveText(""), 5000);
+          }
+          setLiveWorking(false);
+        }
+        prevLiveWorking.current = !!s.working;
+      }
       timer = window.setTimeout(loop, s && s.working ? 450 : 1600);  // ~2 fps while writing
     };
     loop();
-    return () => { alive = false; window.clearTimeout(timer); };
+    return () => { alive = false; window.clearTimeout(timer); if (handoffTimer.current) window.clearTimeout(handoffTimer.current); };
   }, [id, fresh]);
 
   // a freshly-opened conversation (switched workspace/session) starts pinned to the bottom
@@ -171,6 +205,12 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
   const landed = new Set(events.filter((e) => e.kind === "user").map((e) => firstLine(stripSteer(e.text || ""))));
   const pending = inflight.filter((q) => !landed.has(firstLine(q.full)));
   const nothing = events.length === 0 && pending.length === 0 && !agentOut && !working;
+
+  // Keep the streamed answer visible until its persisted transcript message replaces it (same
+  // frame), so the answer never blinks out and the pinned view never jumps up at turn-end.
+  let lastAnswer = "";
+  for (let i = events.length - 1; i >= 0; i--) { const e = events[i]; if (e.kind === "text" && e.text) { lastAnswer = e.text; break; } }
+  const showLive = !!liveText && (liveWorking || !_answerLanded(lastAnswer, liveText));
 
   if (!id)
     return <div className="flex-1 flex items-center justify-center text-muted/60 text-sm">No Claude Code session for this folder yet.</div>;
@@ -258,12 +298,12 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
       ) : null))}
       {/* the answer being written THIS moment — streamed live, before it lands in the transcript.
           (Thinking stays hidden: the CLI redacts it; you still see its live token count below.) */}
-      {liveText && (
+      {showLive && (
         <div className="relative pl-5 py-[3px]">
-          <span className="absolute left-0 top-[7px] h-2.5 w-2.5 rounded-full ring-2 ring-bg bg-brand animate-pulse" />
-          <div className="border-l-2 border-brand/60 pl-2 text-text/90" title="Answer being written live">
+          <span className={cls("absolute left-0 top-[7px] h-2.5 w-2.5 rounded-full ring-2 ring-bg bg-brand", liveWorking && "animate-pulse")} />
+          <div className="border-l-2 border-brand/60 pl-2 text-text/90" title={liveWorking ? "Answer being written live" : "Answer"}>
             <Markdown text={liveText} />
-            <span className="inline-block w-[3px] h-[1.05em] bg-brand/80 ml-0.5 align-text-bottom animate-pulse" />
+            {liveWorking && <span className="inline-block w-[3px] h-[1.05em] bg-brand/80 ml-0.5 align-text-bottom animate-pulse" />}
           </div>
         </div>
       )}
