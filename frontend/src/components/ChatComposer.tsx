@@ -8,7 +8,10 @@ import { useStore } from "../store/useStore";
 import type { AgentInfo, ScheduledJob, SearchEntry, SlashCommand, WorkspaceRoot } from "../types";
 import { cls } from "./ui";
 
-const MODELS: [string, string][] = [["default", "Default"], ["opus", "Opus 4.8"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]];
+// Fable 5 = Anthropic's most capable model (id `claude-fable-5`, 1M context native). Wired ahead of
+// its rollout so it's selectable the moment your Claude Code recognizes it; picking it before then
+// just makes the CLI reject the model (harmless). Full id, not a "fable" alias, so it always resolves.
+const MODELS: [string, string][] = [["default", "Default"], ["claude-fable-5", "Fable 5"], ["opus", "Opus 4.8"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]];
 const EFFORTS: [string, string][] = [["default", "Default"], ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["xhigh", "X-High"], ["max", "Max"], ["ultracode", "Ultracode"]];
 const MODES = ["default", "plan", "acceptEdits", "bypassPermissions"];
 // Codex (OpenAI) — its own model / reasoning-effort / approval vocabulary

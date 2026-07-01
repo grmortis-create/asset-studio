@@ -83,7 +83,7 @@ class _Live:
         self.cur_kind = ""           # current content-block type: thinking / text / tool_use
         self.compacting = False      # this turn is a /compact — show "Compacting…" not "Working…"
 
-MODELS = ["default", "opus", "sonnet", "haiku"]
+MODELS = ["default", "claude-fable-5", "opus", "sonnet", "haiku"]
 PERMISSION_MODES = ["default", "plan", "acceptEdits", "bypassPermissions"]
 
 
