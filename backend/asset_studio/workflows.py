@@ -9,9 +9,18 @@ agents working through phases, live. TWO on-disk shapes exist and BOTH are suppo
     <project>/<session>/subagents/workflows/wf_<runId>/agent-<id>.jsonl
     <project>/<session>/workflows/scripts/<name>-wf_<runId>.js   (carries the workflow name)
 
-A run is "live" when its agent transcripts were touched in the last LIVE_WINDOW seconds — the same
-signal Mission Control uses — so live runs + their agents show even before the consolidated journal
-exists (mid-run there is no journal yet, which is why live agents used to vanish here).
+  Loose Task-tool subagents — a fan-out that is NOT a Workflow-tool run, so it has NO wf_ journal
+  and NO wf_ dir; the transcripts sit DIRECTLY under subagents/:
+    <project>/<session>/subagents/agent-<id>.jsonl
+  Mission Control shows these (it rglobs EVERY agent-*.jsonl); the Workflows tab now surfaces each
+  such live session as a synthetic run (id "sub-<session>"). This was the long-standing gap where
+  "agents working right now" showed in the Control tab but never here — because those agents are
+  plain Task subagents, not a Workflow-tool run.
+
+A run is "live" when its agent transcripts were touched in the last LIVE_WINDOW seconds — LIVE_WINDOW
+is pinned to Mission Control's own window (mission.AGENT_ACTIVE_WINDOW), so a live agent appears and
+disappears in BOTH tabs in lockstep. Live runs + their agents show even before any consolidated
+journal exists (mid-run there is no journal, which is why live agents used to vanish here).
 """
 from __future__ import annotations
 
@@ -23,7 +32,11 @@ from typing import Optional
 
 from . import mission
 
-LIVE_WINDOW = 90.0                      # an agent transcript touched within this ⇒ that agent is live
+# Pin to Mission Control's window EXACTLY so a live agent shows/hides in the Workflows tab in lockstep
+# with the Control tab — same signal, so they must agree (this was 90s here vs 180s in Control before).
+LIVE_WINDOW = float(mission.AGENT_ACTIVE_WINDOW)   # agent transcript touched within this ⇒ live
+LOOSE_PREFIX = "sub-"                    # synthetic run id for a batch of plain Task-tool subagents
+LOOSE_SHOW_WINDOW = 600.0                # within a live loose batch, list agents active in the last 10 min
 _DONE_STATUS = {"completed", "killed", "error", "failed", "canceled", "cancelled"}
 
 # parse caches: a finished journal is re-read only when its mtime changes; live (journal-less) runs
@@ -257,22 +270,26 @@ def _dir_liveness(ad: Optional[Path], now: float) -> tuple[bool, int, float]:
     return (running > 0, running, newest)
 
 
-def _agents_from_dir(ad: Path, now: float) -> list[dict]:
-    """Build the agent list straight from per-agent transcripts (live runs have no journal)."""
+def _agents_from_dir(ad: Path, now: float, since: float = 0.0) -> list[dict]:
+    """Build the agent list straight from per-agent transcripts (live runs have no journal).
+    ``since`` (epoch secs, 0 = no cut) keeps only agents touched after it — used to scope a loose
+    subagent batch to its recent agents instead of a whole session's accumulated history."""
     agents: list[dict] = []
     try:
         files = sorted(ad.glob("agent-*.jsonl"))
     except OSError:
         files = []
-    for i, af in enumerate(files):
+    for af in files:
         try:
             mt = af.stat().st_mtime
         except OSError:
             continue
+        if since and mt < since:
+            continue
         running = (now - mt) < LIVE_WINDOW
         label = _agent_label(af)
         agents.append({
-            "index": i, "agentId": af.stem.replace("agent-", ""), "label": label,
+            "index": len(agents), "agentId": af.stem.replace("agent-", ""), "label": label,
             "phaseIndex": 0, "phaseTitle": "", "model": "",
             "state": "running" if running else "done",
             "rawState": "running" if running else "done",
@@ -380,6 +397,90 @@ def _summarize_dir(pid: str, pdir: Path, run_id: str, ad: Path, full: bool = Fal
     return out
 
 
+# --- parsing: loose Task-tool subagents (a fan-out, NOT a Workflow-tool run) ---
+def _loose_stats(subdir: Path, now: float) -> tuple[int, int, float]:
+    """(agents_in_show_window, running_now, newest_mtime) for a session's plain subagents — the
+    agent-*.jsonl DIRECTLY under subagents/ (a NON-recursive glob, so subagents/workflows/wf_*/ is
+    excluded and never double-counted with wf runs). mtime = activity, exactly like Mission Control."""
+    total = running = 0
+    newest = 0.0
+    try:
+        for af in subdir.glob("agent-*.jsonl"):
+            try:
+                mt = af.stat().st_mtime
+            except OSError:
+                continue
+            newest = max(newest, mt)
+            if (now - mt) < LOOSE_SHOW_WINDOW:
+                total += 1
+                if (now - mt) < LIVE_WINDOW:
+                    running += 1
+    except OSError:
+        pass
+    return total, running, newest
+
+
+def _loose_summary(pid: str, pdir: Path, sid: str, subdir: Path,
+                   total: int, running: int, newest: float, now: float, full: bool = False) -> dict:
+    """Summarize a batch of loose Task-tool subagents as a synthetic run (runId 'sub-<session>')."""
+    is_live = running > 0
+    out = {
+        "runId": LOOSE_PREFIX + sid,
+        "project_id": pid,
+        "project_name": _project_name(pid, pdir),
+        "name": "subagents",
+        "task": "live Task-tool subagents",
+        "description": "A live fan-out of Task-tool subagents (not a Workflow-tool run).",
+        "status": "running" if is_live else "done",
+        "live": bool(is_live),
+        "agentCount": total,
+        "done": max(0, total - running), "error": 0, "running": running,
+        "phaseCount": 1, "curPhase": 0,
+        "totalTokens": 0, "totalToolCalls": 0, "durationMs": 0,
+        "startMs": 0,
+        "updatedMs": int(newest * 1000),
+        "errorMsg": "",
+    }
+    if full:
+        agents = _agents_from_dir(subdir, now, since=now - LOOSE_SHOW_WINDOW)
+        out["agents"] = agents
+        out["phases"] = _phases({}, agents)
+        out["phaseCount"] = len(out["phases"])
+        out["agentCount"] = len(agents)
+        out["done"] = sum(1 for a in agents if a["state"] == "done")
+        out["running"] = sum(1 for a in agents if a["state"] == "running")
+        out["logs"] = []
+        out["defaultModel"] = ""
+        out["scriptName"] = ""
+        out["taskFull"] = ""
+        out["summary"] = ""
+        out["result"] = ""
+    return out
+
+
+def _loose_runs(now: float, full: bool = False):
+    """Yield a synthetic summary for every session with LIVE loose Task-tool subagents — so the
+    Workflows tab shows 'agents working right now' the same as the Control tab (which rglobs these
+    very transcripts). Only live batches surface: a loose fan-out has no wf_ journal to persist a
+    finished run, and dropping it when idle keeps this in lockstep with Mission Control."""
+    root = _projects_root()
+    if not root.exists():
+        return
+    for pdir in root.iterdir():
+        if not pdir.is_dir():
+            continue
+        try:
+            subdirs = [s for s in pdir.glob("*/subagents") if s.is_dir()]
+        except OSError:
+            continue
+        for subdir in subdirs:
+            total, running, newest = _loose_stats(subdir, now)
+            if running <= 0:      # not live right now → not a run (matches Control's active window)
+                continue
+            yield _loose_summary(pdir.name, pdir, subdir.parent.name, subdir,
+                                 total, running, newest, now, full)
+
+
 # --- public api -------------------------------------------------------------
 def list_workflows(limit: int = 80) -> dict:
     """Every workflow run (live first, then most-recent). Finished runs are cached by mtime;
@@ -406,6 +507,10 @@ def list_workflows(limit: int = 80) -> dict:
             items.append(s)
         elif ad is not None:
             items.append(_summarize_dir(pid, pdir, rid, ad, full=False))
+    # Plain Task-tool subagents (a live fan-out with no wf_ journal) — surface each live session as a
+    # synthetic run so "agents working right now" appears here too, in lockstep with Mission Control.
+    for s in _loose_runs(time.time(), full=False):
+        items.append(s)
     items.sort(key=lambda x: (not x["live"], -(x.get("updatedMs") or 0)))
     return {"workflows": items[:limit], "live": sum(1 for x in items if x["live"]), "total": len(items)}
 
@@ -415,6 +520,14 @@ def get_workflow(project_id: str, run_id: str) -> Optional[dict]:
     pdir = root / project_id
     if not pdir.exists():
         return None
+    if run_id.startswith(LOOSE_PREFIX):       # synthetic loose Task-subagent run ("sub-<session>")
+        sid = "".join(c for c in run_id[len(LOOSE_PREFIX):] if c.isalnum() or c in "-_")
+        subdir = pdir / sid / "subagents"
+        if not subdir.is_dir():
+            return None
+        now = time.time()
+        total, running, newest = _loose_stats(subdir, now)
+        return _loose_summary(project_id, pdir, sid, subdir, total, running, newest, now, full=True)
     jp = _find_journal(pdir, run_id)
     ad = _run_agent_dir(pdir, run_id)
     if jp is not None:
@@ -438,11 +551,15 @@ def agent_tail(project_id: str, run_id: str, agent_id: str, kb: int = 80) -> dic
     pdir = root / project_id
     if not pdir.exists():
         return {"events": [], "error": "project not found"}
-    d = _run_agent_dir(pdir, run_id)
-    if d is None:
-        jp = _find_journal(pdir, run_id)
-        if jp is not None:
-            d = jp.parent.parent / "subagents" / "workflows" / jp.stem
+    if run_id.startswith(LOOSE_PREFIX):       # loose Task-subagent → transcript sits under subagents/
+        sid = "".join(c for c in run_id[len(LOOSE_PREFIX):] if c.isalnum() or c in "-_")
+        d = pdir / sid / "subagents"
+    else:
+        d = _run_agent_dir(pdir, run_id)
+        if d is None:
+            jp = _find_journal(pdir, run_id)
+            if jp is not None:
+                d = jp.parent.parent / "subagents" / "workflows" / jp.stem
     if d is None or not d.exists():
         return {"events": [], "error": "agent transcript not found"}
     safe = "".join(c for c in agent_id if c.isalnum() or c in "-_")
