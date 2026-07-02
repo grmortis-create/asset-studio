@@ -68,6 +68,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # keep one live `claude` process per project so messages stream in instantly
     # (fire several back-to-back without waiting, like the VS Code extension)
     "cc_streaming": True,
+    # when the session model is Fable, append a compact token-efficiency directive to the system
+    # prompt (act-don't-resurvey, outcome-first, no unrequested refactors, route subagents cheaply
+    # via the ai-token-routing skill). Style-only — it never caps Fable's reasoning power.
+    "cc_fable_efficient": True,
     # always request Claude's 1M-token context window via the `[1m]` model suffix.
     # Opus 1M is included on Max/Team/Enterprise at no extra cost (Sonnet 1M costs
     # usage credits, so only Opus is auto-upgraded). Set false for the standard 200k window.

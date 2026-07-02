@@ -346,6 +346,21 @@ def _memory_off_note() -> str:
     )
 
 
+def _fable_efficiency_note() -> str:
+    """Injected when the session model is Fable (and cc_fable_efficient is on): trims Fable's
+    output/deliberation overhead WITHOUT capping its reasoning — per Anthropic's own Fable
+    prompting guidance. Also points at the bundled ai-token-routing skill for delegation."""
+    return (
+        "TOKEN EFFICIENCY (style, not a capability cap): when you have enough information to act, act — "
+        "don't re-derive established facts, re-litigate settled decisions, or survey options you won't "
+        "pursue. Lead with the outcome; be selectively concise (drop details that don't change what the "
+        "reader does next). Don't add features, refactors, abstractions, or error handling beyond what "
+        "the task requires. Prefer reading a repo's existing docs/maps over re-grepping what's already "
+        "mapped. When delegating to subagents or Workflows, route each task to the cheapest model+effort "
+        "that preserves judgment quality — the `ai-token-routing` skill has the routing table."
+    )
+
+
 def _apply_1m(model: str) -> str:
     """Pin Claude's 1M-token context window when ``cc_1m`` is on (the ``[1m]`` model
     suffix). Opus 1M is included on Max/Team/Enterprise at no extra cost, so a blank/
@@ -384,6 +399,8 @@ def _claude_args(exe: str, message: str, session_id: Optional[str], model: str,
         notes.append(_graphify_note())
     if not settings.get("cc_memory", True):
         notes.append(_memory_off_note())
+    if settings.get("cc_fable_efficient", True) and "fable" in (model or "").lower():
+        notes.append(_fable_efficiency_note())
     eff = (effort or "default").lower()
     if eff == "ultracode":
         args += ["--effort", "xhigh"]
@@ -423,6 +440,8 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
         notes.append(_graphify_note())
     if not settings.get("cc_memory", True):
         notes.append(_memory_off_note())
+    if settings.get("cc_fable_efficient", True) and "fable" in (model or "").lower():
+        notes.append(_fable_efficiency_note())
     eff = (effort or "default").lower()
     if eff == "ultracode":
         args += ["--effort", "xhigh"]
