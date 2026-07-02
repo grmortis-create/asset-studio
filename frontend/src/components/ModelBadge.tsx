@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Cpu } from "lucide-react";
 import { api } from "../api/client";
-import { cls } from "./ui";
+import { ccClaudePref, cls } from "./ui";
 
 function friendlyModel(id: string): string {
   const m = (id || "").toLowerCase();
@@ -46,9 +46,9 @@ export function ModelBadge({ model: modelProp, projectId, className }: {
     return () => window.clearInterval(iv);
   }, []);
 
-  const selModel = (typeof localStorage !== "undefined" && localStorage.getItem("cc-model")) || "default";
-  const name = friendlyModel(model) || (selModel !== "default" ? selModel[0].toUpperCase() + selModel.slice(1) : "Claude");
-  const eff = (typeof localStorage !== "undefined" && localStorage.getItem("cc-effort")) || "default";
+  const selModel = ccClaudePref("model", "default");
+  const name = friendlyModel(model) || (selModel !== "default" ? friendlyModel(selModel) || selModel : "Claude");
+  const eff = ccClaudePref("effort", "default");
   const effLabel = EFFORT_LABEL[eff] || "";
   void tick; // forces re-read of localStorage every few seconds
 

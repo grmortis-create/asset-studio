@@ -4,6 +4,15 @@ export function cls(...xs: (string | false | null | undefined)[]) {
   return xs.filter(Boolean).join(" ");
 }
 
+// The composer's Claude send settings are saved per-agent (`cc-model-claude`, `cc-effort-claude`,
+// `cc-mode-claude`). Every reader OUTSIDE the composer must use this — the un-suffixed legacy keys
+// (`cc-effort` …) stopped being written when settings went per-agent, so they hold stale values
+// (a leftover "max" once made the top badge — and worse, rewinds — use max while the composer said high).
+export function ccClaudePref(kind: "model" | "effort" | "mode", fallback: string): string {
+  if (typeof localStorage === "undefined") return fallback;
+  return localStorage.getItem(`cc-${kind}-claude`) ?? localStorage.getItem(`cc-${kind}`) ?? fallback;
+}
+
 export function humanBytes(n?: number | null): string {
   if (!n) return "0 B";
   const u = ["B", "KB", "MB", "GB"];

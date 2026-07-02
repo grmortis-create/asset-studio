@@ -334,7 +334,12 @@ def _graphify_note() -> str:
         "`python -m pipx ensurepath`; else `pipx install graphifyy`; else `pip install --user graphifyy` — then "
         "`graphify install --platform claude`. Once available, build/refresh the graph and query it "
         "(`graphify explain \"<node>\"`, `graphify path \"A\" \"B\"`, or read graphify-out/graph.json). Only fall "
-        "back to ripgrep if installing graphify genuinely fails."
+        "back to ripgrep if installing graphify genuinely fails. "
+        "PROPAGATE TO AGENTS: subagents and Workflow agents do NOT inherit this note — when you delegate "
+        "(Task tool or Workflow scripts), include one line in each agent's prompt telling it the project "
+        "has a graphify knowledge-graph and to prefer `graphify query/explain/path` (or reading "
+        "graphify-out/graph.json) over broad grep/read sweeps. This is where the biggest token savings "
+        "are: a fan-out of N agents each re-discovering the repo is N× the waste."
     )
 
 

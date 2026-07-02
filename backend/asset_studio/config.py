@@ -82,8 +82,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # inject the persistent auto-memory (MEMORY.md) on sends; OFF = tell Claude not to read/use/update it.
     "cc_memory": True,
     # surface graphify: when ON, Claude is told a queryable knowledge graph exists for the project and to
-    # prefer `graphify query` over broad grep/read (install once: pipx install graphifyy).
-    "cc_graphify": False,
+    # prefer `graphify query` over broad grep/read (self-heals: installs graphifyy on first use if missing).
+    # ON by default — re-discovery (re-grepping what's already mapped) is the #1 token sink on code
+    # projects; toggle off per taste from the chat box.
+    "cc_graphify": True,
     # optional token budgets (per rolling window) to turn usage into a % gauge
     "usage_budgets": {},  # e.g. {"session": 1500000, "daily": 5000000, "weekly": 20000000}
     # fraction of the model context window at which Claude Code auto-compacts

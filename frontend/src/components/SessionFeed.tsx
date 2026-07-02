@@ -3,7 +3,7 @@ import { Bot, Brain, CornerDownRight, Globe, HelpCircle, ListChecks, Loader2, Pe
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
 import type { FeedDiffLine, FeedEvent, FeedTodo } from "../types";
-import { cls } from "./ui";
+import { ccClaudePref, cls } from "./ui";
 import { WorkingPulse } from "./WorkingPulse";
 
 const fmtTokens = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
@@ -76,9 +76,9 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
   // the conversation at that message and resume from the edited text. Optionally roll files back.
   async function rewindFrom(uuid: string, text: string, restoreFiles: boolean) {
     if (!uuid) { toast("This message can't be rewound (no id yet — try again in a moment)", "danger"); return; }
-    const model = localStorage.getItem("cc-model") || "default";
-    const effort = localStorage.getItem("cc-effort") || "default";
-    const mode = localStorage.getItem("cc-mode") || "acceptEdits";
+    const model = ccClaudePref("model", "default");
+    const effort = ccClaudePref("effort", "default");
+    const mode = ccClaudePref("mode", "acceptEdits");
     const fork = localStorage.getItem("cc-fork") === "1";
     const thinking = localStorage.getItem("cc-thinking") === "1";
     stick.current = true;

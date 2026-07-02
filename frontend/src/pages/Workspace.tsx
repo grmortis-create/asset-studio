@@ -33,7 +33,7 @@ import {
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
 import type { Checkpoint, CheckpointChange, FileResult, Session, Skill, TreeEntry, WorkspaceRoot } from "../types";
-import { cls, timeAgo } from "../components/ui";
+import { ccClaudePref, cls, timeAgo } from "../components/ui";
 
 type SessMode = { type: "live" } | { type: "session"; id: string } | { type: "new" };
 import { SessionFeed } from "../components/SessionFeed";
@@ -404,9 +404,9 @@ export default function Workspace() {
   // conversations: reset to live when switching projects
   useEffect(() => { setSessMode({ type: "live" }); }, [activeRoot?.id]);
   const ccDefaults = () => ({
-    model: localStorage.getItem("cc-model") || "default",
-    permission_mode: localStorage.getItem("cc-mode") || "acceptEdits",
-    effort: localStorage.getItem("cc-effort") || "default",
+    model: ccClaudePref("model", "default"),
+    permission_mode: ccClaudePref("mode", "acceptEdits"),
+    effort: ccClaudePref("effort", "default"),
     fork: false,
   });
   const [ctxNonce, setCtxNonce] = useState(0);
