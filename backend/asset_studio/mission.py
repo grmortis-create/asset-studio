@@ -722,8 +722,14 @@ def _context_info(entries: list[dict]) -> dict:
     cw = int(settings.get("context_window", 0) or 0)
     if cw > 0:
         mx = cw
-    else:  # auto: 1M tier if the model says so, cc_1m pins Opus to it, or usage already exceeds 200k
-        on_1m = ("1m" in ml) or (used > 200_000) or (bool(settings.get("cc_1m", True)) and "opus" in ml)
+    else:  # auto-detect the window: Fable/Mythos 5 are 1M-native (the max IS the default, no suffix);
+           # Opus reaches 1M via the [1m] suffix when cc_1m is on; a [1m] suffix or >200k usage also imply it.
+        on_1m = (
+            ("1m" in ml)
+            or ("fable" in ml) or ("mythos" in ml)     # 1M-native — always the big window
+            or (used > 200_000)
+            or (bool(settings.get("cc_1m", True)) and "opus" in ml)
+        )
         mx = 1_000_000 if on_1m else 200_000
     compact_at = float(settings.get("auto_compact_at", 0.92) or 0.92)
     frac = used / mx
