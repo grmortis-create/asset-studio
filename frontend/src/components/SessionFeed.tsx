@@ -70,6 +70,8 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
   const loadRef = useRef<() => void>(() => {});   // lets the live-stream poll pull the transcript NOW
   const prevLiveWorking = useRef(false);          // detect the working→done edge of a turn
   const handoffTimer = useRef<number | null>(null);
+  const burstUntil = useRef(0);                   // send-burst window: poll the live state HOT until this ts
+  const pokeLive = useRef<() => void>(() => {});  // forces the live loop to run an iteration right now
   const toast = useStore((s) => s.toast);
 
   // edit a past prompt & restart from there (like editing a message on the web): truncate
@@ -131,10 +133,12 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
     loadRef.current = load;
     load();
     // as close to instant as polling allows while generating; back off when idle/deep history
-    const delay = limit > 800 ? 8000 : working ? 300 : fast ? 900 : active ? 2500 : 12000;
+    // liveWorking counts too: the in-memory stream flags a turn ~seconds before the transcript's
+    // own `working` flips, so without it the first tool events of a fresh turn poll at idle cadence.
+    const delay = limit > 800 ? 8000 : (working || liveWorking) ? 300 : fast ? 900 : active ? 2500 : 12000;
     const iv = window.setInterval(load, delay);
     return () => { alive = false; window.clearInterval(iv); };
-  }, [id, active, fast, limit, working, session, fresh]);
+  }, [id, active, fast, limit, working, liveWorking, session, fresh]);
 
   // Live stream poll: the visible answer being written THIS instant + whether a turn is live.
   // Reads the in-memory session (not the transcript) so the text appears as Claude types it,
@@ -143,9 +147,11 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
     if (!id || fresh) { setLiveText(""); setLiveWorking(false); prevLiveWorking.current = false; return; }
     let alive = true;
     let timer = 0;
+    let gen = 0;   // a poke() supersedes any in-flight iteration so two chains never run at once
     const loop = async () => {
+      const g = ++gen;
       const s = await api.liveState(id).catch(() => null);
-      if (!alive) return;
+      if (!alive || g !== gen) return;
       if (s) {
         if (s.working) {
           if (handoffTimer.current) { window.clearTimeout(handoffTimer.current); handoffTimer.current = null; }
@@ -164,11 +170,24 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
         }
         prevLiveWorking.current = !!s.working;
       }
-      timer = window.setTimeout(loop, s && s.working ? 450 : 1600);  // ~2 fps while writing
+      // cadence: writing → 5 fps; just sent (burst window) → hot, so the first words of the answer
+      // appear the instant they exist; idle → snappy enough that a turn started elsewhere shows fast.
+      const hot = Date.now() < burstUntil.current;
+      timer = window.setTimeout(loop, s && s.working ? 200 : hot ? 150 : 700);
     };
+    pokeLive.current = () => { window.clearTimeout(timer); loop(); };
     loop();
-    return () => { alive = false; window.clearTimeout(timer); if (handoffTimer.current) window.clearTimeout(handoffTimer.current); };
+    return () => { alive = false; gen++; window.clearTimeout(timer); if (handoffTimer.current) window.clearTimeout(handoffTimer.current); };
   }, [id, fresh]);
+
+  // The instant a message is fired from the composer, go HOT: pull the transcript now (your bubble
+  // lands immediately) and burst-poll the live stream so Claude's first tokens show with no lag.
+  useEffect(() => {
+    if (!inflight.length || fresh) return;
+    burstUntil.current = Date.now() + 4000;
+    loadRef.current();
+    pokeLive.current();
+  }, [inflight.length, fresh]);
 
   // a freshly-opened conversation (switched workspace/session) starts pinned to the bottom
   useEffect(() => { stick.current = true; }, [id, session, fresh]);

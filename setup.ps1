@@ -124,6 +124,7 @@ try {
     try {
         & $py -m pip install --user --quiet --upgrade pipx 2>&1 | Out-Null
         & $py -m pipx install graphifyy 2>&1 | Out-Null
+        & $py -m pipx upgrade graphifyy 2>&1 | Out-Null   # install is a no-op when present — keep it current
         & $py -m pipx ensurepath 2>&1 | Out-Null
 
         # find the graphify shim wherever pipx actually put it on THIS machine
