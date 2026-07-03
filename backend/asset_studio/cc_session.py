@@ -323,23 +323,24 @@ def _autolearn_note() -> str:
 
 
 def _graphify_note() -> str:
-    """System-prompt note injected when cc_graphify is on: prefer the graphify knowledge-graph,
-    and SELF-HEAL — install graphify if this machine doesn't have it yet (so the toggle works on
-    a fresh PC even when setup couldn't install it)."""
+    """System-prompt note injected when cc_graphify is on. The STUDIO owns building the graph and
+    installing graphify (background, zero-token, no pipx/PATH) — so this note steers Claude to USE
+    the graph (reading graph.json needs no CLI at all), NOT to install anything itself (that pipx
+    self-install was the thing that silently failed on fresh PCs)."""
     return (
-        "GRAPHIFY is enabled for this project. A queryable code knowledge-graph should be used: PREFER it "
-        "over broad grepping/reading to locate code, symbols, and how things connect (far cheaper on context). "
-        "FIRST check the `graphify` CLI is installed on THIS machine (`graphify --version`). If it is NOT "
-        "installed, install it now before continuing — try in order: `python -m pipx install graphifyy` then "
-        "`python -m pipx ensurepath`; else `pipx install graphifyy`; else `pip install --user graphifyy` — then "
-        "`graphify install --platform claude`. Once available, build/refresh the graph and query it "
-        "(`graphify explain \"<node>\"`, `graphify path \"A\" \"B\"`, or read graphify-out/graph.json). Only fall "
-        "back to ripgrep if installing graphify genuinely fails. "
+        "GRAPHIFY is enabled for this project: the Studio maintains a queryable code knowledge-graph at "
+        "`graphify-out/graph.json` (+ GRAPH_REPORT.md) at the workspace root and rebuilds it in the "
+        "background as code changes. PREFER it over broad grepping/reading to locate code, symbols, and how "
+        "things connect — far cheaper on context. **Read `graphify-out/graph.json` directly** (always works, "
+        "no tooling needed); if the `graphify` CLI happens to be on PATH you may also use `graphify explain "
+        "\"<node>\"` / `graphify path \"A\" \"B\"`. If graph.json isn't there yet, the Studio is still building "
+        "it (the first build after enabling can take a minute — on a fresh machine it's installing graphify "
+        "in the background first); grep meanwhile and switch to the graph once it appears. Do NOT pip/pipx-"
+        "install graphify yourself — the Studio handles that. "
         "PROPAGATE TO AGENTS: subagents and Workflow agents do NOT inherit this note — when you delegate "
-        "(Task tool or Workflow scripts), include one line in each agent's prompt telling it the project "
-        "has a graphify knowledge-graph and to prefer `graphify query/explain/path` (or reading "
-        "graphify-out/graph.json) over broad grep/read sweeps. This is where the biggest token savings "
-        "are: a fan-out of N agents each re-discovering the repo is N× the waste."
+        "(Task tool or Workflow scripts), tell each agent in its prompt to read `graphify-out/graph.json` "
+        "(or use `graphify query/explain/path`) to locate code instead of broad grep/read sweeps. This is "
+        "where the biggest token savings are: a fan-out of N agents each re-discovering the repo is N× the waste."
     )
 
 

@@ -36,7 +36,23 @@ class SettingsPatch(BaseModel):
 
 @router.put("/settings")
 def update_settings(body: SettingsPatch):
-    return settings.update(body.patch)
+    result = settings.update(body.patch)
+    # Turning the Graphify toggle ON must actually make it work — kick off the Studio-owned install
+    # right away (background; no-op if already present) so a fresh PC doesn't sit there never working.
+    if body.patch.get("cc_graphify"):
+        try:
+            from .. import graphify_index
+            graphify_index.ensure_installed()
+        except Exception:
+            pass
+    return result
+
+
+@router.get("/graphify/status")
+def graphify_status():
+    """Is graphify usable, and is a background install running / did it fail — for the toggle UI."""
+    from .. import graphify_index
+    return graphify_index.install_status()
 
 
 @router.get("/keys")

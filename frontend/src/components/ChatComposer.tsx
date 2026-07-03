@@ -56,6 +56,9 @@ export function ChatComposer({
   const [autolearn, setAutolearn] = useState(() => localStorage.getItem("cc-autolearn") !== "0");
   const [memory, setMemory] = useState(() => localStorage.getItem("cc-memory") !== "0");
   const [graphify, setGraphify] = useState(() => localStorage.getItem("cc-graphify") === "1");
+  // graphify install/health — the Studio installs it itself (self-contained venv), so show the real
+  // state (installing… / ready / failed) instead of the old "enable it and hope" with no feedback.
+  const [gpyStatus, setGpyStatus] = useState<{ available: boolean; installing: boolean; error: string } | null>(null);
   const [agentId, setAgentId] = useState(() => localStorage.getItem("cc-agent") || "claude");
   // dual-agent: extra co-agents that run alongside the primary. They see each other's messages
   // and review each other. Options are stored per-agent (cc-<key>-<id>) so each keeps its own.
@@ -358,6 +361,20 @@ export function ChatComposer({
     api.updateSettings({ cc_graphify: v }).catch(() => {});
     toast(v ? "Graphify ON — I'll use the code knowledge-graph for search (takes effect next message)" : "Graphify OFF", v ? "ok" : "info");
   }
+  // While Graphify is on, poll its real install/health so the toggle can show installing…/ready/failed.
+  // Stops polling once it's settled (available and not installing).
+  useEffect(() => {
+    if (!graphify) { setGpyStatus(null); return; }
+    let alive = true; let iv = 0;
+    const f = async () => {
+      const s = await api.graphifyStatus().catch(() => null);
+      if (!alive || !s) return;
+      setGpyStatus(s);
+      if (s.available && !s.installing) window.clearInterval(iv);
+    };
+    f(); iv = window.setInterval(f, 4000);
+    return () => { alive = false; window.clearInterval(iv); };
+  }, [graphify]);
 
   // switching projects (the Workspace reuses one composer) — reset & re-derive real state
   useEffect(() => {
@@ -453,7 +470,14 @@ export function ChatComposer({
               <Network size={14} className={cls("shrink-0", graphify ? "text-brand" : "text-muted/60")} />
               <span className="text-left">
                 <span className={cls("block text-xs font-medium", !graphify && "text-muted")}>Graphify</span>
-                <span className="block text-[10px] text-muted/70 leading-tight">search via the code knowledge-graph</span>
+                <span className={cls("block text-[10px] leading-tight",
+                  graphify && gpyStatus?.error ? "text-danger/80"
+                  : graphify && gpyStatus?.installing ? "text-warn/90" : "text-muted/70")}>
+                  {graphify && gpyStatus?.installing ? "installing graphify…"
+                    : graphify && gpyStatus?.error ? `install failed — ${gpyStatus.error.slice(0, 42)}`
+                    : graphify && gpyStatus?.available ? "ready · code knowledge-graph"
+                    : "search via the code knowledge-graph"}
+                </span>
               </span>
               <span className={cls("ml-auto flex items-center h-5 w-9 rounded-full transition-colors px-0.5 shrink-0", graphify ? "bg-brand-600 justify-end" : "bg-line justify-start")}>
                 <span className="h-4 w-4 rounded-full bg-white shadow" />

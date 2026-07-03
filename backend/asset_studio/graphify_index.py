@@ -16,14 +16,21 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 from typing import Optional
 
+from .config import DATA_DIR
+
 _LOCK = threading.Lock()
 _state: dict[str, dict] = {}        # workspace -> {"running": bool, "last": float}
 _GPY: Optional[str] = None
+# Studio-owned, self-contained graphify install — NO pipx, NO PATH dependency — so the Graphify
+# toggle actually works on a fresh PC where setup's pipx install failed. Lives under the data dir.
+_VENV_DIR = DATA_DIR / "tools" / "graphify-venv"
+_INSTALL: dict = {"installing": False, "done": False, "error": "", "started": 0.0}
 _MIN_INTERVAL = 12.0                 # never rebuild one workspace more often than this
 _DEBOUNCE = 3.0                      # coalesce a burst of triggers/edits before building
 _NF = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -91,7 +98,9 @@ def _graphify_python() -> Optional[str]:
         return _GPY
     home = Path.home()
     local = Path(os.environ.get("LOCALAPPDATA", "") or (home / "AppData" / "Local"))
-    cands: list[Path] = []
+    cands: list[Path] = [
+        _VENV_DIR / "Scripts" / "python.exe", _VENV_DIR / "bin" / "python",  # Studio-owned venv first
+    ]
     vd = _pipx_venvs_dir()                       # dynamic: wherever pipx actually put it here
     if vd:
         cands += [vd / "graphifyy" / "Scripts" / "python.exe", vd / "graphifyy" / "bin" / "python"]
@@ -127,6 +136,76 @@ def is_available() -> bool:
     return _graphify_python() is not None
 
 
+def install_status() -> dict:
+    """For the UI / Graphify toggle: is graphify usable, and is a background install running / failed."""
+    return {
+        "available": is_available(),
+        "installing": bool(_INSTALL["installing"]),
+        "error": _INSTALL["error"],
+        "venv": str(_VENV_DIR),
+    }
+
+
+def ensure_installed(block: bool = False, timeout: float = 900.0) -> bool:
+    """Make graphifyy importable by a Studio-controlled interpreter. If it isn't, install it into a
+    dedicated venv under the data dir — no pipx, no PATH — so the toggle works on a fresh PC where
+    setup couldn't install it. Idempotent; runs in the background by default."""
+    if is_available():
+        _INSTALL["done"] = True
+        return True
+    start_new = False
+    with _LOCK:
+        if not _INSTALL["installing"]:
+            _INSTALL.update(installing=True, error="", started=time.time())
+            start_new = True
+    if start_new:
+        t = threading.Thread(target=_do_install, daemon=True)
+        t.start()
+        if block:
+            t.join(timeout=timeout)
+    elif block:
+        end = time.time() + timeout
+        while _INSTALL["installing"] and time.time() < end:
+            time.sleep(1.0)
+    return is_available()
+
+
+def _do_install() -> None:
+    """Create data/tools/graphify-venv and pip-install graphifyy into it (prefer wheels — the target
+    may have no C/C++ compiler). Then wire the /graphify Claude skill from that venv's shim. Any
+    failure is recorded in _INSTALL['error'] so the UI can show it instead of silently doing nothing."""
+    global _GPY
+    try:
+        py = _VENV_DIR / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        if not py.exists():
+            _VENV_DIR.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run([sys.executable, "-m", "venv", str(_VENV_DIR)],
+                           timeout=180, creationflags=_NF, capture_output=True)
+        if not py.exists():
+            raise RuntimeError("could not create the graphify venv")
+        subprocess.run([str(py), "-m", "pip", "install", "--upgrade", "--quiet", "pip"],
+                       timeout=180, creationflags=_NF, capture_output=True)
+        r = subprocess.run([str(py), "-m", "pip", "install", "--prefer-binary", "--quiet", "graphifyy"],
+                           timeout=900, creationflags=_NF, capture_output=True, text=True)
+        chk = subprocess.run([str(py), "-c", "import graphify"], timeout=60,
+                             creationflags=_NF, capture_output=True, text=True)
+        if chk.returncode != 0:
+            raise RuntimeError((r.stderr or chk.stderr or "").strip()[:400] or "graphify install failed")
+        _GPY = str(py)
+        shim = _VENV_DIR / ("Scripts/graphify.exe" if os.name == "nt" else "bin/graphify")
+        if shim.exists():   # best-effort: wire the /graphify skill; never blocks success
+            try:
+                subprocess.run([str(shim), "install", "--platform", "claude"],
+                               timeout=120, creationflags=_NF, capture_output=True)
+            except Exception:
+                pass
+        _INSTALL.update(done=True, error="")
+    except Exception as e:
+        _INSTALL["error"] = str(e)[:400] or "graphify install failed"
+    finally:
+        _INSTALL["installing"] = False
+
+
 def _run(ws: str) -> None:
     try:
         time.sleep(_DEBOUNCE)  # coalesce a burst (e.g. Claude just edited several files)
@@ -156,8 +235,11 @@ def refresh(workspace_path: str) -> bool:
         ws = str(Path(workspace_path).resolve())
     except Exception:
         return False
-    if not Path(ws).is_dir() or not is_available():
+    if not Path(ws).is_dir():
         return False
+    if not is_available():
+        ensure_installed()   # fresh PC / never-installed: kick off the self-contained install now;
+        return False         # this build is skipped — the next refresh after install completes builds
     now = time.time()
     with _LOCK:
         st = _state.setdefault(ws, {"running": False, "last": 0.0})

@@ -94,6 +94,8 @@ export const api = {
   settings: () => req<any>("/api/settings"),
   updateSettings: (patch: any) =>
     req<any>("/api/settings", { method: "PUT", body: JSON.stringify({ patch }) }),
+  graphifyStatus: () =>
+    req<{ available: boolean; installing: boolean; error: string; venv: string }>("/api/graphify/status"),
   keys: () => req<{ backend: string; keys: KeyInfo[] }>("/api/keys"),
   setKey: (name: string, value: string) =>
     req<any>(`/api/keys/${name}`, { method: "PUT", body: JSON.stringify({ value }) }),

@@ -93,6 +93,15 @@ async def _startup():
         await asyncio.get_running_loop().run_in_executor(None, cc_session.cleanup_orphans)
     except Exception:
         pass
+    # If Graphify is on, make sure it's actually installed (self-contained, off the loop) so the
+    # graph is ready to build — covers the fresh-PC case where setup's pipx install silently failed.
+    try:
+        from .config import settings as _s
+        if _s.get("cc_graphify"):
+            from . import graphify_index
+            await asyncio.get_running_loop().run_in_executor(None, graphify_index.ensure_installed)
+    except Exception:
+        pass
     await queue.start()
     # mark jobs left 'running'/'queued' by a previous process as failed
     try:
