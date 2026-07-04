@@ -43,10 +43,13 @@ def _creds() -> dict:
 
 
 def report_error(source: str, message: str = "") -> None:
-    """A 401/auth failure was observed (usage poll, a chat turn, …). Surfaces the re-login popup."""
+    """A CONFIRMED 401 (a real account call returned 401) — surfaces the re-login popup. If a failure
+    is already active, KEEP its original timestamp: the popup keys 'is this a new failure?' on it, so
+    bumping it on every repeated 401 during one outage is what made it re-nag after 'Not now'."""
     global _fail
     with _lock:
-        _fail = {"reason": message or "Your Claude login expired (401).", "source": source, "at": time.time()}
+        if _fail is None:
+            _fail = {"reason": message or "Your Claude login expired (401).", "source": source, "at": time.time()}
 
 
 def report_ok(source: str = "") -> None:
@@ -56,6 +59,21 @@ def report_ok(source: str = "") -> None:
         return
     with _lock:
         _fail = None
+
+
+_last_suspect = [0.0]
+
+
+def verify_soon(source: str = "") -> None:
+    """A chat turn LOOKED auth-related — but a turn's text is unreliable: it routinely contains code
+    or tool output that merely mentions 401 / unauthorized / authentication_error (constant in web/API
+    work), and an errored turn can just be a 429, a tool failure, or a refusal. NEVER pop the login
+    modal from that. Instead kick a throttled REAL account check; only a genuine 401 from it (via
+    usage.compute → report_error) surfaces the popup. This is what stops the false 're-login' prompts."""
+    if time.time() - _last_suspect[0] < 20:
+        return
+    _last_suspect[0] = time.time()
+    threading.Thread(target=_bg_verify, daemon=True).start()
 
 
 def _bg_verify() -> None:

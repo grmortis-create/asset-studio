@@ -644,13 +644,15 @@ def _live_reader(live: "_Live") -> None:
                     live.cur_kind = ""
                     live.compacting = False
                     live.activity = ""
-                # detect a Claude auth failure (401) in this turn's result → prompt re-login;
-                # a clean (non-error) result means auth is working, so clear any stale flag
+                # A turn error MIGHT be auth — but it's just as likely a 429, a tool failure, a refusal,
+                # or code the user is writing that merely mentions "401"/"unauthorized". NEVER pop the
+                # login modal from turn text; if it looks auth-ish, VERIFY against the real account and
+                # let only a genuine 401 surface the popup. A clean result means auth works → clear flag.
                 try:
                     if ev.get("is_error") or str(ev.get("subtype") or "").startswith("error"):
                         blob = json.dumps(ev.get("result") or ev.get("errors") or ev.get("error") or "")
                         if claude_auth.AUTH_ERR_RE.search(blob):
-                            claude_auth.report_error("session", "Claude login failed during a turn (401). Log in again to continue.")
+                            claude_auth.verify_soon("session")
                     else:
                         claude_auth.report_ok("session")
                 except Exception:
