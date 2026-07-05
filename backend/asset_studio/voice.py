@@ -32,13 +32,14 @@ _LOG = DATA_DIR / "voice.log"
 _lock = threading.Lock()
 _wlock = threading.Lock()   # serialize transcription requests to the single worker
 _INSTALL: dict = {"installing": False, "done": False, "error": "", "started": 0.0}
-_WORKER: dict = {"proc": None, "ready": False, "loading": False, "device": "", "model": "", "error": ""}
+_WORKER: dict = {"proc": None, "ready": False, "loading": False, "device": "", "model": "", "error": "", "last_use": 0.0}
+_reaper_started = False
 
 
 # The worker: load Whisper once, then per stdin JSON line → transcribe → one stdout JSON line.
 # Writes ONLY JSON to stdout (logs/download progress go to stderr → the log file), and the reader
 # skips any non-JSON line, so stray output can never corrupt the protocol.
-_WORKER_SRC = r'''
+_WORKER_SRC = r'''# ASSET_STUDIO_VOICE_WORKER  (marker so reap_orphans can find leftover workers by cmdline)
 import sys, json, os
 
 def out(o):
@@ -260,7 +261,9 @@ def _spawn_worker(model_name: str) -> None:
             _WORKER["device"] = o.get("device", "")
             continue
         if o.get("ready"):
-            _WORKER.update(ready=True, loading=False, device=o.get("device", _WORKER["device"]), error="")
+            _WORKER.update(ready=True, loading=False, device=o.get("device", _WORKER["device"]),
+                           error="", last_use=time.time())
+            _start_idle_reaper()
             return
         if "ready" in o:   # ready == False
             _WORKER.update(ready=False, loading=False, error=o.get("error", "model load failed"))
@@ -295,6 +298,7 @@ def transcribe(audio: bytes, filename: str = "audio.webm", task: str = "") -> di
             if p is None or p.poll() is not None:
                 _WORKER["ready"] = False
                 return {"error": "Voice worker not running — try again."}
+            _WORKER["last_use"] = time.time()
             p.stdin.write(json.dumps({"audio": tmp, "task": task}) + "\n")
             p.stdin.flush()
             while True:
@@ -316,6 +320,70 @@ def transcribe(audio: bytes, filename: str = "audio.webm", task: str = "") -> di
                 os.remove(tmp)
             except OSError:
                 pass
+
+
+def _start_idle_reaper() -> None:
+    global _reaper_started
+    if _reaper_started:
+        return
+    _reaper_started = True
+    threading.Thread(target=_idle_reaper_loop, daemon=True).start()
+
+
+def _idle_reaper_loop() -> None:
+    """Unload the Whisper model (freeing its GPU VRAM — several GB) after it's sat idle; it reloads on
+    the next transcribe. Keeps voice from permanently holding VRAM on an 8 GB card shared with 3D gen."""
+    while True:
+        time.sleep(20)
+        try:
+            secs = float(settings.get("voice_idle_unload_seconds", 180) or 0)
+            if secs <= 0:
+                continue
+            with _wlock:
+                p = _WORKER["proc"]
+                if p is None or p.poll() is not None:
+                    continue
+                lu = _WORKER.get("last_use") or 0.0
+                if lu and (time.time() - lu) > secs:
+                    try:
+                        if p.stdin:
+                            p.stdin.close()
+                    except Exception:
+                        pass
+                    try:
+                        p.terminate()
+                    except Exception:
+                        pass
+                    _WORKER.update(proc=None, ready=False, loading=False, device="", error="")
+        except Exception:
+            pass
+
+
+def reap_orphans() -> int:
+    """Kill leftover Whisper workers from a previous backend / a crash (they hold GPU VRAM). Identified
+    PRECISELY by the ASSET_STUDIO_VOICE_WORKER marker in the -c script — never touches the user's own
+    Python or ComfyUI. Called at startup, off the event loop."""
+    try:
+        import psutil
+    except Exception:
+        return 0
+    me = os.getpid()
+    cur = _WORKER.get("proc")
+    cur_pid = cur.pid if cur is not None else -1
+    killed = 0
+    for p in psutil.process_iter(["pid", "cmdline"]):
+        try:
+            if p.pid in (me, cur_pid):
+                continue
+            cl = " ".join(p.info.get("cmdline") or [])
+            if "ASSET_STUDIO_VOICE_WORKER" in cl:
+                p.kill()
+                killed += 1
+        except Exception:
+            continue
+    if killed:
+        print(f"[voice] reaped {killed} orphaned Whisper worker(s) that were holding GPU VRAM")
+    return killed
 
 
 def shutdown() -> None:

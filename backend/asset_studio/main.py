@@ -103,6 +103,12 @@ async def _startup():
             await asyncio.get_running_loop().run_in_executor(None, graphify_index.ensure_installed)
     except Exception:
         pass
+    # Reap any leftover Whisper voice worker orphaned by a previous backend — it holds GPU VRAM.
+    try:
+        from . import voice
+        await asyncio.get_running_loop().run_in_executor(None, voice.reap_orphans)
+    except Exception:
+        pass
     await queue.start()
     # mark jobs left 'running'/'queued' by a previous process as failed
     try:

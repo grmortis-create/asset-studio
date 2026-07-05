@@ -105,6 +105,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # voice_task: "translate" = any spoken language → English (incl. Greek); "transcribe" = keep spoken.
     "voice_model": "large-v3",     # best accuracy; switchable (small/medium/large-v3) — bigger = slower on CPU
     "voice_task": "translate",
+    "voice_idle_unload_seconds": 180,   # free the Whisper model's GPU VRAM after this idle; 0 = keep loaded
     # safety guards
     "min_free_gb": 3.0,             # block jobs when disk free below this
     "monthly_spend_cap_usd": 0.0,   # 0 = disabled; blocks paid jobs past the cap
