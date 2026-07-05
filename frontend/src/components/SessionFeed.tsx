@@ -13,11 +13,11 @@ const EMPTY_INFLIGHT: { full: string; images: string[] }[] = [];
 // keep byte-identical with STEER_PREFIX in cc_session.py — a message sent mid-turn is
 // tagged so Claude treats it as steering; we strip the tag from the visible bubble.
 const STEER_PREFIX = "↪ Steering update (sent while you were working)";
-const isSteer = (t: string) => t.startsWith(STEER_PREFIX);
+const BTW_PREFIX = "↪ Side-note (by the way — sent while you work)";   // keep byte-identical with cc_session.py
+const isSteer = (t: string) => t.startsWith(STEER_PREFIX) || t.startsWith(BTW_PREFIX);
 function stripSteer(t: string): string {
-  if (!isSteer(t)) return t;
-  const nl = t.indexOf("\n\n");
-  return nl >= 0 ? t.slice(nl + 2) : t;
+  if (isSteer(t)) { const nl = t.indexOf("\n\n"); t = nl >= 0 ? t.slice(nl + 2) : t; }
+  return t.replace(/^\/btw\b[ \t]*/i, "");   // also hide a bare "/btw " the user typed (idle send)
 }
 const firstLine = (s: string) => (s.split("\n").find((l) => l.trim()) || "").trim().slice(0, 120);
 
@@ -222,7 +222,7 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
   // optimistic bubbles: inflight messages whose text hasn't shown up in the
   // transcript yet (compare on first line, with any steering tag stripped).
   const landed = new Set(events.filter((e) => e.kind === "user").map((e) => firstLine(stripSteer(e.text || ""))));
-  const pending = inflight.filter((q) => !landed.has(firstLine(q.full)));
+  const pending = inflight.filter((q) => !landed.has(firstLine(stripSteer(q.full))));
   const nothing = events.length === 0 && pending.length === 0 && !agentOut && !working;
 
   // Keep the streamed answer visible until its persisted transcript message replaces it (same
@@ -287,7 +287,7 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
           })}
           {/* your just-sent messages, confirmed in the chat before Claude echoes them */}
           {pending.map((q, i) => (
-            <PendingRow key={`p:${i}`} text={firstLine(q.full)} queued={i > 0 || working} />
+            <PendingRow key={`p:${i}`} text={firstLine(stripSteer(q.full))} queued={i > 0 || working} />
           ))}
         </div>
       )}

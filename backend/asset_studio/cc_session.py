@@ -881,6 +881,19 @@ def _steer_wrap(message: str) -> str:
     return note + "\n\n" + message
 
 
+# "/btw <note>" — a live SIDE-NOTE sent while Claude works. Unlike a bare mid-turn message (treated
+# as a course-correction above), this is FYI/awareness: keep the main task going, just be aware.
+# Frontend strips this leading line from the visible bubble — keep BTW_PREFIX byte-identical there.
+BTW_PREFIX = "↪ Side-note (by the way — sent while you work)"
+
+
+def _btw_wrap(message: str) -> str:
+    note = (f"{BTW_PREFIX} — FYI/awareness while you keep going. Note it, and answer briefly if it's "
+            "a question, but do NOT drop, restart, or reprioritize the main task unless this directly "
+            "blocks it.")
+    return note + "\n\n" + message
+
+
 def _send_streaming(project_id: str, message: str, cwd: str, model: str,
                     permission_mode: str, fork: bool, effort: str, exe: str,
                     new_session: bool, session: str, newest_session: Optional[str]) -> dict:
@@ -922,11 +935,19 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
             _last_agent[project_id] = "claude"
             spawned = True
 
-    # If this message lands while a turn is already running, mark it as live steering
-    # so Claude treats it as a correction/refinement when it picks it up next.
+    # "/btw <note>" = a live side-note (see it while working, keep the main task going). Detect and
+    # strip the prefix here so both the steering and idle paths carry the clean text.
+    ms = message.strip()
+    btw = ms.lower().startswith("/btw") and (len(ms) == 4 or ms[4] in " \t")
+    core = ms[4:].lstrip() if btw else message
+    # If this lands while a turn is already running, inject it live: /btw uses the soft "just be aware,
+    # keep going" framing; a bare mid-turn message uses the "adjust course / prioritize" one.
     steering = (not spawned) and _stream_busy(live)
-    msg_out = _steer_wrap(message) if steering else message
-    is_compact = _is_compact_cmd(message) and not steering
+    if steering:
+        msg_out = _btw_wrap(core) if btw else _steer_wrap(core)
+    else:
+        msg_out = core   # idle: nothing to run alongside → just a normal turn
+    is_compact = _is_compact_cmd(core) and not steering
 
     if not _write_msg(live, msg_out, compact=is_compact):
         # process died at write time — respawn (resuming the same conversation) and retry once,
@@ -944,8 +965,8 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
                 return {"ok": False, "error": f"failed to relaunch claude: {e}"}
             _live[project_id] = live
             spawned = True
-        # fresh process ⇒ nothing in-flight to steer; send the clean message
-        if not _write_msg(live, message, compact=_is_compact_cmd(message)):
+        # fresh process ⇒ nothing in-flight to steer; send the clean (prefix-stripped) message
+        if not _write_msg(live, core, compact=_is_compact_cmd(core)):
             with _live_lock:
                 if _live.get(project_id) is live:
                     _live.pop(project_id, None)
