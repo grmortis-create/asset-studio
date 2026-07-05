@@ -96,6 +96,8 @@ export const api = {
     req<any>("/api/settings", { method: "PUT", body: JSON.stringify({ patch }) }),
   graphifyStatus: () =>
     req<{ available: boolean; installing: boolean; error: string; venv: string }>("/api/graphify/status"),
+  graphifyPrebuild: (path: string) =>
+    req<{ scheduled: boolean }>("/api/graphify/prebuild", { method: "POST", body: JSON.stringify({ path }) }),
   // voice input (local Whisper) — status/enable are JSON; transcribe is multipart (raw fetch).
   voiceStatus: () =>
     req<{ installed: boolean; installing: boolean; install_error: string; ready: boolean; loading: boolean; device: string; model: string; worker_error: string; task: string }>("/api/voice/status"),

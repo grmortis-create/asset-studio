@@ -403,6 +403,9 @@ export default function Workspace() {
 
   // conversations: reset to live when switching projects
   useEffect(() => { setSessMode({ type: "live" }); }, [activeRoot?.id]);
+  // Pre-build this workspace's code graph the moment it's opened, so graphify is ready BEFORE your
+  // first message (backend no-ops if the toggle is off; installs graphify if missing; rate-limited).
+  useEffect(() => { if (activeRoot?.path) api.graphifyPrebuild(activeRoot.path).catch(() => {}); }, [activeRoot?.path]);
   const ccDefaults = () => ({
     model: ccClaudePref("model", "default"),
     permission_mode: ccClaudePref("mode", "acceptEdits"),

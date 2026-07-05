@@ -55,6 +55,21 @@ def graphify_status():
     return graphify_index.install_status()
 
 
+class GraphifyPrebuild(BaseModel):
+    path: str
+
+
+@router.post("/graphify/prebuild")
+def graphify_prebuild(body: GraphifyPrebuild):
+    """Pre-build a workspace's code graph the moment it's OPENED (before the first message), so the
+    graph is ready to use. No-op unless the Graphify toggle is on; installs graphify if missing;
+    fire-and-forget (returns instantly, builds in the background, rate-limited per workspace)."""
+    if not settings.get("cc_graphify"):
+        return {"scheduled": False}
+    from .. import graphify_index
+    return {"scheduled": bool(graphify_index.refresh(body.path))}
+
+
 @router.get("/keys")
 def list_keys():
     # also surface any key_names declared by providers / custom specs

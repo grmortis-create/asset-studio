@@ -130,16 +130,20 @@ try {
         $g = Get-Command graphify -ErrorAction SilentlyContinue
         if ($g) { & $g.Source install --platform claude 2>&1 | Out-Null }
     } catch {}
-    # RELIABLE: the backend's self-contained install (dedicated venv, no pipx/PATH) + wires the /graphify skill.
-    $gOk = $false
+    # RELIABLE: the backend's self-contained install (dedicated venv, no pipx/PATH) + wires the /graphify
+    # skill. This is the one that MUST succeed - it builds each project's graph. On failure we print the
+    # actual pip error (not a vague "not installed") so it's diagnosable.
+    $gOut = ""
     Push-Location $backend
     try {
-        & $venvPy -c "from asset_studio import graphify_index as g; import sys; sys.exit(0 if g.ensure_installed(block=True, timeout=900) else 1)" 2>&1 | Out-Null
-        if ($LASTEXITCODE -eq 0) { $gOk = $true }
-    } catch {}
+        $gOut = (& $venvPy -c "from asset_studio import graphify_index as g; ok=g.ensure_installed(block=True, timeout=900); print('READY' if ok else 'FAILED: ' + str(g.install_status().get('error') or 'unknown'))" 2>&1 | Out-String).Trim()
+    } catch { $gOut = "FAILED: " + $_.Exception.Message }
     Pop-Location
-    if ($gOk) { Good "graphify ready (self-contained) - the Graphify toggle works out of the box." }
-    else { Write-Host "  graphify not fully installed yet - OK: the Graphify toggle self-installs it the first time you turn it on." -ForegroundColor Yellow }
+    if ($gOut -match 'READY') { Good "graphify ready (self-contained) - the Graphify toggle builds a graph in EVERY project." }
+    else {
+        Write-Host ("  graphify install problem -> " + $gOut) -ForegroundColor Yellow
+        Write-Host "  (Not fatal: the Graphify toggle retries this same install the first time you turn it on.)" -ForegroundColor Yellow
+    }
 
     # 7) Claude Code CLI note (needed to drive AI sessions)
     if (-not (Get-Command claude -ErrorAction SilentlyContinue)) {
