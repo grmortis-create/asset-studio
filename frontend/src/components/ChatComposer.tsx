@@ -7,6 +7,7 @@ import { api } from "../api/client";
 import { useStore } from "../store/useStore";
 import type { AgentInfo, ScheduledJob, SearchEntry, SlashCommand, WorkspaceRoot } from "../types";
 import { cls } from "./ui";
+import { VoiceButton } from "./VoiceButton";
 
 // Fable 5 = Anthropic's most capable model (id `claude-fable-5`, 1M context native). Wired ahead of
 // its rollout so it's selectable the moment your Claude Code recognizes it; picking it before then
@@ -59,6 +60,8 @@ export function ChatComposer({
   // graphify install/health — the Studio installs it itself (self-contained venv), so show the real
   // state (installing… / ready / failed) instead of the old "enable it and hope" with no feedback.
   const [gpyStatus, setGpyStatus] = useState<{ available: boolean; installing: boolean; error: string } | null>(null);
+  // voice input mode: "translate" = any speech → English (incl. Greek); "transcribe" = keep spoken language
+  const [voiceTask, setVoiceTask] = useState(() => localStorage.getItem("cc-voice-task") || "translate");
   const [agentId, setAgentId] = useState(() => localStorage.getItem("cc-agent") || "claude");
   // dual-agent: extra co-agents that run alongside the primary. They see each other's messages
   // and review each other. Options are stored per-agent (cc-<key>-<id>) so each keeps its own.
@@ -686,6 +689,16 @@ export function ChatComposer({
           placeholder={sending ? "working… type & Enter to send another (it'll be picked up next)" : menuHint(agentId, agent?.name, rootName)}
           value={msg} onPaste={onPaste} onChange={onChange} onKeyDown={onKeyDown}
           onFocus={() => { setCfg(false); setAgentMenu(false); setSchedOpen(false); }} />
+        {/* voice input — click to record, click again to stop & transcribe (local Whisper; Greek→English) */}
+        <VoiceButton className={btn} task={voiceTask}
+          onText={(t) => { setMsg((m) => (m && !/\s$/.test(m) ? m + " " : m) + t); setTimeout(() => ta.current?.focus(), 0); }} />
+        <button type="button" className="self-end shrink-0 rounded-md border border-line text-[10px] font-semibold px-1 text-muted hover:text-text"
+          title={voiceTask === "translate"
+            ? "Voice → English (any language, incl. Greek). Click to keep the spoken language instead."
+            : "Voice kept as spoken. Click to auto-translate speech to English."}
+          onClick={() => { const v = voiceTask === "translate" ? "transcribe" : "translate"; setVoiceTask(v); localStorage.setItem("cc-voice-task", v); }}>
+          {voiceTask === "translate" ? "→EN" : "raw"}
+        </button>
         <label className={cls(btn, "cursor-pointer", !rootPath && "opacity-40 pointer-events-none")} title="Attach image (or drag & drop / paste)">
           <Paperclip size={15} />
           <input type="file" accept="image/*" multiple className="hidden"

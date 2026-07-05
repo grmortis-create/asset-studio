@@ -27,6 +27,7 @@ from .routers import settings as settings_router
 from .routers import setup as setup_router
 from .routers import skills as skills_router
 from .routers import uploads as uploads_router
+from .routers import voice as voice_router
 from .routers import workspace as workspace_router
 from .routers import workflows as workflows_router
 from .routers import ws
@@ -45,7 +46,7 @@ for r in (system.router, providers.router, jobs.router, catalog.router,
           settings_router.router, agent.router, mission.router,
           services_router.router, setup_router.router, skills_router.router,
           uploads_router.router, workspace_router.router, chat_router.router,
-          workflows_router.router, auth_router.router, ws.router):
+          workflows_router.router, auth_router.router, voice_router.router, ws.router):
     app.include_router(r)
 
 
@@ -132,6 +133,11 @@ async def _shutdown():
     try:
         from . import cc_session
         cc_session.shutdown_all()  # close live claude stdin pipes so children exit
+    except Exception:
+        pass
+    try:
+        from . import voice
+        voice.shutdown()  # stop the Whisper worker if it's running
     except Exception:
         pass
     await queue.stop()

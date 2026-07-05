@@ -193,6 +193,12 @@ async function createWindow() {
     autoHideMenuBar: true, show: false,
     webPreferences: { contextIsolation: true, preload: path.join(__dirname, "preload.cjs") },
   });
+  // Local single-user app on its own origin — grant permissions (microphone for voice input, etc.).
+  try {
+    const ses = win.webContents.session;
+    ses.setPermissionRequestHandler((_wc, _permission, cb) => cb(true));
+    if (ses.setPermissionCheckHandler) ses.setPermissionCheckHandler(() => true);
+  } catch { /* ignore */ }
   win.webContents.setWindowOpenHandler(({ url }) => {
     // same-origin app routes (e.g. a detached Workspace) open as a real native window;
     // anything external goes to the system browser.

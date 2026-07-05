@@ -96,6 +96,17 @@ export const api = {
     req<any>("/api/settings", { method: "PUT", body: JSON.stringify({ patch }) }),
   graphifyStatus: () =>
     req<{ available: boolean; installing: boolean; error: string; venv: string }>("/api/graphify/status"),
+  // voice input (local Whisper) — status/enable are JSON; transcribe is multipart (raw fetch).
+  voiceStatus: () =>
+    req<{ installed: boolean; installing: boolean; install_error: string; ready: boolean; loading: boolean; device: string; model: string; worker_error: string; task: string }>("/api/voice/status"),
+  voiceEnable: () => req<any>("/api/voice/enable", { method: "POST" }),
+  voiceTranscribe: async (blob: Blob, task: string) => {
+    const fd = new FormData();
+    fd.append("audio", blob, "audio.webm");
+    fd.append("task", task);
+    const res = await fetch("/api/voice/transcribe", { method: "POST", body: fd });
+    return res.json() as Promise<{ text?: string; language?: string; error?: string }>;
+  },
   keys: () => req<{ backend: string; keys: KeyInfo[] }>("/api/keys"),
   setKey: (name: string, value: string) =>
     req<any>(`/api/keys/${name}`, { method: "PUT", body: JSON.stringify({ value }) }),

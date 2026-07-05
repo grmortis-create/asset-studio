@@ -101,6 +101,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # local model servers Asset Studio can launch on demand (user fills in commands)
     "auto_start_services": True,
     "services": {},          # per-service overrides: {id: {command, cwd, autostart, health_url, port}}
+    # voice input (local Whisper via faster-whisper — installed self-contained on first use).
+    # voice_task: "translate" = any spoken language → English (incl. Greek); "transcribe" = keep spoken.
+    "voice_model": "large-v3",     # best accuracy; switchable (small/medium/large-v3) — bigger = slower on CPU
+    "voice_task": "translate",
     # safety guards
     "min_free_gb": 3.0,             # block jobs when disk free below this
     "monthly_spend_cap_usd": 0.0,   # 0 = disabled; blocks paid jobs past the cap
