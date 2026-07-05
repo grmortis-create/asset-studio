@@ -115,35 +115,31 @@ try {
         Good ("Bundled skills: " + $added + " new installed (disabled by default).")
     }
 
-    # 6b) graphify - code knowledge-graph CLI + Claude Code skill (powers the Graphify chat toggle).
-    #     Self-healing: if this can't install it, the Graphify toggle tells Claude to install it on
-    #     first use, so the toggle still works on a fresh PC. pipx's install path varies per machine,
-    #     so we locate the shim several ways and VERIFY it runs.
+    # 6b) graphify - the code knowledge-graph that powers the Graphify chat toggle.
+    #     RELIABLE install = the backend's OWN self-contained one (a dedicated venv under data/, prebuilt
+    #     wheels, no pipx / no PATH) - the exact path the app uses at runtime; it also wires the /graphify
+    #     Claude skill. We still try pipx first (best-effort) so the bare `graphify` CLI is on PATH for
+    #     manual terminal use, but success no longer DEPENDS on pipx - which is flaky on a fresh Windows
+    #     PC (that is why this step used to report "graphify is not installed yet").
     Step "Installing graphify (knowledge-graph for the Graphify toggle)..."
-    $gexe = $null
-    try {
+    try {   # best-effort: put `graphify` on PATH via pipx (fine if it fails; the venv install below covers it)
         & $py -m pip install --user --quiet --upgrade pipx 2>&1 | Out-Null
         & $py -m pipx install graphifyy 2>&1 | Out-Null
-        & $py -m pipx upgrade graphifyy 2>&1 | Out-Null   # install is a no-op when present — keep it current
+        & $py -m pipx upgrade graphifyy 2>&1 | Out-Null
         & $py -m pipx ensurepath 2>&1 | Out-Null
-
-        # find the graphify shim wherever pipx actually put it on THIS machine
-        $cands = @()
         $g = Get-Command graphify -ErrorAction SilentlyContinue
-        if ($g) { $cands += $g.Source }
-        try { $bin = (& $py -m pipx environment --value PIPX_BIN_DIR 2>$null); if ($bin) { $cands += (Join-Path $bin.Trim() "graphify.exe") } } catch {}
-        try { $vd = (& $py -m pipx environment --value PIPX_LOCAL_VENVS 2>$null); if ($vd) { $cands += (Join-Path $vd.Trim() "graphifyy\Scripts\graphify.exe") } } catch {}
-        $cands += (Join-Path $env:USERPROFILE ".local\bin\graphify.exe")
-        foreach ($c in $cands) { if ($c -and (Test-Path $c)) { $gexe = $c; break } }
-
-        if ($gexe) {
-            & $gexe install --platform claude 2>&1 | Out-Null
-            $ver = (& $gexe --version 2>$null | Out-String).Trim()
-            if (-not $ver) { $gexe = $null }   # installed but won't run -> treat as not ready
-        }
+        if ($g) { & $g.Source install --platform claude 2>&1 | Out-Null }
     } catch {}
-    if ($gexe) { Good ("graphify ready (" + (Split-Path $gexe -Leaf) + ") - turn it on with the Graphify toggle.") }
-    else { Write-Host "  graphify not auto-installed - OK: the Graphify toggle will install it on first use." -ForegroundColor Yellow }
+    # RELIABLE: the backend's self-contained install (dedicated venv, no pipx/PATH) + wires the /graphify skill.
+    $gOk = $false
+    Push-Location $backend
+    try {
+        & $venvPy -c "from asset_studio import graphify_index as g; import sys; sys.exit(0 if g.ensure_installed(block=True, timeout=900) else 1)" 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0) { $gOk = $true }
+    } catch {}
+    Pop-Location
+    if ($gOk) { Good "graphify ready (self-contained) - the Graphify toggle works out of the box." }
+    else { Write-Host "  graphify not fully installed yet - OK: the Graphify toggle self-installs it the first time you turn it on." -ForegroundColor Yellow }
 
     # 7) Claude Code CLI note (needed to drive AI sessions)
     if (-not (Get-Command claude -ErrorAction SilentlyContinue)) {
