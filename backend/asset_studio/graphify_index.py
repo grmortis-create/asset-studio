@@ -38,7 +38,7 @@ _NF = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 # The whole code-only pipeline as a single script run by the graphifyy interpreter:
 # detect -> AST extract (cached) -> build -> cluster -> graph.json + GRAPH_REPORT.md.
 _BUILD_SRC = r"""
-import sys
+import sys, re, fnmatch
 from pathlib import Path
 from graphify.detect import detect
 from graphify.extract import collect_files, extract
@@ -48,6 +48,67 @@ from graphify.analyze import god_nodes, surprising_connections, suggest_question
 from graphify.report import generate
 from graphify.export import to_json
 
+# Keep the graph about the USER'S code, not vendored / minified / built junk. graphify's own
+# detect() only skips node_modules/.venv/.git/dist/data, so a checked-in vendor/ folder or an
+# 8 MB built bundle can be 90% of the nodes and make the god-nodes meaningless (all pdf.js
+# internals). We drop third-party dirs, *.min.js, oversized files, and minified files (huge
+# average line length). A workspace .graphifyignore (gitignore-ish globs) can add more.
+_SKIP_DIRS = {"vendor", "vendored", "third_party", "third-party", "thirdparty", "external",
+              "externals", "bower_components", "jspm_packages", "site-packages", ".next",
+              ".nuxt", ".svelte-kit", ".output", "coverage", "minified", "__pycache__"}
+_SKIP_NAME = re.compile(r"\.(min|bundle|chunk|vendor)\.(js|mjs|cjs|css)$", re.I)
+
+def _load_ignore(root):
+    pats = []
+    try:
+        f = root / ".graphifyignore"
+        if f.is_file():
+            for ln in f.read_text(encoding="utf-8", errors="ignore").splitlines():
+                ln = ln.strip().replace(chr(92), "/").rstrip("/")
+                if ln and not ln.startswith("#"):
+                    pats.append(ln)
+    except OSError:
+        pass
+    return pats
+
+def _minified(p):
+    # minified / generated code has an enormous average line length; sample the head only.
+    try:
+        with open(p, "rb") as fh:
+            chunk = fh.read(262144)
+    except OSError:
+        return False
+    if not chunk:
+        return False
+    nl = chunk.count(b"\n")
+    return nl == 0 or (len(chunk) / (nl + 1)) > 400.0
+
+def _skip(p, root, ignore):
+    try:
+        rel = p.resolve().relative_to(root)   # only judge segments BELOW the workspace root
+    except Exception:
+        rel = Path(p.name)
+    parts = [seg.lower() for seg in rel.parts]
+    if _SKIP_DIRS.intersection(parts):
+        return True
+    if _SKIP_NAME.search(p.name):
+        return True
+    if ignore:
+        rp = rel.as_posix()
+        low = "/" + rp.lower() + "/"
+        for pat in ignore:
+            if fnmatch.fnmatch(rp, pat) or fnmatch.fnmatch(p.name, pat) or ("/" + pat.lower() + "/") in low:
+                return True
+    try:
+        size = p.stat().st_size
+    except OSError:
+        return False
+    if size > 1500000:                        # a >1.5 MB single source file is a built/bundled artifact
+        return True
+    if size > 30000 and _minified(p):
+        return True
+    return False
+
 root = Path(sys.argv[1]).resolve()
 out = root / "graphify-out"
 out.mkdir(parents=True, exist_ok=True)
@@ -56,6 +117,10 @@ code = []
 for f in det.get("files", {}).get("code", []):
     p = Path(f)
     code.extend(collect_files(p) if p.is_dir() else [p])
+ignore = _load_ignore(root)
+_found = code
+code = [p for p in _found if not _skip(p, root, ignore)]
+dropped = len(_found) - len(code)
 if not code:
     print("no-code"); raise SystemExit(0)
 ast = extract(code, cache_root=root)  # cached: only changed files re-parsed
@@ -67,11 +132,11 @@ comm = cluster(G); coh = score_all(G, comm)
 gods = god_nodes(G); surp = surprising_connections(G, comm)
 labels = {c: "Community " + str(c) for c in comm}
 qs = suggest_questions(G, comm, labels)
-to_json(G, comm, str(out / "graph.json"))
+to_json(G, comm, str(out / "graph.json"), force=True)  # deterministic full rebuild; intentional shrink when we drop vendor/built files (graphify still keeps a dated backup)
 rep = generate(G, comm, coh, labels, gods, surp, det, {"input": 0, "output": 0},
                str(root), suggested_questions=qs)
 (out / "GRAPH_REPORT.md").write_text(rep, encoding="utf-8")
-print("ok", G.number_of_nodes(), "nodes", G.number_of_edges(), "edges")
+print("ok", G.number_of_nodes(), "nodes", G.number_of_edges(), "edges", "dropped", dropped, "vendored/built")
 """
 
 
