@@ -102,6 +102,9 @@ export const api = {
     req<{ enabled: boolean; pending: number; skills_written: number; scanning: boolean; distilling: boolean;
           llm: { available: boolean; installing: boolean; error: string; model_pct: number; step: string } }>("/api/autolearn/status"),
   autolearnRun: () => req<{ started: boolean }>("/api/autolearn/run", { method: "POST" }),
+  claudeLimits: () =>
+    req<{ ok: boolean; limits: { kind: string; label: string; model: string; percent: number; resets_at: string }[] }>(
+      "/api/auth/claude/limits"),
   // voice input (local Whisper) — status/enable are JSON; transcribe is multipart (raw fetch).
   voiceStatus: () =>
     req<{ installed: boolean; installing: boolean; install_error: string; ready: boolean; loading: boolean; device: string; model: string; worker_error: string; task: string }>("/api/voice/status"),

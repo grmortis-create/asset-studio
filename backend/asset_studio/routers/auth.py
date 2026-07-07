@@ -24,3 +24,9 @@ def claude_login():
 def claude_recheck():
     """Re-verify auth (after the user logs in) and return the refreshed status."""
     return claude_auth.recheck()
+
+
+@router.get("/claude/limits")
+def claude_limits():
+    """Live usage-limit buckets (5h session / weekly / per-model e.g. Fable) — for the top bar."""
+    return claude_auth.usage_limits()

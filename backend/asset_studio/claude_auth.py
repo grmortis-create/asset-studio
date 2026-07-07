@@ -18,6 +18,7 @@ import re
 import subprocess
 import threading
 import time
+import urllib.request
 from pathlib import Path
 from typing import Optional
 
@@ -40,6 +41,45 @@ def _creds() -> dict:
         return d.get("claudeAiOauth") or d
     except Exception:
         return {}
+
+
+_USAGE_CACHE: dict = {"ts": 0.0, "data": None}
+
+
+def usage_limits() -> dict:
+    """The account's live rate-limit buckets (5h session, weekly all-models, weekly
+    per-model e.g. Fable) from Anthropic's OAuth usage API — the same numbers the CLI's
+    /usage shows. Cached 60s so UI polling costs one HTTP call a minute at most."""
+    now = time.time()
+    if _USAGE_CACHE["data"] is not None and now - _USAGE_CACHE["ts"] < 60:
+        return _USAGE_CACHE["data"]
+    out: dict = {"ok": False, "limits": []}
+    tok = _creds().get("accessToken")
+    if tok:
+        try:
+            req = urllib.request.Request(
+                "https://api.anthropic.com/api/oauth/usage",
+                headers={"Authorization": f"Bearer {tok}",
+                         "anthropic-beta": "oauth-2025-04-20", "User-Agent": "asset-studio"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                d = json.loads(r.read().decode("utf-8", "ignore"))
+            lims = []
+            for l in d.get("limits") or []:
+                kind = l.get("kind") or ""
+                model = ((((l.get("scope") or {}).get("model")) or {}).get("display_name") or "")
+                label = ("5h session" if kind == "session"
+                         else f"{model} · week" if model
+                         else "All models · week" if kind == "weekly_all" else kind)
+                lims.append({"kind": kind, "label": label, "model": model,
+                             "percent": int(round(float(l.get("percent") or 0))),
+                             "resets_at": l.get("resets_at") or ""})
+            out = {"ok": True, "limits": lims}
+        except Exception as e:
+            out = {"ok": False, "limits": [], "error": str(e)[:200]}
+            if "401" in str(e):
+                verify_soon("usage-limits")
+    _USAGE_CACHE.update(ts=now, data=out)
+    return out
 
 
 def report_error(source: str, message: str = "") -> None:
