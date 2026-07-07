@@ -60,6 +60,7 @@ export function ChatComposer({
   // graphify install/health — the Studio installs it itself (self-contained venv), so show the real
   // state (installing… / ready / failed) instead of the old "enable it and hope" with no feedback.
   const [gpyStatus, setGpyStatus] = useState<{ available: boolean; installing: boolean; error: string } | null>(null);
+  const [alStatus, setAlStatus] = useState<Awaited<ReturnType<typeof api.autolearnStatus>> | null>(null);
   // voice input mode: "translate" = any speech → English (incl. Greek); "transcribe" = keep spoken language
   const [voiceTask, setVoiceTask] = useState(() => localStorage.getItem("cc-voice-task") || "translate");
   const [agentId, setAgentId] = useState(() => localStorage.getItem("cc-agent") || "claude");
@@ -352,7 +353,8 @@ export function ChatComposer({
     const v = !autolearn;
     setAutolearn(v); localStorage.setItem("cc-autolearn", v ? "1" : "0");
     api.updateSettings({ cc_autolearn: v }).catch(() => {});
-    toast(v ? "Auto-learn on — I'll save validated learnings as skills (studio-ui/game/backend/general)" : "Auto-learn off", v ? "ok" : "info");
+    toast(v ? "Auto-learn on — mining your sessions for validated learnings (zero tokens, local LLM); new skills land under learned-* in the Skills tab"
+            : "Auto-learn off — mining, installs and the local model all stop", v ? "ok" : "info");
   }
   function toggleMemory() {
     const v = !memory;
@@ -380,6 +382,19 @@ export function ChatComposer({
     f(); iv = window.setInterval(() => { if (!document.hidden) f(); }, 4000);
     return () => { alive = false; window.clearInterval(iv); };
   }, [graphify]);
+  // While auto-learn is on, poll the zero-token miner's status (pending candidates, local-LLM
+  // install progress, skills written) so the toggle can show what it's doing.
+  useEffect(() => {
+    if (!autolearn) { setAlStatus(null); return; }
+    let alive = true;
+    const f = async () => {
+      const s = await api.autolearnStatus().catch(() => null);
+      if (alive && s) setAlStatus(s);
+    };
+    f();
+    const iv = window.setInterval(() => { if (!document.hidden) f(); }, 8000);
+    return () => { alive = false; window.clearInterval(iv); };
+  }, [autolearn]);
 
   // switching projects (the Workspace reuses one composer) — reset & re-derive real state
   useEffect(() => {
@@ -677,11 +692,21 @@ export function ChatComposer({
         <button className={btn} title={`${model}${agentId === "claude" ? ` · ${effort} · ${mode}` : ""}`} onClick={() => { setCfg((v) => !v); setAgentMenu(false); }}>
           <SlidersHorizontal size={15} />
         </button>
-        {/* auto-learn toggle — saves validated learnings as skills (no /save-learnings needed) */}
+        {/* auto-learn toggle — zero-token mining of validated learnings into skills (local
+            harvester + local LLM polisher; Claude's in-session saving stays as a bonus layer) */}
         {agentId === "claude" && (
-          <button className={cls(btn, autolearn && "!text-brand !border-brand/50 !bg-brand/10")} onClick={toggleAutolearn}
-            title={autolearn ? "Auto-learn ON — saving validated learnings as skills (click to turn off)" : "Auto-learn OFF — turn on to auto-save learnings as skills"}>
+          <button className={cls(btn, "relative", autolearn && "!text-brand !border-brand/50 !bg-brand/10")} onClick={toggleAutolearn}
+            title={!autolearn
+              ? "Auto-learn OFF — turn on to mine your sessions for validated learnings and save them as skills (zero tokens: local harvester + local LLM)"
+              : alStatus?.llm?.installing
+                ? `Auto-learn ON — setting up the local model (${alStatus.llm.step || "installing"}${alStatus.llm.model_pct ? ` ${alStatus.llm.model_pct}%` : ""}); mining continues meanwhile`
+                : alStatus
+                  ? `Auto-learn ON — ${alStatus.pending} learning${alStatus.pending === 1 ? "" : "s"} queued · ${alStatus.skills_written} saved this run · ${alStatus.llm.available ? "local LLM ready (Qwen3-4B, CPU)" : alStatus.llm.error ? "LLM unavailable — template mode" : "local LLM not set up yet"}`
+                  : "Auto-learn ON — mining sessions for validated learnings (zero tokens)"}>
             <GraduationCap size={15} />
+            {autolearn && (alStatus?.llm?.installing || alStatus?.distilling || alStatus?.scanning) && (
+              <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-warn animate-pulse" />
+            )}
           </button>
         )}
         <textarea ref={ta}

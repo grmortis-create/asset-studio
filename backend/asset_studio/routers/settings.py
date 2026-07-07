@@ -45,6 +45,14 @@ def update_settings(body: SettingsPatch):
             graphify_index.ensure_installed()
         except Exception:
             pass
+    # Same for auto-learn: flipping it ON immediately kicks a scan (and the local-LLM
+    # install if needed) so the first learned skills appear without waiting for the loop.
+    if body.patch.get("cc_autolearn"):
+        try:
+            from .. import autolearn
+            autolearn.run_now()
+        except Exception:
+            pass
     return result
 
 

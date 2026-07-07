@@ -21,6 +21,7 @@ from .jobs.queue import queue
 from .models import ProgressEvent, WSEventType
 from .routers import agent, catalog, jobs, mission, providers, system
 from .routers import auth as auth_router
+from .routers import autolearn as autolearn_router
 from .routers import chat as chat_router
 from .routers import services as services_router
 from .routers import settings as settings_router
@@ -46,7 +47,8 @@ for r in (system.router, providers.router, jobs.router, catalog.router,
           settings_router.router, agent.router, mission.router,
           services_router.router, setup_router.router, skills_router.router,
           uploads_router.router, workspace_router.router, chat_router.router,
-          workflows_router.router, auth_router.router, voice_router.router, ws.router):
+          workflows_router.router, auth_router.router, voice_router.router,
+          autolearn_router.router, ws.router):
     app.include_router(r)
 
 
@@ -113,6 +115,14 @@ async def _startup():
     try:
         from . import voice
         await asyncio.get_running_loop().run_in_executor(None, voice.reap_orphans)
+    except Exception:
+        pass
+    # Zero-token auto-learn: reap leftover distiller workers, then start the loop. The loop
+    # gates itself on the cc_autolearn toggle every tick — OFF costs one settings read per 20s.
+    try:
+        from . import autolearn
+        await asyncio.get_running_loop().run_in_executor(None, autolearn.reap_orphans)
+        autolearn.start_loop()
     except Exception:
         pass
     await queue.start()

@@ -98,6 +98,10 @@ export const api = {
     req<{ available: boolean; installing: boolean; error: string; venv: string }>("/api/graphify/status"),
   graphifyPrebuild: (path: string) =>
     req<{ scheduled: boolean }>("/api/graphify/prebuild", { method: "POST", body: JSON.stringify({ path }) }),
+  autolearnStatus: () =>
+    req<{ enabled: boolean; pending: number; skills_written: number; scanning: boolean; distilling: boolean;
+          llm: { available: boolean; installing: boolean; error: string; model_pct: number; step: string } }>("/api/autolearn/status"),
+  autolearnRun: () => req<{ started: boolean }>("/api/autolearn/run", { method: "POST" }),
   // voice input (local Whisper) — status/enable are JSON; transcribe is multipart (raw fetch).
   voiceStatus: () =>
     req<{ installed: boolean; installing: boolean; install_error: string; ready: boolean; loading: boolean; device: string; model: string; worker_error: string; task: string }>("/api/voice/status"),
