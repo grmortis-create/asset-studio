@@ -31,6 +31,11 @@ class EventBus:
     def unsubscribe(self, q: asyncio.Queue) -> None:
         self._subscribers.discard(q)
 
+    def subscriber_count(self) -> int:
+        """How many WS clients are listening — lets periodic producers (stats
+        broadcaster) skip work entirely when nobody is watching."""
+        return len(self._subscribers)
+
     def recent(self) -> list[ProgressEvent]:
         return list(self._history)
 

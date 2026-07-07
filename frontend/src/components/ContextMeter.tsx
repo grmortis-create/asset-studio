@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import type { ContextInfo } from "../types";
-import { cls } from "./ui";
+import { cls, pollWhileVisible } from "./ui";
 
 const k = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 100000 ? 0 : 1)}k` : String(n));
 
@@ -17,10 +17,8 @@ export function ContextMeter({ data, projectId, className, onCompact, refreshSig
     if (data) { setCtx(data); return; }
     if (!projectId) return;
     let alive = true;
-    const f = () => api.missionContext(projectId).then((c) => alive && setCtx(c)).catch(() => {});
-    f();
-    const iv = window.setInterval(f, 6000);
-    return () => { alive = false; window.clearInterval(iv); };
+    const stop = pollWhileVisible(() => api.missionContext(projectId).then((c) => alive && setCtx(c)).catch(() => {}), 6000);
+    return () => { alive = false; stop(); };
   }, [data, projectId]);
 
   // instant refresh + a short follow-up burst so the bar catches the drop the
@@ -41,7 +39,7 @@ export function ContextMeter({ data, projectId, className, onCompact, refreshSig
     read();
     const onEvt = () => read();
     window.addEventListener("cc-agent", onEvt);
-    const iv = window.setInterval(read, 2000);
+    const iv = window.setInterval(() => { if (!document.hidden) read(); }, 2000);
     return () => { window.removeEventListener("cc-agent", onEvt); window.clearInterval(iv); };
   }, []);
 

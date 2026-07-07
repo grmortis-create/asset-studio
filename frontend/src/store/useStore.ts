@@ -58,6 +58,9 @@ interface AppState {
   jobs: Record<string, Job>;        // live/known jobs by id
   recentAssets: Asset[];            // newest asset_created first
   agentRuns: Record<string, any>;
+  // live Claude-session state pushed over WS per project (SessionFeed renders from this
+  // the instant it arrives; `at` lets consumers detect a stale/broken push and fall back)
+  ccLive: Record<string, { state: any; at: number }>;
 
   toasts: Toast[];
   toast: (message: string, kind?: Toast["kind"]) => void;
@@ -139,6 +142,7 @@ export const useStore = create<AppState>((set, get) => ({
   jobs: {},
   recentAssets: [],
   agentRuns: {},
+  ccLive: {},
 
   toasts: [],
   toast: (message, kind = "info") => {
@@ -200,6 +204,12 @@ export const useStore = create<AppState>((set, get) => ({
         const d = ev.data || {};
         if (d.run_id)
           set({ agentRuns: { ...s.agentRuns, [d.run_id]: { ...s.agentRuns[d.run_id], ...d } } });
+        break;
+      }
+      case "cc_live": {
+        const d = ev.data || {};
+        if (d.project_id)
+          set({ ccLive: { ...s.ccLive, [d.project_id]: { state: d, at: Date.now() } } });
         break;
       }
       default:

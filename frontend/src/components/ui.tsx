@@ -13,6 +13,19 @@ export function ccClaudePref(kind: "model" | "effort" | "mode", fallback: string
   return localStorage.getItem(`cc-${kind}-claude`) ?? localStorage.getItem(`cc-${kind}`) ?? fallback;
 }
 
+// Poll only while the window is actually visible. Every UI poll must go through this (or guard
+// itself with document.hidden): when the app is minimized / in the tray, a dozen interval loops
+// otherwise keep hammering the backend forever — pure waste, felt as CPU while gaming. Skipped
+// ticks don't queue; on refocus it fires once immediately so the UI catches up instantly.
+// Returns a cleanup fn, so it drops into useEffect as `return pollWhileVisible(load, 5000)`.
+export function pollWhileVisible(fn: () => void, ms: number, opts?: { immediate?: boolean }): () => void {
+  if (opts?.immediate !== false) fn();
+  const iv = window.setInterval(() => { if (!document.hidden) fn(); }, ms);
+  const onVis = () => { if (!document.hidden) fn(); };
+  document.addEventListener("visibilitychange", onVis);
+  return () => { window.clearInterval(iv); document.removeEventListener("visibilitychange", onVis); };
+}
+
 export function humanBytes(n?: number | null): string {
   if (!n) return "0 B";
   const u = ["B", "KB", "MB", "GB"];

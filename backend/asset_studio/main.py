@@ -63,8 +63,12 @@ async def _stats_broadcaster():
     loop = asyncio.get_running_loop()
     while True:
         try:
-            stats = await loop.run_in_executor(None, collect)
-            await bus.publish(ProgressEvent(type=WSEventType.stats, data=stats.model_dump()))
+            # Nobody connected (window closed / minimized to tray) → skip entirely: no
+            # nvidia-smi shell-out, no publish. ~43k GPU-driver wakeups/day saved while
+            # idle, and nothing competing with a running game.
+            if bus.subscriber_count() > 0:
+                stats = await loop.run_in_executor(None, collect)
+                await bus.publish(ProgressEvent(type=WSEventType.stats, data=stats.model_dump()))
         except Exception:
             pass
         await asyncio.sleep(2.0)
@@ -81,7 +85,9 @@ async def _availability_warmer():
             await loop.run_in_executor(None, registry.warm_availability)
         except Exception:
             pass
-        await asyncio.sleep(25.0)
+        # UI open → keep availability snappy; nobody watching → a slow heartbeat is
+        # plenty (REST calls still get the cached result on demand).
+        await asyncio.sleep(25.0 if bus.subscriber_count() > 0 else 120.0)
 
 
 @app.on_event("startup")

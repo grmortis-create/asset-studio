@@ -167,7 +167,8 @@ export type WSEventType =
   | "job_log"
   | "asset_created"
   | "stats"
-  | "agent_update";
+  | "agent_update"
+  | "cc_live";
 
 export interface WSEvent {
   type: WSEventType;

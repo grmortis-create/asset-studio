@@ -58,7 +58,9 @@ class _Live:
                  # live streaming of the visible answer + the per-block token baseline + block kind
                  "cur_text", "cur_block_base", "cur_kind",
                  # True while the current turn is a /compact (so the UI shows "Compacting…")
-                 "compacting")
+                 "compacting",
+                 # WS push throttle: last publish ts + "a message just completed" flag
+                 "last_pub", "msg_done")
 
     def __init__(self, project_id: str, proc: subprocess.Popen, logf, sig: tuple,
                  session_id: Optional[str]):
@@ -82,6 +84,8 @@ class _Live:
         self.cur_block_base = 0      # cur_tokens banked when this content block started
         self.cur_kind = ""           # current content-block type: thinking / text / tool_use
         self.compacting = False      # this turn is a /compact — show "Compacting…" not "Working…"
+        self.last_pub = 0.0          # last cc_live WS publish (throttles the push to ~7/s)
+        self.msg_done = False        # a message completed since the last publish → push NOW
 
 MODELS = ["default", "claude-fable-5", "opus", "sonnet", "haiku"]
 PERMISSION_MODES = ["default", "plan", "acceptEdits", "bypassPermissions"]
@@ -583,6 +587,7 @@ def _live_progress(live: "_Live", typ: str, ev: dict) -> None:
                 live.cur_block_base = 0
                 live.cur_text = ""    # the completed message now lands in the transcript the feed tails
                 live.cur_kind = ""
+                live.msg_done = True  # → force the next WS push so the feed pulls the transcript NOW
     except Exception:
         pass
 
@@ -607,6 +612,26 @@ def live_state(project_id: str) -> dict:
         kind = live.cur_kind if busy else ""
     return {"working": busy, "tokens": int(tokens), "activity": activity, "compacting": compacting,
             "elapsed": round(elapsed, 1), "text": text, "kind": kind}
+
+
+def _publish_live(live: "_Live", force: bool = False) -> None:
+    """Push this session's live state to WS clients so the chat updates the instant Claude
+    does — no polling latency. Throttled to ~7/s per project (forced on turn start/end and
+    message completion). MUST be called OUTSIDE live.lock: live_state() re-acquires it.
+    Nobody connected → skip; the HTTP polling fallback still works."""
+    now = time.time()
+    if not force and (now - live.last_pub) < 0.15:
+        return
+    live.last_pub = now
+    try:
+        from .events import bus
+        from .models import ProgressEvent, WSEventType
+        if bus.subscriber_count() > 0:
+            bus.publish_threadsafe(ProgressEvent(
+                type=WSEventType.cc_live,
+                data={"project_id": live.project_id, **live_state(live.project_id)}))
+    except Exception:
+        pass
 
 
 def _live_reader(live: "_Live") -> None:
@@ -657,12 +682,16 @@ def _live_reader(live: "_Live") -> None:
                         claude_auth.report_ok("session")
                 except Exception:
                     pass
+                _publish_live(live, force=True)   # turn ended → clients update instantly
             elif typ in ("assistant", "user", "tool_use", "stream_event"):
                 with live.lock:
                     if not live.turn_active:    # first output of a turn → it consumed the queue
                         live.turn_active = True
                         live.outstanding = 0    # (live token/timer counters were set at write time)
                     _live_progress(live, typ, ev)
+                    push_now = live.msg_done
+                    live.msg_done = False
+                _publish_live(live, force=push_now)
     except Exception:
         pass
     finally:
@@ -728,6 +757,7 @@ def _write_msg(live: "_Live", text: str, compact: bool = False) -> bool:
                 live.cur_text = ""
                 live.cur_kind = ""
                 live.compacting = compact             # show "Compacting…" for the whole /compact turn
+        _publish_live(live, force=True)   # turn start ("Thinking…") shows the instant it's queued
         return True
     except Exception:
         with live.lock:

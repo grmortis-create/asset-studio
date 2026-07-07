@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { Bot, PackageOpen } from "lucide-react";
 import { api } from "../api/client";
-import { cls } from "./ui";
+import { useStore } from "../store/useStore";
+import { cls, pollWhileVisible } from "./ui";
 
 const fmtTok = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 const fmtTime = (s: number) => (s >= 60 ? `${Math.floor(s / 60)}m ${Math.floor(s % 60)}s` : `${s.toFixed(0)}s`);
@@ -23,23 +24,39 @@ export function WorkingPulse({ working, projectId, className }: {
   const prevAgents = useRef(0);
   const baseElapsed = useRef(0);             // backend `elapsed` captured at the last poll
   const baseAt = useRef(0);                  // performance.now() at the last poll (for smoothing)
+  // live state pushed over WS as Claude works — renders instantly, and while pushes are
+  // fresh the HTTP fallback poll below skips its fetches entirely
+  const ccPush = useStore((s) => (projectId ? s.ccLive[projectId] : undefined));
+  const wsAt = useRef(0);
 
-  // fast live poll: tokens + activity + elapsed (instant, reads the live session directly)
+  function applyLive(s: any) {
+    setLive(s.working);
+    setTokens(s.tokens || 0);
+    setActivity(s.activity || "");
+    setCompacting(!!s.compacting);
+    baseElapsed.current = s.elapsed || 0;
+    baseAt.current = performance.now();
+  }
+  const applyRef = useRef(applyLive);
+  applyRef.current = applyLive;
+
+  useEffect(() => {
+    if (!projectId || !ccPush) return;
+    wsAt.current = ccPush.at;
+    applyRef.current(ccPush.state);
+  }, [ccPush, projectId]);
+
+  // fallback live poll: tokens + activity + elapsed (skipped while WS pushes are fresh
+  // or the window is hidden — no HTTP when nobody can see the pulse)
   useEffect(() => {
     if (projectId === undefined) { setLive(!!working); return; }
     let alive = true;
     let timer = 0;
     const loop = async () => {
+      if (document.hidden || Date.now() - wsAt.current < 2500) { timer = window.setTimeout(loop, 1500); return; }
       const s = await api.liveState(projectId).catch(() => null);
       if (!alive) return;
-      if (s) {
-        setLive(s.working);
-        setTokens(s.tokens || 0);
-        setActivity(s.activity || "");
-        setCompacting(!!s.compacting);
-        baseElapsed.current = s.elapsed || 0;
-        baseAt.current = performance.now();
-      }
+      if (s) applyRef.current(s);
       timer = window.setTimeout(loop, s && s.working ? 600 : 1500);  // snappy while working
     };
     loop();
@@ -50,22 +67,20 @@ export function WorkingPulse({ working, projectId, className }: {
   useEffect(() => {
     if (projectId === undefined) return;
     let alive = true;
-    const f = () => api.missionContext(projectId).then((c) => {
+    const stop = pollWhileVisible(() => api.missionContext(projectId).then((c) => {
       if (!alive) return;
       const n = c.agents_active || 0;
       if (n > prevAgents.current) setSpawn((x) => x + 1);
       prevAgents.current = n;
       setAgents(n);
-    }).catch(() => {});
-    f();
-    const iv = window.setInterval(f, 4000);
-    return () => { alive = false; window.clearInterval(iv); };
+    }).catch(() => {}), 4000);
+    return () => { alive = false; stop(); };
   }, [projectId]);
 
   // smooth ticking clock while live, so the elapsed timer moves between polls
   useEffect(() => {
     if (!live) return;
-    const iv = window.setInterval(() => setTick((n) => n + 1), 250);
+    const iv = window.setInterval(() => { if (!document.hidden) setTick((n) => n + 1); }, 250);
     return () => window.clearInterval(iv);
   }, [live]);
 

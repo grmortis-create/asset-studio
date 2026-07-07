@@ -73,6 +73,44 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
   const burstUntil = useRef(0);                   // send-burst window: poll the live state HOT until this ts
   const pokeLive = useRef<() => void>(() => {});  // forces the live loop to run an iteration right now
   const toast = useStore((s) => s.toast);
+  // live state PUSHED over WS as Claude streams — zero polling latency. While pushes are
+  // fresh the HTTP live poll below stands down entirely (it stays as the fallback).
+  const ccPush = useStore((s) => s.ccLive[id]);
+  const wsAt = useRef(0);                         // when the last WS push for this project landed
+  const prevHadText = useRef(false);              // detect a mid-turn message completing (text resets)
+
+  // Apply a live-state snapshot (same shape from WS push or HTTP poll) to the overlay.
+  function applyLive(s: any) {
+    if (s.working) {
+      if (handoffTimer.current) { window.clearTimeout(handoffTimer.current); handoffTimer.current = null; }
+      setLiveText(s.text || "");
+      setLiveWorking(true);
+      // a message completed mid-turn (its live text reset) → pull the transcript NOW so the
+      // persisted message replaces the overlay in one frame instead of on the next slow poll
+      if (!s.text && prevHadText.current) loadRef.current();
+    } else {
+      // Turn ended: KEEP the streamed answer on screen (sticky) and pull the transcript NOW so
+      // the persisted message replaces it in one frame — no blink, no upward scroll jump. The
+      // render hides the overlay the instant the message lands; this timer is just a safety net.
+      if (prevLiveWorking.current) {
+        loadRef.current();
+        if (handoffTimer.current) window.clearTimeout(handoffTimer.current);
+        handoffTimer.current = window.setTimeout(() => setLiveText(""), 5000);
+      }
+      setLiveWorking(false);
+    }
+    prevLiveWorking.current = !!s.working;
+    prevHadText.current = !!s.text;
+  }
+  const applyLiveRef = useRef(applyLive);
+  applyLiveRef.current = applyLive;
+
+  // WS push → apply instantly (the moment Claude types, not a poll-interval later)
+  useEffect(() => {
+    if (!id || fresh || !ccPush) return;
+    wsAt.current = ccPush.at;
+    applyLiveRef.current(ccPush.state);
+  }, [ccPush, id, fresh]);
 
   // edit a past prompt & restart from there (like editing a message on the web): truncate
   // the conversation at that message and resume from the edited text. Optionally roll files back.
@@ -135,9 +173,15 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
     // as close to instant as polling allows while generating; back off when idle/deep history
     // liveWorking counts too: the in-memory stream flags a turn ~seconds before the transcript's
     // own `working` flips, so without it the first tool events of a fresh turn poll at idle cadence.
-    const delay = limit > 800 ? 8000 : (working || liveWorking) ? 300 : fast ? 900 : active ? 2500 : 12000;
-    const iv = window.setInterval(load, delay);
-    return () => { alive = false; window.clearInterval(iv); };
+    // With WS push live (message completions force an instant transcript pull via applyLive) the
+    // hot cadence can relax 300→900ms — fewer transcript re-parses, and nothing feels slower.
+    const hotMs = useStore.getState().wsConnected ? 900 : 300;
+    const delay = limit > 800 ? 8000 : (working || liveWorking) ? hotMs : fast ? 900 : active ? 2500 : 12000;
+    // skip ticks while the window is hidden (minimized/tray); catch up the instant it's visible
+    const iv = window.setInterval(() => { if (!document.hidden) load(); }, delay);
+    const onVis = () => { if (!document.hidden) load(); };
+    document.addEventListener("visibilitychange", onVis);
+    return () => { alive = false; window.clearInterval(iv); document.removeEventListener("visibilitychange", onVis); };
   }, [id, active, fast, limit, working, liveWorking, session, fresh]);
 
   // Live stream poll: the visible answer being written THIS instant + whether a turn is live.
@@ -150,30 +194,19 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
     let gen = 0;   // a poke() supersedes any in-flight iteration so two chains never run at once
     const loop = async () => {
       const g = ++gen;
+      // hidden window → no HTTP at all; WS pushes still land via the store when they matter
+      if (document.hidden) { timer = window.setTimeout(loop, 1500); return; }
+      // WS is streaming this session right now → stand down (the push effect renders it with
+      // zero latency); this loop silently takes over again the moment pushes stop coming.
+      if (Date.now() - wsAt.current < 2500) { timer = window.setTimeout(loop, 1200); return; }
       const s = await api.liveState(id).catch(() => null);
       if (!alive || g !== gen) return;
-      if (s) {
-        if (s.working) {
-          if (handoffTimer.current) { window.clearTimeout(handoffTimer.current); handoffTimer.current = null; }
-          setLiveText(s.text || "");
-          setLiveWorking(true);
-        } else {
-          // Turn ended: KEEP the streamed answer on screen (sticky) and pull the transcript NOW so
-          // the persisted message replaces it in one frame — no blink, no upward scroll jump. The
-          // render hides the overlay the instant the message lands; this timer is just a safety net.
-          if (prevLiveWorking.current) {
-            loadRef.current();
-            if (handoffTimer.current) window.clearTimeout(handoffTimer.current);
-            handoffTimer.current = window.setTimeout(() => setLiveText(""), 5000);
-          }
-          setLiveWorking(false);
-        }
-        prevLiveWorking.current = !!s.working;
-      }
+      if (s) applyLiveRef.current(s);
       // cadence: writing → 5 fps; just sent (burst window) → hot, so the first words of the answer
-      // appear the instant they exist; idle → snappy enough that a turn started elsewhere shows fast.
+      // appear the instant they exist; idle → snappy enough that a turn started elsewhere shows fast
+      // (relaxed when WS is connected, since a new turn announces itself with a pushed event).
       const hot = Date.now() < burstUntil.current;
-      timer = window.setTimeout(loop, s && s.working ? 200 : hot ? 150 : 700);
+      timer = window.setTimeout(loop, s && s.working ? 200 : hot ? 150 : useStore.getState().wsConnected ? 2000 : 700);
     };
     pokeLive.current = () => { window.clearTimeout(timer); loop(); };
     loop();

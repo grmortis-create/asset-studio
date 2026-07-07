@@ -12,6 +12,7 @@ export default function StatusBar() {
   // fallback polling if WS stats are not arriving
   useEffect(() => {
     const id = setInterval(async () => {
+      if (document.hidden) return;
       if (!useStore.getState().stats) {
         try {
           useStore.setState({ stats: await api.systemStats() });

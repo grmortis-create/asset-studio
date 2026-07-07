@@ -97,7 +97,7 @@ export default function Workspace() {
       setBusyMap(next);
     }).catch(() => {});
     tick();
-    const iv = window.setInterval(tick, 1500);
+    const iv = window.setInterval(() => { if (!document.hidden) tick(); }, 1500);
     return () => { alive = false; window.clearInterval(iv); };
   }, [activeRoot?.id]);
   // opening a workspace clears its "unseen" → back to idle
@@ -320,6 +320,7 @@ export default function Workspace() {
     if (tabs.length === 0) return;
     let alive = true;
     const iv = window.setInterval(async () => {
+      if (document.hidden) return;   // nothing visible to live-sync — skip the stat round
       for (const t of tabs) {
         if (t.kind !== "text") continue;
         try {
@@ -370,8 +371,10 @@ export default function Workspace() {
         }
       } catch { /* backend busy — retry next tick */ }
     };
-    const iv = window.setInterval(tick, 1000);
-    return () => { alive = false; window.clearInterval(iv); };
+    const iv = window.setInterval(() => { if (!document.hidden) tick(); }, 1000);
+    const onVis = () => { if (!document.hidden) tick(); };   // catch up instantly on refocus
+    document.addEventListener("visibilitychange", onVis);
+    return () => { alive = false; window.clearInterval(iv); document.removeEventListener("visibilitychange", onVis); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeRoot]);
 
@@ -796,7 +799,7 @@ function PromptHistory({ root }: { root: WorkspaceRoot }) {
       setPrompts(items);
     }).catch(() => {});
     load();
-    const iv = window.setInterval(load, 5000);
+    const iv = window.setInterval(() => { if (!document.hidden) load(); }, 5000);
     return () => { alive = false; window.clearInterval(iv); };
   }, [root.id]);
 

@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { Suspense, lazy, useEffect } from "react";
 import ClaudeLoginModal from "./components/ClaudeLoginModal";
 import StatusBar from "./components/StatusBar";
 import Toasts from "./components/Toasts";
@@ -6,47 +6,42 @@ import TopNav from "./components/TopNav";
 import UpdateBanner from "./components/UpdateBanner";
 import { cls } from "./components/ui";
 import { tabFromPath, useStore } from "./store/useStore";
-import { Gauge } from "lucide-react";
+import { Gauge, Loader2 } from "lucide-react";
 
-import Dashboard from "./pages/Dashboard";
-import MissionControl from "./pages/MissionControl";
-import Workspace from "./pages/Workspace";
-import Workflows from "./pages/Workflows";
-import AskAI from "./pages/AskAI";
-import ImageStudio from "./pages/ImageStudio";
-import Studio2D from "./pages/Studio2D";
-import Studio3D from "./pages/Studio3D";
-import Texture from "./pages/Texture";
-import Rig from "./pages/Rig";
-import Pipeline from "./pages/Pipeline";
-import Catalog from "./pages/Catalog";
-import Jobs from "./pages/Jobs";
-import Compare from "./pages/Compare";
-import Servers from "./pages/Servers";
-import Settings from "./pages/Settings";
-
-const PAGES: Record<string, React.FC> = {
-  dashboard: Dashboard,
-  mission: MissionControl,
-  workspace: Workspace,
-  workflows: Workflows,
-  chat: AskAI,
-  image: ImageStudio,
-  studio2d: Studio2D,
-  studio3d: Studio3D,
-  texture: Texture,
-  rig: Rig,
-  pipeline: Pipeline,
-  catalog: Catalog,
-  jobs: Jobs,
-  compare: Compare,
-  servers: Servers,
-  settings: Settings,
+// Pages are lazy-loaded so the window opens fast: only the visited tab's code is
+// parsed (the eager bundle was one 5.4 MB chunk — every tab, paid up front). Vite
+// splits each import() into its own cached chunk; switching tabs after the first
+// visit is instant.
+const PAGES: Record<string, React.LazyExoticComponent<React.FC>> = {
+  dashboard: lazy(() => import("./pages/Dashboard")),
+  mission: lazy(() => import("./pages/MissionControl")),
+  workspace: lazy(() => import("./pages/Workspace")),
+  workflows: lazy(() => import("./pages/Workflows")),
+  chat: lazy(() => import("./pages/AskAI")),
+  image: lazy(() => import("./pages/ImageStudio")),
+  studio2d: lazy(() => import("./pages/Studio2D")),
+  studio3d: lazy(() => import("./pages/Studio3D")),
+  texture: lazy(() => import("./pages/Texture")),
+  rig: lazy(() => import("./pages/Rig")),
+  pipeline: lazy(() => import("./pages/Pipeline")),
+  catalog: lazy(() => import("./pages/Catalog")),
+  jobs: lazy(() => import("./pages/Jobs")),
+  compare: lazy(() => import("./pages/Compare")),
+  servers: lazy(() => import("./pages/Servers")),
+  settings: lazy(() => import("./pages/Settings")),
 };
+
+function PageLoading() {
+  return (
+    <div className="h-full min-h-[40vh] flex items-center justify-center text-muted">
+      <Loader2 size={18} className="animate-spin" />
+    </div>
+  );
+}
 
 export default function App() {
   const tab = useStore((s) => s.tab);
-  const Page = PAGES[tab] || Dashboard;
+  const Page = PAGES[tab] || PAGES.dashboard;
   const showStatusBar = useStore((s) => s.showStatusBar);
   const setShowStatusBar = useStore((s) => s.setShowStatusBar);
   useEffect(() => {
@@ -60,13 +55,15 @@ export default function App() {
     <div className="h-screen flex flex-col bg-bg text-text">
       <TopNav />
       <main className={cls("flex-1 min-h-0", fullBleed ? "overflow-hidden" : "overflow-y-auto")}>
-        {fullBleed ? (
-          <Page />
-        ) : (
-          <div className={fullWidth ? "px-3 py-4" : "max-w-[1500px] mx-auto p-4"}>
+        <Suspense fallback={<PageLoading />}>
+          {fullBleed ? (
             <Page />
-          </div>
-        )}
+          ) : (
+            <div className={fullWidth ? "px-3 py-4" : "max-w-[1500px] mx-auto p-4"}>
+              <Page />
+            </div>
+          )}
+        </Suspense>
       </main>
       {showStatusBar ? (
         <StatusBar />

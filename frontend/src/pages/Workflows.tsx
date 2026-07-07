@@ -101,7 +101,7 @@ function useTick(on: boolean) {
   const [, set] = useState(0);
   useEffect(() => {
     if (!on) return;
-    const iv = window.setInterval(() => set((n) => n + 1), 250);
+    const iv = window.setInterval(() => { if (!document.hidden) set((n) => n + 1); }, 250);
     return () => window.clearInterval(iv);
   }, [on]);
 }
@@ -124,6 +124,7 @@ export default function Workflows() {
     let alive = true;
     let timer = 0;
     const loop = async () => {
+      if (document.hidden) { timer = window.setTimeout(loop, 2000); return; }
       const r = await api.workflows(120).catch(() => null);
       if (!alive) return;
       if (r) {
@@ -145,6 +146,7 @@ export default function Workflows() {
     let alive = true;
     let timer = 0;
     const loop = async () => {
+      if (document.hidden) { timer = window.setTimeout(loop, 2000); return; }
       const d = await api.workflow(sel.pid, sel.rid).catch(() => null);
       if (!alive) return;
       if (d) setDetail(d);

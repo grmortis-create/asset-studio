@@ -248,6 +248,7 @@ export function ChatComposer({
   function startPoll() {
     if (poll.current) window.clearInterval(poll.current);
     poll.current = window.setInterval(async () => {
+      if (document.hidden) return;   // resume on refocus; the next tick settles the chips
       const s = await api.sessionSending(projectId).catch(() => null);
       if (!s) return;
       if (s.sending) { setSending(true); onSendingChange?.(true); }
@@ -346,7 +347,7 @@ export function ChatComposer({
   function cancelSched(id: string) { api.scheduleCancel(id).then(() => loadSched()).catch(() => {}); }
 
   // keep the scheduled badge fresh (jobs fire on their own on the backend)
-  useEffect(() => { loadSched(); const iv = window.setInterval(loadSched, 30000); return () => window.clearInterval(iv); }, []);
+  useEffect(() => { loadSched(); const iv = window.setInterval(() => { if (!document.hidden) loadSched(); }, 30000); return () => window.clearInterval(iv); }, []);
   function toggleAutolearn() {
     const v = !autolearn;
     setAutolearn(v); localStorage.setItem("cc-autolearn", v ? "1" : "0");
@@ -376,7 +377,7 @@ export function ChatComposer({
       setGpyStatus(s);
       if (s.available && !s.installing) window.clearInterval(iv);
     };
-    f(); iv = window.setInterval(f, 4000);
+    f(); iv = window.setInterval(() => { if (!document.hidden) f(); }, 4000);
     return () => { alive = false; window.clearInterval(iv); };
   }, [graphify]);
 

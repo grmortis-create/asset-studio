@@ -153,6 +153,7 @@ class WSEventType(str, Enum):
     asset_created = "asset_created"
     stats = "stats"
     agent_update = "agent_update"
+    cc_live = "cc_live"          # live Claude-session progress, pushed as it streams
 
 
 class ProgressEvent(BaseModel):

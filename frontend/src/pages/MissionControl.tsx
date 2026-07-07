@@ -161,13 +161,13 @@ export default function MissionControl() {
     api.claudeStatus().then((s) => setClaudeOk(s.available)).catch(() => {});
     const f = () => api.missionUsage().then(setUsage).catch(() => {});
     f();
-    const uiv = window.setInterval(f, 60000);
+    const uiv = window.setInterval(() => { if (!document.hidden) f(); }, 60000);
     return () => window.clearInterval(uiv);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useEffect(() => {
     if (timer.current) window.clearInterval(timer.current);
-    if (auto) timer.current = window.setInterval(() => { if (!interacting.current) load(false); }, REFRESH_MS);
+    if (auto) timer.current = window.setInterval(() => { if (!interacting.current && !document.hidden) load(false); }, REFRESH_MS);
     return () => {
       if (timer.current) window.clearInterval(timer.current);
     };
@@ -798,7 +798,7 @@ function ProjectFeed({ id, active, fast, onAnswer }: { id: string; active: boole
     let alive = true;
     const load = () => api.missionFeed(id, limit).then((r) => alive && setEvents(r.lines)).catch(() => {});
     load();
-    const iv = window.setInterval(load, fast ? 1500 : active ? 4000 : 12000);
+    const iv = window.setInterval(() => { if (!document.hidden) load(); }, fast ? 1500 : active ? 4000 : 12000);
     return () => { alive = false; window.clearInterval(iv); };
   }, [id, active, fast, limit]);
 

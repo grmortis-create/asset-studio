@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Cpu } from "lucide-react";
 import { api } from "../api/client";
-import { ccClaudePref, cls } from "./ui";
+import { ccClaudePref, cls, pollWhileVisible } from "./ui";
 
 function friendlyModel(id: string): string {
   const m = (id || "").toLowerCase();
@@ -34,15 +34,13 @@ export function ModelBadge({ model: modelProp, projectId, className }: {
     if (modelProp !== undefined) { setModel(modelProp); return; }
     if (!projectId) return;
     let alive = true;
-    const f = () => api.missionContext(projectId).then((c) => alive && setModel(c.model || "")).catch(() => {});
-    f();
-    const iv = window.setInterval(f, 10000);
-    return () => { alive = false; window.clearInterval(iv); };
+    const stop = pollWhileVisible(() => api.missionContext(projectId).then((c) => alive && setModel(c.model || "")).catch(() => {}), 10000);
+    return () => { alive = false; stop(); };
   }, [modelProp, projectId]);
 
   // re-read the composer's effort/model selection periodically (no store dependency)
   useEffect(() => {
-    const iv = window.setInterval(() => setTick((t) => t + 1), 3000);
+    const iv = window.setInterval(() => { if (!document.hidden) setTick((t) => t + 1); }, 3000);
     return () => window.clearInterval(iv);
   }, []);
 

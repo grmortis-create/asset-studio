@@ -34,7 +34,7 @@ export default function Servers() {
   useEffect(() => {
     load();
     api.settings().then((s) => setAutoStart(s.auto_start_services !== false)).catch(() => {});
-    timer.current = window.setInterval(load, 3000);
+    timer.current = window.setInterval(() => { if (!document.hidden) load(); }, 3000);
     return () => {
       if (timer.current) window.clearInterval(timer.current);
     };
