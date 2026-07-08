@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Gauge } from "lucide-react";
 import { api } from "../api/client";
 import type { UsageSummary } from "../types";
-import { cls } from "./ui";
+import { cls, pollWhileVisible } from "./ui";
 
 const fmtDur = (s: number) => {
   if (s < 3600) return `${Math.round(s / 60)}m`;
@@ -16,12 +16,7 @@ const shortLabel = (key: string) =>
 // Self-contained plan-usage bar (real /api/oauth/usage data, refreshed every 60s).
 export function UsageLimitsBar({ className }: { className?: string }) {
   const [usage, setUsage] = useState<UsageSummary | null>(null);
-  useEffect(() => {
-    const f = () => api.missionUsage().then(setUsage).catch(() => {});
-    f();
-    const iv = window.setInterval(f, 60000);
-    return () => window.clearInterval(iv);
-  }, []);
+  useEffect(() => pollWhileVisible(() => { api.missionUsage().then(setUsage).catch(() => {}); }, 60000), []);
 
   const wins = (usage?.windows || []).filter((w) => w.key === "session" || w.key === "weekly" || w.percent > 0);
   return (
@@ -35,7 +30,9 @@ export function UsageLimitsBar({ className }: { className?: string }) {
         {!usage ? (
           <span className="text-muted">loading…</span>
         ) : !usage.available ? (
-          <span className="text-warn truncate">{usage.error || "usage unavailable"}</span>
+          <span className="text-muted truncate" title={usage.error || ""}>
+            usage temporarily unavailable — retrying in the background
+          </span>
         ) : (
           wins.map((w) => {
             const pct = Math.max(0, Math.min(100, w.percent));

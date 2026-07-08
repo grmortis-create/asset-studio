@@ -640,19 +640,23 @@ export default function Workspace() {
               <div className="w-1 shrink-0 cursor-col-resize bg-line hover:bg-brand active:bg-brand transition-colors"
                 onPointerDown={startResize} title="Drag to resize" />
               <div className="shrink-0 flex flex-col min-w-0" style={{ width: editorW }}>
-                <div className="h-8 shrink-0 bg-panel border-b border-line flex items-stretch overflow-x-auto no-scrollbar">
-                  {tabs.map((t) => (
-                    <div key={t.path}
-                      className={cls("group flex items-center gap-1.5 px-3 border-r border-line cursor-pointer text-xs whitespace-nowrap",
-                        activePath === t.path ? "bg-bg text-text" : "bg-panel text-muted hover:text-text")}
-                      onClick={() => setActivePath(t.path)}>
-                      {t.kind === "image" ? <ImageIcon size={12} /> : t.kind === "prompts" ? <History size={12} /> : t.kind === "checkpoints" ? <RotateCcw size={12} /> : t.kind === "skills" ? <Wand2 size={12} /> : <FileIcon size={12} />}
-                      {t.name}{t.dirty && <span className="text-warn">●</span>}
-                      {t.diskChanged && <span className="text-accent" title="changed on disk">↻</span>}
-                      <button className="opacity-0 group-hover:opacity-100 hover:text-danger" onClick={(e) => { e.stopPropagation(); closeTab(t.path); }}><X size={12} /></button>
-                    </div>
-                  ))}
-                  <div className="ml-auto flex items-center shrink-0">
+                <div className="h-8 shrink-0 bg-panel border-b border-line flex items-stretch">
+                  {/* only the TABS scroll — Save / Close all stay pinned on the right, so they
+                      never scroll out of reach when many files are open */}
+                  <div className="flex items-stretch overflow-x-auto no-scrollbar flex-1 min-w-0">
+                    {tabs.map((t) => (
+                      <div key={t.path}
+                        className={cls("group flex items-center gap-1.5 px-3 border-r border-line cursor-pointer text-xs whitespace-nowrap",
+                          activePath === t.path ? "bg-bg text-text" : "bg-panel text-muted hover:text-text")}
+                        onClick={() => setActivePath(t.path)}>
+                        {t.kind === "image" ? <ImageIcon size={12} /> : t.kind === "prompts" ? <History size={12} /> : t.kind === "checkpoints" ? <RotateCcw size={12} /> : t.kind === "skills" ? <Wand2 size={12} /> : <FileIcon size={12} />}
+                        {t.name}{t.dirty && <span className="text-warn">●</span>}
+                        {t.diskChanged && <span className="text-accent" title="changed on disk">↻</span>}
+                        <button className="opacity-0 group-hover:opacity-100 hover:text-danger" onClick={(e) => { e.stopPropagation(); closeTab(t.path); }}><X size={12} /></button>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="flex items-center shrink-0 border-l border-line bg-panel">
                     {activeTab?.kind === "text" && (
                       <button className="px-3 text-xs text-muted hover:text-text flex items-center gap-1"
                         onClick={() => saveTab(activeTab.path)} title="Save (Ctrl+S)"><Save size={13} /> Save</button>

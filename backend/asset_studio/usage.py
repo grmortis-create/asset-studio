@@ -17,11 +17,26 @@ from pathlib import Path
 
 import httpx
 
+from .config import DATA_DIR
+
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 _CACHE: dict = {"ts": 0.0, "data": None}      # last response served (success or fallback)
 _GOOD: dict = {"data": None}                  # last SUCCESSFUL fetch (for graceful fallback)
 _RETRY_AFTER: dict = {"ts": 0.0}              # don't call the API again before this time
 _TTL = 90.0
+# last-good survives restarts: without this, a backend that starts INSIDE a 429 backoff
+# window has nothing to fall back to and the UI shows a raw error instead of numbers
+_GOOD_F = DATA_DIR / "usage_cache.json"
+
+
+def _load_good() -> None:
+    if _GOOD["data"] is None:
+        try:
+            d = json.loads(_GOOD_F.read_text(encoding="utf-8"))
+            if isinstance(d, dict) and d.get("available"):
+                _GOOD["data"] = d
+        except Exception:
+            pass
 
 
 def _creds() -> dict:
@@ -113,9 +128,23 @@ def compute(force: bool = False) -> dict:
         win("weekly_sonnet", "Weekly · Sonnet", d.get("seven_day_sonnet")),
     ] if w]
 
+    # the canonical per-bucket list (includes per-model buckets like Fable) — feeds the
+    # top-bar meter via claude_auth.usage_limits(); parsed here so ONE fetch serves both
+    # UIs (a second independent poller of this endpoint is what got us 429'd).
+    limits = []
+    for l in d.get("limits") or []:
+        kind = l.get("kind") or ""
+        model = ((((l.get("scope") or {}).get("model")) or {}).get("display_name") or "")
+        label = ("5h session" if kind == "session"
+                 else f"{model} · week" if model
+                 else "All models · week" if kind == "weekly_all" else kind)
+        limits.append({"kind": kind, "label": label, "model": model,
+                       "percent": int(round(float(l.get("percent") or 0))),
+                       "resets_at": l.get("resets_at") or ""})
+
     extra = d.get("extra_usage") or {}
     data = {
-        "available": True, "plan": plan, "windows": windows,
+        "available": True, "plan": plan, "windows": windows, "limits": limits,
         "extra_usage": {
             "enabled": bool(extra.get("is_enabled")),
             "used_credits": extra.get("used_credits"),
@@ -127,6 +156,11 @@ def compute(force: bool = False) -> dict:
     _RETRY_AFTER["ts"] = 0.0      # healthy again — clear any backoff
     _GOOD["data"] = data
     try:
+        _GOOD_F.parent.mkdir(parents=True, exist_ok=True)
+        _GOOD_F.write_text(json.dumps(data), encoding="utf-8")
+    except Exception:
+        pass
+    try:
         from . import claude_auth
         claude_auth.report_ok("usage")   # a real account call succeeded → auth is good
     except Exception:
@@ -137,13 +171,14 @@ def compute(force: bool = False) -> dict:
 def _fallback(plan: str, err: str) -> dict:
     """Serve the last *successful* usage (marked stale) instead of blanking out on a
     transient error/429 — so the bar keeps showing numbers."""
+    _load_good()                  # a restart during backoff still has the on-disk snapshot
     if _GOOD["data"]:
         g = dict(_GOOD["data"])
         g["stale"] = True
         g["error"] = err
         g["generated_at"] = time.time()
         return _store(g)
-    return _store({"available": False, "plan": plan, "windows": [], "stale": True, "error": err})
+    return _store({"available": False, "plan": plan, "windows": [], "limits": [], "stale": True, "error": err})
 
 
 def _store(data: dict) -> dict:
