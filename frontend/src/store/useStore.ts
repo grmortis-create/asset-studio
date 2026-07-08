@@ -32,6 +32,10 @@ interface AppState {
 
   // when set, the Workspace tab should select this project path on mount
   workspaceTarget: string | null;
+  // a file clicked in a chat feed → the Workspace opens it in an editor tab on the right
+  fileTarget: { path: string; projectId?: string; nonce: number } | null;
+  openFileInWorkspace: (path: string, projectId?: string) => void;
+  clearFileTarget: () => void;
   openInWorkspace: (path: string) => void;
   clearWorkspaceTarget: () => void;
 
@@ -105,6 +109,13 @@ export const useStore = create<AppState>((set, get) => ({
     get().setTab("workspace");
   },
   clearWorkspaceTarget: () => set({ workspaceTarget: null }),
+
+  fileTarget: null,
+  openFileInWorkspace: (path, projectId) => {
+    set((s) => ({ fileTarget: { path, projectId, nonce: (s.fileTarget?.nonce || 0) + 1 } }));
+    get().setTab("workspace");
+  },
+  clearFileTarget: () => set({ fileTarget: null }),
 
   feedJump: null,
   jumpToPrompt: (id, key) => set((s) => ({ feedJump: { id, key, nonce: (s.feedJump?.nonce || 0) + 1 } })),

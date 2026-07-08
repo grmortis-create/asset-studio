@@ -138,6 +138,27 @@ export default function Workspace() {
     api.wsTree(activeRoot.path).then((t) => setRootEntries(t.entries)).catch(() => setRootEntries([]));
   }, [activeRoot, reloadKey]);
 
+  // a file clicked in a chat feed (e.g. `.studio-uploads/x.png` in Claude's answer) →
+  // open it in an editor tab on the right; switches project first when the click
+  // came from another project's feed. Relative paths resolve against the project root.
+  const fileTarget = useStore((s) => s.fileTarget);
+  const clearFileTarget = useStore((s) => s.clearFileTarget);
+  useEffect(() => {
+    if (!fileTarget || roots.length === 0) return;
+    if (fileTarget.projectId && activeRoot?.id !== fileTarget.projectId) {
+      const r = roots.find((x) => x.id === fileTarget.projectId);
+      if (r) { setActiveRoot(r); return; }   // effect re-runs with the right root; keep the target
+    }
+    clearFileTarget();
+    const p = fileTarget.path.replace(/\\/g, "/");
+    const isAbs = /^([A-Za-z]:\/|\/)/.test(p);
+    if (!isAbs && !activeRoot) return;
+    const full = isAbs ? p : `${activeRoot!.path.replace(/\\/g, "/")}/${p.replace(/^\.\//, "")}`;
+    const name = full.split("/").pop() || full;
+    openFile({ path: full, name, is_dir: false, size: 0 });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fileTarget, roots, activeRoot?.id]);
+
   // jumped here from Mission Control (double-click a card title) → select that project
   useEffect(() => {
     if (!workspaceTarget || roots.length === 0) return;

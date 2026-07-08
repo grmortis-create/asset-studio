@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { createContext, memo, useContext, useEffect, useRef, useState } from "react";
 import { Bot, Brain, CornerDownRight, Globe, HelpCircle, ListChecks, Loader2, Pencil, RotateCcw, Search, Terminal, Wrench, X } from "lucide-react";
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
@@ -268,6 +268,7 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
     return <div className="flex-1 flex items-center justify-center text-muted/60 text-sm">No Claude Code session for this folder yet.</div>;
 
   return (
+    <FeedProject.Provider value={id}>
     <div
       ref={ref}
       // Wheel fires ONLY for real user input (never our auto-scroll), so an upward wheel
@@ -366,6 +367,7 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
         </div>
       )}
     </div>
+    </FeedProject.Provider>
   );
 }
 
@@ -393,6 +395,48 @@ function WatchChip({ label }: { label: string }) {
 }
 
 const URL_RE = /(https?:\/\/[^\s<>")]+)/g;
+
+// which project this feed belongs to — file links resolve relative paths against it
+const FeedProject = createContext("");
+
+// path-looking tokens with a known file extension (".studio-uploads/x.png", "src/App.tsx",
+// "C:\proj\file.md", bare "package.json") become clickable → open in the Workspace editor
+const FILE_EXTS = "png|jpe?g|gif|webp|svg|ico|bmp|glb|gltf|fbx|obj|stl|blend|mp4|webm|mp3|wav|ogg|md|json|jsonl|tsx|ts|jsx|js|mjs|cjs|py|css|scss|html?|txt|ya?ml|toml|ps1|bat|sh|csv|sql|gd|cs|cpp|hpp|glsl|vue|svelte|zip";
+const FILE_RE = new RegExp(String.raw`(?:[A-Za-z]:[\\/])?(?:\.{1,2}[\\/])?(?:[\w.\-()&]+[\\/])*[\w.\-()&]+\.(?:${FILE_EXTS})\b`, "g");
+const FILE_ONE = new RegExp(`^${FILE_RE.source}$`);
+
+function FileLink({ path }: { path: string }) {
+  const pid = useContext(FeedProject);
+  return (
+    <button
+      onClick={(ev) => { ev.stopPropagation(); useStore.getState().openFileInWorkspace(path, pid || undefined); }}
+      title={`Open ${path} in the editor (right side of the Workspace)`}
+      className="text-accent underline decoration-accent/40 hover:decoration-accent break-all font-mono text-[0.95em] align-baseline">
+      {path}
+    </button>
+  );
+}
+
+// "Node.js" / "three.js" in prose are library names, not files — don't linkify bare mentions
+const LIB_NOT_FILE = /^(node|three|pdf|vue|next|nuxt|p5|d3|chart|fabric|konva|babylon|matter|howler|tone|socket\.io|angular|react|ember|backbone)\.js$/i;
+
+// split plain text into [string | <FileLink/>] nodes; `prefix` keeps keys unique in the parent array
+function fileLinkNodes(text: string, prefix: string): React.ReactNode[] {
+  const nodes: React.ReactNode[] = [];
+  let last = 0, j = 0;
+  FILE_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = FILE_RE.exec(text)) !== null) {
+    const tok = m[0];
+    if (!/[\\/]/.test(tok) && LIB_NOT_FILE.test(tok)) continue;   // plain library name in prose
+    if (m.index > last) nodes.push(text.slice(last, m.index));
+    nodes.push(<FileLink key={`${prefix}-${j++}`} path={tok} />);
+    last = FILE_RE.lastIndex;
+  }
+  if (last < text.length) nodes.push(text.slice(last));
+  return nodes;
+}
+
 function Linkify({ text }: { text: string }) {
   const parts = (text || "").split(URL_RE);
   return (
@@ -402,7 +446,7 @@ function Linkify({ text }: { text: string }) {
           <a key={i} href={p} target="_blank" rel="noreferrer" onClick={(ev) => ev.stopPropagation()}
             className="text-brand underline decoration-brand/40 hover:decoration-brand break-all">{p}</a>
         ) : (
-          <span key={i}>{p}</span>
+          <span key={i}>{fileLinkNodes(p, `f${i}`)}</span>
         )
       )}
     </>
@@ -416,7 +460,7 @@ function parseInline(text: string): React.ReactNode[] {
   let m: RegExpExecArray | null;
   let k = 0;
   while ((m = re.exec(text)) !== null) {
-    if (m.index > last) nodes.push(text.slice(last, m.index));
+    if (m.index > last) nodes.push(...fileLinkNodes(text.slice(last, m.index), `p${k++}`));
     const tok = m[0];
     if (m[1]) {
       const inner = tok.slice(1, -1);
@@ -424,6 +468,9 @@ function parseInline(text: string): React.ReactNode[] {
       // jumps to the running work below — since in the Studio you can't type it like in a terminal.
       if (/^\/(workflows?|agents)\b/i.test(inner.trim()))
         nodes.push(<WatchChip key={k++} label={inner} />);
+      else if (FILE_ONE.test(inner.trim()))
+        // a backticked file path (`.studio-uploads/x.png`) opens right in the editor
+        nodes.push(<code key={k++} className="px-1 py-0.5 rounded bg-panel2 font-mono text-[0.92em]"><FileLink path={inner.trim()} /></code>);
       else
         nodes.push(<code key={k++} className="px-1 py-0.5 rounded bg-panel2 text-accent font-mono text-[0.92em]">{inner}</code>);
     }
@@ -432,7 +479,7 @@ function parseInline(text: string): React.ReactNode[] {
     else if (m[4]) nodes.push(<em key={k++}>{tok.slice(1, -1)}</em>);
     last = re.lastIndex;
   }
-  if (last < text.length) nodes.push(text.slice(last));
+  if (last < text.length) nodes.push(...fileLinkNodes(text.slice(last), `p${k++}`));
   return nodes;
 }
 
@@ -667,7 +714,9 @@ function ToolEvent({ e }: { e: FeedEvent }) {
       <span className="inline-flex items-center gap-1.5 flex-wrap">
         <Icon size={12} className="text-muted shrink-0" />
         <span className="font-semibold text-text/90">{e.title}</span>
-        {e.subtitle && <span className="text-muted font-mono break-all" title={e.subtitle}>{e.subtitle}</span>}
+        {e.subtitle && (FILE_ONE.test(e.subtitle.trim())
+          ? <FileLink path={e.subtitle.trim()} />
+          : <span className="text-muted font-mono break-all" title={e.subtitle}>{e.subtitle}</span>)}
         {e.diff && (e.diff.added > 0 || e.diff.removed > 0) && (
           <span className="font-mono text-[0.82em]">
             {e.diff.added > 0 && <span className="text-ok">+{e.diff.added}</span>}
