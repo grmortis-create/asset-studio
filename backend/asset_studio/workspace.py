@@ -355,7 +355,11 @@ def search(root: str, query: str, limit: int = 40) -> dict:
     results: list[dict] = []
     scanned = 0
     for cur, dirs, files in os.walk(rp):
-        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and not d.startswith(".")]
+        # dot-dirs are skipped (.git etc.) EXCEPT .studio-uploads — that's the Studio's own
+        # chat-uploads/results folder, exactly where file links in the conversation point
+        # (pasted screenshots, generated before/afters), so search MUST see inside it.
+        dirs[:] = [d for d in dirs
+                   if d == ".studio-uploads" or (d not in _SKIP_DIRS and not d.startswith("."))]
         for f in files:
             scanned += 1
             if scanned > 20000:
