@@ -1,5 +1,5 @@
 import { createContext, memo, useContext, useEffect, useRef, useState } from "react";
-import { Bot, Brain, CornerDownRight, Globe, HelpCircle, ListChecks, Loader2, Pencil, RotateCcw, Search, Terminal, Wrench, X } from "lucide-react";
+import { Bot, Brain, Copy, CornerDownRight, FileText, FolderOpen, Globe, HelpCircle, ListChecks, Loader2, Pencil, RotateCcw, Search, Terminal, Wrench, X } from "lucide-react";
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
 import type { FeedDiffLine, FeedEvent, FeedTodo } from "../types";
@@ -407,13 +407,53 @@ const FILE_ONE = new RegExp(`^${FILE_RE.source}$`);
 
 function FileLink({ path }: { path: string }) {
   const pid = useContext(FeedProject);
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+
+  // relative paths (".studio-uploads/x.png") → absolute, resolved against this feed's project root
+  async function resolve(): Promise<string> {
+    const p = path.replace(/\\/g, "/");
+    if (/^([A-Za-z]:\/|\/)/.test(p)) return p;
+    const roots = await api.wsRoots().catch(() => [] as { id: string; path: string }[]);
+    const r = roots.find((x) => x.id === pid);
+    return r ? `${r.path.replace(/\\/g, "/")}/${p.replace(/^\.\//, "")}` : p;
+  }
+  const toast = (m: string, k?: "ok" | "danger") => useStore.getState().toast(m, k);
+  const openIt = () => { setMenu(null); useStore.getState().openFileInWorkspace(path, pid || undefined); };
+  const revealIt = async () => {
+    setMenu(null);
+    try { await api.wsReveal(await resolve()); }
+    catch (e: any) { toast(`Show in folder failed: ${e.message}`, "danger"); }
+  };
+  const copyIt = async (v: string) => {
+    setMenu(null);
+    try { await navigator.clipboard.writeText(v); toast("Path copied", "ok"); } catch { /* ignore */ }
+  };
+  const item = "w-full text-left px-2 py-1.5 rounded text-xs flex items-center gap-2 hover:bg-panel2 text-text/90";
+
   return (
-    <button
-      onClick={(ev) => { ev.stopPropagation(); useStore.getState().openFileInWorkspace(path, pid || undefined); }}
-      title={`Open ${path} in the editor (right side of the Workspace)`}
-      className="text-accent underline decoration-accent/40 hover:decoration-accent break-all font-mono text-[0.95em] align-baseline">
-      {path}
-    </button>
+    <>
+      <button
+        onClick={(ev) => { ev.stopPropagation(); openIt(); }}
+        onContextMenu={(ev) => { ev.preventDefault(); ev.stopPropagation(); setMenu({ x: ev.clientX, y: ev.clientY }); }}
+        title={`Open ${path} in the editor · right-click for more (show in folder, copy path)`}
+        className="text-accent underline decoration-accent/40 hover:decoration-accent break-all font-mono text-[0.95em] align-baseline">
+        {path}
+      </button>
+      {menu && (
+        <>
+          <div className="fixed inset-0 z-[1200]" onClick={() => setMenu(null)}
+            onContextMenu={(e) => { e.preventDefault(); setMenu(null); }} />
+          <div className="fixed z-[1210] card p-1 w-56 shadow-card"
+            style={{ left: Math.min(menu.x, window.innerWidth - 232), top: Math.min(menu.y, window.innerHeight - 150) }}>
+            <div className="px-2 py-1 text-[10px] text-muted/70 font-mono truncate border-b border-line mb-1" title={path}>{path}</div>
+            <button className={item} onClick={openIt}><FileText size={13} /> Open in editor</button>
+            <button className={item} onClick={revealIt}><FolderOpen size={13} /> Show in folder (Explorer)</button>
+            <button className={item} onClick={async () => copyIt(await resolve())}><Copy size={13} /> Copy full path</button>
+            <button className={item} onClick={() => copyIt(path)}><Copy size={13} /> Copy as written</button>
+          </div>
+        </>
+      )}
+    </>
   );
 }
 
