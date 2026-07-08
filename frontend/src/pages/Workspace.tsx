@@ -154,8 +154,23 @@ export default function Workspace() {
     const isAbs = /^([A-Za-z]:\/|\/)/.test(p);
     if (!isAbs && !activeRoot) return;
     const full = isAbs ? p : `${activeRoot!.path.replace(/\\/g, "/")}/${p.replace(/^\.\//, "")}`;
-    const name = full.split("/").pop() || full;
-    openFile({ path: full, name, is_dir: false, size: 0 });
+    (async () => {
+      // open the exact path when it exists; otherwise find the file BY NAME in the project
+      // (chat paths are often written relative to a subfolder, shortened, or slightly off)
+      let target = (await api.wsStat(full).catch(() => null)) ? full : "";
+      const base = p.split("/").pop() || p;
+      if (!target && activeRoot) {
+        const s = await api.wsSearch(activeRoot.path, base, 8).catch(() => null);
+        const hit = s?.entries?.find((en) => en.name.toLowerCase() === base.toLowerCase()) || s?.entries?.[0];
+        if (hit) target = hit.path;
+      }
+      if (!target) {
+        toast(`File not found in ${activeRoot?.name || "the project"}: ${p} (it may be an example name, or was deleted)`, "danger");
+        return;
+      }
+      const name = target.replace(/\\/g, "/").split("/").pop() || target;
+      openFile({ path: target, name, is_dir: false, size: 0 });
+    })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fileTarget, roots, activeRoot?.id]);
 
@@ -202,7 +217,9 @@ export default function Workspace() {
     try {
       const f = await api.wsFile(entry.path);
       setTabs((ts) => [...ts, { path: entry.path, name: entry.name, kind: f.kind, text: f.text || "", dirty: false, mtime: f.mtime || 0 }]);
-    } catch (e: any) { toast(`Open failed: ${e.message}`, "danger"); }
+    } catch (e: any) {
+      toast(`Open failed: ${/404/.test(e.message || "") ? `file not found — ${entry.path}` : e.message}`, "danger");
+    }
   }
   function closeTab(path: string) {
     const remaining = tabs.filter((t) => t.path !== path);
