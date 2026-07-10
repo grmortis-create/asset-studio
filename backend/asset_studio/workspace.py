@@ -338,6 +338,60 @@ def remove_root(path: str) -> dict:
     return {"ok": True}
 
 
+def rename_root(path: str, new_name: str) -> dict:
+    """Rename a project folder on disk AND keep Claude's context: the CLI keys transcripts
+    to ~/.claude/projects/<slug-of-cwd>, so a bare folder rename would orphan the whole
+    conversation history. Order matters: kill the project's live session (its cwd is about
+    to vanish), pause the fs watcher (it holds a handle that blocks os.rename on Windows),
+    rename the folder, rename the matching transcript dir(s) to the new slug, and update
+    the opened-roots setting. The next send resumes the SAME conversation via --resume."""
+    old = Path(path).resolve()
+    if not old.exists() or not old.is_dir():
+        raise FileNotFoundError(str(old))
+    safe = "".join(c for c in (new_name or "") if c.isalnum() or c in " ._-()&").strip()
+    if not safe:
+        raise ValueError("give the project a real name")
+    if safe == old.name:
+        return {"ok": True, "id": _claude_id(str(old)), "name": old.name, "path": str(old),
+                "old_path": str(old), "migrated_sessions": 0}
+    new = old.parent / safe
+    if str(new).lower() != str(old).lower() and new.exists():
+        raise FileExistsError(f"'{safe}' already exists next to it")
+    old_id = _claude_id(str(old))
+    try:                                   # 1) live claude stream on the old cwd
+        from . import cc_session
+        live = cc_session._live.pop(old_id, None)
+        if live:
+            cc_session._kill_live(live)
+    except Exception:
+        pass
+    try:                                   # 2) watcher handle would block the rename
+        from . import fswatch
+        fswatch.pause(str(old))
+    except Exception:
+        pass
+    os.rename(old, new)                    # 3) the folder itself
+    migrated = 0                           # 4) Claude Code transcript dir(s) → new slug
+    new_id = _claude_id(str(new))
+    proj = Path.home() / ".claude" / "projects"
+    if proj.is_dir():
+        for d in proj.iterdir():
+            try:
+                if d.is_dir() and d.name.lower() == old_id.lower():
+                    target = proj / new_id
+                    if not target.exists():
+                        os.rename(d, target)
+                        migrated += 1
+            except OSError:
+                continue
+    cur = [str(new) if str(Path(x).resolve()).lower() == str(old).lower() else x
+           for x in (settings.get("workspace_roots") or [])]
+    if cur != (settings.get("workspace_roots") or []):
+        settings.update({"workspace_roots": cur})
+    return {"ok": True, "id": new_id, "name": new.name, "path": str(new),
+            "old_path": str(old), "migrated_sessions": migrated}
+
+
 def new_project(parent: str, name: str) -> dict:
     base = _check_create(parent)
     safe = "".join(c for c in name if c.isalnum() or c in " ._-").strip() or "new-project"

@@ -102,6 +102,9 @@ export const api = {
     req<{ enabled: boolean; pending: number; skills_written: number; scanning: boolean; distilling: boolean;
           llm: { available: boolean; installing: boolean; error: string; model_pct: number; step: string } }>("/api/autolearn/status"),
   autolearnRun: () => req<{ started: boolean }>("/api/autolearn/run", { method: "POST" }),
+  wsRenameRoot: (path: string, name: string) =>
+    req<{ ok: boolean; id: string; name: string; path: string; old_path: string; migrated_sessions: number }>(
+      "/api/workspace/rename_root", { method: "POST", body: JSON.stringify({ path, name }) }),
   claudeLimits: () =>
     req<{ ok: boolean; stale?: boolean; error?: string;
           limits: { kind: string; label: string; model: string; percent: number; resets_at: string }[] }>(

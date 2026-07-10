@@ -73,6 +73,7 @@ export default function Workspace() {
   const [showExplorer, setShowExplorer] = useState(() => localStorage.getItem("ws-explorer") !== "0");
   const toggleExplorer = () => setShowExplorer((v) => { const n = !v; try { localStorage.setItem("ws-explorer", n ? "1" : "0"); } catch { /* ignore */ } return n; });
   const [pinned, setPinned] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem("ws-pinned") || "[]"); } catch { return []; } });
+  const [pinDrag, setPinDrag] = useState<string | null>(null);   // quick-list drag-reorder source
   const togglePin = (r: WorkspaceRoot) => setPinned((ps) => { const k = wsNorm(r.path); const next = ps.includes(k) ? ps.filter((x) => x !== k) : [...ps, k]; try { localStorage.setItem("ws-pinned", JSON.stringify(next)); } catch { /* ignore */ } return next; });
   const [showTree, setShowTree] = useState(() => localStorage.getItem("ws-showtree") !== "0");
   const toggleTree = () => setShowTree((v) => { const n = !v; try { localStorage.setItem("ws-showtree", n ? "1" : "0"); } catch { /* ignore */ } return n; });
@@ -503,6 +504,33 @@ export default function Workspace() {
       toast(`Removed ${r.name}`, "ok");
     } catch (e: any) { toast(e.message, "danger"); }
   }
+  async function renameRoot(root: WorkspaceRoot) {
+    const name = await askInput(`Rename project "${root.name}"`, { initial: root.name, placeholder: "new folder name" });
+    if (!name || name.trim() === root.name) return;
+    try {
+      const r = await api.wsRenameRoot(root.path, name.trim());
+      const oldN = wsNorm(root.path), newN = wsNorm(r.path);
+      // every path-keyed preference follows the rename (order, hidden, pins, last-open)
+      for (const key of ["ws-order", "ws-hidden", "ws-pinned"]) {
+        try {
+          const a: string[] = JSON.parse(localStorage.getItem(key) || "[]");
+          localStorage.setItem(key, JSON.stringify(a.map((x) => (x === oldN ? newN : x))));
+        } catch { /* ignore */ }
+      }
+      if (wsNorm(localStorage.getItem("ws-root") || "") === oldN) localStorage.setItem("ws-root", r.path);
+      setPinned((ps) => ps.map((x) => (x === oldN ? newN : x)));
+      // open editor tabs keep working inside the renamed folder
+      const oldP = root.path.replace(/\\/g, "/").toLowerCase();
+      const remap = (p: string) => (p.replace(/\\/g, "/").toLowerCase().startsWith(oldP) ? r.path + p.slice(root.path.length) : p);
+      setTabs((ts) => ts.map((t) => ({ ...t, path: remap(t.path) })));
+      setActivePath((p) => (p ? remap(p) : p));
+      const list = applyRootPrefs(await api.wsRoots());
+      setRoots(list);
+      if (activeRoot && wsNorm(activeRoot.path) === oldN)
+        setActiveRoot(list.find((x) => wsNorm(x.path) === newN) || null);
+      toast(`Renamed to ${r.name} — Claude's context moved with it (${r.migrated_sessions} session folder${r.migrated_sessions === 1 ? "" : "s"} migrated)`, "ok");
+    } catch (e: any) { toast(`Rename failed: ${e.message}`, "danger"); }
+  }
   function reorderRoots(fromPath: string, toPath: string) {
     setRoots((rs) => {
       const from = rs.findIndex((x) => x.path === fromPath);
@@ -559,6 +587,7 @@ export default function Workspace() {
             return [
               { label: "Open in new window", icon: AppWindow, on: () => detachWorkspace(e.path) },
               ...(root ? [{ label: pinned.includes(wsNorm(root.path)) ? "Unpin from quick list" : "Pin to quick list", icon: Pin, on: () => togglePin(root) }] : []),
+              ...(root ? [{ label: "Rename project…", icon: Pencil, on: () => renameRoot(root) }] : []),
               ...(root ? [{ label: "Remove from workspace", icon: X, on: () => removeRoot(root), danger: true }] : []),
             ];
           })() : []),
@@ -614,16 +643,23 @@ export default function Workspace() {
           <div className="px-2 mb-1">
             <RootPicker roots={roots} active={activeRoot} onSelect={setActiveRoot} onRemove={removeRoot} onDetach={(r) => detachWorkspace(r.path)} onContext={(r, x, y) => openRootMenu(r, x, y)} onReorder={reorderRoots} pinned={pinned} onPin={togglePin} onNew={newProject} onOpen={openFolder} />
           </div>
-          {/* pinned workspaces — one click to switch, no dropdown (★ a workspace in the picker to add it) */}
+          {/* pinned workspaces — one click to switch, no dropdown (★ a workspace in the picker to add it).
+              Drag a row above/below another to reorder (persists in ws-order, same as the picker). */}
           {roots.some((r) => pinned.includes(wsNorm(r.path))) && (
             <div className="px-1 mb-1 space-y-0.5 shrink-0">
               {roots.filter((r) => pinned.includes(wsNorm(r.path))).map((r) => {
                 const st = wsStatus(r.id);
                 return (
                 <button key={r.path} onClick={() => setActiveRoot(r)} title={r.path}
+                  draggable
+                  onDragStart={(e) => { setPinDrag(r.path); e.dataTransfer.effectAllowed = "move"; }}
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => { e.preventDefault(); if (pinDrag && pinDrag !== r.path) reorderRoots(pinDrag, r.path); setPinDrag(null); }}
+                  onDragEnd={() => setPinDrag(null)}
                   onContextMenu={(e) => { e.preventDefault(); openRootMenu(r, e.clientX, e.clientY); }}
                   className={cls("w-full flex items-center gap-1.5 px-2 py-1 rounded text-xs text-left",
-                    activeRoot?.path === r.path ? "bg-brand/15 text-text" : "text-muted hover:bg-panel2 hover:text-text")}>
+                    activeRoot?.path === r.path ? "bg-brand/15 text-text" : "text-muted hover:bg-panel2 hover:text-text",
+                    pinDrag === r.path && "opacity-50")}>
                   <Folder size={13} className="text-warn shrink-0" />
                   <span className="truncate flex-1 min-w-0">{r.name}</span>
                   {st === "working" ? <Loader2 size={12} className="animate-spin text-brand shrink-0" />

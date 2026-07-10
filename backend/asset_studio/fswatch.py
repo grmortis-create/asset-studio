@@ -82,6 +82,22 @@ def ensure_watching(root: str) -> None:
         _restart_locked()
 
 
+def pause(root: str, timeout: float = 5.0) -> None:
+    """Stop the watcher and forget ``root`` — it's about to be renamed/deleted, and the
+    watcher holds an OS directory handle that makes os.rename fail on Windows. The next
+    ensure_watching (the UI polls every second) restarts coverage automatically."""
+    global _thread, _stop, _watched
+    with _lock:
+        for k in [k for k in _requested if k.replace("\\", "/").lower() == (root or "").replace("\\", "/").lower()]:
+            _requested.pop(k, None)
+        th, st = _thread, _stop
+        _thread, _stop, _watched = None, None, ()
+        if st is not None:
+            st.set()
+    if th is not None:
+        th.join(timeout=timeout)   # join OUTSIDE the lock — the watch loop takes it to bump versions
+
+
 def changes_since(since: int) -> dict:
     """Current version + the distinct paths that changed after ``since``.
 
