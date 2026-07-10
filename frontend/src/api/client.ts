@@ -104,7 +104,7 @@ export const api = {
   autolearnRun: () => req<{ started: boolean }>("/api/autolearn/run", { method: "POST" }),
   wsRenameRoot: (path: string, name: string) =>
     req<{ ok: boolean; id: string; name: string; path: string; old_path: string; migrated_sessions: number }>(
-      "/api/workspace/rename_root", { method: "POST", body: JSON.stringify({ path, name }) }),
+      "/api/workspace/rename-root", { method: "POST", body: JSON.stringify({ path, name }) }),
   claudeLimits: () =>
     req<{ ok: boolean; stale?: boolean; error?: string;
           limits: { kind: string; label: string; model: string; percent: number; resets_at: string }[] }>(

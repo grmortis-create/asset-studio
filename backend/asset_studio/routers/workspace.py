@@ -109,7 +109,7 @@ def rename(body: RenameBody):
     return _guard(workspace.rename, body.path, body.name)
 
 
-@router.post("/rename_root")
+@router.post("/rename-root")
 def rename_root(body: RenameBody):
     """Rename a PROJECT folder + migrate its Claude Code transcripts so the conversation
     context survives the rename (a bare rename would orphan ~/.claude/projects/<slug>)."""

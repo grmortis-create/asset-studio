@@ -386,8 +386,13 @@ def rename_root(path: str, new_name: str) -> dict:
                 continue
     cur = [str(new) if str(Path(x).resolve()).lower() == str(old).lower() else x
            for x in (settings.get("workspace_roots") or [])]
-    if cur != (settings.get("workspace_roots") or []):
-        settings.update({"workspace_roots": cur})
+    # ALWAYS register the new path as an opened root. A detected-only project (never
+    # explicitly opened) is mapped through its transcripts' cwd fields — which still
+    # say the OLD path after a rename — so without this it vanishes from the list
+    # until the first new message rewrites the mapping.
+    if not any(str(Path(x).resolve()).lower() == str(new).lower() for x in cur):
+        cur.append(str(new))
+    settings.update({"workspace_roots": cur})
     return {"ok": True, "id": new_id, "name": new.name, "path": str(new),
             "old_path": str(old), "migrated_sessions": migrated}
 
