@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from functools import lru_cache
@@ -60,7 +61,9 @@ class _Live:
                  # True while the current turn is a /compact (so the UI shows "Compacting…")
                  "compacting",
                  # WS push throttle: last publish ts + "a message just completed" flag
-                 "last_pub", "msg_done")
+                 "last_pub", "msg_done",
+                 # a /btw note file is waiting for the hook — turn end queues it if unconsumed
+                 "btw_pending")
 
     def __init__(self, project_id: str, proc: subprocess.Popen, logf, sig: tuple,
                  session_id: Optional[str]):
@@ -86,6 +89,7 @@ class _Live:
         self.compacting = False      # this turn is a /compact — show "Compacting…" not "Working…"
         self.last_pub = 0.0          # last cc_live WS publish (throttles the push to ~7/s)
         self.msg_done = False        # a message completed since the last publish → push NOW
+        self.btw_pending = False     # a /btw note awaits the mid-turn hook (or turn-end fallback)
 
 MODELS = ["default", "claude-fable-5", "opus", "sonnet", "haiku"]
 PERMISSION_MODES = ["default", "plan", "acceptEdits", "bypassPermissions"]
@@ -424,7 +428,8 @@ def _claude_args(exe: str, message: str, session_id: Optional[str], model: str,
 
 
 def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
-                        permission_mode: str, fork: bool, effort: str) -> list[str]:
+                        permission_mode: str, fork: bool, effort: str,
+                        project_id: str = "") -> list[str]:
     """Process args for a persistent streaming session. The user message is NOT here —
     it's written to stdin as stream-json. Everything else (model/effort/permission/
     system-prompt/resume) is fixed for the life of the process."""
@@ -433,6 +438,13 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
                        "--output-format", "stream-json",
                        "--include-partial-messages",  # live token + activity deltas as Claude generates
                        "--verbose"]
+    if project_id:
+        # mid-turn /btw injection: a PostToolUse hook that feeds a pending side-note into
+        # the RUNNING turn at the next tool boundary (stdin only queues for the next turn)
+        try:
+            args += ["--settings", str(_btw_settings_file(project_id))]
+        except Exception:
+            pass
     if session_id:
         args += ["--resume", session_id]
         if fork:
@@ -683,6 +695,20 @@ def _live_reader(live: "_Live") -> None:
                 except Exception:
                     pass
                 _publish_live(live, force=True)   # turn ended → clients update instantly
+                # /btw turn-end fallback: the turn finished before any tool boundary consumed the
+                # note (e.g. it was pure text generation) → deliver it now as a queued message.
+                # The hook claims the file atomically (os.replace), so this can't double-send.
+                if live.btw_pending:
+                    live.btw_pending = False
+                    try:
+                        nf = _btw_note_file(live.project_id)
+                        if nf.exists():
+                            note = nf.read_text(encoding="utf-8").strip()
+                            nf.unlink()
+                            if note:
+                                _write_msg(live, _btw_wrap(note))
+                    except OSError:
+                        pass
             elif typ in ("assistant", "user", "tool_use", "stream_event"):
                 with live.lock:
                     if not live.turn_active:    # first output of a turn → it consumed the queue
@@ -706,6 +732,11 @@ def _live_reader(live: "_Live") -> None:
 
 
 def _spawn_live(project_id: str, args: list[str], cwd: str, sig: tuple) -> "_Live":
+    # a note file left over from a crashed run must not fire into an unrelated new turn
+    try:
+        _btw_note_file(project_id).unlink(missing_ok=True)
+    except OSError:
+        pass
     node_cmd = _resolve_node_shim(args[0])
     if node_cmd:
         args = [*node_cmd, *args[1:]]
@@ -924,6 +955,34 @@ def _btw_wrap(message: str) -> str:
     return note + "\n\n" + message
 
 
+# --- LIVE /btw delivery (hook injection) -------------------------------------
+# Writing to the CLI's stdin mid-turn only QUEUES for the NEXT turn. To make /btw visible
+# WHILE Claude works, each session is spawned with --settings registering a PostToolUse
+# hook: after every tool call it checks a per-project note file and, if present, injects
+# the note into the RUNNING turn as additionalContext (btw_hook.py). Cost with no note:
+# one `cmd /c if exist` per tool call — no Python spawn.
+_BTW_DIR = DATA_DIR / "btw"
+
+
+def _btw_note_file(project_id: str) -> Path:
+    return _BTW_DIR / f"{project_id}.note"
+
+
+def _btw_settings_file(project_id: str) -> Path:
+    """(Re)write the per-project session settings JSON wiring the mid-turn hook."""
+    _BTW_DIR.mkdir(parents=True, exist_ok=True)
+    note = _btw_note_file(project_id)
+    hook_py = Path(__file__).resolve().parent / "btw_hook.py"
+    # direct python invocation, shell-agnostic (a `cmd /c if exist` wrapper broke under the
+    # CLI's hook runner); matcher must be "" — "*" is parsed as a REGEX and never matches
+    cmd = f'"{sys.executable}" "{hook_py}" "{note}"'
+    cfg = {"hooks": {"PostToolUse": [{"matcher": "", "hooks": [
+        {"type": "command", "command": cmd, "timeout": 20}]}]}}
+    sf = _BTW_DIR / f"{project_id}.settings.json"
+    sf.write_text(json.dumps(cfg), encoding="utf-8")
+    return sf
+
+
 def _send_streaming(project_id: str, message: str, cwd: str, model: str,
                     permission_mode: str, fork: bool, effort: str, exe: str,
                     new_session: bool, session: str, newest_session: Optional[str]) -> dict:
@@ -956,7 +1015,7 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
             if live is not None:
                 _kill_live(live)
                 _live.pop(project_id, None)
-            args = _claude_stream_args(exe, resume, model, permission_mode, fork, effort)
+            args = _claude_stream_args(exe, resume, model, permission_mode, fork, effort, project_id)
             try:
                 live = _spawn_live(project_id, args, cwd, want_sig)
             except Exception as e:
@@ -973,6 +1032,26 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
     # If this lands while a turn is already running, inject it live: /btw uses the soft "just be aware,
     # keep going" framing; a bare mid-turn message uses the "adjust course / prioritize" one.
     steering = (not spawned) and _stream_busy(live)
+    if steering and btw and core:
+        # TRUE mid-turn delivery: stdin would only queue this for the NEXT turn. Write the note
+        # file instead — the session's PostToolUse hook injects it into the RUNNING turn at the
+        # very next tool boundary. If the turn ends first, the reader queues it normally
+        # (turn-end fallback below), so it's delivered exactly once either way.
+        try:
+            _BTW_DIR.mkdir(parents=True, exist_ok=True)
+            nf = _btw_note_file(project_id)
+            prev = (nf.read_text(encoding="utf-8") + "\n\n") if nf.exists() else ""
+            nf.write_text(prev + core, encoding="utf-8")
+            with live.lock:
+                live.btw_pending = True
+            return {
+                "ok": True, "agent": "claude", "streams": True, "session_id": live.session_id,
+                "forked": False, "model": model, "permission_mode": permission_mode,
+                "pid": live.proc.pid, "cwd": cwd, "steering": True, "btw_live": True,
+                "pending": live.outstanding + (1 if live.turn_active else 0), "respawned": False,
+            }
+        except OSError:
+            pass    # can't write the note file — fall through to the queued path
     if steering:
         msg_out = _btw_wrap(core) if btw else _steer_wrap(core)
     else:
@@ -988,7 +1067,7 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
             if _live.get(project_id) is live:
                 _live.pop(project_id, None)
             resume2 = session or old_sid or newest_session
-            r_args = _claude_stream_args(exe, resume2, model, permission_mode, fork, effort)
+            r_args = _claude_stream_args(exe, resume2, model, permission_mode, fork, effort, project_id)
             try:
                 live = _spawn_live(project_id, r_args, cwd, want_sig)
             except Exception as e:

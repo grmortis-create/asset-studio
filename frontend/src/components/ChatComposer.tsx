@@ -278,6 +278,12 @@ export function ChatComposer({
         dropInflight(projectId, payload);   // pull the failed one back out
         return;
       }
+      if ((r as any).btw_live) {
+        // delivered INTO the running turn via the hook (not stdin) — it never echoes back as a
+        // user message in the transcript, so drop the optimistic bubble and confirm instead
+        dropInflight(projectId, payload);
+        toast("Side-note delivered live — Claude sees it at its next step (watch for the acknowledgment)", "ok");
+      }
       onSent?.();
     } catch (e: any) {
       toast(e.message, "danger");
