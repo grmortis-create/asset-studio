@@ -370,7 +370,44 @@ def rename_root(path: str, new_name: str) -> dict:
         fswatch.pause(str(old))
     except Exception:
         pass
-    os.rename(old, new)                    # 3) the folder itself
+    # 2b) processes parked INSIDE the folder hold cwd handles → os.rename = WinError 5.
+    # Leftover claude-spawned ones (dev servers, shells) carry our env marker — kill those;
+    # anything foreign (user's own terminal/editor) is only REPORTED, never killed.
+    low = str(old).lower()
+    foreign: list = []
+    try:
+        import psutil
+        killed = []
+        for p in psutil.process_iter(["pid", "name"]):
+            try:
+                if not (p.cwd() or "").lower().startswith(low):
+                    continue
+                if p.environ().get("ASSET_STUDIO_CC") == "1":
+                    p.kill()
+                    killed.append(p)
+                else:
+                    foreign.append(p)
+            except Exception:
+                continue
+        if killed:
+            psutil.wait_procs(killed, timeout=4)
+    except Exception:
+        pass
+    # 3) the folder itself — with retries: handles take a moment to release after kills
+    last_err: Optional[Exception] = None
+    for _ in range(6):
+        try:
+            os.rename(old, new)
+            last_err = None
+            break
+        except PermissionError as e:
+            last_err = e
+            time.sleep(0.5)
+    if last_err is not None:
+        names = ", ".join(f"{b.name()} (pid {b.pid})" for b in foreign[:5]) if foreign else ""
+        raise PermissionError(
+            "the folder is in use" + (f" by {names}" if names else "")
+            + " — close terminals/servers/editors running inside it and rename again")
     migrated = 0                           # 4) Claude Code transcript dir(s) → new slug
     new_id = _claude_id(str(new))
     proj = Path.home() / ".claude" / "projects"
