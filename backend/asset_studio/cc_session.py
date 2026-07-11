@@ -145,7 +145,8 @@ def _resolve(project_id: str) -> tuple[Optional[str], Optional[str]]:
             meta = mission._meta_from_head(jl)
             if "cwd" in meta:
                 break
-    return meta.get("cwd"), session_id
+    # renamed project → the head cwd points at the old (gone) folder; recover the real one
+    return mission.repair_cwd(project_id, meta.get("cwd") or "") or None, session_id
 
 
 def _reap(project_id: str) -> None:
@@ -1218,6 +1219,8 @@ def send(
         model = _apply_1m(model)  # request the 1M context window (Opus on Max) when cc_1m is on
 
     resolved_cwd, newest_session = _resolve(project_id)
+    if resolved_cwd and not Path(resolved_cwd).exists() and path and Path(path).exists():
+        resolved_cwd = path   # renamed project: the UI's root path is the live truth
     # for a freshly-opened folder with no Claude project yet, start a session in it
     cwd = resolved_cwd or (path if (path and Path(path).exists()) else None)
     if not cwd or not Path(cwd).exists():

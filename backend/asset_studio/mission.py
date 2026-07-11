@@ -216,6 +216,24 @@ def _git_info(path: str) -> dict:
 # ---------------------------------------------------------------------------
 # Scanning
 # ---------------------------------------------------------------------------
+def repair_cwd(project_id: str, cwd: str) -> str:
+    """A renamed project's transcripts carry the OLD cwd in their heads FOREVER (resumed
+    sessions only append; the head never changes). When the recorded cwd is gone, recover
+    the real folder from the opened-roots setting by matching the transcript-dir slug —
+    rename_root migrates the transcript dir to the new slug and registers the new path."""
+    if cwd and Path(cwd).exists():
+        return cwd
+    try:
+        from .config import settings
+        from .workspace import _claude_id
+        for r in (settings.get("workspace_roots") or []):
+            if _claude_id(str(r)).lower() == (project_id or "").lower() and Path(r).exists():
+                return str(r)
+    except Exception:
+        pass
+    return cwd
+
+
 def _scan_one_project(pdir: Path) -> Optional[CCProject]:
     jsonls = list(pdir.glob("*.jsonl"))
     sess_dirs = [d for d in pdir.iterdir() if d.is_dir() and d.name != "memory"]
@@ -234,7 +252,7 @@ def _scan_one_project(pdir: Path) -> Optional[CCProject]:
             if "cwd" in meta:
                 break
 
-    cwd = meta.get("cwd", "")
+    cwd = repair_cwd(pdir.name, meta.get("cwd", ""))
     last_mtime = max((f.stat().st_mtime for f in jsonls), default=0.0)
     # also consider session-dir activity (agents) for last_activity
     for sd in sess_dirs:
