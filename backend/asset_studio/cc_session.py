@@ -87,7 +87,7 @@ class _Live:
         self.cur_block_base = 0      # cur_tokens banked when this content block started
         self.cur_kind = ""           # current content-block type: thinking / text / tool_use
         self.compacting = False      # this turn is a /compact — show "Compacting…" not "Working…"
-        self.last_pub = 0.0          # last cc_live WS publish (throttles the push to ~7/s)
+        self.last_pub = 0.0          # last cc_live WS publish (throttles the push to ~16/s)
         self.msg_done = False        # a message completed since the last publish → push NOW
         self.btw_pending = False     # a /btw note awaits the mid-turn hook (or turn-end fallback)
 
@@ -633,7 +633,7 @@ def _publish_live(live: "_Live", force: bool = False) -> None:
     message completion). MUST be called OUTSIDE live.lock: live_state() re-acquires it.
     Nobody connected → skip; the HTTP polling fallback still works."""
     now = time.time()
-    if not force and (now - live.last_pub) < 0.15:
+    if not force and (now - live.last_pub) < 0.06:   # ~16/s: smooth token streaming, still light
         return
     live.last_pub = now
     try:

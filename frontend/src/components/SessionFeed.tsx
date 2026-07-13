@@ -30,8 +30,10 @@ function _answerLanded(eventText: string, live: string): boolean {
   if (!l) return true;
   if (!e) return false;                       // nothing persisted yet → keep showing the live answer
   if (e === l) return true;
-  const lk = l.slice(0, 50);
-  return e.startsWith(lk) || e.includes(lk);  // live is a prefix/substring of the final message
+  // the persisted message is the COMPLETED answer; the streamed text is a growing prefix of it,
+  // so it has "landed" once the persisted answer starts with (or contains) the streamed text.
+  const key = l.length > 60 ? l.slice(0, 60) : l;
+  return e.startsWith(key) || e.includes(key);
 }
 
 // Live Claude Code conversation timeline (thinking, messages, edits w/ diffs,
@@ -80,18 +82,25 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
   const prevHadText = useRef(false);              // detect a mid-turn message completing (text resets)
 
   // Apply a live-state snapshot (same shape from WS push or HTTP poll) to the overlay.
+  // GOLDEN RULE: never blank the streamed answer to "" while a turn is live. The overlay stays
+  // visible (sticky) until its persisted twin renders and _answerLanded() hides it in the SAME
+  // frame — otherwise the answer vanishes for a beat and then pops back in whole (the "lag").
   function applyLive(s: any) {
     if (s.working) {
       if (handoffTimer.current) { window.clearTimeout(handoffTimer.current); handoffTimer.current = null; }
-      setLiveText(s.text || "");
+      if (s.text) {
+        setLiveText(s.text);                 // only ever SET a non-empty value while streaming
+      } else if (prevHadText.current) {
+        // a message just completed mid-turn (backend cleared its live text): keep the streamed
+        // text on screen and pull the transcript so the saved copy lands and the overlay swaps
+        // to it seamlessly — do NOT blank here (that was the disappear/reappear flicker)
+        loadRef.current();
+      }
       setLiveWorking(true);
-      // a message completed mid-turn (its live text reset) → pull the transcript NOW so the
-      // persisted message replaces the overlay in one frame instead of on the next slow poll
-      if (!s.text && prevHadText.current) loadRef.current();
     } else {
-      // Turn ended: KEEP the streamed answer on screen (sticky) and pull the transcript NOW so
-      // the persisted message replaces it in one frame — no blink, no upward scroll jump. The
-      // render hides the overlay the instant the message lands; this timer is just a safety net.
+      // Turn ended: KEEP the streamed answer visible and pull the transcript NOW so the persisted
+      // message replaces it in one frame — no blink, no upward scroll jump. The render hides the
+      // overlay the instant the message lands; this timer is only a safety net.
       if (prevLiveWorking.current) {
         loadRef.current();
         if (handoffTimer.current) window.clearTimeout(handoffTimer.current);
@@ -262,7 +271,11 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
   // frame), so the answer never blinks out and the pinned view never jumps up at turn-end.
   let lastAnswer = "";
   for (let i = events.length - 1; i >= 0; i--) { const e = events[i]; if (e.kind === "text" && e.text) { lastAnswer = e.text; break; } }
-  const showLive = !!liveText && (liveWorking || !_answerLanded(lastAnswer, liveText));
+  // Show the streamed overlay whenever we have live text that hasn't landed in the transcript yet.
+  // (Dropping the old `liveWorking ||` is what lets a completed mid-turn message hand off to its
+  // persisted copy WITHOUT a blank gap, while a still-streaming next message shows normally since
+  // it isn't a prefix of the last saved answer.)
+  const showLive = !!liveText && !_answerLanded(lastAnswer, liveText);
 
   if (!id)
     return <div className="flex-1 flex items-center justify-center text-muted/60 text-sm">No Claude Code session for this folder yet.</div>;
