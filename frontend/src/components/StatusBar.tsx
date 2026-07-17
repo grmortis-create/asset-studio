@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { Activity, ChevronDown, Cpu, HardDrive, MemoryStick, Wifi, WifiOff, Zap } from "lucide-react";
+import { Activity, ChevronDown, Cpu, Globe, HardDrive, MemoryStick, Wifi, WifiOff, Zap } from "lucide-react";
 import { api } from "../api/client";
 import { activeJobs, useStore } from "../store/useStore";
 import { cls } from "./ui";
@@ -62,6 +62,13 @@ export default function StatusBar() {
       )}
 
       <span className="ml-auto flex items-center gap-2">
+        {(stats?.headless_browsers ?? 0) > 0 && (
+          <span className="flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-accent/10 text-accent border border-accent/30"
+            title="An AI is checking a page/game in a headless browser — no window will appear; this pill is the indicator.">
+            <Globe size={13} className="animate-pulse" />
+            headless browser active
+          </span>
+        )}
         {running > 0 && <span className="text-brand">{running} job{running > 1 ? "s" : ""} running</span>}
         <button onClick={() => setShowStatusBar(false)} className="p-0.5 rounded hover:bg-panel2 hover:text-text" title="Hide the status bar"><ChevronDown size={15} /></button>
       </span>

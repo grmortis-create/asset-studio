@@ -131,6 +131,7 @@ export interface SystemStats {
   ram_percent: number;
   disk?: DiskStat | null;
   gpus: GPUStat[];
+  headless_browsers?: number;
   timestamp: number;
 }
 

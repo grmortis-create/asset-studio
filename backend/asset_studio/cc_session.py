@@ -252,7 +252,13 @@ def _studio_note() -> str:
         f"the user asks you to create images, sprites, textures, 3D models or game assets. "
         f"When you need the user to decide between options, ASK IN PLAIN TEXT and list the options "
         f"clearly so they can answer by typing — do NOT call the AskUserQuestion tool, which cannot "
-        f"be answered from this chat."
+        f"be answered from this chat. "
+        f"HEADLESS BROWSER (checking pages/games/UIs): run "
+        f'`python "{Path(__file__).resolve().parent / "tools" / "browse.py"}" <url> --out shot.png --console` '
+        f"— renders for real (canvas/WebGL), screenshots, and reports console errors; options: --js, --click, "
+        f"--until, --html, --full, --wait. First run self-installs (~90 MB). ALWAYS use this instead of opening "
+        f"a visible browser: never launch with headless:false, never `start http://…` — stray browser windows "
+        f"on the user's desktop are a bug; the Studio shows them a 'headless browser active' pill instead."
     )
 
 

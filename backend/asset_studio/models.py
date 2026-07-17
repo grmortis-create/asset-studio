@@ -198,6 +198,7 @@ class SystemStats(BaseModel):
     ram_percent: float = 0.0
     disk: Optional[DiskStat] = None
     gpus: list[GPUStat] = Field(default_factory=list)
+    headless_browsers: int = 0   # automation browsers running right now (status pill, not a mystery window)
     timestamp: float = Field(default_factory=time.time)
 
 

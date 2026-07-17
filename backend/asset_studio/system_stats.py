@@ -99,7 +99,38 @@ def collect() -> SystemStats:
         except Exception:
             pass
     s.gpus = _gpu_stats()
+    s.headless_browsers = _headless_browsers()
     return s
+
+
+def _headless_browsers() -> int:
+    """How many automation browsers are running (Playwright/Puppeteer headless shells or
+    --headless chromes). Surfaced as a status pill so the user KNOWS a browser is working
+    instead of wondering about stray windows. Counts root processes only (browsers fork
+    many children)."""
+    if not psutil:
+        return 0
+    n = 0
+    try:
+        browser_pids = set()
+        roots = []
+        for p in psutil.process_iter(["pid", "ppid", "name", "cmdline"]):
+            try:
+                name = (p.info.get("name") or "").lower()
+                if not (name.startswith(("chrome", "chromium", "msedge")) or "headless" in name):
+                    continue
+                cl = " ".join(p.info.get("cmdline") or []).lower()
+                # matches chrome-headless-shell.exe (Playwright), chrome --headless, ms-playwright installs
+                if "--headless" not in cl and "headless" not in name and "ms-playwright" not in cl:
+                    continue
+                browser_pids.add(p.info["pid"])
+                roots.append(p)
+            except Exception:
+                continue
+        n = sum(1 for p in roots if p.info.get("ppid") not in browser_pids)
+    except Exception:
+        return 0
+    return n
 
 
 # warm psutil's cpu_percent baseline (first call always returns 0.0)
