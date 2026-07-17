@@ -27,6 +27,7 @@ _SPECS: list[tuple[str, str]] = [
     ("image.openai_image", "OpenAIImageProvider"),
     # --- 2D processing ----------------------------------------------------
     ("process.rembg_provider", "RembgProvider"),
+    ("process.sam2_cutout", "Sam2CutoutProvider"),
     ("process.upscale", "RealESRGANProvider"),
     ("process.slicer", "SpriteSlicerProvider"),
     ("process.atlas", "AtlasPackProvider"),
