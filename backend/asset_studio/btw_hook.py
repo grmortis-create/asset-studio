@@ -19,6 +19,17 @@ def main() -> int:
     p = sys.argv[1] if len(sys.argv) > 1 else ""
     if not p or not os.path.exists(p):
         return 0
+    # SUBAGENTS run session hooks too (Task/Workflow agents fire PostToolUse constantly during
+    # long orchestrated turns). A subagent consuming the note would inject it into ITS context —
+    # the MAIN assistant would never see it, which is exactly the reported "my /btw got lost".
+    # Detect the subagent transcript and leave the note for the main loop's next boundary.
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+    except Exception:
+        payload = {}
+    tp = str(payload.get("transcript_path") or "")
+    if os.path.basename(tp).lower().startswith("agent-") or "subagent" in tp.lower().replace("\\", "/"):
+        return 0
     tmp = p + ".consuming"
     try:
         os.replace(p, tmp)          # atomic claim — the fallback can no longer double-send it
@@ -32,7 +43,9 @@ def main() -> int:
     ctx = ("↪ LIVE side-note from the user (sent with /btw while you work — they want you to see it "
            "NOW, mid-task, not after you finish):\n" + note +
            "\n— Take it into account from this step onward. Acknowledge it in ONE short line in your "
-           "final answer. Do NOT derail the current task unless the note itself asks you to.")
+           "final answer. Do NOT derail the current task unless the note itself asks you to. "
+           "(If you are a SUBAGENT on a delegated task: don't act on it beyond noting it — include "
+           "this side-note VERBATIM at the top of your final report so the main assistant sees it.)")
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse",
                                              "additionalContext": ctx}}))
     return 0

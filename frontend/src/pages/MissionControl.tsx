@@ -945,6 +945,18 @@ function toolIcon(icon?: string) {
     : icon === "check" ? ListChecks : icon === "bot" ? Bot : icon === "globe" ? Globe : Wrench;
 }
 
+// keep byte-identical with cc_session.py / SessionFeed.tsx — steering & /btw wrapper prefixes
+// are stripped so Control cards show the user's clean note, not the internal framing text
+const STEER_PREFIX = "↪ Steering update (sent while you were working)";
+const BTW_PREFIX = "↪ Side-note (by the way — sent while you work)";
+function stripSteer(t: string): string {
+  if (t.startsWith(STEER_PREFIX) || t.startsWith(BTW_PREFIX)) {
+    const nl = t.indexOf("\n\n");
+    t = nl >= 0 ? t.slice(nl + 2) : t;
+  }
+  return t.replace(/^\/btw\b[ \t]*/i, "");
+}
+
 function EventRow({ e, onAnswer }: { e: FeedEvent; onAnswer?: (t: string) => void }) {
   return (
     <div className="relative pl-5 py-[3px]">
@@ -995,7 +1007,7 @@ function EventBody({ e, onAnswer }: { e: FeedEvent; onAnswer?: (t: string) => vo
     return (
       <div className="text-text/90 flex gap-1.5">
         <span className="text-ok font-bold shrink-0">›</span>
-        <div className="flex-1 min-w-0"><Markdown text={e.text || ""} /></div>
+        <div className="flex-1 min-w-0"><Markdown text={stripSteer(e.text || "")} /></div>
       </div>
     );
   if (e.kind === "text")
