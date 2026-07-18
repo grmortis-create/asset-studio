@@ -97,7 +97,7 @@ def _sweep_hwnd(hwnd: int, reason: str, pid: int) -> None:
             cl = " ".join(psutil.Process(pid).cmdline())[:110]
         except Exception:
             cl = ""
-        print(f"[sweeper] {reason} pid={pid} -> {where}  {cl}")
+        print(f"[sweeper] {reason} pid={pid} -> {where}  {cl}", flush=True)   # piped stdout buffers without flush
     except Exception:
         pass
 
@@ -148,9 +148,11 @@ def _hook_thread() -> None:
         try:
             if id_object == OBJID_WINDOW and hwnd not in _moved \
                     and settings.get("sweep_browser_windows", True):
-                # NOT synchronously — and not too early either: relocating Chrome's window
-                # during its startup sequence (<~1s) can leave it never-visible. One second
-                # lets it materialize; the flash on the main screen stays ~1s worst case.
+                # Two attempts: an INSTANT one (~80ms — moving during Chrome's startup can
+                # leave the window never-visible, which is FINE for automation: the user
+                # never sees it), and a 1s follow-up for windows that materialize on the
+                # main screen anyway. _maybe_sweep is idempotent per hwnd.
+                threading.Timer(0.08, _maybe_sweep, args=(hwnd,)).start()
                 threading.Timer(1.0, _maybe_sweep, args=(hwnd,)).start()
         except Exception:
             pass
