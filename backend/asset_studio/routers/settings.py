@@ -22,6 +22,7 @@ KNOWN_KEYS = {
     "anthropic": "Anthropic (optional judge)",
     "replicate": "Replicate (optional)",
     "huggingface": "HuggingFace (hosted TRELLIS Space token)",
+    "moonshot": "Moonshot / Kimi (enables the Kimi K3 chat agent)",
 }
 
 

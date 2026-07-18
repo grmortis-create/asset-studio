@@ -13,6 +13,8 @@ import { VoiceButton } from "./VoiceButton";
 // its rollout so it's selectable the moment your Claude Code recognizes it; picking it before then
 // just makes the CLI reject the model (harmless). Full id, not a "fable" alias, so it always resolves.
 const MODELS: [string, string][] = [["default", "Default"], ["claude-fable-5", "Fable 5"], ["opus", "Opus 4.8"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]];
+// Kimi runs through the same Claude Code engine (Moonshot endpoint) — model rides the spawn env
+const KIMI_MODELS: [string, string][] = [["default", "Kimi K3"], ["kimi-k3", "Kimi K3 (pinned)"], ["kimi-k2-turbo-preview", "Kimi K2 Turbo"]];
 const EFFORTS: [string, string][] = [["default", "Default"], ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["xhigh", "X-High"], ["max", "Max"], ["ultracode", "Ultracode"]];
 const MODES = ["default", "plan", "acceptEdits", "bypassPermissions"];
 // Codex (OpenAI) — its own model / reasoning-effort / approval vocabulary
@@ -463,8 +465,8 @@ export function ChatComposer({
         <div className="absolute bottom-full left-2 mb-1 z-40 card p-2 w-60 space-y-2 text-xs shadow-card">
           <div><label className="label !mb-0.5">Model</label>
             <select className="input !py-1 text-xs" value={model} onChange={(e) => setLS(`cc-model-${agentId}`, e.target.value, setModel)}>
-              {(agentId === "codex" ? CODEX_MODELS : MODELS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
-          {agentId === "claude" && <>
+              {(agentId === "codex" ? CODEX_MODELS : agentId === "kimi" ? KIMI_MODELS : MODELS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
+          {(agentId === "claude" || agentId === "kimi") && <>
             <div><label className="label !mb-0.5 flex items-center gap-1">Effort <span className="text-muted/60 font-normal normal-case">· thinking depth</span></label>
               <select className="input !py-1 text-xs" value={effort} onChange={(e) => setLS(`cc-effort-${agentId}`, e.target.value, setEffort)}>
                 {EFFORTS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
@@ -695,7 +697,7 @@ export function ChatComposer({
           </div>
         )}
         {/* settings */}
-        <button className={btn} title={`${model}${agentId === "claude" ? ` · ${effort} · ${mode}` : ""}`} onClick={() => { setCfg((v) => !v); setAgentMenu(false); }}>
+        <button className={btn} title={`${model}${(agentId === "claude" || agentId === "kimi") ? ` · ${effort} · ${mode}` : ""}`} onClick={() => { setCfg((v) => !v); setAgentMenu(false); }}>
           <SlidersHorizontal size={15} />
         </button>
         {/* auto-learn toggle — zero-token mining of validated learnings into skills (local
@@ -770,6 +772,8 @@ function fmtClock(ms: number) {
 }
 
 function menuHint(agentId: string, name?: string, rootName?: string) {
-  const who = agentId === "claude" ? (rootName ? `Message ${rootName}` : "Message this session") : `Ask ${name || agentId}`;
+  const who = (agentId === "claude" || agentId === "kimi")
+    ? (rootName ? `Message ${rootName}${agentId === "kimi" ? " (Kimi K3)" : ""}` : "Message this session")
+    : `Ask ${name || agentId}`;
   return `${who}…  (@ files · / commands · Ctrl+V image · Enter to send)`;
 }

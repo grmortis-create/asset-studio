@@ -12,6 +12,9 @@ function friendlyModel(id: string): string {
   if (m.includes("sonnet")) return "Sonnet";
   if (m.includes("haiku")) return "Haiku";
   if (m.includes("fable")) return "Fable 5";
+  if (m.includes("kimi-k3")) return "Kimi K3";
+  if (m.includes("kimi-k2")) return "Kimi K2";
+  if (m.includes("kimi")) return "Kimi";
   return id.replace(/^claude-/, "").replace(/-/g, " ");
 }
 
@@ -44,9 +47,14 @@ export function ModelBadge({ model: modelProp, projectId, className }: {
     return () => window.clearInterval(iv);
   }, []);
 
-  const selModel = ccClaudePref("model", "default");
-  const name = friendlyModel(model) || (selModel !== "default" ? friendlyModel(selModel) || selModel : "Claude");
-  const eff = ccClaudePref("effort", "default");
+  // agent-aware: with the composer set to Kimi, read Kimi's saved prefs and default the name
+  const agentSel = typeof localStorage !== "undefined" ? (localStorage.getItem("cc-agent") || "claude") : "claude";
+  const pref = (k: string, fb: string) =>
+    agentSel === "kimi" ? (localStorage.getItem(`cc-${k}-kimi`) || fb) : ccClaudePref(k as "model" | "effort", fb);
+  const selModel = pref("model", "default");
+  const fallbackName = agentSel === "kimi" ? "Kimi K3" : "Claude";
+  const name = friendlyModel(model) || (selModel !== "default" ? friendlyModel(selModel) || selModel : fallbackName);
+  const eff = pref("effort", "default");
   const effLabel = EFFORT_LABEL[eff] || "";
   void tick; // forces re-read of localStorage every few seconds
 

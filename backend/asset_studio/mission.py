@@ -98,6 +98,29 @@ def claude_projects_dir() -> Path:
     return home / "projects"
 
 
+# --- Kimi engine: a parallel Claude-Code universe -----------------------------
+# Kimi K3 runs through the SAME claude CLI (Moonshot's Anthropic-compatible endpoint)
+# with its own CLAUDE_CONFIG_DIR, so its sessions/context/usage are fully isolated.
+# A "kimi--" project-id prefix routes every feed/live/context/rewind lookup there.
+KIMI_PREFIX = "kimi--"
+
+
+def kimi_home() -> Path:
+    from .config import DATA_DIR
+    return DATA_DIR / "kimi-home"
+
+
+def project_dir(project_id: str) -> tuple[Path, Path, str]:
+    """(projects_root, this_project_dir, bare_id) — prefix-aware. The bare id is the
+    dir name inside whichever universe (claude / kimi) the prefix selects."""
+    if project_id.startswith(KIMI_PREFIX):
+        root = kimi_home() / "projects"
+        bare = project_id[len(KIMI_PREFIX):]
+        return root, root / bare, bare
+    root = claude_projects_dir()
+    return root, root / project_id, project_id
+
+
 # ---------------------------------------------------------------------------
 # Transcript parsing (bounded)
 # ---------------------------------------------------------------------------
@@ -745,6 +768,7 @@ def _context_info(entries: list[dict]) -> dict:
         on_1m = (
             ("1m" in ml)
             or ("fable" in ml) or ("mythos" in ml)     # 1M-native — always the big window
+            or ("kimi-k3" in ml)                       # Kimi K3 is 1M-context too
             or (used > 200_000)
             or (bool(settings.get("cc_1m", True)) and "opus" in ml)
         )
@@ -760,8 +784,7 @@ def _context_info(entries: list[dict]) -> dict:
 
 
 def project_context(project_id: str) -> dict:
-    root = claude_projects_dir()
-    pdir = root / project_id
+    root, pdir, _ = project_dir(project_id)
     try:
         pdir = pdir.resolve()
         if root.resolve() not in pdir.parents:
@@ -841,8 +864,7 @@ def slash_commands(project_id: str = "") -> list[dict]:
     cmds += _commands_in(cc_home / "commands", "personal")
     # project-scoped commands live in <cwd>/.claude/commands
     try:
-        root = claude_projects_dir()
-        pdir = (root / project_id)
+        root, pdir, _ = project_dir(project_id)
         if project_id and pdir.exists():
             cwd = _meta_from_head(max(pdir.glob("*.jsonl"), key=lambda f: f.stat().st_mtime)).get("cwd")
             if cwd:
@@ -855,8 +877,7 @@ def slash_commands(project_id: str = "") -> list[dict]:
 def list_sessions(project_id: str) -> list[dict]:
     """All conversations (transcripts) for a project, newest first — so the user can
     clear to a fresh one and reopen previous ones. The active (newest) is flagged."""
-    root = claude_projects_dir()
-    pdir = root / project_id
+    root, pdir, _ = project_dir(project_id)
     try:
         pdir = pdir.resolve()
         if pdir != root.resolve() and root.resolve() not in pdir.parents:
@@ -923,8 +944,7 @@ def project_feed(project_id: str, limit: int = 150, session: str = "") -> dict:
     (with token counts), messages, edits (with diffs), commands, todos, and tool
     results — plus live status (working now / active subagents) and any non-claude
     agent's stdout. ``session`` selects a specific conversation; default = newest."""
-    root = claude_projects_dir()
-    pdir = root / project_id
+    root, pdir, _ = project_dir(project_id)
     try:
         pdir = pdir.resolve()
         if root.resolve() not in pdir.parents:

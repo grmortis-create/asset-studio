@@ -45,6 +45,17 @@ AGENTS: list[dict] = [
         "note": "Primary agent — full live transcript, model/effort/permission controls.",
     },
     {
+        "id": "kimi",
+        "name": "Kimi K3",
+        "color": "#6a5cff",
+        "streams": True,   # full Claude-Code-style streaming: own sessions, context meter, effort low→max
+        "detect": None,    # replaced below — needs the claude CLI + a Moonshot API key
+        "install_cmd": "Get an API key at platform.moonshot.ai, then paste it in Settings → API Keys → 'Moonshot / Kimi'",
+        "install_url": "https://platform.moonshot.ai",
+        "note": "Moonshot Kimi K3 (1M context) through the Claude Code engine — separate sessions & context "
+                "from Claude, same live chat/effort/permission controls. Needs the Moonshot API key.",
+    },
+    {
         "id": "codex",
         "name": "OpenAI Codex",
         "color": "#10a37f",
@@ -76,7 +87,21 @@ AGENTS: list[dict] = [
     },
 ]
 
+def _kimi_detect() -> Optional[str]:
+    """Kimi runs through the claude CLI against Moonshot's endpoint — 'installed' means
+    the claude CLI exists AND the Moonshot API key is set."""
+    exe = _claude_path()
+    if not exe:
+        return None
+    try:
+        from . import keychain
+        return exe if keychain.has_key("moonshot") else None
+    except Exception:
+        return None
+
+
 _BY_ID = {a["id"]: a for a in AGENTS}
+_BY_ID["kimi"]["detect"] = _kimi_detect
 
 
 def spec(agent_id: str) -> Optional[dict]:

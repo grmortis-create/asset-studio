@@ -74,6 +74,16 @@ export default function Workspace() {
   const toggleExplorer = () => setShowExplorer((v) => { const n = !v; try { localStorage.setItem("ws-explorer", n ? "1" : "0"); } catch { /* ignore */ } return n; });
   const [pinned, setPinned] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem("ws-pinned") || "[]"); } catch { return []; } });
   const [pinDrag, setPinDrag] = useState<string | null>(null);   // quick-list drag-reorder source
+  // which chat agent the composer is set to (claude / kimi / …). Kimi is a full parallel
+  // Claude-Code universe — its feed/live/context use a "kimi--" prefixed project id.
+  const [chatAgent, setChatAgent] = useState(() => localStorage.getItem("cc-agent") || "claude");
+  useEffect(() => {
+    const f = () => setChatAgent(localStorage.getItem("cc-agent") || "claude");
+    window.addEventListener("cc-agent", f);
+    const iv = window.setInterval(() => { if (!document.hidden) f(); }, 2000);
+    return () => { window.removeEventListener("cc-agent", f); window.clearInterval(iv); };
+  }, []);
+  const feedId = activeRoot ? (chatAgent === "kimi" ? `kimi--${activeRoot.id}` : activeRoot.id) : "";
   const togglePin = (r: WorkspaceRoot) => setPinned((ps) => { const k = wsNorm(r.path); const next = ps.includes(k) ? ps.filter((x) => x !== k) : [...ps, k]; try { localStorage.setItem("ws-pinned", JSON.stringify(next)); } catch { /* ignore */ } return next; });
   const [showTree, setShowTree] = useState(() => localStorage.getItem("ws-showtree") !== "0");
   const toggleTree = () => setShowTree((v) => { const n = !v; try { localStorage.setItem("ws-showtree", n ? "1" : "0"); } catch { /* ignore */ } return n; });
@@ -448,12 +458,19 @@ export default function Workspace() {
   // Pre-build this workspace's code graph the moment it's opened, so graphify is ready BEFORE your
   // first message (backend no-ops if the toggle is off; installs graphify if missing; rate-limited).
   useEffect(() => { if (activeRoot?.path) api.graphifyPrebuild(activeRoot.path).catch(() => {}); }, [activeRoot?.path]);
-  const ccDefaults = () => ({
-    model: ccClaudePref("model", "default"),
-    permission_mode: ccClaudePref("mode", "acceptEdits"),
-    effort: ccClaudePref("effort", "default"),
-    fork: false,
-  });
+  const ccDefaults = () => {
+    // agent-aware: when the composer is set to Kimi, sends (compact/answers) go to the
+    // Kimi engine with ITS saved model/effort/mode — not Claude's
+    const pref = (k: "model" | "mode" | "effort", fb: string) =>
+      chatAgent === "kimi" ? (localStorage.getItem(`cc-${k}-kimi`) || fb) : ccClaudePref(k, fb);
+    return {
+      model: pref("model", "default"),
+      permission_mode: pref("mode", "acceptEdits"),
+      effort: pref("effort", "default"),
+      fork: false,
+      agent: chatAgent === "kimi" ? "kimi" : "claude",
+    };
+  };
   const [ctxNonce, setCtxNonce] = useState(0);
   async function compactNow() {
     if (!activeRoot?.id) return;
@@ -695,12 +712,12 @@ export default function Workspace() {
             <div className="h-8 shrink-0 bg-panel border-b border-line flex items-center gap-2 px-3 text-xs">
               <Sparkles size={13} className="text-brand" /> Claude Code
               {activeRoot && <ConversationControl root={activeRoot} mode={sessMode} setMode={setSessMode} />}
-              {activeRoot?.id && <ModelBadge projectId={activeRoot.id} className="ml-1" />}
+              {activeRoot?.id && <ModelBadge projectId={feedId} className="ml-1" />}
               {activeRoot?.id && <WorkingPulse projectId={activeRoot.id} className="ml-2" />}
-              {activeRoot?.id && <ContextMeter projectId={activeRoot.id} className="ml-auto" onCompact={compactNow} refreshSignal={ctxNonce} />}
+              {activeRoot?.id && <ContextMeter projectId={feedId} className="ml-auto" onCompact={compactNow} refreshSignal={ctxNonce} />}
             </div>
             {activeRoot
-              ? <SessionFeed id={activeRoot.id} active fast onAnswer={answerQuestion} font={wsFont}
+              ? <SessionFeed id={feedId} active fast onAnswer={answerQuestion} font={wsFont}
                   session={sessMode.type === "session" ? sessMode.id : ""} fresh={sessMode.type === "new"} />
               : <div className="flex-1 flex items-center justify-center text-muted">pick a project</div>}
             {activeRoot && <ChatComposer projectId={activeRoot.id} rootPath={activeRoot.path} rootName={activeRoot.name} variant="panel"

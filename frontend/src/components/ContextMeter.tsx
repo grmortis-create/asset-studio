@@ -43,7 +43,9 @@ export function ContextMeter({ data, projectId, className, onCompact, refreshSig
     return () => { window.removeEventListener("cc-agent", onEvt); window.clearInterval(iv); };
   }, []);
 
-  if (agentSel && agentSel !== "claude") {
+  // Kimi streams through the same engine with its own sessions → it gets the REAL context
+  // meter (the parent passes the kimi-- prefixed project id); only one-shot agents are stateless.
+  if (agentSel && agentSel !== "claude" && agentSel !== "kimi") {
     const model = localStorage.getItem(`cc-model-${agentSel}`) || "default";
     const name = agentSel.charAt(0).toUpperCase() + agentSel.slice(1);
     return (

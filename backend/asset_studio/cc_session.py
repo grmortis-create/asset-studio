@@ -130,9 +130,10 @@ def status() -> dict:
 
 
 def _resolve(project_id: str) -> tuple[Optional[str], Optional[str]]:
-    """Return (cwd, session_id) for a project id (the project dir name)."""
-    root = mission.claude_projects_dir()
-    pdir = root / project_id
+    """Return (cwd, session_id) for a project id (the project dir name).
+    A 'kimi--' prefix resolves inside the Kimi engine's isolated session home."""
+    root, pdir, bare = mission.project_dir(project_id)
+    project_id = bare
     if not pdir.exists():
         return None, None
     jsonls = list(pdir.glob("*.jsonl"))
@@ -456,7 +457,9 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
         args += ["--resume", session_id]
         if fork:
             args += ["--fork-session"]
-    if model and model != "default":
+    # Kimi engine: model selection travels via ANTHROPIC_MODEL in the spawn env (the CLI's
+    # --model validates against Anthropic ids and would reject kimi-k3), so skip the flag.
+    if model and model != "default" and not project_id.startswith(mission.KIMI_PREFIX):
         args += ["--model", model]
     if permission_mode and permission_mode != "default":
         args += ["--permission-mode", permission_mode]
@@ -738,6 +741,25 @@ def _live_reader(live: "_Live") -> None:
             pass
 
 
+def _kimi_env(model: str) -> dict:
+    """Env that turns the claude CLI into the Kimi K3 engine: Moonshot's Anthropic-compatible
+    endpoint + API-key auth + an ISOLATED CLAUDE_CONFIG_DIR so Kimi's sessions/context/usage
+    never mix with the real Claude ones."""
+    from . import keychain
+    key = keychain.get_key("moonshot") or ""
+    home = mission.kimi_home()
+    home.mkdir(parents=True, exist_ok=True)
+    m = model if (model and model != "default") else str(settings.get("kimi_model", "kimi-k3"))
+    return {
+        "CLAUDE_CONFIG_DIR": str(home),
+        "ANTHROPIC_BASE_URL": "https://api.moonshot.ai/anthropic",
+        "ANTHROPIC_AUTH_TOKEN": key,
+        "ANTHROPIC_API_KEY": key,
+        "ANTHROPIC_MODEL": m,
+        "ANTHROPIC_SMALL_FAST_MODEL": m,
+    }
+
+
 def _spawn_live(project_id: str, args: list[str], cwd: str, sig: tuple) -> "_Live":
     # a note file left over from a crashed run must not fire into an unrelated new turn
     try:
@@ -754,6 +776,8 @@ def _spawn_live(project_id: str, args: list[str], cwd: str, sig: tuple) -> "_Liv
     # Private marker so cleanup_orphans() can recognise OUR live streams (and never the user's IDE
     # or hand-run `claude`) and reap ones left behind by a crashed/killed previous backend.
     env = {**os.environ, "ASSET_STUDIO_CC": "1"}
+    if project_id.startswith(mission.KIMI_PREFIX):
+        env.update(_kimi_env(str(sig[2]) if len(sig) > 2 else "default"))
     proc = subprocess.Popen(
         args, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, creationflags=flags, bufsize=0,
@@ -1208,10 +1232,21 @@ def send(
     if images:
         refs = "\n".join(f"  {i + 1}. {p}" for i, p in enumerate(images))
         message = (message.strip() + "\n\nAttached screenshot(s) — please Read these image files:\n" + refs).strip()
-    if thinking and agent == "claude":
+    if thinking and agent in ("claude", "kimi"):
         message = (message.strip() + "\n\nultrathink").strip()  # max extended-thinking budget
     if not message.strip():
         return {"ok": False, "error": "empty message"}
+
+    # Kimi K3 = the SAME Claude Code engine pointed at Moonshot's Anthropic-compatible API,
+    # in an isolated session universe (the "kimi--" id prefix). After this remap the whole
+    # streaming/feed/live/effort/btw pipeline below is reused verbatim.
+    if agent == "kimi":
+        from . import keychain
+        if not keychain.has_key("moonshot"):
+            return {"ok": False, "needs_install": True, "agent": "kimi",
+                    "error": "Kimi K3 needs a Moonshot API key — add it in Settings → API Keys → 'Moonshot / Kimi' (get one at platform.moonshot.ai)."}
+        project_id = mission.KIMI_PREFIX + project_id
+        agent = "claude"
 
     sp = agents.spec(agent)
     if sp is None:
@@ -1221,8 +1256,9 @@ def send(
         return {"ok": False, "needs_install": True, "agent": agent,
                 "error": f"{sp['name']} not found. Install it: {sp['install_cmd']}"}
 
-    if agent == "claude":
+    if agent == "claude" and not project_id.startswith(mission.KIMI_PREFIX):
         model = _apply_1m(model)  # request the 1M context window (Opus on Max) when cc_1m is on
+                                  # (kimi: model rides ANTHROPIC_MODEL in the spawn env instead)
 
     resolved_cwd, newest_session = _resolve(project_id)
     if resolved_cwd and not Path(resolved_cwd).exists() and path and Path(path).exists():
@@ -1375,7 +1411,7 @@ def rewind(project_id: str, msg_uuid: str, message: str, model: str = "default",
     The original transcript is backed up first; optionally also revert file changes."""
     if not message.strip():
         return {"ok": False, "error": "empty message"}
-    pdir = mission.claude_projects_dir() / project_id
+    _, pdir, _ = mission.project_dir(project_id)
     if not pdir.exists():
         return {"ok": False, "error": "no conversation to rewind for this project"}
     jsonls = list(pdir.glob("*.jsonl"))
