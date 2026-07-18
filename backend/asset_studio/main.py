@@ -125,6 +125,12 @@ async def _startup():
         autolearn.start_loop()
     except Exception:
         pass
+    # Sweep stray automation-browser windows (headless:false test scripts) off the main screen.
+    try:
+        from . import window_sweeper
+        window_sweeper.start()
+    except Exception:
+        pass
     await queue.start()
     # mark jobs left 'running'/'queued' by a previous process as failed
     try:
