@@ -760,12 +760,33 @@ def _kimi_env(model: str) -> dict:
     }
 
 
-def _spawn_live(project_id: str, args: list[str], cwd: str, sig: tuple) -> "_Live":
-    # a note file left over from a crashed run must not fire into an unrelated new turn
+_BTW_CARRY_MAX_AGE = 1800.0   # don't resurrect a note older than 30 min (stale crash leftover)
+
+
+def _claim_pending_btw(project_id: str) -> str:
+    """Take (and clear) a /btw note that was written but never consumed.
+
+    A pending note sits in a file until the PostToolUse hook injects it mid-turn, or the turn-end
+    fallback queues it. If the session respawns inside that window (settings change, idle reap,
+    write-retry) the note used to be DELETED here — the user's side-note silently vanished. Now we
+    claim it so the caller can re-deliver it to the new process. A genuinely stale note (crash
+    leftover older than _BTW_CARRY_MAX_AGE) is still dropped so it can't fire into an unrelated turn."""
+    note = ""
     try:
-        _btw_note_file(project_id).unlink(missing_ok=True)
+        nf = _btw_note_file(project_id)
+        if nf.exists():
+            if (time.time() - nf.stat().st_mtime) <= _BTW_CARRY_MAX_AGE:
+                note = nf.read_text(encoding="utf-8").strip()
+            nf.unlink(missing_ok=True)
     except OSError:
         pass
+    return note
+
+
+def _spawn_live(project_id: str, args: list[str], cwd: str, sig: tuple) -> "_Live":
+    # A /btw note still pending from the OLD process must survive the respawn (it used to be
+    # deleted here and lost). Claim it now, re-deliver it into the new session below.
+    carried_btw = _claim_pending_btw(project_id)
     node_cmd = _resolve_node_shim(args[0])
     if node_cmd:
         args = [*node_cmd, *args[1:]]
@@ -785,6 +806,15 @@ def _spawn_live(project_id: str, args: list[str], cwd: str, sig: tuple) -> "_Liv
     live = _Live(project_id, proc, logf, sig, None)
     threading.Thread(target=_live_reader, args=(live,), daemon=True).start()
     _start_reaper()
+    if carried_btw:
+        # first thing the new session sees — the note the old process never got to deliver
+        if not _write_msg(live, _btw_wrap(carried_btw)):
+            # the fresh process died before it could take it → put the note BACK so the next
+            # spawn (or the next turn's hook) still delivers it. A note is never dropped silently.
+            try:
+                _btw_note_file(project_id).write_text(carried_btw, encoding="utf-8")
+            except OSError:
+                pass
     return live
 
 
@@ -899,6 +929,51 @@ def _kill_live(live: "_Live") -> None:
             pass
 
 
+def _has_recent_agent_activity(project_id: str, window: float = 300.0) -> bool:
+    """True if a subagent/workflow journal for this project was written within `window` seconds —
+    i.e. a background fan-out (the Workflow tool, Task subagents) is STILL running even though the
+    foreground chat turn ended and the stream went quiet. The reaper and the settings-respawn use
+    this so long background work is never killed just because the chat looks idle. Cheap in the
+    common case: it's only consulted for a process that ALREADY tripped the 15-min idle check."""
+    cutoff = time.time() - window
+
+    def _fresh(root: Path, pattern: str) -> bool:
+        try:
+            if not root.is_dir():
+                return False
+            for f in root.rglob(pattern):
+                try:
+                    if f.is_file() and f.stat().st_mtime >= cutoff:
+                        return True
+                except OSError:
+                    continue
+        except Exception:
+            pass
+        return False
+
+    # 1) subagent + Workflow journals live beside the transcript
+    try:
+        from . import mission
+        _root, pdir, _bare = mission.project_dir(project_id)
+        if pdir.exists():
+            for sd in pdir.iterdir():
+                if sd.is_dir() and sd.name != "memory" and _fresh(sd / "subagents", "*.jsonl"):
+                    return True
+    except Exception:
+        pass
+    # 2) BACKGROUND TASKS live somewhere else entirely: %TEMP%/claude/<slug>/<session>/tasks/*.output
+    # A long-running background task/agent writes ONLY there — never into subagents/*.jsonl — so
+    # checking (1) alone still let the reaper call the session "idle" and kill it mid-run (which is
+    # how agents ended up dead with 0-byte .output files). Checked independently of (1).
+    try:
+        import tempfile
+        if _fresh(Path(tempfile.gettempdir()) / "claude" / project_id, "*"):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _start_reaper() -> None:
     global _reaper_started
     if _reaper_started:
@@ -913,6 +988,12 @@ def _start_reaper() -> None:
                 dead = (not live.alive) or live.proc.poll() is not None
                 idle = (not _stream_busy(live)) and (now - live.last_write) > _IDLE_TIMEOUT
                 if dead or idle:
+                    # A Workflow/subagent fan-out keeps running after the chat turn ends and never
+                    # touches the stream — reaping the "idle" process would kill the whole workflow
+                    # (this is what killed an 84-agent deep-research run). Keep it alive while its
+                    # journals are still being written.
+                    if idle and not dead and _has_recent_agent_activity(live.project_id):
+                        continue
                     with _live_lock:
                         if _live.get(pid) is live:
                             _live.pop(pid, None)
@@ -1031,8 +1112,10 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
             or new_session
             or (bool(session) and session != (live.session_id or ""))
             # a settings (sig) change respawns — but NOT mid-turn, so an in-progress answer
-            # is never killed (the new settings apply on the next idle send).
-            or (live.sig != want_sig and not _stream_busy(live))
+            # is never killed (the new settings apply on the next idle send). Also NOT while a
+            # background workflow/subagent fan-out is running — respawning would kill it.
+            or (live.sig != want_sig and not _stream_busy(live)
+                and not _has_recent_agent_activity(project_id))
         )
         if need_new:
             if new_session:
@@ -1079,6 +1162,7 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
                 "ok": True, "agent": "claude", "streams": True, "session_id": live.session_id,
                 "forked": False, "model": model, "permission_mode": permission_mode,
                 "pid": live.proc.pid, "cwd": cwd, "steering": True, "btw_live": True,
+                "btw": True, "btw_mode": "live",   # UI confirms "delivered mid-task"
                 "pending": live.outstanding + (1 if live.turn_active else 0), "respawned": False,
             }
         except OSError:
@@ -1086,7 +1170,10 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
     if steering:
         msg_out = _btw_wrap(core) if btw else _steer_wrap(core)
     else:
-        msg_out = core   # idle: nothing to run alongside → just a normal turn
+        # idle: nothing to run alongside — but a /btw is still a SIDE-NOTE, so keep its framing.
+        # (Without this it arrived as an ordinary instruction and read like a fresh task, which is
+        # why an idle /btw looked like it "wasn't noted".)
+        msg_out = _btw_wrap(core) if btw else core
     is_compact = _is_compact_cmd(core) and not steering
 
     if not _write_msg(live, msg_out, compact=is_compact):
@@ -1117,6 +1204,8 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
         "ok": True, "agent": "claude", "streams": True, "session_id": live.session_id,
         "forked": bool(fork and resume), "model": model, "permission_mode": permission_mode,
         "pid": live.proc.pid, "cwd": cwd, "steering": steering,
+        # a /btw that went down the queued path (idle chat, or the hook file couldn't be written)
+        "btw": bool(btw and core), "btw_mode": ("queued" if (btw and core) else ""),
         "pending": live.outstanding + (1 if live.turn_active else 0), "respawned": spawned,
     }
 

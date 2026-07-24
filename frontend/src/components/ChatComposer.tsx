@@ -285,6 +285,11 @@ export function ChatComposer({
         // user message in the transcript, so drop the optimistic bubble and confirm instead
         dropInflight(projectId, payload);
         toast("Side-note delivered live — Claude sees it at its next step (watch for the acknowledgment)", "ok");
+      } else if ((r as any).btw) {
+        // queued path (idle chat, or the hook file couldn't be written): it DOES echo back as a
+        // bubble, but confirm it landed AS a side-note so a lost one can never be mistaken for a
+        // delivered one — that ambiguity is what made /btw feel like it "wasn't noted".
+        toast("Side-note queued — Claude picks it up on its next turn", "ok");
       }
       onSent?.();
     } catch (e: any) {

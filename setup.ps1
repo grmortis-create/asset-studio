@@ -96,8 +96,12 @@ try {
     npm install --no-fund --no-audit
     if ($LASTEXITCODE -ne 0) { Pop-Location; Fail "npm install failed (see output above). Check Node.js / your internet, then run this again." }
     Step "Building the UI..."
+    # the app is one large bundle; on a low-RAM fresh PC the tsc+vite build can OOM
+    # ("JavaScript heap out of memory") — give Node headroom so setup doesn't fail there.
+    $env:NODE_OPTIONS = "--max-old-space-size=4096"
     npm run build
     $buildCode = $LASTEXITCODE
+    Remove-Item Env:\NODE_OPTIONS -ErrorAction SilentlyContinue
     Pop-Location
     if ($buildCode -ne 0 -or -not (Test-Path (Join-Path $frontend "dist\index.html"))) { Fail "Building the UI failed (see output above)." }
     Good "UI built."

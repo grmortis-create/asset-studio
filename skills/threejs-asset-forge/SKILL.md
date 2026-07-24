@@ -59,7 +59,12 @@ group.userData = { parts: { pillarL, pillarR, arch: voussoirs }, sockets: { top:
 - **TubeGeometry along a CatmullRomCurve3** — ropes, vines, branches, pipes, horns.
 - **Coherent-noise displacement** — organic irregularity WITHOUT tearing seams. NEVER jitter
   vertices with independent random offsets (co-located seam vertices get different offsets →
-  visible cracks/holes). Key the offset to POSITION so coincident verts move identically:
+  visible cracks/holes). This applies to EVERY duplicated-vertex geometry: Box/RoundedBox
+  duplicate verts at every edge, Extrude per triangle — index-based `rng()` jitter WILL tear
+  them. Failure signature in renders: bright hairline diagonal slashes across flat faces /
+  background peeking through edge slivers. NEVER classify those as "stylized chisel marks" in a
+  screenshot review — they are open mesh tears; fix the deformation, don't style-excuse it.
+  Key the offset to POSITION so coincident verts move identically:
   ```js
   const p = geo.attributes.position;
   for (let i = 0; i < p.count; i++) {

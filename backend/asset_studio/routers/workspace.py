@@ -136,6 +136,18 @@ def reveal(body: PathBody):
     return _guard(workspace.reveal, body.path)
 
 
+@router.post("/run")
+def run(body: PathBody):
+    """Launch a file the right way for its type (html→serve+open, scripts→console, exe/bat→run)."""
+    return _guard(workspace.run, body.path)
+
+
+@router.post("/open")
+def open_file(body: PathBody):
+    """Open a chat-referenced file in the OS default app (image viewer, etc.) — works out-of-project."""
+    return _guard(workspace.open_file, body.path)
+
+
 class ImportBody(BaseModel):
     src: str
     dest_dir: str

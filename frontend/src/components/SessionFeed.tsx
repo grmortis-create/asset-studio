@@ -1,5 +1,6 @@
 import { createContext, memo, useContext, useEffect, useRef, useState } from "react";
-import { Bot, Brain, Copy, CornerDownRight, FileText, FolderOpen, Globe, HelpCircle, ListChecks, Loader2, Pencil, RotateCcw, Search, Terminal, Wrench, X } from "lucide-react";
+import { createPortal } from "react-dom";
+import { Bot, Brain, Copy, CornerDownRight, FileText, FolderOpen, Globe, HelpCircle, Image as ImageIcon, ListChecks, Loader2, Pencil, Play, RotateCcw, Search, Terminal, Wrench, X } from "lucide-react";
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
 import type { FeedDiffLine, FeedEvent, FeedTodo } from "../types";
@@ -409,6 +410,31 @@ function WatchChip({ label }: { label: string }) {
 
 const URL_RE = /(https?:\/\/[^\s<>")]+)/g;
 
+// A URL in prose swallows trailing sentence punctuation ("open http://127.0.0.1:3888." → the "."
+// lands inside the href and it won't load). Peel trailing .,;:!?'… and unbalanced ] } back out as
+// plain text. (`) " >` already terminate URL_RE, so in practice this fixes the trailing dot/comma.)
+function peelUrl(u: string): [string, string] {
+  let end = u.length;
+  while (end > 0 && ".,;:!?'’…".includes(u[end - 1])) end--;
+  for (const [open, close] of [["[", "]"], ["{", "}"]] as const) {
+    while (end > 0 && u[end - 1] === close &&
+      u.slice(0, end).split(open).length <= u.slice(0, end).split(close).length) end--;
+  }
+  return [u.slice(0, end), u.slice(end)];
+}
+
+// A clickable URL that keeps trailing sentence punctuation OUT of the link (rendered as text after).
+function UrlAnchor({ url }: { url: string }) {
+  const [href, tail] = peelUrl(url);
+  return (
+    <>
+      <a href={href} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}
+        className="text-brand underline decoration-brand/40 hover:decoration-brand break-all">{href}</a>
+      {tail}
+    </>
+  );
+}
+
 // which project this feed belongs to — file links resolve relative paths against it
 const FeedProject = createContext("");
 
@@ -418,9 +444,20 @@ const FILE_EXTS = "png|jpe?g|gif|webp|svg|ico|bmp|glb|gltf|fbx|obj|stl|blend|mp4
 const FILE_RE = new RegExp(String.raw`(?:[A-Za-z]:[\\/])?(?:\.{1,2}[\\/])?(?:[\w.\-()&]+[\\/])*[\w.\-()&]+\.(?:${FILE_EXTS})\b`, "g");
 const FILE_ONE = new RegExp(`^${FILE_RE.source}$`);
 
+// extensions "Run" knows how to launch (keep in sync with RUNNABLE_EXTS in workspace.py). HTML is
+// served on a local http server + opened (so ES-module imports work); scripts run in a console.
+const RUNNABLE = new Set(["bat", "cmd", "ps1", "py", "pyw", "exe", "msi", "com", "lnk", "html", "htm", "sh"]);
+const runLabel = (ext: string) =>
+  ext === "html" || ext === "htm" ? "Run (serve & open in browser)"
+    : ext === "ps1" || ext === "py" || ext === "pyw" || ext === "sh" ? "Run in a console"
+      : "Run";
+
 function FileLink({ path }: { path: string }) {
   const pid = useContext(FeedProject);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const ext = (path.split(/[\\/]/).pop() || "").split(".").pop()?.toLowerCase() || "";
+  const runnable = RUNNABLE.has(ext);
+  const isImage = ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "avif", "tiff", "tif"].includes(ext);
 
   // relative paths (".studio-uploads/x.png") → absolute, resolved against this feed's project root
   async function resolve(): Promise<string> {
@@ -432,10 +469,25 @@ function FileLink({ path }: { path: string }) {
   }
   const toast = (m: string, k?: "ok" | "danger") => useStore.getState().toast(m, k);
   const openIt = () => { setMenu(null); useStore.getState().openFileInWorkspace(path, pid || undefined); };
+  const openImageIt = async () => {
+    setMenu(null);
+    // OS default viewer via the backend — works for images ANYWHERE, incl. renders/outputs that
+    // live outside the project (the in-editor path is browse-root-bound and rejects those).
+    try { await api.wsOpen(await resolve()); }
+    catch (e: any) { toast(`Open failed: ${e.message}`, "danger"); }
+  };
   const revealIt = async () => {
     setMenu(null);
     try { await api.wsReveal(await resolve()); }
     catch (e: any) { toast(`Show in folder failed: ${e.message}`, "danger"); }
+  };
+  const runIt = async () => {
+    setMenu(null);
+    try {
+      const r = await api.wsRun(await resolve());
+      if (r.url) toast(`Serving → ${r.url}`, "ok");
+      else toast(`Running ${path.split(/[\\/]/).pop()}…`, "ok");
+    } catch (e: any) { toast(`Run failed: ${e.message}`, "danger"); }
   };
   const copyIt = async (v: string) => {
     setMenu(null);
@@ -446,25 +498,40 @@ function FileLink({ path }: { path: string }) {
   return (
     <>
       <button
-        onClick={(ev) => { ev.stopPropagation(); openIt(); }}
+        onClick={(ev) => { ev.stopPropagation(); (isImage ? openImageIt() : openIt()); }}
         onContextMenu={(ev) => { ev.preventDefault(); ev.stopPropagation(); setMenu({ x: ev.clientX, y: ev.clientY }); }}
-        title={`Open ${path} in the editor · right-click for more (show in folder, copy path)`}
+        title={isImage
+          ? `${path} · left-click: open image · right-click: show in folder / copy`
+          : runnable
+            ? `${path} · left-click: open in editor · right-click: run / show in folder / copy`
+            : `Open ${path} in the editor · right-click for more (show in folder, copy path)`}
         className="text-accent underline decoration-accent/40 hover:decoration-accent break-all font-mono text-[0.95em] align-baseline">
         {path}
       </button>
-      {menu && (
+      {menu && createPortal(
+        // Portal to <body> so the fixed menu escapes the feed's `translateZ(0)` container
+        // (a transformed ancestor makes `position:fixed` resolve against IT, not the viewport —
+        // which put the menu off-screen right and spawned a horizontal scrollbar).
         <>
           <div className="fixed inset-0 z-[1200]" onClick={() => setMenu(null)}
             onContextMenu={(e) => { e.preventDefault(); setMenu(null); }} />
-          <div className="fixed z-[1210] card p-1 w-56 shadow-card"
-            style={{ left: Math.min(menu.x, window.innerWidth - 232), top: Math.min(menu.y, window.innerHeight - 150) }}>
+          <div className="fixed z-[1210] card p-1 w-60 shadow-card"
+            style={{ left: Math.min(menu.x, window.innerWidth - 250), top: Math.min(menu.y, window.innerHeight - 230) }}>
             <div className="px-2 py-1 text-[10px] text-muted/70 font-mono truncate border-b border-line mb-1" title={path}>{path}</div>
-            <button className={item} onClick={openIt}><FileText size={13} /> Open in editor</button>
+            {runnable && (
+              <button className={cls(item, "text-ok font-medium")} onClick={runIt}>
+                <Play size={13} /> {runLabel(ext)}
+              </button>
+            )}
+            {isImage
+              ? <button className={cls(item, "text-ok font-medium")} onClick={openImageIt}><ImageIcon size={13} /> Open image</button>
+              : <button className={item} onClick={openIt}><FileText size={13} /> Open in editor</button>}
             <button className={item} onClick={revealIt}><FolderOpen size={13} /> Show in folder (Explorer)</button>
             <button className={item} onClick={async () => copyIt(await resolve())}><Copy size={13} /> Copy full path</button>
             <button className={item} onClick={() => copyIt(path)}><Copy size={13} /> Copy as written</button>
           </div>
-        </>
+        </>,
+        document.body,
       )}
     </>
   );
@@ -496,8 +563,7 @@ function Linkify({ text }: { text: string }) {
     <>
       {parts.map((p, i) =>
         /^https?:\/\//.test(p) ? (
-          <a key={i} href={p} target="_blank" rel="noreferrer" onClick={(ev) => ev.stopPropagation()}
-            className="text-brand underline decoration-brand/40 hover:decoration-brand break-all">{p}</a>
+          <UrlAnchor key={i} url={p} />
         ) : (
           <span key={i}>{fileLinkNodes(p, `f${i}`)}</span>
         )
@@ -528,7 +594,7 @@ function parseInline(text: string): React.ReactNode[] {
         nodes.push(<code key={k++} className="px-1 py-0.5 rounded bg-panel2 text-accent font-mono text-[0.92em]">{inner}</code>);
     }
     else if (m[2]) nodes.push(<strong key={k++} className="font-semibold text-text">{parseInline(tok.slice(2, -2))}</strong>);
-    else if (m[3]) nodes.push(<a key={k++} href={tok} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()} className="text-brand underline decoration-brand/40 hover:decoration-brand break-all">{tok}</a>);
+    else if (m[3]) nodes.push(<UrlAnchor key={k++} url={tok} />);
     else if (m[4]) nodes.push(<em key={k++}>{tok.slice(1, -1)}</em>);
     last = re.lastIndex;
   }

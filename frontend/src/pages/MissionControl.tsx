@@ -849,14 +849,34 @@ function ProjectFeed({ id, active, fast, onAnswer }: { id: string; active: boole
 }
 
 const URL_RE = /(https?:\/\/[^\s<>")]+)/g;
+
+// Keep trailing sentence punctuation OUT of the href ("http://127.0.0.1:3888." → the "." breaks it).
+function peelUrl(u: string): [string, string] {
+  let end = u.length;
+  while (end > 0 && ".,;:!?'’…".includes(u[end - 1])) end--;
+  for (const [open, close] of [["[", "]"], ["{", "}"]] as const) {
+    while (end > 0 && u[end - 1] === close &&
+      u.slice(0, end).split(open).length <= u.slice(0, end).split(close).length) end--;
+  }
+  return [u.slice(0, end), u.slice(end)];
+}
+function UrlAnchor({ url }: { url: string }) {
+  const [href, tail] = peelUrl(url);
+  return (
+    <>
+      <a href={href} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}
+        className="text-brand underline decoration-brand/40 hover:decoration-brand break-all">{href}</a>
+      {tail}
+    </>
+  );
+}
 function Linkify({ text }: { text: string }) {
   const parts = (text || "").split(URL_RE);
   return (
     <>
       {parts.map((p, i) =>
         /^https?:\/\//.test(p) ? (
-          <a key={i} href={p} target="_blank" rel="noreferrer" onClick={(ev) => ev.stopPropagation()}
-            className="text-brand underline decoration-brand/40 hover:decoration-brand break-all">{p}</a>
+          <UrlAnchor key={i} url={p} />
         ) : (
           <span key={i}>{p}</span>
         )
@@ -877,7 +897,7 @@ function parseInline(text: string): React.ReactNode[] {
     const tok = m[0];
     if (m[1]) nodes.push(<code key={k++} className="px-1 py-0.5 rounded bg-panel2 text-accent font-mono text-[0.92em]">{tok.slice(1, -1)}</code>);
     else if (m[2]) nodes.push(<strong key={k++} className="font-semibold text-text">{parseInline(tok.slice(2, -2))}</strong>);
-    else if (m[3]) nodes.push(<a key={k++} href={tok} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()} className="text-brand underline decoration-brand/40 hover:decoration-brand break-all">{tok}</a>);
+    else if (m[3]) nodes.push(<UrlAnchor key={k++} url={tok} />);
     else if (m[4]) nodes.push(<em key={k++}>{tok.slice(1, -1)}</em>);
     last = re.lastIndex;
   }

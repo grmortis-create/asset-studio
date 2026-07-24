@@ -713,7 +713,9 @@ export default function Workspace() {
               <Sparkles size={13} className="text-brand" /> Claude Code
               {activeRoot && <ConversationControl root={activeRoot} mode={sessMode} setMode={setSessMode} />}
               {activeRoot?.id && <ModelBadge projectId={feedId} className="ml-1" />}
-              {activeRoot?.id && <WorkingPulse projectId={activeRoot.id} className="ml-2" />}
+              {/* feedId (not activeRoot.id) so the working indicator tracks the SAME session the
+                  feed renders — in Kimi mode they are different universes */}
+              {activeRoot?.id && <WorkingPulse projectId={feedId} className="ml-2" />}
               {activeRoot?.id && <ContextMeter projectId={feedId} className="ml-auto" onCompact={compactNow} refreshSignal={ctxNonce} />}
             </div>
             {activeRoot

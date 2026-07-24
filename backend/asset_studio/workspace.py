@@ -130,7 +130,14 @@ def roots() -> list[dict]:
             continue
         if rp.exists() and str(rp).lower() not in seen:
             seen.add(str(rp).lower())
-            out.append({"id": p.get("id", ""), "name": p.get("name") or rp.name, "path": str(rp)})
+            # CANONICAL id — always _claude_id(path), never the on-disk transcript-dir name.
+            # Claude Code creates those dirs with the drive letter in either case ("C--…planner"
+            # vs "c--…STUDIO"); handing both spellings to the UI meant every case-SENSITIVE
+            # in-memory map (_live, _last_agent, the frontend's ccLive) filed a project's live
+            # state under one key while the feed read the other — so a project's working/live
+            # state could show as another's (or vanish). Path lookups stay correct because the
+            # Windows filesystem resolves the transcript dir case-insensitively.
+            out.append({"id": _claude_id(str(rp)), "name": p.get("name") or rp.name, "path": str(rp)})
     # folders the user opened that aren't (yet) Claude Code projects
     for rp in _extra_roots():
         if str(rp).lower() in seen:
@@ -294,9 +301,104 @@ def copy(path: str, dest_dir: str) -> dict:
     return {"ok": True, "path": str(dest.resolve()), "name": dest.name}
 
 
+# Files named in chat ("run inspect.bat") frequently live in a SUBFOLDER of the project, not its
+# root — so an exact-path check misses them. _locate falls back to a bounded basename search under
+# the owning browse root (skipping junk dirs, preferring the shallowest match).
+_SKIP_DIRS = {".venv", "venv", "env", "node_modules", ".git", "__pycache__", "dist", "build",
+              ".next", ".cache", ".idea", ".vscode", "site-packages", ".mypy_cache", ".pytest_cache"}
+# For VIEWING (reveal/open) we must NOT skip dist/build/.next — rendered image OUTPUTS live there
+# (e.g. dist/etsy/showcase-*.png). Only the truly-never-user-content dirs are skipped.
+_VIEW_SKIP_DIRS = {".venv", "venv", "env", "node_modules", ".git", "__pycache__",
+                   ".cache", ".idea", ".vscode", "site-packages", ".mypy_cache", ".pytest_cache"}
+
+
+def _find_by_name(root: Path, name: str, cap: int = 60, maxdepth: int = 7,
+                  skip: "set[str] | None" = None) -> list[Path]:
+    skipset = skip if skip is not None else _SKIP_DIRS
+    root = root.resolve()
+    base = len(root.parts)
+    target = name.lower()
+    hits: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        if len(Path(dirpath).parts) - base >= maxdepth:
+            dirnames[:] = []
+        dirnames[:] = [d for d in dirnames if d.lower() not in skipset and not d.startswith(".")]
+        for fn in filenames:
+            if fn.lower() == target:
+                hits.append(Path(dirpath) / fn)
+                if len(hits) >= cap:
+                    return hits
+    return hits
+
+
+def _locate(path: str) -> Path:
+    """Resolve a UI-supplied path to a real file, with a basename-search fallback for files that
+    live in a subfolder of the project. Stays inside browse roots (security preserved)."""
+    p = Path(path)
+    if not _within(p, _browse_roots()):
+        raise PermissionError("path is outside any open project/folder")
+    rp = p.resolve()
+    if rp.exists():
+        return rp
+    name = p.name
+    if not name or "." not in name:
+        raise FileNotFoundError(str(rp))
+    roots = [r for r in _browse_roots() if r.exists()]
+    owner = next((r for r in roots if r == rp.parent or r in rp.parents), None)
+    for r in ([owner] if owner else roots):
+        hits = _find_by_name(r, name)
+        if hits:
+            hits.sort(key=lambda h: len(h.parts))   # shallowest = most likely the one meant
+            return hits[0].resolve()
+    raise FileNotFoundError(f"couldn't find {name} in {owner.name if owner else 'the open folders'}")
+
+
+def _locate_for_view(path: str) -> Path:
+    """Resolver for REVEAL / OPEN (viewing) — NOT for run. Viewing a file the assistant put in the
+    chat is safe even when it lives OUTSIDE any project (renders, output/ dirs, temp shots, sibling
+    folders), so an existing absolute path is allowed as-is. A relative or slightly-off path still
+    resolves by basename search WITHIN the browse roots (we never wander the whole disk)."""
+    p = Path(path)
+    try:
+        rp = p.resolve()
+    except Exception:
+        rp = p
+    if rp.exists():
+        return rp                       # any existing path is fine to reveal/open
+    name = p.name
+    if name and "." in name:
+        for r in _browse_roots():
+            if r.exists():
+                hits = _find_by_name(r, name, skip=_VIEW_SKIP_DIRS)   # searches dist/build too
+                if hits:
+                    hits.sort(key=lambda h: len(h.parts))
+                    return hits[0].resolve()
+    raise FileNotFoundError(f"couldn't find {p.name or path}")
+
+
+def open_file(path: str) -> dict:
+    """Open a chat-referenced file in the OS default app (image viewer, PDF reader, …). Safe for any
+    existing file — the user explicitly clicked it. Images/renders often live outside the project."""
+    rp = _locate_for_view(path)
+    if rp.is_dir():
+        return reveal(str(rp))
+    import subprocess
+    import sys as _sys
+    try:
+        if os.name == "nt":
+            os.startfile(str(rp))  # type: ignore[attr-defined]
+        elif _sys.platform == "darwin":
+            subprocess.Popen(["open", str(rp)])
+        else:
+            subprocess.Popen(["xdg-open", str(rp)])
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"could not open {rp.name}: {e}")
+    return {"ok": True, "path": str(rp)}
+
+
 def reveal(path: str) -> dict:
     """Open the path in the OS file explorer (a folder opens; a file is revealed/selected)."""
-    rp = _check_browse(path)
+    rp = _locate_for_view(path)
     import subprocess
     import sys as _sys
     try:
@@ -312,6 +414,79 @@ def reveal(path: str) -> dict:
     except Exception as e:  # noqa: BLE001
         raise RuntimeError(f"could not open file explorer: {e}")
     return {"ok": True}
+
+
+# file types "Run" knows how to launch (the UI only offers Run for these)
+RUNNABLE_EXTS = {".bat", ".cmd", ".ps1", ".py", ".pyw", ".exe", ".msi", ".com", ".lnk", ".html", ".htm", ".sh"}
+
+
+def _py_exe() -> str:
+    """Prefer the user's own python (their script's deps live there), fall back to the venv."""
+    import shutil
+    import sys as _sys
+    return shutil.which("python") or shutil.which("py") or _sys.executable
+
+
+def _open_url(url: str) -> None:
+    import subprocess
+    import sys as _sys
+    if os.name == "nt":
+        os.startfile(url)  # type: ignore[attr-defined]  # default browser (a real window, not automation)
+    elif _sys.platform == "darwin":
+        subprocess.Popen(["open", url])
+    else:
+        subprocess.Popen(["xdg-open", url])
+
+
+def run(path: str) -> dict:
+    """Launch a file the way a double-click would, but type-smart:
+      • .html/.htm → SERVE the folder and open http://127.0.0.1 (so ES-module imports work —
+        file:// would break them; self-contained pages work through it too)
+      • .ps1 → PowerShell in a new console (kept open so output/errors are visible)
+      • .py   → the user's python in a new console
+      • .bat/.cmd/.exe/.msi/.com/.lnk (+ anything else) → OS double-click
+      • a directory → reveal it in the explorer
+    Gated to browse roots; a bare filename from chat is located even if it's in a subfolder."""
+    rp = _locate(path)
+    if rp.is_dir():
+        return reveal(str(rp))
+    ext = rp.suffix.lower()
+    folder = str(rp.parent)
+    import subprocess
+    import sys as _sys
+    try:
+        if ext in (".html", ".htm"):
+            from . import preview_server
+            url = preview_server.serve_file(rp)
+            _open_url(url)
+            return {"ok": True, "action": "served", "url": url, "ext": ext}
+        if os.name == "nt":
+            new_console = 0x00000010  # subprocess.CREATE_NEW_CONSOLE
+            if ext == ".ps1":
+                subprocess.Popen(
+                    ["powershell", "-ExecutionPolicy", "Bypass", "-NoExit", "-File", str(rp)],
+                    cwd=folder, creationflags=new_console)
+            elif ext in (".py", ".pyw"):
+                subprocess.Popen([_py_exe(), str(rp)], cwd=folder, creationflags=new_console)
+            else:
+                os.startfile(str(rp))  # type: ignore[attr-defined]
+        elif _sys.platform == "darwin":
+            if ext == ".py":
+                subprocess.Popen([_py_exe(), str(rp)], cwd=folder)
+            elif ext == ".sh":
+                subprocess.Popen(["bash", str(rp)], cwd=folder)
+            else:
+                subprocess.Popen(["open", str(rp)])
+        else:
+            if ext == ".py":
+                subprocess.Popen([_py_exe(), str(rp)], cwd=folder)
+            elif ext == ".sh":
+                subprocess.Popen(["bash", str(rp)], cwd=folder)
+            else:
+                subprocess.Popen(["xdg-open", str(rp)])
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"could not run {rp.name}: {e}")
+    return {"ok": True, "action": "ran", "ext": ext}
 
 
 def add_root(path: str) -> dict:

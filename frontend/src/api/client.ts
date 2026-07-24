@@ -176,6 +176,10 @@ export const api = {
     req<{ ok: boolean; path: string; name: string }>("/api/workspace/copy", { method: "POST", body: JSON.stringify({ path, dest_dir: destDir }) }),
   wsReveal: (path: string) =>
     req<{ ok: boolean }>("/api/workspace/reveal", { method: "POST", body: JSON.stringify({ path }) }),
+  wsRun: (path: string) =>
+    req<{ ok: boolean; action?: string; url?: string; ext?: string }>("/api/workspace/run", { method: "POST", body: JSON.stringify({ path }) }),
+  wsOpen: (path: string) =>
+    req<{ ok: boolean; path?: string }>("/api/workspace/open", { method: "POST", body: JSON.stringify({ path }) }),
   wsImport: (src: string, destDir: string) =>
     req<{ ok: boolean; path: string; name: string }>("/api/workspace/import", { method: "POST", body: JSON.stringify({ src, dest_dir: destDir }) }),
   wsUploadFile: async (destDir: string, file: File) => {
