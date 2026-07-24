@@ -157,6 +157,28 @@ try {
         Write-Host "  then run 'claude' once and log in." -ForegroundColor Yellow
     }
 
+    # 7b) OpenAI Codex CLI - the Studio's second chat agent (and the co-run reviewer).
+    #     Auto-installed because it is tiny (~2 packages, seconds) and the Codex agent is dead
+    #     without it. Signing in stays manual (it opens a browser). Non-fatal either way: the
+    #     Studio just shows Codex as "not installed" and everything else keeps working.
+    Step "Checking the Codex agent CLI..."
+    if (-not (Get-Command codex -ErrorAction SilentlyContinue)) {
+        try { & npm install -g "@openai/codex" --no-fund --no-audit 2>&1 | Out-Null } catch {}
+    }
+    if (Get-Command codex -ErrorAction SilentlyContinue) {
+        $cv = ""
+        try { $cv = (& codex --version 2>&1 | Select-Object -First 1) } catch {}
+        Good ("Codex CLI ready. " + $cv)
+        $cstat = ""
+        try { $cstat = (& codex login status 2>&1 | Out-String) } catch {}
+        if ($cstat -match "(?i)not logged in") {
+            Write-Host "  NOTE: Codex is installed but NOT signed in - run 'codex login' once." -ForegroundColor Yellow
+        }
+    }
+    else {
+        Write-Host "  Codex CLI unavailable (optional) - install later: npm install -g @openai/codex" -ForegroundColor Yellow
+    }
+
     # 8) optional local AI pack
     if (-not $Yes) {
         Write-Host ""

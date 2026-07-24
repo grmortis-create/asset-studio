@@ -6,6 +6,7 @@ import { ccClaudePref, cls, pollWhileVisible } from "./ui";
 function friendlyModel(id: string): string {
   const m = (id || "").toLowerCase();
   if (!m) return "";
+  if (m.includes("opus-5")) return "Opus 5";
   if (m.includes("opus-4-8") || m.includes("opus-4.8")) return "Opus 4.8";
   if (m.includes("opus")) return "Opus";
   if (m.includes("sonnet-4-6") || m.includes("sonnet-4.6")) return "Sonnet 4.6";

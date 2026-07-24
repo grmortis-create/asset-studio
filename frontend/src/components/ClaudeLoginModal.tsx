@@ -19,6 +19,8 @@ export default function ClaudeLoginModal() {
   const [command, setCommand] = useState("");
   const [copied, setCopied] = useState(false);
   const prevSince = useRef<number | null | undefined>(undefined);
+  // which failure we've already auto-launched the login terminal for (once per failure)
+  const autoRan = useRef<number | null | undefined>(undefined);
 
   // poll auth state (instant on the backend — reads a flag + the creds file)
   useEffect(() => {
@@ -33,8 +35,15 @@ export default function ClaudeLoginModal() {
         setLoggedIn(s.logged_in);
         // a NEW/changed failure re-opens the popup even if a previous one was dismissed
         if (s.needs_login && s.since !== prevSince.current) { setDismissed(false); setPhase("prompt"); }
-        if (!s.needs_login) { setPhase("prompt"); setDismissed(false); }
+        if (!s.needs_login) { setPhase("prompt"); setDismissed(false); autoRan.current = undefined; }
         prevSince.current = s.since;
+        // The backend only reports needs_login for a REAL sign-out (a stale access token is
+        // refreshed silently instead), so it's safe to open the login terminal automatically —
+        // once per failure — rather than making the user click through it.
+        if (s.needs_login && autoRan.current !== s.since) {
+          autoRan.current = s.since;
+          login();
+        }
       }
       timer = window.setTimeout(loop, s && s.needs_login ? 5000 : 15000);
     };
@@ -93,9 +102,9 @@ export default function ClaudeLoginModal() {
         <div className="p-4 space-y-3">
           {phase === "prompt" && (
             <p className="text-[13px] text-text/80 leading-relaxed">
-              Claude Code can't reach your account, so chats and agents are paused. Log in again to
-              reconnect — it opens Claude Code in a terminal and your browser to re-authenticate. Your
-              work and conversations are safe.
+              You're signed out of Claude Code, so chats and agents are paused. A sign-in terminal
+              opens automatically — finish it in your browser, then click <b className="text-text">I've
+              logged in</b>. Your work and conversations are safe.
             </p>
           )}
           {phase !== "prompt" && (

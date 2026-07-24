@@ -155,7 +155,9 @@ def _codex_approval(mode: str) -> list[str]:
         return ["-s", "read-only"]
     if m in ("yolo", "bypasspermissions", "danger-full-access"):
         return ["--dangerously-bypass-approvals-and-sandbox"]
-    return ["--full-auto"]  # default: edit files in the workspace, low friction
+    # Default: edit files in the workspace, low friction. This is `--full-auto`'s replacement —
+    # the codex CLI now warns "`--full-auto` is deprecated; use `--sandbox workspace-write`".
+    return ["-s", "workspace-write"]
 
 
 def build_args(agent_id: str, exe: str, message: str, cwd: str,
@@ -174,8 +176,11 @@ def build_args(agent_id: str, exe: str, message: str, cwd: str,
         eff = _codex_effort(effort)
         if eff:
             args += ["-c", f'model_reasoning_effort="{eff}"']
-        args += _codex_approval(permission_mode)  # sandbox/approval (default: --full-auto)
-        args += ["-C", cwd, message]
+        args += _codex_approval(permission_mode)  # sandbox/approval (default: workspace-write)
+        # Codex refuses to start outside a Git repo ("Not inside a trusted directory and
+        # --skip-git-repo-check was not specified"), which would break every Studio project
+        # folder that isn't a repo. Harmless inside one — it still uses git when present.
+        args += ["--skip-git-repo-check", "-C", cwd, message]
         return args
     if agent_id == "gemini":
         args = [exe]

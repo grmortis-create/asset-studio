@@ -91,7 +91,7 @@ class _Live:
         self.msg_done = False        # a message completed since the last publish → push NOW
         self.btw_pending = False     # a /btw note awaits the mid-turn hook (or turn-end fallback)
 
-MODELS = ["default", "claude-fable-5", "opus", "sonnet", "haiku"]
+MODELS = ["default", "claude-opus-5", "claude-opus-4-8", "opus", "claude-fable-5", "sonnet", "haiku"]
 PERMISSION_MODES = ["default", "plan", "acceptEdits", "bypassPermissions"]
 
 
@@ -1272,7 +1272,11 @@ def _run_one_companion(project_id: str, cwd: str, user_message: str, peer_resp: 
     args = agents.build_args(comp, exe, prompt, cwd, model=model, effort=effort, permission_mode=permission_mode)
     nf = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     try:
-        r = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=900, creationflags=nf)
+        # stdin MUST be closed: codex reads the prompt from stdin when one is attached
+        # ("Reading additional input from stdin..."), so an inherited stdin hangs the
+        # co-run until the 15-minute timeout instead of answering.
+        r = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=900,
+                           stdin=subprocess.DEVNULL, creationflags=nf)
         text = (r.stdout or "").strip()
         if r.returncode != 0 and (r.stderr or "").strip():
             text = (text + "\n\n[stderr] " + r.stderr.strip()).strip()

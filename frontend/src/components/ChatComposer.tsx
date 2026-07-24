@@ -9,10 +9,14 @@ import type { AgentInfo, ScheduledJob, SearchEntry, SlashCommand, WorkspaceRoot 
 import { cls } from "./ui";
 import { VoiceButton } from "./VoiceButton";
 
-// Fable 5 = Anthropic's most capable model (id `claude-fable-5`, 1M context native). Wired ahead of
-// its rollout so it's selectable the moment your Claude Code recognizes it; picking it before then
-// just makes the CLI reject the model (harmless). Full id, not a "fable" alias, so it always resolves.
-const MODELS: [string, string][] = [["default", "Default"], ["claude-fable-5", "Fable 5"], ["opus", "Opus 4.8"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]];
+// Every version we name is pinned by FULL id, never by a bare alias, so a label can't start lying when
+// a newer model ships. (`opus`/`sonnet`/`haiku` are *moving* aliases — `opus` resolves to claude-opus-4-8
+// today, verified via `claude -p --output-format json`, and will silently move later; that is why the
+// version-labelled rows below don't use them.) "Opus (auto)" keeps the alias available on purpose, for
+// anyone who wants to ride whatever Anthropic considers current — the header badge always reports the
+// model that actually ran, so the auto row is self-documenting. An id your Claude CLI doesn't know is
+// simply rejected (harmless); update it with `npm i -g @anthropic-ai/claude-code`.
+const MODELS: [string, string][] = [["default", "Default"], ["claude-opus-5", "Opus 5"], ["claude-opus-4-8", "Opus 4.8"], ["opus", "Opus (auto)"], ["claude-fable-5", "Fable 5"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]];
 // Kimi runs through the same Claude Code engine (Moonshot endpoint) — model rides the spawn env
 const KIMI_MODELS: [string, string][] = [["default", "Kimi K3"], ["kimi-k3", "Kimi K3 (pinned)"], ["kimi-k2-turbo-preview", "Kimi K2 Turbo"]];
 const EFFORTS: [string, string][] = [["default", "Default"], ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["xhigh", "X-High"], ["max", "Max"], ["ultracode", "Ultracode"]];

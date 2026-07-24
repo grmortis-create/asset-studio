@@ -64,6 +64,12 @@ def _plan_label(creds: dict) -> str:
     return plan.capitalize() if plan else "Claude"
 
 
+def invalidate() -> None:
+    """Drop the cached usage response so the next poll really refetches. Called right after a
+    silent token refresh, so a stale-token 401 is retried at once instead of after the TTL."""
+    _CACHE["ts"] = 0.0
+
+
 def compute(force: bool = False) -> dict:
     now = time.time()
     if not force and _CACHE["data"] and (now - _CACHE["ts"]) < _TTL:
@@ -102,7 +108,10 @@ def compute(force: bool = False) -> dict:
     if r.status_code == 401:
         try:
             from . import claude_auth
-            claude_auth.report_error("usage", "Your Claude login expired (401). Log in again to keep using Claude Code.")
+            # NOT necessarily a logout: this call uses the access token straight off disk and
+            # nothing here refreshes it, so an expired 8h token 401s while the login is fine.
+            # report_401 verifies against `claude auth status` and only nags if truly signed out.
+            claude_auth.report_401("usage", "Your Claude login expired (401). Log in again to keep using Claude Code.")
         except Exception:
             pass
         return _fallback(plan, "Claude credentials expired — open Claude Code once to refresh, then retry.")
