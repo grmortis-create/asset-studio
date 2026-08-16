@@ -479,8 +479,21 @@ const FeedProject = createContext<{ id: string; path: string }>({ id: "", path: 
 // path-looking tokens with a known file extension (".studio-uploads/x.png", "src/App.tsx",
 // "C:\proj\file.md", bare "package.json") become clickable → open in the Workspace editor
 const FILE_EXTS = "png|jpe?g|gif|webp|svg|ico|bmp|glb|gltf|fbx|obj|stl|blend|mp4|webm|mp3|wav|ogg|md|json|jsonl|tsx|ts|jsx|js|mjs|cjs|py|css|scss|html?|txt|ya?ml|toml|ps1|bat|sh|csv|sql|gd|cs|cpp|hpp|glsl|vue|svelte|zip";
-const FILE_RE = new RegExp(String.raw`(?:[A-Za-z]:[\\/])?(?:\.{1,2}[\\/])?(?:[\w.\-()&]+[\\/])*[\w.\-()&]+\.(?:${FILE_EXTS})\b`, "g");
-const FILE_ONE = new RegExp(`^${FILE_RE.source}$`);
+
+// A folder name with a space is normal on Windows ("brainrot 3d game research crazygames"), but a
+// space cannot simply be added to the segment class: scanning prose, it would swallow the words
+// around a filename, and a Bash subtitle like `npm run build && cp a.js b.js` would become one
+// giant fake link. So a space is only allowed when the path is ANCHORED — it starts with a drive
+// letter or ./ — which is exactly the case that was failing.
+const SEG_STRICT = String.raw`[\w.\-()&]`;                 // no spaces: safe anywhere in prose
+const SEG_LOOSE = String.raw`[^\\/:*?"<>|\r\n]`;           // spaces allowed, anchored paths only
+const ANCHOR = String.raw`(?:[A-Za-z]:[\\/]|\.{1,2}[\\/])`;
+// The final segment is LAZY so the match stops at the FIRST extension instead of running on to a
+// later one in the same sentence ("C:\a\b file.png and more.png" is one path, not one blob).
+const PATH_ANCHORED = String.raw`${ANCHOR}(?:${SEG_LOOSE}*[\\/])*${SEG_LOOSE}*?\.(?:${FILE_EXTS})\b`;
+const PATH_PLAIN = String.raw`${ANCHOR}?(?:${SEG_STRICT}+[\\/])*${SEG_STRICT}+\.(?:${FILE_EXTS})\b`;
+const FILE_RE = new RegExp(`${PATH_ANCHORED}|${PATH_PLAIN}`, "g");
+const FILE_ONE = new RegExp(`^(?:${PATH_ANCHORED}|${PATH_PLAIN})$`);
 
 // extensions "Run" knows how to launch (keep in sync with RUNNABLE_EXTS in workspace.py). HTML is
 // served on a local http server + opened (so ES-module imports work); scripts run in a console.
