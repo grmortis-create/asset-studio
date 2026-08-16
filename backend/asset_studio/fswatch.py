@@ -14,6 +14,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
+import pathlib
 from pathlib import Path
 from typing import Optional
 
@@ -24,7 +25,12 @@ _thread: Optional[threading.Thread] = None
 _stop: Optional[threading.Event] = None
 _watched: tuple = ()                    # the root set the live thread is watching
 _requested: dict[str, float] = {}       # root path -> last time the UI asked about it
-_TTL = 45.0                             # drop a root the UI stopped polling this long ago
+_TTL = 45.0                             # drop a root nothing asked about this long ago
+# A rename needs the OS directory handle released. Something else now re-registers active
+# roots in the background, so pause() has to hold them off or it would re-grab the handle
+# mid-rename — the exact failure pause() exists to prevent.
+_paused: dict[str, float] = {}          # root (normalised) -> do not re-watch before this time
+_PAUSE_HOLD = 25.0
 
 # noisy generated dirs — never worth watching (and they'd flood the change feed)
 _IGNORE = {".git", "node_modules", "dist", "build", "out", "target", ".venv", "venv",
@@ -111,11 +117,26 @@ def _restart_locked() -> None:
     _thread.start()
 
 
+def _norm(p: str) -> str:
+    """Compare paths by their RESOLVED form. Windows hands out both the short name
+    (C:/Users/ADMINI~1/...) and the long one for the same folder, so a raw string compare let a
+    paused root be re-registered under its other spelling — defeating the pause during a rename,
+    which is the one thing it exists to prevent."""
+    try:
+        return str(pathlib.Path(p).resolve()).replace("\\", "/").rstrip("/").lower()
+    except (OSError, ValueError):
+        return (p or "").replace("\\", "/").rstrip("/").lower()
+
+
 def ensure_watching(root: str) -> None:
-    """Mark ``root`` as actively viewed; (re)start the watcher to cover it."""
+    """Mark ``root`` as in use; (re)start the watcher to cover it. Ignored while the root is
+    paused for a rename."""
     if not root:
         return
     with _lock:
+        until = _paused.get(_norm(root), 0.0)
+        if until and time.time() < until:
+            return
         _requested[root] = time.time()
         _restart_locked()
 
@@ -126,7 +147,9 @@ def pause(root: str, timeout: float = 5.0) -> None:
     ensure_watching (the UI polls every second) restarts coverage automatically."""
     global _thread, _stop, _watched
     with _lock:
-        for k in [k for k in _requested if k.replace("\\", "/").lower() == (root or "").replace("\\", "/").lower()]:
+        _paused[_norm(root)] = time.time() + _PAUSE_HOLD
+        target = _norm(root)
+        for k in [k for k in _requested if _norm(k) == target]:
             _requested.pop(k, None)
         th, st = _thread, _stop
         _thread, _stop, _watched = None, None, ()

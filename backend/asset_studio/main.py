@@ -151,6 +151,14 @@ async def _startup():
             window_sweeper.start()
     except Exception:
         pass
+    # Keep the code graph current for every project being worked in — not only the one the
+    # Workspace tab happens to be showing. Without this, an agent running live in one project
+    # while the user reads another leaves the BUSIEST project's graph stale.
+    try:
+        from . import graph_watch
+        graph_watch.start()
+    except Exception:
+        pass
     await queue.start()
     # mark jobs left 'running'/'queued' by a previous process as failed
     try:
