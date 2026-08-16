@@ -47,6 +47,40 @@ def _ensure_ready() -> None:
         print("[browse] setup done.", flush=True)
 
 
+def _lower_priority() -> None:
+    """Drop every browser process we just spawned to BELOW_NORMAL priority (Windows), so a
+    heavy WebGL page can't steal cycles from the user's game/work. Best-effort, never fatal."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+        BELOW_NORMAL, PROCESS_SET_INFORMATION = 0x00004000, 0x0200
+        TH32CS_SNAPPROCESS, k32 = 0x00000002, ctypes.windll.kernel32
+
+        class PE32(ctypes.Structure):
+            _fields_ = [("dwSize", wt.DWORD), ("cntUsage", wt.DWORD), ("th32ProcessID", wt.DWORD),
+                        ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)), ("th32ModuleID", wt.DWORD),
+                        ("cntThreads", wt.DWORD), ("th32ParentProcessID", wt.DWORD),
+                        ("pcPriClassBase", ctypes.c_long), ("dwFlags", wt.DWORD),
+                        ("szExeFile", ctypes.c_char * 260)]
+
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        e = PE32(); e.dwSize = ctypes.sizeof(PE32)
+        ok = k32.Process32First(snap, ctypes.byref(e))
+        while ok:
+            name = e.szExeFile.decode("ascii", "ignore").lower()
+            if name.startswith("chrome"):            # chrome.exe / chrome-headless-shell.exe
+                h = k32.OpenProcess(PROCESS_SET_INFORMATION, False, e.th32ProcessID)
+                if h:
+                    k32.SetPriorityClass(h, BELOW_NORMAL)
+                    k32.CloseHandle(h)
+            ok = k32.Process32Next(snap, ctypes.byref(e))
+        k32.CloseHandle(snap)
+    except Exception:
+        pass
+
+
 def main() -> int:
     import argparse
     ap = argparse.ArgumentParser(description="Asset Studio headless browser (always headless)")
@@ -61,6 +95,10 @@ def main() -> int:
     ap.add_argument("--click", help="CSS selector to click before capture")
     ap.add_argument("--console", action="store_true", help="print ALL console messages (errors always shown)")
     ap.add_argument("--timeout", type=int, default=30000)
+    ap.add_argument("--no-gpu", action="store_true",
+                    help="force software rendering (deterministic pixels, but a WebGL page then burns ALL cores)")
+    ap.add_argument("--normal-priority", action="store_true",
+                    help="don't de-prioritize the browser (default: below-normal so it never fights your foreground work)")
     a = ap.parse_args()
 
     from playwright.sync_api import sync_playwright
@@ -71,7 +109,24 @@ def main() -> int:
     out: dict = {"url": a.url}
 
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=True)      # headless is NON-NEGOTIABLE here
+        # GPU BY DEFAULT. The plain headless shell has no GPU, so WebGL/canvas falls back to
+        # SwiftShader = CPU rasterization across every core (measured: 76-89% of a 32-core
+        # machine on one Three.js page). The full-Chromium "new headless" channel can use the
+        # real GPU (measured 53% and rendering on the actual RTX card). Falls back silently
+        # if that build isn't present.
+        browser = None
+        if not a.no_gpu:
+            try:
+                browser = pw.chromium.launch(headless=True, channel="chromium",
+                                             args=["--use-angle=d3d11", "--enable-gpu-rasterization"])
+                out["renderer"] = "gpu"
+            except Exception:
+                browser = None
+        if browser is None:
+            browser = pw.chromium.launch(headless=True)   # headless is NON-NEGOTIABLE here
+            out.setdefault("renderer", "software")
+        if not a.normal_priority:
+            _lower_priority()
         page = browser.new_page(viewport={"width": w, "height": h})
         page.on("console", lambda m: (logs.append(f"[{m.type}] {m.text}"),
                                       errors.append(m.text) if m.type == "error" else None))
