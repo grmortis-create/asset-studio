@@ -18,10 +18,10 @@ def overview(force: bool = False):
 
 
 @router.get("/projects/{project_id}/feed")
-def project_feed(project_id: str, limit: int = 50, session: str = ""):
+def project_feed(project_id: str, limit: int = 50, session: str = "", kinds: str = ""):
     """Terminal-style live tail of a project's transcript (default newest, or a
     specific `session`), plus live status and any non-claude agent stdout."""
-    return {"id": project_id, **mission.project_feed(project_id, limit, session)}
+    return {"id": project_id, **mission.project_feed(project_id, limit, session, kinds)}
 
 
 @router.get("/projects/{project_id}/sessions")

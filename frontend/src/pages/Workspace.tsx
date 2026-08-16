@@ -1198,7 +1198,7 @@ function PromptHistory({ root }: { root: WorkspaceRoot }) {
   useEffect(() => {
     if (!root.id) { setPrompts([]); return; }
     let alive = true;
-    const load = () => api.missionFeed(root.id, 2000).then((r) => {
+    const load = () => api.missionFeed(root.id, 2000, "", "user,text").then((r) => {
       if (!alive) return;
       setBtwPending((r.btw_pending || "").trim());
       const lines = r.lines || [];

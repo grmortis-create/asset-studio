@@ -264,9 +264,9 @@ export const api = {
   mission: (force = false) => req<MissionOverview>(`/api/mission/overview${force ? "?force=true" : ""}`),
   missionOpen: (path: string, target: "vscode" | "folder" = "vscode") =>
     req<any>("/api/mission/open", { method: "POST", body: JSON.stringify({ path, target }) }),
-  missionFeed: (projectId: string, limit = 50, session = "") =>
+  missionFeed: (projectId: string, limit = 50, session = "", kinds = "") =>
     req<import("../types").FeedResponse>(
-      `/api/mission/projects/${encodeURIComponent(projectId)}/feed?limit=${limit}${session ? `&session=${encodeURIComponent(session)}` : ""}`
+      `/api/mission/projects/${encodeURIComponent(projectId)}/feed?limit=${limit}${session ? `&session=${encodeURIComponent(session)}` : ""}${kinds ? `&kinds=${encodeURIComponent(kinds)}` : ""}`
     ),
   missionSessions: (projectId: string) =>
     req<{ id: string; sessions: import("../types").Session[] }>(`/api/mission/projects/${encodeURIComponent(projectId)}/sessions`),

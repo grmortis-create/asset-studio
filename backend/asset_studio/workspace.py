@@ -72,8 +72,28 @@ def _extra_roots() -> list[Path]:
     return out
 
 
-def _browse_roots() -> list[Path]:
-    return _project_roots() + _extra_roots()
+_ROOTS_CACHE: dict = {"at": 0.0, "val": []}
+_ROOTS_TTL = 5.0
+
+
+def invalidate_roots() -> None:
+    """Called when the open-folder set changes, so a new root is usable immediately."""
+    _ROOTS_CACHE["at"] = 0.0
+
+
+def _browse_roots(fresh: bool = False) -> list[Path]:
+    """The open project/folder roots, cached for a few seconds.
+
+    Every path check goes through here — the explorer's 1-second change poll, every read, every
+    thumbnail — and each call resolved ~69 paths against the filesystem. Cheap once, wasteful
+    sixty times a minute. Correctness is preserved by the callers that DENY on a miss: they retry
+    with ``fresh=True``, so a folder opened one second ago is never rejected for being new."""
+    now = time.time()
+    if not fresh and _ROOTS_CACHE["val"] and (now - _ROOTS_CACHE["at"]) < _ROOTS_TTL:
+        return _ROOTS_CACHE["val"]          # type: ignore[return-value]
+    val = _project_roots() + _extra_roots()
+    _ROOTS_CACHE.update(at=now, val=val)
+    return val
 
 
 def _create_bases() -> list[Path]:
@@ -108,7 +128,9 @@ def _within(path: Path, roots: list[Path]) -> bool:
 def _check_browse(path: str) -> Path:
     p = Path(path)
     if not _within(p, _browse_roots()):
-        raise PermissionError("path is outside any open project/folder")
+        # a folder opened seconds ago must not be refused just because the list is cached
+        if not _within(p, _browse_roots(fresh=True)):
+            raise PermissionError("path is outside any open project/folder")
     rp = p.resolve()
     if not rp.exists():
         raise FileNotFoundError(str(rp))
@@ -410,7 +432,7 @@ def _locate(path: str) -> Path:
     rel = _try_relative(p, roots)
     if rel is not None:
         return rel
-    if not _within(p, _browse_roots()):
+    if not _within(p, _browse_roots()) and not _within(p, _browse_roots(fresh=True)):
         raise PermissionError("path is outside any open project/folder")
     rp = p.resolve()
     if rp.exists():
@@ -986,14 +1008,14 @@ def add_root(path: str) -> dict:
     cur = list(settings.get("workspace_roots") or [])
     if sp not in cur:
         cur.append(sp)
-        settings.update({"workspace_roots": cur})
+        invalidate_roots(); settings.update({"workspace_roots": cur})
     return {"id": _claude_id(sp), "name": p.name, "path": sp, "opened": True, "ok": True}
 
 
 def remove_root(path: str) -> dict:
     sp = str(Path(path).resolve())
     cur = [x for x in (settings.get("workspace_roots") or []) if str(Path(x).resolve()) != sp]
-    settings.update({"workspace_roots": cur})
+    invalidate_roots(); settings.update({"workspace_roots": cur})
     return {"ok": True}
 
 
@@ -1110,7 +1132,7 @@ def rename_root(path: str, new_name: str) -> dict:
     # until the first new message rewrites the mapping.
     if not any(str(Path(x).resolve()).lower() == str(new).lower() for x in cur):
         cur.append(str(new))
-    settings.update({"workspace_roots": cur})
+    invalidate_roots(); settings.update({"workspace_roots": cur})
     return {"ok": True, "id": new_id, "name": new.name, "path": str(new),
             "old_path": str(old), "migrated_sessions": migrated}
 

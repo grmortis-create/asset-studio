@@ -152,7 +152,30 @@ def _project_cwd(project_id: str) -> str:
         return ""
 
 
+_LIST_CACHE: dict = {}          # project_id -> (expires_at, result)
+_LIST_TTL = 20.0
+
+
+def invalidate() -> None:
+    """Skills changed (a toggle, an install) — drop the cache so the next read is honest."""
+    _LIST_CACHE.clear()
+
+
 def list_skills(project_id: str = "") -> list[dict]:
+    """Cached briefly. Building this walks ~/.claude/plugins for SKILL.md and parses the
+    frontmatter of every hit — measured ~400 ms — and it is fetched whenever the composer or the
+    Skills panel mounts. Skills change when the user toggles one, which invalidates the cache,
+    so the only staleness is a file edited by hand outside the Studio."""
+    import time as _t
+    hit = _LIST_CACHE.get(project_id)
+    if hit and hit[0] > _t.monotonic():
+        return hit[1]
+    out = _list_skills_uncached(project_id)
+    _LIST_CACHE[project_id] = (_t.monotonic() + _LIST_TTL, out)
+    return out
+
+
+def _list_skills_uncached(project_id: str = "") -> list[dict]:
     home = _claude_home()
     data = _load_settings()
     overrides = dict(data.get("skillOverrides") or {})
@@ -218,6 +241,7 @@ def list_skills(project_id: str = "") -> list[dict]:
 
 
 def set_skill(skill_id: str, enabled: bool) -> dict:
+    invalidate()          # a toggle must show up immediately, not after the cache expires
     data = _load_settings()
     ov = dict(data.get("skillOverrides") or {})
     ov[skill_id] = "on" if enabled else "off"

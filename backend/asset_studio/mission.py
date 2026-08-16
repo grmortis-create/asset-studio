@@ -1385,7 +1385,19 @@ def _btw_from_hook(entry: dict) -> str:
     return body.strip()
 
 
-def project_feed(project_id: str, limit: int = 150, session: str = "") -> dict:
+def _filter_kinds(events: list[dict], kinds: str) -> list[dict]:
+    """Optional kind filter for the feed.
+
+    The Prompts panel needs only `user` and `text` lines, but asked for the whole timeline —
+    a 1.4 MB response every few seconds to display ~50 KB. Filtering server-side keeps the
+    read window (and therefore how far back it reaches) exactly the same."""
+    if not kinds:
+        return events
+    want = {k.strip() for k in kinds.split(",") if k.strip()}
+    return [e for e in events if e.get("kind") in want] if want else events
+
+
+def project_feed(project_id: str, limit: int = 150, session: str = "", kinds: str = "") -> dict:
     """Rich, Claude-Code-style event timeline from a project transcript: thinking
     (with token counts), messages, edits (with diffs), commands, todos, and tool
     results — plus live status (working now / active subagents) and any non-claude
@@ -1497,7 +1509,7 @@ def project_feed(project_id: str, limit: int = 150, session: str = "") -> dict:
         btw_pending = ""
     return {
         "btw_pending": btw_pending,
-        "lines": events[-limit:],
+        "lines": _filter_kinds(events, kinds)[-limit:],
         "working": _is_working(entries, newest.stat().st_mtime, awaiting, project_id),
         "tokens": _turn_tokens(entries),
         "agents_active": _active_agent_count(pdir),

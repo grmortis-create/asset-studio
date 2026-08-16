@@ -78,7 +78,22 @@ def _gpu_stats() -> list[GPUStat]:
     return gpus
 
 
+_CACHE: dict = {"at": 0.0, "val": None}
+_CACHE_TTL = 1.5      # the WS broadcaster ticks every 2s; the HTTP endpoint rides the same result
+
+
 def collect() -> SystemStats:
+    """Cached briefly: the broadcaster and the /api/system/stats endpoint used to each pay the
+    full cost, so a visible window did the work twice for numbers that change slowly."""
+    now = time.time()
+    if _CACHE["val"] is not None and (now - _CACHE["at"]) < _CACHE_TTL:
+        return _CACHE["val"]
+    val = _collect_uncached()
+    _CACHE.update(at=now, val=val)
+    return val
+
+
+def _collect_uncached() -> SystemStats:
     s = SystemStats()
     if psutil:
         s.cpu_percent = psutil.cpu_percent(interval=None)
@@ -113,21 +128,28 @@ def _headless_browsers() -> int:
     n = 0
     try:
         browser_pids = set()
-        roots = []
-        for p in psutil.process_iter(["pid", "ppid", "name", "cmdline"]):
+        roots: list[tuple[int, int]] = []
+        # Ask for the command line ONLY for processes whose name already looks like a browser.
+        # Requesting it for everything costs a per-process Windows API call: measured 1,258 ms
+        # across 316 processes versus 25 ms without — and this runs every 2 seconds, so it kept a
+        # worker thread busy most of the time for a number that barely changes.
+        for p in psutil.process_iter(["pid", "ppid", "name"]):
             try:
                 name = (p.info.get("name") or "").lower()
                 if not (name.startswith(("chrome", "chromium", "msedge")) or "headless" in name):
                     continue
-                cl = " ".join(p.info.get("cmdline") or []).lower()
+                if "headless" in name:
+                    cl = ""                      # the name alone already identifies it
+                else:
+                    cl = " ".join(p.cmdline() or []).lower()
                 # matches chrome-headless-shell.exe (Playwright), chrome --headless, ms-playwright installs
                 if "--headless" not in cl and "headless" not in name and "ms-playwright" not in cl:
                     continue
                 browser_pids.add(p.info["pid"])
-                roots.append(p)
+                roots.append((p.info["pid"], p.info.get("ppid")))
             except Exception:
                 continue
-        n = sum(1 for p in roots if p.info.get("ppid") not in browser_pids)
+        n = sum(1 for _pid, ppid in roots if ppid not in browser_pids)
     except Exception:
         return 0
     return n
