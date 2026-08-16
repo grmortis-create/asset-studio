@@ -389,6 +389,34 @@ def _graphify_note() -> str:
     )
 
 
+def _graphify_subagent_note(cwd: str = "") -> str:
+    """Appended to EVERY Task-tool subagent's system prompt.
+
+    A subagent does not inherit the main session's system prompt, so it began every task knowing
+    nothing about the graph and re-discovered the repo by grep — and a fan-out of N agents is N
+    times that waste. Asking the main agent to pass the instruction along only worked when it
+    remembered, which is exactly what kept failing. The CLI can append a system prompt to every
+    subagent (--append-subagent-system-prompt), so this is enforced rather than requested.
+
+    Deliberately short: it rides on every subagent. The workspace path is baked in so the command
+    is runnable as written instead of a template the agent has to fill in."""
+    host = str(settings.get("host") or "127.0.0.1")
+    if host in ("0.0.0.0", "::"):
+        host = "127.0.0.1"
+    base = f"http://{host}:{settings.get('port') or 8777}/api/graphify/query"
+    root = cwd or "<the absolute path of the project you are working in>"
+    return (
+        "LOCATING CODE: this project has a code knowledge-graph. Query it BEFORE grepping or "
+        "globbing for a symbol — it returns exact file:line for a few hundred tokens.\n"
+        f"  curl -s --get '{base}' --data-urlencode 'root={root}' --data-urlencode 'q=<symbol>'\n"
+        "  add --data-urlencode 'to=<other symbol>' for how one reaches another; omit q for a map "
+        "of the codebase.\n"
+        "Do NOT read `graphify-out/graph.json` — it is megabytes and would blow your context. "
+        "Grep is still correct for literal text (an error string, a TODO, a config value); the "
+        "graph indexes SYMBOLS. If the query reports no graph yet, grep instead."
+    )
+
+
 def _memory_off_note() -> str:
     """Injected when cc_memory is OFF: don't read/use/update the persistent auto-memory."""
     return (
@@ -512,6 +540,11 @@ def _claude_args(exe: str, message: str, session_id: Optional[str], model: str,
                      "cheapest). Use the Workflow tool to orchestrate substantive tasks; adversarially verify.")
     elif eff in EFFORT_LEVELS:
         args += ["--effort", eff]
+    # Subagents do not inherit the session's system prompt — without this, every Task-tool agent
+    # starts blind and re-greps the repo. Enabled by CLAUDE_CODE_ENABLE_APPEND_SUBAGENT_PROMPT,
+    # which the spawn env sets.
+    if settings.get("cc_graphify"):
+        args += ["--append-subagent-system-prompt", _graphify_subagent_note()]
     if notes:
         args += ["--append-system-prompt", "\n\n".join(notes)]
     return args
@@ -519,7 +552,7 @@ def _claude_args(exe: str, message: str, session_id: Optional[str], model: str,
 
 def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
                         permission_mode: str, fork: bool, effort: str,
-                        project_id: str = "") -> list[str]:
+                        project_id: str = "", cwd: str = "") -> list[str]:
     """Process args for a persistent streaming session. The user message is NOT here —
     it's written to stdin as stream-json. Everything else (model/effort/permission/
     system-prompt/resume) is fixed for the life of the process."""
@@ -577,6 +610,10 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
     elif model and model.lower().startswith("claude-"):
         # an explicitly PINNED model id — tell the session what it is actually running on
         notes.append(_pinned_model_note(model))
+    # Same for this session's subagents; the workspace path is baked in so the command they get
+    # is runnable as written.
+    if settings.get("cc_graphify"):
+        args += ["--append-subagent-system-prompt", _graphify_subagent_note(cwd)]
     if notes:
         args += ["--append-system-prompt", "\n\n".join(notes)]
     return args
@@ -1041,7 +1078,9 @@ def _spawn_live(project_id: str, args: list[str], cwd: str, sig: tuple) -> "_Liv
         flags = subprocess.CREATE_NO_WINDOW  # type: ignore[attr-defined]
     # Private marker so cleanup_orphans() can recognise OUR live streams (and never the user's IDE
     # or hand-run `claude`) and reap ones left behind by a crashed/killed previous backend.
-    env = {**os.environ, "ASSET_STUDIO_CC": "1"}
+    # --append-subagent-system-prompt is gated behind this flag in the CLI; without it the
+    # subagent instruction is silently ignored.
+    env = {**os.environ, "ASSET_STUDIO_CC": "1", "CLAUDE_CODE_ENABLE_APPEND_SUBAGENT_PROMPT": "1"}
     alt = mission.alt_prefix(project_id)
     if alt:
         env.update(_alt_env(alt, str(sig[2]) if len(sig) > 2 else "default"))
@@ -1452,7 +1491,7 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
             if live is not None:
                 _kill_live(live)
                 _live.pop(project_id, None)
-            args = _claude_stream_args(exe, resume, model, permission_mode, fork, effort, project_id)
+            args = _claude_stream_args(exe, resume, model, permission_mode, fork, effort, project_id, cwd)
             try:
                 live = _spawn_live(project_id, args, cwd, want_sig)
             except Exception as e:
@@ -1508,7 +1547,7 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
             if _live.get(project_id) is live:
                 _live.pop(project_id, None)
             resume2 = session or old_sid or newest_session
-            r_args = _claude_stream_args(exe, resume2, model, permission_mode, fork, effort, project_id)
+            r_args = _claude_stream_args(exe, resume2, model, permission_mode, fork, effort, project_id, cwd)
             try:
                 live = _spawn_live(project_id, r_args, cwd, want_sig)
             except Exception as e:
@@ -1786,6 +1825,8 @@ def send(
         proc = subprocess.Popen(
             args, cwd=cwd, stdout=logf, stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL, creationflags=flags,
+            # same gate as the streaming path, or the subagent instruction is dropped here
+            env={**os.environ, "CLAUDE_CODE_ENABLE_APPEND_SUBAGENT_PROMPT": "1"},
         )
     except Exception as e:
         try:
