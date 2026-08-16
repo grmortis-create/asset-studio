@@ -1606,8 +1606,17 @@ def _run_one_companion(project_id: str, cwd: str, user_message: str, peer_resp: 
         return
     prompt = _companion_prompt(user_message, peer_resp, comp)
     if alt:
-        args = [exe, "--print", "--permission-mode", permission_mode or "default", prompt]
+        args = [exe, "--print", "--permission-mode", permission_mode or "default"]
+        # A co-agent used to get NO system-prompt notes at all, so it grepped the repo blind while
+        # the primary agent had the graph. Give it the same instruction.
+        if settings.get("cc_graphify"):
+            args += ["--append-system-prompt", _graphify_note()]
+        args += [prompt]
     else:
+        # codex / gemini / cursor run a different harness with no system-prompt flag — the only
+        # channel is the prompt itself, so the instruction rides in front of it.
+        if settings.get("cc_graphify"):
+            prompt = _graphify_note() + "\n\n---\n\n" + prompt
         args = agents.build_args(comp, exe, prompt, cwd, model=model, effort=effort,
                                  permission_mode=permission_mode)
     nf = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -1758,7 +1767,11 @@ def send(
     if agent == "claude":
         args = _claude_args(exe, message, session_id, model, permission_mode, fork, effort)
     else:
-        args = agents.build_args(agent, exe, message, cwd, model=model, effort=effort, permission_mode=permission_mode)
+        # Codex / Gemini / Cursor have no --append-system-prompt, so the graph instruction has to
+        # ride in the message. Without this, switching agent silently dropped it and that agent
+        # re-discovered the repo by grep — the exact waste the graph exists to remove.
+        msg = (_graphify_note() + "\n\n---\n\n" + message) if settings.get("cc_graphify") else message
+        args = agents.build_args(agent, exe, msg, cwd, model=model, effort=effort, permission_mode=permission_mode)
 
     # Bypass npm .cmd batch shims on Windows (they mangle newlines/%VARS%/spaces).
     node_cmd = _resolve_node_shim(args[0])

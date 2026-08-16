@@ -38,6 +38,43 @@ def _keep(_change, path: str) -> bool:
     return not any(s in _IGNORE for s in segs)
 
 
+# Extensions whose change means the CODE GRAPH is now out of date. Editing a .png or a .md does
+# not move a symbol, so those must not trigger a rebuild.
+_CODE_EXT = {".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte", ".go",
+             ".rs", ".java", ".kt", ".cs", ".cpp", ".hpp", ".c", ".h", ".rb", ".php", ".swift",
+             ".gd", ".lua", ".sh", ".ps1"}
+
+
+def _graph_touch(paths: list[str]) -> None:
+    """Keep each workspace's code graph current as the code changes — with nobody in the loop.
+
+    The graph used to be rebuilt only when a workspace was opened or a chat message was sent, so
+    an hour of hand-editing left it describing the past, and a project never opened in the Studio
+    had none at all. Editing code IS the signal, so the watcher that already sees every save now
+    schedules the rebuild. `refresh()` is debounced and rate-limited, so a burst of saves costs
+    one build."""
+    try:
+        from .config import settings
+        if not settings.get("cc_graphify", True):
+            return
+        from . import graphify_index
+        roots = set()
+        with _lock:
+            watched = list(_watched)
+        for p in paths:
+            if Path(p).suffix.lower() not in _CODE_EXT:
+                continue
+            low = p.replace("\\", "/").lower()
+            for r in watched:
+                if low.startswith(r.replace("\\", "/").lower().rstrip("/") + "/"):
+                    roots.add(r)
+                    break
+        for r in roots:
+            graphify_index.refresh(r)
+    except Exception:
+        pass
+
+
 def _run(paths: list[str], stop: threading.Event) -> None:
     global _version
     try:
@@ -49,6 +86,7 @@ def _run(paths: list[str], stop: threading.Event) -> None:
                 v = _version
                 for _ct, p in batch:
                     _recent.append((v, p))
+            _graph_touch([p for _ct, p in batch])
     except Exception:
         pass
 
