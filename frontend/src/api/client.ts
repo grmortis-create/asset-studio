@@ -1,6 +1,7 @@
 // Typed REST client. Uses relative URLs so it works via the Vite proxy (dev),
 // the FastAPI-served build, and inside Electron (which loads the backend origin).
 import type {
+  EntryInfo,
   AgentRun,
   Asset,
   ChatProvider,
@@ -103,10 +104,20 @@ export const api = {
   graphifyPrebuild: (path: string) =>
     req<{ scheduled: boolean }>("/api/graphify/prebuild", { method: "POST", body: JSON.stringify({ path }) }),
   wsOpenBrowser: (path: string) =>
-    req<{ ok: boolean; url: string; browser: string; error?: string; entry?: string }>("/api/workspace/open-browser",
+    req<{ ok: boolean; url: string; browser: string; error?: string; entry?: string;
+          live?: boolean; stale?: boolean; dev_script?: string }>("/api/workspace/open-browser",
       { method: "POST", body: JSON.stringify({ path }) }),
   wsPreviewUrl: (path: string) =>
     req<{ url: string }>(`/api/workspace/preview-url?path=${encodeURIComponent(path)}`),
+  // every page in a project that could BE the app, best first — the localhost menu
+  wsEntries: (path: string) =>
+    req<{ entries: EntryInfo[] }>(`/api/workspace/entries?path=${encodeURIComponent(path)}`),
+  wsOpenUrl: (url: string) =>
+    req<{ ok: boolean; url: string; browser: string; error?: string }>("/api/workspace/open-url",
+      { method: "POST", body: JSON.stringify({ url }) }),
+  wsStartDev: (path: string) =>
+    req<{ ok: boolean; url?: string; script?: string; error?: string; log?: string[] }>(
+      "/api/workspace/dev-server", { method: "POST", body: JSON.stringify({ path }) }),
   missionTodos: (projectId: string) =>
     req<{ todos: { content: string; status: string; active_form: string }[]; ts?: string; done: number; total: number }>(
       `/api/mission/projects/${encodeURIComponent(projectId)}/todos`),

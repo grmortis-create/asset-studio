@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Optional
 
 from . import mission
+from . import dev_server
 from .config import DATA_DIR, settings
 
 # directories we never expand/list (huge / noise)
@@ -717,6 +718,142 @@ def find_entry(folder) -> Optional[Path]:
     return cands[0][2]
 
 
+# Folders that hold BUILT output rather than source. A page in one of these is runnable as a
+# static file (that is why it outranks the source page), but only while the build is current.
+_BUILD_DIRS = {"dist", "build", "out", "_site"}
+_SRC_EXT = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte", ".css", ".scss",
+            ".html", ".htm", ".glsl", ".frag", ".vert", ".json", ".wgsl"}
+
+
+def _entry_project(entry: Path, root: Path) -> Path:
+    """The project folder a page belongs to — its parent, stepped up out of any build dir."""
+    d = entry.parent
+    while d != root and d != d.parent and d.name.lower() in _BUILD_DIRS:
+        d = d.parent
+    return d
+
+
+def _newest_source(project: Path, skip: Optional[Path] = None, cap: int = 4000) -> float:
+    """Newest source-file mtime under `project`, ignoring its build output. Bounded so a huge
+    project cannot make the localhost button slow."""
+    newest, seen = 0.0, 0
+    stack = [project]
+    while stack and seen < cap:
+        d = stack.pop()
+        try:
+            entries = list(d.iterdir())
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if e.is_dir():
+                    if e == skip or e.name.startswith(".") or e.name.lower() in _ENTRY_SKIP:
+                        continue
+                    stack.append(e)
+                elif e.suffix.lower() in _SRC_EXT:
+                    seen += 1
+                    m = e.stat().st_mtime
+                    if m > newest:
+                        newest = m
+            except OSError:
+                continue
+    return newest
+
+
+def _build_age(entry: Path, root: Path) -> tuple[bool, float]:
+    """(is this a BUILT page whose source has changed since, newest source mtime).
+
+    This is the difference between "open my game" and "open a snapshot of my game from three days
+    ago". A dist/ page scores higher than the source page next to it — correctly, it is the one a
+    static server can actually run — but when the build is older than the code it is the wrong
+    answer, and nothing said so."""
+    build_dir = None
+    for parent in entry.parents:
+        if parent == root.parent:
+            break
+        if parent.name.lower() in _BUILD_DIRS:
+            build_dir = parent
+        if parent == root:
+            break
+    if build_dir is None:
+        return False, 0.0
+    project = build_dir.parent
+    newest = _newest_source(project, skip=build_dir)
+    try:
+        return newest > entry.stat().st_mtime, newest
+    except OSError:
+        return False, newest
+
+
+def find_entries(folder, limit: int = 10) -> list[dict]:
+    """Every page in this project that could BE the app, best first.
+
+    One project often holds several (rot-rush, rot-haul, a viewer, an old prototype), so the
+    localhost button offers the list and opens the best by default. Each entry carries what the
+    user needs to judge it: where it lives, how old it is, whether it is a built bundle, and
+    whether that bundle has gone stale against its own source."""
+    root = Path(folder)
+    cands: list[tuple[int, float, Path]] = []
+    stack = [(root, 0)]
+    while stack and len(cands) < 500:
+        d, depth = stack.pop()
+        try:
+            entries = list(d.iterdir())
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if e.is_dir():
+                    if depth < 3 and not e.name.startswith(".") and e.name.lower() not in _ENTRY_SKIP:
+                        stack.append((e, depth + 1))
+                elif e.suffix.lower() in (".html", ".htm"):
+                    cands.append((_entry_score(e.relative_to(root), root.name), e.stat().st_mtime, e))
+            except OSError:
+                continue
+    if not cands:
+        return []
+    cands.sort(key=lambda c: (c[0], c[1]), reverse=True)
+
+    out: list[dict] = []
+    seen_projects: set[str] = set()          # a dev server belongs to the PROJECT, so it is
+    for score, mtime, p in cands[: max(1, limit)]:   # reported once — on that project's best page
+        project = _entry_project(p, root)
+        built = any(par.name.lower() in _BUILD_DIRS for par in p.parents if par != root.parent)
+        stale, newest_src = (_build_age(p, root) if built else (False, 0.0))
+        pkey = str(project).lower()
+        dev = dev_server.describe(project) if pkey not in seen_projects else {}
+        seen_projects.add(pkey)
+        out.append({
+            "path": str(p),
+            "rel": str(p.relative_to(root)).replace("\\", "/"),
+            "project": str(project),
+            "project_name": project.name if project != root else root.name,
+            "score": score,
+            "mtime": mtime,
+            "built": built,
+            "stale": stale,
+            "source_mtime": newest_src,
+            "dev": dev,                          # a live dev server for this project, if any
+        })
+    # A stale build must not be the default when the same project has something better: a running
+    # dev server IS the latest, so it wins outright. Ordering only ever changes WITHIN a project,
+    # so which project the button picks is unchanged.
+    top = out[0]
+    if top["stale"] or top["dev"]:
+        same = [e for e in out if e["project"] == top["project"]]
+        live = next((e for e in same if e["dev"]), None)
+        if live is not None and live is not top:
+            out.remove(live)
+            out.insert(0, live)
+        elif top["stale"]:
+            fresh = next((e for e in same if not e["built"] and e["mtime"] > top["mtime"]), None)
+            if fresh is not None and dev_server.script_for(Path(top["project"])) is None:
+                # no dev server to run it, so the newer hand-written page is the better answer
+                out.remove(fresh)
+                out.insert(0, fresh)
+    return out
+
+
 def open_in_browser(path: str) -> dict:
     """Serve a file (or a whole folder) over http and open it in a real browser window.
 
@@ -727,10 +864,16 @@ def open_in_browser(path: str) -> dict:
     rp = _locate(path)
     from . import preview_server
     entry = None
+    info: dict = {}
     if rp.is_dir():
         # open the GAME, not a directory listing: find the project's real entry page
-        entry = find_entry(rp)
-        if entry is not None:
+        picks = find_entries(rp)
+        info = picks[0] if picks else {}
+        live = (info.get("dev") or {}).get("url") if info else ""
+        if live:
+            url = live                       # a running dev server IS the latest — prefer it
+        elif info:
+            entry = Path(info["path"])
             url = preview_server.serve_file(entry)
         else:
             port = preview_server.serve_dir(str(rp))
@@ -752,7 +895,31 @@ def open_in_browser(path: str) -> dict:
             rel = str(entry.relative_to(rp)).replace("\\", "/")
         except ValueError:
             rel = entry.name
-    return {"ok": True, "url": url, "browser": exe or "default", "entry": rel}
+    return {"ok": True, "url": url, "browser": exe or "default", "entry": rel,
+            # so the UI can say "this is a build from 3 days ago" instead of silently
+            # showing an old version of the game
+            "stale": bool(info.get("stale")), "live": bool((info.get("dev") or {}).get("url")),
+            "dev_script": (info.get("dev") or {}).get("script", "")}
+
+
+def open_browser_url(url: str) -> dict:
+    """Open a LOCAL url in the browser — the running-dev-server case, where there is no file to
+    serve. Loopback only, so this can never be used to launch an arbitrary site."""
+    from urllib.parse import urlparse
+    u = urlparse(url)
+    if u.scheme not in ("http", "https") or (u.hostname or "").lower() not in (
+            "127.0.0.1", "localhost", "::1", "0.0.0.0"):
+        raise ValueError("only a local (127.0.0.1 / localhost) URL can be opened here")
+    exe = _find_chrome()
+    try:
+        if exe:
+            import subprocess
+            subprocess.Popen([exe, url], close_fds=True)
+        else:
+            _open_url(url)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "url": url, "browser": exe or "default", "error": str(e)}
+    return {"ok": True, "url": url, "browser": exe or "default"}
 
 
 def run(path: str) -> dict:

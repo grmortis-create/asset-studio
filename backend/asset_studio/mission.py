@@ -33,6 +33,35 @@ AGENT_ACTIVE_WINDOW = 180     # s — agent transcript counted "running" if writ
 WORKING_WINDOW = 14           # s — transcript written this recently → likely generating now
 _CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
 _CACHE_TTL = 3.0
+# Scanning every project takes ~2s here (30+ folders, each read for its cwd, summary and todos).
+# With a plain 3s TTL practically every workspace switch paid that in full, because a person takes
+# longer than 3s between clicks — which is exactly what "changing workspaces is slow" was.
+# So a stale result is SERVED IMMEDIATELY and refreshed in the background: the switch is instant
+# and the data catches up within one scan. Only the very first call after boot blocks.
+_CACHE_HARD_TTL = 90.0            # older than this and we would rather wait than mislead
+_refresh_lock = threading.Lock()
+_refreshing = False
+
+
+def _refresh_overview_async() -> None:
+    """Recompute the overview off the request path. Single-flight: extra callers do nothing."""
+    global _refreshing
+    with _refresh_lock:
+        if _refreshing:
+            return
+        _refreshing = True
+
+    def work() -> None:
+        global _refreshing
+        try:
+            overview(force=True)
+        except Exception:
+            pass
+        finally:
+            with _refresh_lock:
+                _refreshing = False
+
+    threading.Thread(target=work, daemon=True).start()
 
 
 # ---------------------------------------------------------------------------
@@ -622,8 +651,13 @@ def _depth_below(ancestor: Path, child: Path) -> int:
 
 
 def overview(force: bool = False) -> dict:
-    if not force and _CACHE["data"] and (time.time() - _CACHE["ts"]) < _CACHE_TTL:
-        return _CACHE["data"]
+    if not force and _CACHE["data"]:
+        age = time.time() - _CACHE["ts"]
+        if age < _CACHE_TTL:
+            return _CACHE["data"]
+        if age < _CACHE_HARD_TTL:
+            _refresh_overview_async()      # serve what we have NOW, catch up in the background
+            return _CACHE["data"]
 
     root = claude_projects_dir()
     if not root.exists():

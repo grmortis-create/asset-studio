@@ -414,6 +414,20 @@ export interface ChatProvider {
 
 export type ChatProviderInput = Omit<ChatProvider, "has_key" | "agent_id"> & { api_key?: string };
 
+// --- localhost: which page in a project IS the app --------------------------
+export interface EntryInfo {
+  path: string;
+  rel: string;           // relative to the project root, e.g. "rot-rush/dist/index.html"
+  project: string;       // the folder that owns it, stepped up out of any build dir
+  project_name: string;
+  score: number;
+  mtime: number;
+  built: boolean;        // lives in dist/ build/ — runnable statically, but a snapshot
+  stale: boolean;        // ...and its source has changed since it was built
+  source_mtime: number;
+  dev: { url?: string; script?: string };   // a live dev server for this project, if any
+}
+
 // --- plans written in plan mode --------------------------------------------
 export interface PlanInfo {
   id: string;

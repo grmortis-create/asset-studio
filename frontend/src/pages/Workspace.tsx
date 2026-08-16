@@ -1,43 +1,44 @@
 import { useEffect, useRef, useState } from "react";
 import {
   AppWindow,
-  ClipboardPaste,
-  Copy,
-  ExternalLink,
-  Pencil,
-  Pin,
-  Scissors,
-  Trash2,
+  Box,
+  Check,
   ChevronDown,
   ChevronRight,
-  Check,
-  Loader2,
+  ClipboardPaste,
+  Code2,
+  Copy,
+  ExternalLink,
+  Eye,
   File as FileIcon,
+  FilePlus,
   Folder,
   FolderOpen,
   FolderPlus,
-  FilePlus,
   FolderTree,
+  Globe,
   GripVertical,
   History,
   Image as ImageIcon,
-  Box,
-  Code2,
-  Eye,
-  Globe,
   ListChecks,
+  Loader2,
   MessageSquare,
+  Pencil,
+  Pin,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
   Save,
+  Scissors,
   Sparkles,
+  Trash2,
   Wand2,
   X,
 } from "lucide-react";
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
-import type { Checkpoint, CheckpointChange, FileResult, Session, Skill, TreeEntry, WorkspaceRoot } from "../types";
+import type { Checkpoint, CheckpointChange, EntryInfo, FileResult, Session, Skill, TreeEntry, WorkspaceRoot } from "../types";
 import { ccClaudePref, cls, pollWhileVisible, timeAgo } from "../components/ui";
 
 type SessMode = { type: "live" } | { type: "session"; id: string } | { type: "new" };
@@ -516,11 +517,58 @@ export default function Workspace() {
       setServedUrl(r.url);
       // say WHICH page opened — the folder's entry is detected, so this is how you notice
       // if a project with several games picked a different one than you expected
-      if (r.ok) toast(`Opened ${r.entry ? `${r.entry} — ` : ""}${r.url}${r.browser !== "default" ? " in Chrome" : ""}`, "ok");
-      else toast(r.error || `Serving at ${r.url}, but the browser did not launch`, "warn");
+      const how = r.live ? "live dev server" : r.entry || "";
+      if (r.ok) {
+        toast(`Opened ${how ? `${how} — ` : ""}${r.url}${r.browser !== "default" ? " in Chrome" : ""}`, "ok");
+        // a build older than its own source is a snapshot of the past; say so rather than
+        // letting an old version of the game look like the current one
+        if (r.stale && !r.live) {
+          toast(r.dev_script
+            ? `That build is older than your code — pick “Start dev server” in the localhost menu for the live version.`
+            : `That build is older than your code — rebuild it to see your latest changes.`, "warn");
+        }
+      } else toast(r.error || `Serving at ${r.url}, but the browser did not launch`, "warn");
     } catch (e: any) {
       toast(e?.message || "could not open the browser", "danger");
     }
+  }
+
+  // ── the localhost menu: every page in this project that could BE the app ──────────────
+  const [entries, setEntries] = useState<EntryInfo[]>([]);
+  const [entryMenu, setEntryMenu] = useState(false);
+  const [devBusy, setDevBusy] = useState(false);
+  // A served URL belongs to ONE project. It used to persist across a workspace switch, so every
+  // other project's pill showed the first project's address.
+  useEffect(() => { setServedUrl(""); setEntries([]); setEntryMenu(false); }, [activeRoot?.path]);
+  useEffect(() => {
+    if (!entryMenu || !activeRoot?.path) return;
+    api.wsEntries(activeRoot.path).then((r) => setEntries(r.entries)).catch(() => setEntries([]));
+  }, [entryMenu, activeRoot?.path]);
+
+  async function openEntry(e: EntryInfo) {
+    setEntryMenu(false);
+    try {
+      const r = e.dev?.url ? await api.wsOpenUrl(e.dev.url) : await api.wsOpenBrowser(e.path);
+      setServedUrl(r.url);
+      toast(`Opened ${e.dev?.url ? "live dev server" : e.rel} — ${r.url}`, "ok");
+    } catch (err: any) { toast(err?.message || "could not open it", "danger"); }
+  }
+
+  async function startDev(e: EntryInfo) {
+    setEntryMenu(false);
+    setDevBusy(true);
+    toast(`Starting \`npm run ${e.dev?.script}\` in ${e.project_name}…`, "info");
+    try {
+      const r = await api.wsStartDev(e.project);
+      if (r.ok && r.url) {
+        const o = await api.wsOpenUrl(r.url).catch(() => null);
+        setServedUrl(o?.url || r.url);
+        toast(`Dev server up — ${r.url}`, "ok");
+      } else {
+        toast(r.error || "the dev server did not start", "danger");
+      }
+    } catch (err: any) { toast(err?.message || "could not start the dev server", "danger"); }
+    finally { setDevBusy(false); }
   }
   function openTodos() {
     setActivePath(TODOS_TAB);
@@ -835,11 +883,52 @@ export default function Workspace() {
                   feed renders — in Kimi mode they are different universes */}
               {activeRoot?.id && <WorkingPulse projectId={feedId} className="ml-2" />}
               {activeRoot && (
-                <button className="ml-2 px-1.5 h-5 rounded border border-line bg-panel2/60 text-[10px] font-mono text-muted hover:text-brand hover:border-brand/50 flex items-center gap-1 shrink-0"
-                  title={`Serve this ${tabs.find((t) => t.path === activePath)?.previewable ? "page" : "workspace"} over http and open it in Chrome. Starts the server if it is not running.${servedUrl ? `\nLast: ${servedUrl}` : ""}`}
-                  onClick={openInBrowser}>
-                  <Globe size={11} /> {servedUrl ? servedUrl.replace(/^https?:\/\//, "").replace(/\/$/, "") : "localhost"}
-                </button>
+                <div className="ml-2 relative shrink-0 flex items-center">
+                  <button className="pl-1.5 pr-1 h-5 rounded-l border border-r-0 border-line bg-panel2/60 text-[10px] font-mono text-muted hover:text-brand hover:border-brand/50 flex items-center gap-1"
+                    title={`Open this project's app in Chrome. A running dev server is preferred, otherwise the newest built page.${servedUrl ? `\nLast: ${servedUrl}` : ""}`}
+                    onClick={openInBrowser}>
+                    {devBusy ? <Loader2 size={11} className="animate-spin" /> : <Globe size={11} />}
+                    {servedUrl ? servedUrl.replace(/^https?:\/\//, "").replace(/\/$/, "") : "localhost"}
+                  </button>
+                  <button className="px-1 h-5 rounded-r border border-line bg-panel2/60 text-muted hover:text-brand hover:border-brand/50"
+                    title="Other pages in this project" onClick={() => setEntryMenu((v) => !v)}>
+                    <ChevronDown size={10} />
+                  </button>
+                  {entryMenu && (
+                    <>
+                      <div className="fixed inset-0 z-[60]" onClick={() => setEntryMenu(false)} />
+                      <div className="absolute top-full left-0 mt-1 z-[61] card p-1 w-[26rem] max-h-80 overflow-auto shadow-card">
+                        <div className="px-2 py-1 text-[10px] uppercase tracking-wide text-muted">
+                          Pages in {activeRoot.name}
+                        </div>
+                        {!entries.length && <div className="px-2 py-2 text-xs text-muted">No page found in this project.</div>}
+                        {entries.map((e, i) => (
+                          <button key={e.path} onClick={() => openEntry(e)}
+                            className="w-full text-left px-2 py-1.5 rounded hover:bg-panel2 flex items-center gap-2">
+                            <span className={cls("w-1.5 h-1.5 rounded-full shrink-0",
+                              e.dev?.url ? "bg-ok" : e.stale ? "bg-warn" : "bg-muted/40")} />
+                            <span className="min-w-0 flex-1">
+                              <span className="text-xs font-mono truncate block">{e.rel}</span>
+                              <span className="text-[10px] text-muted">
+                                {e.dev?.url ? `live dev server · ${e.dev.url.replace(/^https?:\/\//, "")}`
+                                  : `${e.built ? "built" : "page"} · ${timeAgo(e.mtime)}${e.stale ? " · older than your code" : ""}`}
+                              </span>
+                            </span>
+                            {i === 0 && <span className="text-[9px] text-brand shrink-0">default</span>}
+                          </button>
+                        ))}
+                        {entries.some((e) => e.dev?.script && !e.dev?.url) && <div className="h-px bg-line my-1" />}
+                        {entries.filter((e) => e.dev?.script && !e.dev?.url).map((e) => (
+                          <button key={`dev-${e.project}`} onClick={() => startDev(e)}
+                            className="w-full text-left px-2 py-1.5 rounded hover:bg-panel2 flex items-center gap-2 text-xs">
+                            <Play size={11} className="text-ok shrink-0" />
+                            Start dev server — <span className="font-mono">npm run {e.dev.script}</span> in {e.project_name}
+                          </button>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                </div>
               )}
               {activeRoot?.id && <ContextMeter projectId={feedId} className="ml-auto" onCompact={compactNow} refreshSignal={ctxNonce} />}
             </div>

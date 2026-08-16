@@ -158,6 +158,45 @@ def open_browser(body: PathBody):
     return _guard(workspace.open_in_browser, body.path)
 
 
+class UrlBody(BaseModel):
+    url: str
+
+
+@router.post("/open-url")
+def open_url(body: UrlBody):
+    """Open a local URL (a running dev server) in the browser."""
+    return _guard(workspace.open_browser_url, body.url)
+
+
+@router.get("/entries")
+def entries(path: str = Query(...)):
+    """Every page in this project that could be the app, best first — for the localhost menu.
+    One project often holds several games; this is how you pick a different one."""
+    return {"entries": _guard(workspace.find_entries, path)}
+
+
+class DevBody(BaseModel):
+    path: str          # the PROJECT folder (not the page)
+
+
+@router.post("/dev-server")
+def dev_server_start(body: DevBody):
+    """Start the project's own dev server (npm run dev) and return the URL it printed.
+    This is what makes the localhost button show the CURRENT source instead of a stale build."""
+    from .. import dev_server
+    from pathlib import Path
+    p = _guard(workspace._check_browse, body.path)
+    return dev_server.start(Path(p))
+
+
+@router.post("/dev-server/stop")
+def dev_server_stop(body: DevBody):
+    from .. import dev_server
+    from pathlib import Path
+    p = _guard(workspace._check_browse, body.path)
+    return {"stopped": dev_server.stop(Path(p))}
+
+
 @router.get("/preview-url")
 def preview_url(path: str = Query(...)):
     """Localhost URL for the in-app HTML preview iframe (serves the file's folder over http)."""
