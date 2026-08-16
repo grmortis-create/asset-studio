@@ -1,9 +1,29 @@
-import { createContext, memo, useContext, useEffect, useRef, useState } from "react";
+import { createContext, memo, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Bot, Brain, Copy, CornerDownRight, FileText, FolderOpen, Globe, HelpCircle, Image as ImageIcon, ListChecks, Loader2, Pencil, Play, RotateCcw, Search, Terminal, Wrench, X } from "lucide-react";
+import { AlertTriangle, Bot, Brain, Copy, CornerDownRight, FileText, FolderOpen, Globe, HelpCircle, Image as ImageIcon, ListChecks, Loader2, Pencil, Play, RotateCcw, Search, Terminal, Wrench, X } from "lucide-react";
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
+import Prism from "prismjs";
+import "prismjs/components/prism-typescript";
+import "prismjs/components/prism-jsx";
+import "prismjs/components/prism-tsx";
+import "prismjs/components/prism-python";
+import "prismjs/components/prism-bash";
+import "prismjs/components/prism-json";
+import "prismjs/components/prism-yaml";
 import type { FeedDiffLine, FeedEvent, FeedTodo } from "../types";
+
+// prismjs was already a dependency but never wired up — fenced code blocks rendered as plain
+// monospace. Aliases map the fence tag people actually type onto Prism's grammar names.
+const LANG_ALIAS: Record<string, string> = {
+  ts: "typescript", js: "javascript", py: "python", sh: "bash", shell: "bash",
+  bash: "bash", yml: "yaml", yaml: "yaml", json: "json", tsx: "tsx", jsx: "jsx",
+  typescript: "typescript", javascript: "javascript", python: "python", html: "markup", xml: "markup",
+};
+function highlightCode(code: string, lang: string): string | null {
+  const g = Prism.languages[LANG_ALIAS[(lang || "").toLowerCase()] || ""];
+  try { return g ? Prism.highlight(code, g, lang) : null; } catch { return null; }
+}
 import { ccClaudePref, cls } from "./ui";
 import { WorkingPulse } from "./WorkingPulse";
 
@@ -39,8 +59,10 @@ function _answerLanded(eventText: string, live: string): boolean {
 
 // Live Claude Code conversation timeline (thinking, messages, edits w/ diffs,
 // commands, todos, results, questions). Shared by Mission Control + Workspace.
-export function SessionFeed({ id, active, fast, onAnswer, className, session = "", fresh = false, font: fontProp }: {
-  id: string; active?: boolean; fast?: boolean; onAnswer?: (t: string) => void; className?: string;
+export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, className, session = "", fresh = false, font: fontProp }: {
+  // `rootPath` is this project's folder on disk. It scopes every file link in the feed to its own
+  // project, which is what stops a bare name resolving to a same-named file in another workspace.
+  id: string; rootPath?: string; active?: boolean; fast?: boolean; onAnswer?: (t: string) => void; className?: string;
   session?: string; fresh?: boolean; font?: number;
 }) {
   const [events, setEvents] = useState<FeedEvent[]>([]);
@@ -164,6 +186,16 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
     if (limit < 2000) setLimit(2000);  // older prompt not loaded — fetch more, retry on update
   }, [feedJump, events, id, limit]);
 
+  // CHAT-BLEED FIX: switching project/session must wipe the old conversation IMMEDIATELY.
+  // The loader below is async and swallows errors, so without this the previous workspace's
+  // messages stay rendered until the new fetch resolves — and if that fetch fails, or the
+  // project has no transcript yet, they stay forever. That is the "chat leaking into other
+  // workspaces" bug. Keyed ONLY on id/session: the loader effect re-runs on working/limit/…
+  // too, and clearing there would blank the feed mid-turn.
+  useEffect(() => {
+    setEvents([]); setWorking(false); setAgents(0); setAgentOut(""); setCompanions({}); setLiveText("");
+  }, [id, session]);
+
   useEffect(() => {
     if (!id || fresh) { setEvents([]); setWorking(false); setAgents(0); setAgentOut(""); setCompanions({}); return; }
     let alive = true;
@@ -277,12 +309,14 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
   // persisted copy WITHOUT a blank gap, while a still-streaming next message shows normally since
   // it isn't a prefix of the last saved answer.)
   const showLive = !!liveText && !_answerLanded(lastAnswer, liveText);
+  // stable object — a fresh literal each render would re-render every FileLink in the feed
+  const feedCtx = useMemo(() => ({ id, path: rootPath }), [id, rootPath]);
 
   if (!id)
     return <div className="flex-1 flex items-center justify-center text-muted/60 text-sm">No Claude Code session for this folder yet.</div>;
 
   return (
-    <FeedProject.Provider value={id}>
+    <FeedProject.Provider value={feedCtx}>
     <div
       ref={ref}
       // Wheel fires ONLY for real user input (never our auto-scroll), so an upward wheel
@@ -369,7 +403,7 @@ export function SessionFeed({ id, active, fast, onAnswer, className, session = "
         <div className="relative pl-5 py-[3px]">
           <span className={cls("absolute left-0 top-[7px] h-2.5 w-2.5 rounded-full ring-2 ring-bg bg-brand", liveWorking && "animate-pulse")} />
           <div className="border-l-2 border-brand/60 pl-2 text-text/90" title={liveWorking ? "Answer being written live" : "Answer"}>
-            <Markdown text={liveText} />
+            <StreamingMarkdown text={liveText} />
             {liveWorking && <span className="inline-block w-[3px] h-[1.05em] bg-brand/80 ml-0.5 align-text-bottom animate-pulse" />}
           </div>
         </div>
@@ -436,7 +470,11 @@ function UrlAnchor({ url }: { url: string }) {
 }
 
 // which project this feed belongs to — file links resolve relative paths against it
-const FeedProject = createContext("");
+// Which project this feed belongs to. The ROOT PATH matters as much as the id: a chat link is
+// often a bare name ("final.png"), and without the owning project the backend resolved it against
+// whichever open project came first and had that name — showing an unrelated image under a
+// correct label. Menu actions already scoped themselves this way; now the thumbnail does too.
+const FeedProject = createContext<{ id: string; path: string }>({ id: "", path: "" });
 
 // path-looking tokens with a known file extension (".studio-uploads/x.png", "src/App.tsx",
 // "C:\proj\file.md", bare "package.json") become clickable → open in the Workspace editor
@@ -453,7 +491,7 @@ const runLabel = (ext: string) =>
       : "Run";
 
 function FileLink({ path }: { path: string }) {
-  const pid = useContext(FeedProject);
+  const { id: pid, path: projectPath } = useContext(FeedProject);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const ext = (path.split(/[\\/]/).pop() || "").split(".").pop()?.toLowerCase() || "";
   const runnable = RUNNABLE.has(ext);
@@ -463,6 +501,8 @@ function FileLink({ path }: { path: string }) {
   async function resolve(): Promise<string> {
     const p = path.replace(/\\/g, "/");
     if (/^([A-Za-z]:\/|\/)/.test(p)) return p;
+    // the feed already knows its root — skip the round-trip when it does
+    if (projectPath) return `${projectPath.replace(/\\/g, "/")}/${p.replace(/^\.\//, "")}`;
     const roots = await api.wsRoots().catch(() => [] as { id: string; path: string }[]);
     const r = roots.find((x) => x.id === pid);
     return r ? `${r.path.replace(/\\/g, "/")}/${p.replace(/^\.\//, "")}` : p;
@@ -508,6 +548,17 @@ function FileLink({ path }: { path: string }) {
         className="text-accent underline decoration-accent/40 hover:decoration-accent break-all font-mono text-[0.95em] align-baseline">
         {path}
       </button>
+      {/* Inline thumbnail: seeing a generated render beats reading its filename. /raw resolves the
+          same way the links do, so bare names and out-of-project outputs display too; a path that
+          can't be resolved just hides itself instead of showing a broken-image icon. */}
+      {isImage && (
+        <img src={`/api/workspace/raw?path=${encodeURIComponent(path)}`
+          + (projectPath ? `&root=${encodeURIComponent(projectPath)}` : "")} alt={path} loading="lazy"
+          title="Click to open full size"
+          onClick={(ev) => { ev.stopPropagation(); openImageIt(); }}
+          onError={(ev) => { (ev.currentTarget as HTMLImageElement).style.display = "none"; }}
+          className="block mt-1 mb-0.5 max-h-44 max-w-full rounded border border-line cursor-zoom-in hover:border-accent/60" />
+      )}
       {menu && createPortal(
         // Portal to <body> so the fixed menu escapes the feed's `translateZ(0)` container
         // (a transformed ancestor makes `position:fixed` resolve against IT, not the viewport —
@@ -602,30 +653,131 @@ function parseInline(text: string): React.ReactNode[] {
   return nodes;
 }
 
-const Markdown = memo(function Markdown({ text }: { text: string }) {
-  const lines = (text || "").split("\n");
+// Block-level markdown. Hand-rolled (no runtime dependency) but real: fenced code, GFM
+// tables, indent-aware nested lists, blockquotes and rules — so an answer's structure
+// survives into the feed instead of collapsing into flat lines. Inline spans (code, bold,
+// links, file paths) still go through parseInline().
+function CodeBlock({ lang, code }: { lang: string; code: string }) {
+  const [copied, setCopied] = useState(false);
+  const html = highlightCode(code, lang);
   return (
-    <div className="space-y-0.5">
-      {lines.map((line, i) => {
-        const head = line.match(/^(#{1,6})\s+(.*)/);
-        const bullet = line.match(/^\s*[-*+]\s+(.*)/);
-        const num = line.match(/^\s*(\d+)[.)]\s+(.*)/);
-        if (head) return <div key={i} className="font-bold text-text mt-1">{parseInline(head[2])}</div>;
-        if (bullet)
-          return <div key={i} className="flex gap-1.5"><span className="text-accent select-none">•</span><span className="flex-1">{parseInline(bullet[1])}</span></div>;
-        if (num)
-          return <div key={i} className="flex gap-1.5"><span className="text-accent select-none font-mono">{num[1]}.</span><span className="flex-1">{parseInline(num[2])}</span></div>;
-        if (line.trim() === "") return <div key={i} className="h-1" />;
-        return <div key={i}>{parseInline(line)}</div>;
-      })}
+    <div className="my-1 rounded-md border border-line overflow-hidden group/code">
+      <div className="flex items-center gap-2 px-2 py-0.5 bg-panel2 border-b border-line">
+        <span className="text-[10px] uppercase tracking-wide text-muted">{lang}</span>
+        <button className="ml-auto text-[10px] text-muted hover:text-text opacity-0 group-hover/code:opacity-100 transition-opacity"
+          title="Copy this block"
+          onClick={(e) => {
+            e.stopPropagation();
+            navigator.clipboard?.writeText(code).then(() => { setCopied(true); window.setTimeout(() => setCopied(false), 1400); });
+          }}>{copied ? "copied ✓" : "copy"}</button>
+      </div>
+      <pre className="px-2 py-1.5 overflow-x-auto font-mono text-[0.9em] leading-snug text-text/90">
+        {html ? <code dangerouslySetInnerHTML={{ __html: html }} /> : <code>{code}</code>}
+      </pre>
     </div>
   );
+}
+
+const TABLE_SEP = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
+const cells = (s: string) => s.replace(/^\s*\|/, "").replace(/\|\s*$/, "").split("|").map((c) => c.trim());
+type MdAlign = "left" | "center" | "right";
+const alignOf = (s: string): MdAlign =>
+  /^\s*:-+:\s*$/.test(s) ? "center" : /^\s*-+:\s*$/.test(s) ? "right" : "left";
+
+const Markdown = memo(function Markdown({ text }: { text: string }) {
+  const src = (text || "").split("\n");
+  const out: React.ReactNode[] = [];
+  let i = 0, k = 0;
+  while (i < src.length) {
+    const line = src[i];
+
+    // ``` fenced code ```
+    const fence = line.match(/^\s*```+\s*([\w+#.-]*)\s*$/);
+    if (fence) {
+      const lang = fence[1] || "";
+      const body: string[] = [];
+      i++;
+      while (i < src.length && !/^\s*```+\s*$/.test(src[i])) body.push(src[i++]);
+      i++;
+      out.push(<CodeBlock key={k++} lang={lang} code={body.join("\n")} />);
+      continue;
+    }
+
+    // GFM table: header row immediately followed by a |---|:--:| separator
+    if (line.includes("|") && line.trim() !== "" && i + 1 < src.length && TABLE_SEP.test(src[i + 1])) {
+      const head = cells(line);
+      const al = cells(src[i + 1]).map(alignOf);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < src.length && src[i].includes("|") && src[i].trim() !== "") rows.push(cells(src[i++]));
+      out.push(
+        <div key={k++} className="my-1.5 overflow-x-auto">
+          <table className="text-[0.95em] border-collapse">
+            <thead><tr className="bg-panel2">
+              {head.map((h, c) => (
+                <th key={c} style={{ textAlign: al[c] || "left" }}
+                  className="border border-line px-2 py-1 font-semibold text-text">{parseInline(h)}</th>))}
+            </tr></thead>
+            <tbody>
+              {rows.map((r, ri) => (
+                <tr key={ri} className={ri % 2 ? "bg-panel2/40" : ""}>
+                  {head.map((_, c) => (
+                    <td key={c} style={{ textAlign: al[c] || "left" }}
+                      className="border border-line px-2 py-1 align-top">{parseInline(r[c] ?? "")}</td>))}
+                </tr>))}
+            </tbody>
+          </table>
+        </div>);
+      continue;
+    }
+
+    if (/^\s*([-*_])\s*(\1\s*){2,}$/.test(line)) { out.push(<div key={k++} className="my-1.5 border-t border-line" />); i++; continue; }
+
+    const head = line.match(/^(#{1,6})\s+(.*)/);
+    if (head) {
+      out.push(<div key={k++} className={cls("font-bold text-text", head[1].length <= 2 ? "text-[1.08em] mt-2" : "mt-1")}>{parseInline(head[2])}</div>);
+      i++; continue;
+    }
+
+    const quote = line.match(/^\s*>\s?(.*)/);
+    if (quote) {
+      out.push(<div key={k++} className="border-l-2 border-accent/50 pl-2 my-0.5 text-text/80">{parseInline(quote[1])}</div>);
+      i++; continue;
+    }
+
+    // lists — indentation drives nesting depth
+    const b = line.match(/^(\s*)[-*+]\s+(.*)/);
+    const n = line.match(/^(\s*)(\d+)[.)]\s+(.*)/);
+    if (b || n) {
+      const depth = Math.min(4, Math.floor((b ? b[1] : n![1]).replace(/\t/g, "  ").length / 2));
+      out.push(
+        <div key={k++} className="flex gap-1.5" style={{ paddingLeft: depth * 14 }}>
+          <span className={cls("select-none shrink-0 text-accent", !b && "font-mono")}>{b ? (depth % 2 ? "◦" : "•") : `${n![2]}.`}</span>
+          <span className="flex-1 min-w-0">{parseInline(b ? b[2] : n![3])}</span>
+        </div>);
+      i++; continue;
+    }
+
+    if (line.trim() === "") { out.push(<div key={k++} className="h-1" />); i++; continue; }
+    out.push(<div key={k++}>{parseInline(line)}</div>);
+    i++;
+  }
+  return <div className="space-y-0.5">{out}</div>;
 });
 
-function Expandable({ text, max = 240, className }: { text: string; max?: number; className?: string }) {
+function Expandable({ text, max = 240, maxLines = 0, className }:
+  { text: string; max?: number; maxLines?: number; className?: string }) {
   const [open, setOpen] = useState(false);
-  const long = (text || "").length > max;
-  const shown = open || !long ? text : text.slice(0, max).trimEnd() + "…";
+  const full = text || "";
+  // Clamp by LINES as well as characters: a long Bash/Read result cut at N characters lands
+  // mid-line and reads as garbage, where "first N lines" stays legible.
+  let cut = full.length > max ? full.slice(0, max).trimEnd() : full;
+  if (maxLines > 0) {
+    const ls = cut.split("\n");
+    if (ls.length > maxLines) cut = ls.slice(0, maxLines).join("\n");
+  }
+  const long = cut.length < full.length;
+  const shown = open || !long ? full : cut + "…";
   return (
     <span className={cls("whitespace-pre-wrap break-words", className)}>
       <Linkify text={shown} />
@@ -771,16 +923,19 @@ function EventBody({ e, onAnswer, onRewind }: { e: FeedEvent; onAnswer?: (t: str
     return <UserEvent e={e} onRewind={onRewind} />;
   if (e.kind === "text")
     return (
-      <div className="border-l-2 border-brand/60 pl-2 text-text/90" title="My answer">
+      <div className={cls("border-l-2 pl-2 text-text/90", e.cut ? "border-warn/70" : "border-brand/60")} title="My answer">
         <Markdown text={e.text || ""} />
+        {/* the MODEL hit its output ceiling — say so, so a genuinely cut answer is never
+            mistaken for the Studio dropping text */}
+        {e.cut && (
+          <div className="mt-1 inline-flex items-center gap-1 text-[11px] text-warn"
+            title="The model reached its max output tokens for this turn. Ask it to continue — the Studio received everything it sent.">
+            <AlertTriangle size={11} /> answer hit the output limit — ask it to continue
+          </div>
+        )}
       </div>
     );
-  if (e.kind === "result")
-    return (
-      <span className={cls(e.ok === false ? "text-danger" : "text-muted")}>
-        <CornerDownRight size={11} className="inline mr-1 -mt-0.5 opacity-60" /><Expandable text={e.text || ""} max={180} />
-      </span>
-    );
+  if (e.kind === "result") return <ResultBlock text={e.text || ""} ok={e.ok} />;
   return <ToolEvent e={e} />;
 }
 
@@ -857,7 +1012,64 @@ function ToolEvent({ e }: { e: FeedEvent }) {
 // Shows a PREVIEW of the change inline (enough to see what happened) and expands to
 // the rest on click — like the BridgeMind/Claude feed. Not collapsed-to-nothing, not
 // the whole file dumped. PREVIEW lines are shown by default; the rest is one click away.
-const DIFF_PREVIEW = 8;
+const DIFF_PREVIEW = 14;
+// Tool OUTPUT (bash stdout, file reads, grep hits): monospace with indentation preserved,
+// because this is console/code text — the prose font made it unreadable. Line-numbered output
+// (Read, grep -n) gets a real gutter so the numbers stop competing with the content.
+const NUMBERED = /^\s*(\d+)([:\t ])(.*)$/;
+const RESULT_CLAMP = 10;
+
+function ResultBlock({ text, ok }: { text: string; ok?: boolean }) {
+  const [open, setOpen] = useState(false);
+  const lines = (text || "").replace(/\s+$/, "").split("\n");
+  const shown = open ? lines : lines.slice(0, RESULT_CLAMP);
+  const hidden = lines.length - shown.length;
+  const nums = shown.map((l) => l.match(NUMBERED));
+  // only treat it as numbered when MOST rows agree — one stray "3 files" must not shift the rest
+  const gutter = shown.length > 2 && nums.filter(Boolean).length >= Math.ceil(shown.length * 0.7);
+  const btn = "w-full text-left px-2 py-0.5 text-muted hover:text-text bg-panel2/70 border-t border-line/60";
+  return (
+    <div className="flex gap-1 mt-0.5">
+      <CornerDownRight size={11} className="mt-1 shrink-0 opacity-40" />
+      <div className={cls("min-w-0 flex-1 rounded border bg-panel2/40 overflow-hidden font-mono text-[0.86em] leading-[1.5]",
+        ok === false ? "border-danger/40" : "border-line/60")}>
+        <div className="px-2 py-1 overflow-x-auto">
+          {shown.map((l, i) => {
+            const m = gutter ? nums[i] : null;
+            return (
+              <div key={i} className="flex">
+                {gutter && <span className="select-none opacity-30 w-9 shrink-0 text-right pr-2 tabular-nums">{m ? m[1] : ""}</span>}
+                <span className={cls("flex-1 min-w-0 whitespace-pre-wrap break-words", ok === false ? "text-danger/90" : "text-text/70")}>
+                  <Linkify text={m ? m[3] : l} />
+                </span>
+              </div>
+            );
+          })}
+        </div>
+        {hidden > 0 && !open && (
+          <button className={btn} onClick={(e) => { e.stopPropagation(); setOpen(true); }}>
+            … show {hidden} more line{hidden === 1 ? "" : "s"}
+          </button>
+        )}
+        {open && lines.length > RESULT_CLAMP && (
+          <button className={btn} onClick={(e) => { e.stopPropagation(); setOpen(false); }}>collapse</button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** Shared prefix/suffix of a rewritten line → [common head, changed middle, common tail]. */
+function splitChange(a: string, b: string): [string, string, string] | null {
+  const max = Math.min(a.length, b.length);
+  let s = 0;
+  while (s < max && a[s] === b[s]) s++;
+  let e = 0;
+  while (e < max - s && a[a.length - 1 - e] === b[b.length - 1 - e]) e++;
+  if (s === 0 && e === 0) return null;            // nothing in common — plain highlight is clearer
+  return [a.slice(0, s), a.slice(s, a.length - e), a.slice(a.length - e)];
+}
+
 function DiffView({ hunks, total }: { hunks: FeedDiffLine[]; total: number }) {
   const [open, setOpen] = useState(false);
   const shown = open ? hunks : hunks.slice(0, DIFF_PREVIEW);
@@ -865,11 +1077,28 @@ function DiffView({ hunks, total }: { hunks: FeedDiffLine[]; total: number }) {
   const truncated = Math.max(0, total - hunks.length);     // beyond what the backend sent
   return (
     <div className="mt-1 rounded border border-line overflow-hidden font-mono">
-      {shown.map((h, i) => (
-        <div key={i} className={cls("px-2 whitespace-pre-wrap break-words", h.t === "add" ? "bg-ok/10 text-ok" : "bg-danger/10 text-danger")}>
-          <span className="select-none opacity-50">{h.t === "add" ? "+" : "−"} </span>{h.s || " "}
-        </div>
-      ))}
+      {shown.map((h, i) => {
+        if (h.t === "gap")
+          return <div key={i} className="px-2 text-muted/50 select-none bg-panel2/40 border-y border-line/40">⋯</div>;
+        const num = h.t === "del" ? h.n : (h.m ?? h.n);
+        // word-level: a del immediately followed by an add is a rewrite of the same line —
+        // dim the shared prefix/suffix so only what actually changed reads as changed.
+        const partner = h.t === "del" ? shown[i + 1] : h.t === "add" ? shown[i - 1] : undefined;
+        const paired = partner && partner.t !== h.t && (partner.t === "add" || partner.t === "del");
+        const seg = paired ? splitChange(h.s || "", partner!.s || "") : null;
+        return (
+          <div key={i} className={cls("flex px-1 whitespace-pre-wrap break-words",
+            h.t === "add" ? "bg-ok/10 text-ok" : h.t === "del" ? "bg-danger/10 text-danger" : "text-muted/70")}>
+            <span className="select-none opacity-40 w-9 shrink-0 text-right pr-1.5 tabular-nums">{num ?? ""}</span>
+            <span className="select-none opacity-60 w-3 shrink-0">{h.t === "add" ? "+" : h.t === "del" ? "−" : " "}</span>
+            <span className="flex-1 min-w-0">
+              {seg
+                ? <><span className="opacity-45">{seg[0]}</span><span className={cls("rounded px-0.5", h.t === "add" ? "bg-ok/25" : "bg-danger/25")}>{seg[1]}</span><span className="opacity-45">{seg[2]}</span></>
+                : (h.s || " ")}
+            </span>
+          </div>
+        );
+      })}
       {!open && (moreLoaded > 0 || truncated > 0) && (
         <button className="w-full text-left px-2 py-0.5 text-[0.82em] text-muted hover:text-text bg-panel2 border-t border-line"
           onClick={(e) => { e.stopPropagation(); setOpen(true); }}>
@@ -883,6 +1112,29 @@ function DiffView({ hunks, total }: { hunks: FeedDiffLine[]; total: number }) {
       {open && truncated > 0 && <div className="px-2 py-0.5 text-muted/60 bg-panel2">… {truncated} more lines (truncated)</div>}
     </div>
   );
+}
+
+// While an answer streams, `text` changes on every chunk, so a single <Markdown> re-parses the
+// WHOLE answer per token — the cost grows with the answer. Split at the last safe block boundary:
+// the head is a stable string, so the memoized <Markdown> for it is skipped, and only the last two
+// blocks are re-parsed. Never splits inside an open code fence, or the fence would render as text.
+function splitStable(text: string): [string, string] {
+  if ((text.match(/^```/gm) || []).length % 2 === 1) {   // a fence is still open — freeze before it
+    const i = text.lastIndexOf("\n```");
+    return i > 0 ? [text.slice(0, i + 1), text.slice(i + 1)] : ["", text];
+  }
+  let cut = text.length;
+  for (let n = 0; n < 2; n++) {                          // keep the last two blocks live
+    const i = text.lastIndexOf("\n\n", cut - 1);
+    if (i <= 0) return ["", text];
+    cut = i;
+  }
+  return [text.slice(0, cut), text.slice(cut)];
+}
+
+function StreamingMarkdown({ text }: { text: string }) {
+  const [head, tail] = splitStable(text);
+  return <>{head && <Markdown text={head} />}<Markdown text={tail} /></>;
 }
 
 function TodoView({ todos }: { todos: FeedTodo[] }) {

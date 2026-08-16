@@ -56,6 +56,17 @@ AGENTS: list[dict] = [
                 "from Claude, same live chat/effort/permission controls. Needs the Moonshot API key.",
     },
     {
+        "id": "qwen",
+        "name": "Qwen",
+        "color": "#615ced",
+        "streams": True,   # full Claude-Code-style streaming: own sessions, context meter, effort low→max
+        "detect": None,    # replaced below — needs the claude CLI + a DashScope API key
+        "install_cmd": "Get an API key at dashscope-intl.console.aliyun.com, then paste it in Settings → API Keys → 'Alibaba DashScope / Qwen'",
+        "install_url": "https://dashscope-intl.console.aliyun.com",
+        "note": "Alibaba Qwen (qwen3.8-max) through the Claude Code engine — separate sessions & context "
+                "from Claude, same live chat/effort/permission controls. Needs the DashScope API key.",
+    },
+    {
         "id": "codex",
         "name": "OpenAI Codex",
         "color": "#10a37f",
@@ -100,8 +111,22 @@ def _kimi_detect() -> Optional[str]:
         return None
 
 
+def _qwen_detect() -> Optional[str]:
+    """Qwen runs through the claude CLI against DashScope's Anthropic-compatible endpoint —
+    'installed' means the claude CLI exists AND the DashScope API key is set."""
+    exe = _claude_path()
+    if not exe:
+        return None
+    try:
+        from . import keychain
+        return exe if keychain.has_key("dashscope") else None
+    except Exception:
+        return None
+
+
 _BY_ID = {a["id"]: a for a in AGENTS}
 _BY_ID["kimi"]["detect"] = _kimi_detect
+_BY_ID["qwen"]["detect"] = _qwen_detect
 
 
 def spec(agent_id: str) -> Optional[dict]:
@@ -118,6 +143,42 @@ def detect(agent_id: str) -> Optional[str]:
         return None
 
 
+def _custom_agents() -> list[dict]:
+    """Providers the user added in Settings → Models. Each runs through the claude CLI
+    against its own endpoint, so 'installed' means the CLI exists and — unless the
+    endpoint is on this machine — a key is stored."""
+    try:
+        from . import chat_providers
+        specs = chat_providers.all_providers()
+    except Exception:
+        return []
+    exe = _claude_path()
+    out = []
+    for p in specs:
+        pid = str(p.get("id", ""))
+        if not pid:
+            continue
+        local = str(p.get("base_url", "")).startswith(
+            ("http://127.0.0.1", "http://localhost", "http://0.0.0.0"))
+        try:
+            keyed = local or chat_providers.has_key(pid)
+        except Exception:
+            keyed = False
+        model = p.get("default_model") or "a model of your choice"
+        where = "on this PC" if local else str(p.get("vendor") or p.get("name") or pid)
+        out.append({
+            "id": pid, "name": str(p.get("name") or pid), "color": str(p.get("color") or "#8b8b8b"),
+            "available": bool(exe and keyed), "path": (exe or "") if keyed else "",
+            "streams": True, "custom": True, "protocol": str(p.get("protocol", "anthropic")),
+            "note": f"{model} ({where}) through the Claude Code engine — separate sessions & context, "
+                    f"same live chat/effort/permission controls.",
+            "install_cmd": (f"Add an API key in Settings → Models → {p.get('name') or pid}"
+                            if not local else "Start the local server, then pick a model."),
+            "install_url": str(p.get("key_url") or ""),
+        })
+    return out
+
+
 def list_agents() -> list[dict]:
     out = []
     for a in AGENTS:
@@ -128,9 +189,10 @@ def list_agents() -> list[dict]:
         out.append({
             "id": a["id"], "name": a["name"], "color": a["color"],
             "available": bool(path), "path": path or "",
-            "streams": a["streams"], "note": a.get("note", ""),
+            "streams": a["streams"], "note": a.get("note", ""), "custom": False,
             "install_cmd": a["install_cmd"], "install_url": a["install_url"],
         })
+    out.extend(_custom_agents())
     return out
 
 

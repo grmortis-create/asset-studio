@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  Activity, Bot, CheckCircle2, ChevronDown, ChevronRight, Circle, Clock, Cpu, Hash,
+  Activity, AlertTriangle, Bot, CheckCircle2, ChevronDown, ChevronRight, Circle, Clock, Cpu, Hash,
   Layers, Loader2, Network, Search, ScrollText, ShieldCheck, Sparkles,
   Square, Telescope, Workflow as WorkflowIcon, Wrench, X, XCircle, Zap,
 } from "lucide-react";
@@ -31,6 +31,23 @@ const modelShort = (m: string) =>
     .replace(/\[1m\]/, "").replace(/-\d{8}$/, "")
     .replace(/^(anthropic|openai|google|meta-llama|deepseek|qwen)\//, "")
     .replace(/^claude-/, "").replace(/-/g, " ").trim();
+
+// ───────── stalled-agent detection ─────────
+// A workflow phase waits for EVERY agent in it, so ONE wedged agent stalls the entire run while its
+// siblings keep reporting normally — which reads as "the workflow is just slow" instead of "one agent
+// is stuck", and the chat never gets a result even though almost all the work finished. Claude Code's
+// Workflow harness owns the agent loop and exposes no per-agent timeout, so the Studio cannot PREVENT
+// this; what it can do is make the wedge obvious instead of invisible.
+// 5 min matches the backend's agent-activity window, and it separates cleanly in practice: healthy
+// agents were observed writing 0–17s apart while a wedged one had been silent for 8m+.
+const STALL_MS = 300_000;
+
+/** How long a *running* agent has been silent, or 0 when it's reporting normally / not running. */
+function stalledFor(a: WorkflowAgent, now: number): number {
+  if (a.state !== "running" || !a.lastProgressAt) return 0;
+  const idle = now - a.lastProgressAt;
+  return idle >= STALL_MS ? idle : 0;
+}
 
 // ───────── state visuals ─────────
 // Tailwind purges interpolated class names (`bg-${x}`), so every colour is a COMPLETE static
@@ -265,6 +282,8 @@ function WorkflowView({ d, onAgent }: { d: WorkflowDetail; onAgent: (a: Workflow
   const tok = useCountUp(d.totalTokens);
   const tools = useCountUp(d.totalToolCalls);
   const agentsDone = useCountUp(d.done);
+  // useTick(d.live) above re-renders while the run is live, so this age stays current on its own.
+  const stalledCount = d.agents.reduce((n, a) => n + (stalledFor(a, Date.now()) ? 1 : 0), 0);
 
   return (
     <div className="h-full overflow-y-auto">
@@ -298,6 +317,14 @@ function WorkflowView({ d, onAgent }: { d: WorkflowDetail; onAgent: (a: Workflow
             {d.running > 0 && (
               <span className="inline-flex items-center gap-1 text-[11px] text-warn font-medium ml-1">
                 <Loader2 size={12} className="animate-spin" />{d.running} working now
+              </span>
+            )}
+            {stalledCount > 0 && (
+              <span className="inline-flex items-center gap-1 text-[11px] text-danger font-medium ml-1"
+                title={`${stalledCount} agent${stalledCount > 1 ? "s have" : " has"} reported no progress for over `
+                  + `${Math.round(STALL_MS / 60000)} min. A phase waits for every agent in it, so a wedged agent `
+                  + `holds up the whole run — that's why it can look "slow" when it is actually stuck.`}>
+                <AlertTriangle size={12} />{stalledCount} stalled
               </span>
             )}
           </div>
@@ -459,23 +486,34 @@ function AgentGroup({ title, agents, onAgent }: { title: string; agents: Workflo
 function AgentCard({ a, idx, onClick }: { a: WorkflowAgent; idx: number; onClick: () => void }) {
   const st = AG[a.state as AgState] || AG.queued;
   const running = a.state === "running";
-  const doing = running
-    ? (a.lastToolSummary || (a.lastTool ? `${a.lastTool}…` : "working…"))
-    : (a.resultPreview || a.lastToolSummary || "");
+  const stalled = stalledFor(a, Date.now());
+  const doing = stalled
+    ? `no progress for ${fmtDur(stalled)} — looks wedged`
+    : running
+      ? (a.lastToolSummary || (a.lastTool ? `${a.lastTool}…` : "working…"))
+      : (a.resultPreview || a.lastToolSummary || "");
   return (
     <button onClick={onClick}
       style={{ animationDelay: `${Math.min(idx, 36) * 22}ms` }}
       className={cls("wf-spawn text-left rounded-xl p-2.5 border bg-panel/50 hover:bg-panel2/60 transition-colors relative overflow-hidden group",
-        running ? "border-warn/50 wf-glow" : a.state === "error" ? "border-danger/40" : "border-line")}>
-      <span className={cls("absolute left-0 top-0 bottom-0 w-[3px]", TONE[st.c as Tone].bar)} />
+        stalled ? "border-danger/60" : running ? "border-warn/50 wf-glow" : a.state === "error" ? "border-danger/40" : "border-line")}>
+      <span className={cls("absolute left-0 top-0 bottom-0 w-[3px]", stalled ? TONE.danger.bar : TONE[st.c as Tone].bar)} />
       <div className="flex items-center gap-1.5 pl-1">
         <AgentDot state={a.state} />
         <span className="font-semibold text-[12.5px] truncate flex-1">{a.label || `agent ${a.index}`}</span>
+        {stalled > 0 && (
+          <span className="text-[9px] text-danger bg-danger/15 px-1 rounded inline-flex items-center gap-0.5 shrink-0"
+            title={`No progress for ${fmtDur(stalled)}. This agent looks wedged — its phase cannot finish until it `
+              + `returns, so the whole run stays "running". Open it to see where it stopped.`}>
+            <AlertTriangle size={9} /> stalled {fmtDur(stalled)}
+          </span>
+        )}
         {a.attempt > 1 && <span className="text-[9px] text-warn bg-warn/15 px-1 rounded">retry {a.attempt}</span>}
       </div>
       {doing && (
-        <p className={cls("text-[11px] mt-1 pl-1 line-clamp-2 leading-snug", running ? "text-warn/90" : "text-muted")}>
-          {running && a.lastTool && <span className="font-mono text-[10px] text-warn mr-1">{a.lastTool}</span>}
+        <p className={cls("text-[11px] mt-1 pl-1 line-clamp-2 leading-snug",
+          stalled ? "text-danger/90" : running ? "text-warn/90" : "text-muted")}>
+          {running && !stalled && a.lastTool && <span className="font-mono text-[10px] text-warn mr-1">{a.lastTool}</span>}
           {doing}
         </p>
       )}

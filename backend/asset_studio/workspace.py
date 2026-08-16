@@ -457,11 +457,60 @@ def _extra_view_roots() -> "list[Path]":
     return out
 
 
-def _locate_for_view(path: str) -> Path:
+def _view_search_roots(prefer: str = "") -> "list[Path]":
+    """Where to look for a chat-mentioned file, most likely first.
+
+    ``prefer`` is the workspace root of the chat that named the file. It matters because a chat
+    link is often just a bare name. Without it, ``final.png`` resolved to whichever OPEN PROJECT
+    came first and happened to contain that name — so an inline thumbnail could show a same-named
+    image from an unrelated project while its label, and the click-through, were both right.
+    The click never had this bug: it resolves against its own project first, and this makes the
+    thumbnail agree with it.
+
+    Only a real open root may jump the queue, so this cannot be used to search elsewhere."""
+    out: "list[Path]" = []
+    seen: set[str] = set()
+
+    def add(p: Path) -> None:
+        try:
+            rp = p.resolve()
+        except OSError:
+            return
+        key = str(rp).lower()
+        if key not in seen and rp.exists():
+            seen.add(key)
+            out.append(rp)
+
+    if prefer:
+        pp = Path(prefer)
+        if _within(pp, _browse_roots()):
+            add(pp)
+    for r in (*_browse_roots(), *_extra_view_roots()):
+        add(r)
+    return out
+
+
+def _best_by_name(root: Path, p: Path) -> "Optional[Path]":
+    """The best match for this file NAME inside one root: closest to the path as written, then
+    shallowest, then newest."""
+    name = p.name
+    if not name or "." not in name:
+        return None
+    hits = _find_by_name(root, name, skip=_VIEW_SKIP_DIRS)     # searches dist/build too
+    if not hits:
+        return None
+    hits.sort(key=lambda h: (-_tail_score(h, p), len(h.parts), -h.stat().st_mtime))
+    return hits[0].resolve()
+
+
+def _locate_for_view(path: str, prefer: str = "") -> Path:
     """Resolver for REVEAL / OPEN (viewing) — NOT for run. Viewing a file the assistant put in the
     chat is safe even when it lives OUTSIDE any project (renders, output/ dirs, temp shots, sibling
     folders), so an existing absolute path is allowed as-is. A relative or slightly-off path still
-    resolves by basename search WITHIN the browse roots (we never wander the whole disk)."""
+    resolves by basename search WITHIN the browse roots (we never wander the whole disk).
+
+    ``prefer`` names the workspace the link came from, so an ambiguous name resolves inside its
+    own project instead of the first project that happens to hold that name."""
     p = Path(path)
     if p.is_absolute():
         try:
@@ -470,9 +519,22 @@ def _locate_for_view(path: str) -> Path:
             rp = p
         if rp.exists():
             return rp                   # any existing absolute path is fine to reveal/open
+    roots = _view_search_roots(prefer)
+    home = roots[0] if (prefer and roots and _within(Path(prefer), [roots[0]])) else None
+    rest = roots[1:] if home is not None else roots
+    # The OWNING project gets BOTH attempts — join, then search — before any other root is
+    # considered. Interleaving them (all roots joined, then all roots searched) let a top-level
+    # `final.png` in an unrelated project beat the nested one in the project that named it.
+    if home is not None:
+        rel = _try_relative(p, [home])
+        if rel is not None:
+            return rel
+        hit = _best_by_name(home, p)
+        if hit is not None:
+            return hit
     # relative first: joining onto the open roots is far more likely to be right than resolving
     # against the backend's own working directory, which is never what a chat link meant
-    rel = _try_relative(p, [r for r in [*_browse_roots(), *_extra_view_roots()] if r.exists()])
+    rel = _try_relative(p, rest)
     if rel is not None:
         return rel
     try:
@@ -481,19 +543,14 @@ def _locate_for_view(path: str) -> Path:
         rp = p
     if rp.exists():
         return rp
-    name = p.name
-    if name and "." in name:
-        # Browse roots first (the open projects), THEN the Studio's own output areas. A file the
-        # assistant names in chat by bare filename very often lives outside every project —
-        # generated renders and meshes under data/jobs, or ComfyUI's output tree — and searching
-        # only the projects is why "it opens only when the full path is given".
-        for r in [*_browse_roots(), *_extra_view_roots()]:
-            if r.exists():
-                hits = _find_by_name(r, name, skip=_VIEW_SKIP_DIRS)   # searches dist/build too
-                if hits:
-                    # closest match to the path as written, then shallowest, then newest
-                    hits.sort(key=lambda h: (-_tail_score(h, p), len(h.parts), -h.stat().st_mtime))
-                    return hits[0].resolve()
+    # Then the other open projects, THEN the Studio's own output areas. A file the assistant names
+    # by bare filename very often lives outside every project — generated renders and meshes under
+    # data/jobs, or ComfyUI's output tree — and searching only the projects is why "it opens only
+    # when the full path is given".
+    for r in rest:
+        hit = _best_by_name(r, p)
+        if hit is not None:
+            return hit
     raise FileNotFoundError(f"couldn't find {p.name or path}")
 
 

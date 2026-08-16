@@ -68,10 +68,15 @@ function applyRootPrefs(list: WorkspaceRoot[]): WorkspaceRoot[] {
   return visible.slice().sort((a, b) => idx(a.path) - idx(b.path));
 }
 
-// Chat agents that are the SAME Claude Code engine pointed at another vendor's Anthropic-compatible
-// endpoint. Each gets its own session universe, addressed by this project-id prefix. Must stay in
-// sync with mission.ALT_HOMES on the backend.
-const ALT_FEED_PREFIX: Record<string, string> = { kimi: "kimi--", qwen: "qwen--" };
+// Chat agents that are the SAME Claude Code engine pointed at another vendor's endpoint. Each gets
+// its own session universe, addressed by an "<id>--" project-id prefix (mission.alt_homes() on the
+// backend). Built-ins are listed here; providers added in Settings → Models are learned from
+// /api/mission/agents, so a new one works the moment it is saved — no code change.
+const BUILTIN_ALT_AGENTS = ["kimi", "qwen"];
+
+function altFeedPrefix(agentId: string, customIds: string[]): string {
+  return (BUILTIN_ALT_AGENTS.includes(agentId) || customIds.includes(agentId)) ? `${agentId}--` : "";
+}
 
 export default function Workspace() {
   const [roots, setRoots] = useState<WorkspaceRoot[]>([]);
@@ -104,10 +109,15 @@ export default function Workspace() {
     const iv = window.setInterval(() => { if (!document.hidden) f(); }, 2000);
     return () => { window.removeEventListener("cc-agent", f); window.clearInterval(iv); };
   }, []);
-  // Alternate engines (Kimi / Qwen) live in their own Claude-Code session universe behind an
-  // "<engine>--" id prefix, so the feed/context/live lookups must use the prefixed id — that's
-  // what makes their messages render here exactly like Claude's.
-  const feedId = activeRoot ? ((ALT_FEED_PREFIX[chatAgent] || "") + activeRoot.id) : "";
+  // Alternate engines live in their own Claude-Code session universe behind an "<engine>--" id
+  // prefix, so the feed/context/live lookups must use the prefixed id — that's what makes their
+  // messages render here exactly like Claude's.
+  const [customAgents, setCustomAgents] = useState<string[]>([]);
+  useEffect(() => {
+    api.missionAgents().then((r) => setCustomAgents(r.agents.filter((a) => a.custom).map((a) => a.id)))
+      .catch(() => {});
+  }, [chatAgent]);
+  const feedId = activeRoot ? (altFeedPrefix(chatAgent, customAgents) + activeRoot.id) : "";
   // keep the Phases badge live while Claude works (same visibility-gated poll the context meter uses)
   useEffect(() => {
     if (!feedId) { setTodoCount(null); return; }
@@ -524,16 +534,18 @@ export default function Workspace() {
   // first message (backend no-ops if the toggle is off; installs graphify if missing; rate-limited).
   useEffect(() => { if (activeRoot?.path) api.graphifyPrebuild(activeRoot.path).catch(() => {}); }, [activeRoot?.path]);
   const ccDefaults = () => {
-    // agent-aware: when the composer is set to Kimi, sends (compact/answers) go to the
-    // Kimi engine with ITS saved model/effort/mode — not Claude's
+    // agent-aware: when the composer is set to an alternate engine, sends (compact / answering a
+    // question) go to THAT engine with ITS saved model/effort/mode — not Claude's. This used to
+    // name Kimi only, so a Qwen or custom-provider chat quietly sent its follow-ups to Claude.
+    const alt = !!altFeedPrefix(chatAgent, customAgents);
     const pref = (k: "model" | "mode" | "effort", fb: string) =>
-      chatAgent === "kimi" ? (localStorage.getItem(`cc-${k}-kimi`) || fb) : ccClaudePref(k, fb);
+      alt ? (localStorage.getItem(`cc-${k}-${chatAgent}`) || fb) : ccClaudePref(k, fb);
     return {
       model: pref("model", "default"),
       permission_mode: pref("mode", "acceptEdits"),
       effort: pref("effort", "default"),
       fork: false,
-      agent: chatAgent === "kimi" ? "kimi" : "claude",
+      agent: alt ? chatAgent : "claude",
     };
   };
   const [ctxNonce, setCtxNonce] = useState(0);
@@ -832,7 +844,7 @@ export default function Workspace() {
               {activeRoot?.id && <ContextMeter projectId={feedId} className="ml-auto" onCompact={compactNow} refreshSignal={ctxNonce} />}
             </div>
             {activeRoot
-              ? <SessionFeed id={feedId} active fast onAnswer={answerQuestion} font={wsFont}
+              ? <SessionFeed id={feedId} rootPath={activeRoot?.path || ""} active fast onAnswer={answerQuestion} font={wsFont}
                   session={sessMode.type === "session" ? sessMode.id : ""} fresh={sessMode.type === "new"} />
               : <div className="flex-1 flex items-center justify-center text-muted">pick a project</div>}
             {activeRoot && <ChatComposer projectId={activeRoot.id} rootPath={activeRoot.path} rootName={activeRoot.name} variant="panel"

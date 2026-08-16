@@ -77,7 +77,10 @@ export function ContextMeter({ data, projectId, className, onCompact, refreshSig
         <span className="text-warn font-medium" title="Compacting the conversation now — this can take a few minutes.">· Compacting…</span>
       ) : est ? (
         <span className="text-ok/70">· compacted</span>
-      ) : onCompact ? (
+      ) : onCompact && rem < 25 ? (
+        // only nag when it's actually close (the warn/danger band). Below that the passive
+        // read-out is enough — a permanent "compact now" button reads as "you must clear",
+        // which is exactly the pressure a 1M window is supposed to remove.
         <button onClick={onCompact} title="Run /compact now to summarize & free up the context window"
           className="text-muted/60 hover:text-brand underline decoration-dotted decoration-muted/40">· {rem}% — compact now</button>
       ) : (

@@ -75,20 +75,50 @@ try {
     }
     Good "Backend dependencies installed."
 
-    # 4) VERIFY the backend actually imports - this is exactly what 'Backend didn't start' means
+    # 4) VERIFY the backend actually imports - this is exactly what 'Backend didn't start' means.
+    #    It also checks the FEATURE endpoints are mounted: importing proves the code parses, but a
+    #    router that failed to register leaves a whole tab dead at runtime with no error anywhere.
     Step "Verifying the backend loads..."
+    $verify = @'
+import sys
+sys.path.insert(0, sys.argv[1])      # run as a FILE, so the backend dir is not on sys.path by default
+import asset_studio.main as m
+def paths(routes):
+    out = []
+    for r in routes:
+        p = getattr(r, "path", None)
+        if p:
+            out.append(p)
+        sub = getattr(r, "original_router", None)     # FastAPI keeps included routers nested
+        if sub is not None:
+            out += paths(getattr(sub, "routes", []) or [])
+    return out
+have = set(paths(m.app.routes))
+need = ["/api/health", "/api/settings", "/api/plugins", "/api/chat-providers", "/api/plans",
+        "/api/bridge/{pid}/v1/messages", "/api/mission/agents", "/api/workspace/raw",
+        "/api/jobs", "/api/providers"]
+missing = [n for n in need if n not in have]
+print("MISSING_ROUTES " + ", ".join(missing) if missing else "IMPORT_OK %d routes" % len(have))
+'@
+    # Run it from a FILE, not `python -c`: passing a multi-line script as one native-command
+    # argument makes Windows strip the embedded double quotes, and the probe dies on a
+    # SyntaxError that has nothing to do with the app.
+    $verifyFile = Join-Path ([System.IO.Path]::GetTempPath()) "asset-studio-verify.py"
+    # UTF-8 with NO byte-order mark: Set-Content -Encoding utf8 adds one on Windows PowerShell 5.1.
+    [System.IO.File]::WriteAllText($verifyFile, $verify, (New-Object System.Text.UTF8Encoding($false)))
     Push-Location $backend
     $eap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-    $probe = (& $venvPy -c "import asset_studio.main; print('IMPORT_OK')" 2>&1 | Out-String)
+    $probe = (& $venvPy $verifyFile $backend 2>&1 | Out-String)
     $probeCode = $LASTEXITCODE
     $ErrorActionPreference = $eap
     Pop-Location
+    Remove-Item $verifyFile -ErrorAction SilentlyContinue
     if ($probeCode -ne 0 -or $probe -notmatch "IMPORT_OK") {
         Write-Host ""
         Write-Host $probe.Trim() -ForegroundColor Red
         Fail "The backend could not load (error above). Run this setup again; if it still fails, send me that red text."
     }
-    Good "Backend loads cleanly."
+    Good ("Backend loads cleanly - " + ($probe.Trim() -replace "IMPORT_OK ", "") + " served.")
 
     # 5) frontend dependencies + build (the UI is a pre-built bundle, so it must be rebuilt)
     Push-Location $frontend

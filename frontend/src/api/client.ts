@@ -3,10 +3,14 @@
 import type {
   AgentRun,
   Asset,
+  ChatProvider,
+  ChatProviderInput,
   Job,
   JobRequest,
   KeyInfo,
   MissionOverview,
+  PlanInfo,
+  PluginInfo,
   ProviderInfo,
   ServiceStatus,
   StageType,
@@ -135,6 +139,30 @@ export const api = {
     req<any>(`/api/keys/${name}`, { method: "PUT", body: JSON.stringify({ value }) }),
   deleteKey: (name: string) => req<any>(`/api/keys/${name}`, { method: "DELETE" }),
 
+  // plugins — every optional tab / background helper, on or off
+  plugins: () => req<{ plugins: PluginInfo[] }>("/api/plugins"),
+  setPlugins: (patch: Record<string, boolean>) =>
+    req<{ plugins: PluginInfo[]; applied: any }>("/api/plugins", { method: "PUT", body: JSON.stringify({ patch }) }),
+
+  // chat providers — any model, in the workspace, like Claude
+  chatProviders: () =>
+    req<{ providers: ChatProvider[]; presets: ChatProvider[]; protocols: string[] }>("/api/chat-providers"),
+  createChatProvider: (p: ChatProviderInput) =>
+    req<ChatProvider>("/api/chat-providers", { method: "POST", body: JSON.stringify(p) }),
+  updateChatProvider: (id: string, p: ChatProviderInput) =>
+    req<ChatProvider>(`/api/chat-providers/${id}`, { method: "PUT", body: JSON.stringify(p) }),
+  deleteChatProvider: (id: string) => req<any>(`/api/chat-providers/${id}`, { method: "DELETE" }),
+  chatProviderModels: (id: string) =>
+    req<{ ok: boolean; models: string[]; error?: string }>(`/api/chat-providers/${id}/models`),
+  testChatProvider: (id: string) =>
+    req<{ ok: boolean; model?: string; reply?: string; error?: string }>(
+      `/api/chat-providers/${id}/test`, { method: "POST" }),
+
+  // plans written in plan mode
+  plans: () => req<{ plans: PlanInfo[] }>("/api/plans"),
+  planFile: (file: string) => req<{ file: string; text: string }>(`/api/plans/file?file=${encodeURIComponent(file)}`),
+  deletePlan: (file: string) => req<any>("/api/plans/delete", { method: "POST", body: JSON.stringify({ file }) }),
+
   // local servers (model backends the studio can launch)
   services: () => req<ServiceStatus[]>("/api/services"),
   serviceForProvider: (providerId: string) =>
@@ -158,7 +186,10 @@ export const api = {
     req<{ version: number; paths: string[] }>(`/api/workspace/changes?root=${encodeURIComponent(root)}&since=${since}`),
   wsSearch: (root: string, q: string, limit = 30) =>
     req<{ root: string; entries: import("../types").SearchEntry[] }>(`/api/workspace/search?root=${encodeURIComponent(root)}&q=${encodeURIComponent(q)}&limit=${limit}`),
-  wsRaw: (path: string) => `/api/workspace/raw?path=${encodeURIComponent(path)}`,
+  // `root` is the project the path was written in. Pass it whenever the path may be relative or a
+  // bare name — otherwise a name that several open projects share resolves to the wrong one.
+  wsRaw: (path: string, root = "") =>
+    `/api/workspace/raw?path=${encodeURIComponent(path)}${root ? `&root=${encodeURIComponent(root)}` : ""}`,
   // .obj/.stl/.ply converted to GLB server-side so the 3D view can render them
   wsModel: (path: string) => `/api/workspace/model?path=${encodeURIComponent(path)}`,
   wsWrite: (path: string, text: string) =>

@@ -23,6 +23,8 @@ from .routers import agent, catalog, jobs, mission, providers, system
 from .routers import auth as auth_router
 from .routers import autolearn as autolearn_router
 from .routers import chat as chat_router
+from .routers import chat_models as models_router
+from .routers import plans as plans_router
 from .routers import services as services_router
 from .routers import settings as settings_router
 from .routers import setup as setup_router
@@ -48,7 +50,8 @@ for r in (system.router, providers.router, jobs.router, catalog.router,
           services_router.router, setup_router.router, skills_router.router,
           uploads_router.router, workspace_router.router, chat_router.router,
           workflows_router.router, auth_router.router, voice_router.router,
-          autolearn_router.router, ws.router):
+          autolearn_router.router, models_router.router, models_router.bridge,
+          plans_router.router, ws.router):
     app.include_router(r)
 
 
@@ -111,6 +114,21 @@ async def _startup():
             await asyncio.get_running_loop().run_in_executor(None, graphify_index.ensure_installed)
     except Exception:
         pass
+    # Deliver any /btw side-note stranded by a previous backend (written, never consumed by the
+    # hook because this process replaced the one that was running the turn).
+    try:
+        from . import cc_session as _cc
+        _cc.start_btw_sweeper()
+    except Exception:
+        pass
+    # Install the bundled output styles (ASD-STE100) into ~/.claude/output-styles/ if absent, so the
+    # chat toggle has something to pick and `/output-style` finds it in a plain terminal too. One
+    # small write, and it never overwrites a style the user has edited. Off the loop.
+    try:
+        from . import output_styles
+        await asyncio.get_running_loop().run_in_executor(None, output_styles.ensure_installed)
+    except Exception:
+        pass
     # Reap any leftover Whisper voice worker orphaned by a previous backend — it holds GPU VRAM.
     try:
         from . import voice
@@ -126,9 +144,11 @@ async def _startup():
     except Exception:
         pass
     # Sweep stray automation-browser windows (headless:false test scripts) off the main screen.
+    # Settings → Plugins can turn this off; the threads also re-read the setting every tick.
     try:
-        from . import window_sweeper
-        window_sweeper.start()
+        if settings.get("sweep_browser_windows", True):
+            from . import window_sweeper
+            window_sweeper.start()
     except Exception:
         pass
     await queue.start()

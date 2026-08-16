@@ -4,7 +4,6 @@ import {
   Bell,
   BellOff,
   Bot,
-  ExternalLink,
   Eye,
   EyeOff,
   FolderOpen,
@@ -43,6 +42,14 @@ const MIN_H = 180;
 const SNAP = 8;
 const snap = (v: number) => Math.round(v / SNAP) * SNAP;
 
+/** "c:\Users\Administrator\Downloads\STUDIO" → "…\Downloads\STUDIO" — enough to identify the
+ *  folder without spending a whole header row on it (full path stays in the tooltip). */
+const shortPath = (p?: string) => {
+  if (!p) return "";
+  const parts = p.split(/[\\/]/).filter(Boolean);
+  return parts.length <= 2 ? p : `…\\${parts.slice(-2).join("\\")}`;
+};
+
 // Non-overlapping row-flow: cards keep their own widths and flow left→right, wrapping
 // to a new row when they don't fit — so a wide card lands alone on its row and pushes
 // the rest down. Order = each card's current visual position (drag to reorder), then
@@ -71,7 +78,7 @@ function packLayout(prev: Layout, list: CCProject[], cw: number): Layout {
 }
 
 type CardState = { x: number; y: number; w: number; h: number; collapsed?: boolean; z?: number };
-type Layout = { cards: Record<string, CardState>; tidy?: boolean; hidden?: string[] };
+type Layout = { cards: Record<string, CardState>; tidy?: boolean; hidden?: string[]; cols?: number };
 
 function loadLayout(): Layout {
   try {
@@ -104,6 +111,35 @@ export default function MissionControl() {
   const openInWorkspace = useStore((s) => s.openInWorkspace);
   const timer = useRef<number | null>(null);
   const canvasRef = useRef<HTMLDivElement>(null);
+
+  // Snap every card into N equal columns. Free mode only rounds to an 8px grid, so neighbours can
+  // end up 400 and 392 wide and never line up — that ragged edge is what feels clumsy. Giving all
+  // cards one computed width makes N-per-row land flush, with no leftover gap on the right.
+  const applyColumns = (n: number) => {
+    const cw = canvasRef.current?.clientWidth || 1200;
+    const w = Math.max(MIN_W, Math.floor((cw - GAP * (n - 1)) / n));
+    setLayout((prev) => {
+      const hidden = prev.hidden || [];
+      const visible = (ov?.projects || []).filter((p) => !hidden.includes(p.id) && prev.cards[p.id]);
+      const ordered = [...visible].sort((a, b) => {          // keep the on-screen reading order
+        const ca = prev.cards[a.id]!, cb = prev.cards[b.id]!;
+        const dy = (ca.y ?? 0) - (cb.y ?? 0);
+        return Math.abs(dy) > 30 ? dy : (ca.x ?? 0) - (cb.x ?? 0);
+      });
+      const cards = { ...prev.cards };
+      let rowTop = 0, rowH = 0;
+      ordered.forEach((p, i) => {
+        const col = i % n;
+        const cur = cards[p.id]!;
+        if (col === 0 && i > 0) { rowTop += rowH + GAP; rowH = 0; }
+        cards[p.id] = { ...cur, x: col * (w + GAP), y: rowTop, w };
+        rowH = Math.max(rowH, cur.collapsed ? 56 : (cur.h || DEFAULT_H));
+      });
+      const next = { ...prev, cards, tidy: false, cols: n };
+      saveLayout(next);
+      return next;
+    });
+  };
   const interacting = useRef(false); // pause refresh while dragging/resizing a card
   const prevState = useRef<Record<string, { working: boolean; awaiting: boolean }>>({});
   const firstFlow = useRef(true);    // reflow once on first load to clean any saved overlaps
@@ -290,7 +326,9 @@ export default function MissionControl() {
   }
 
   function jumpToWaiting() {
-    const wp = (ov?.projects || []).find((p) => p.awaiting_input);
+    // skip hidden cards — jumping to one you deliberately hid just scrolls to nothing
+    const hidden = layout.hidden || [];
+    const wp = (ov?.projects || []).find((p) => p.awaiting_input && !hidden.includes(p.id));
     if (!wp) return;
     bringToFront(wp.id);
     const s = layout.cards[wp.id];
@@ -342,12 +380,18 @@ export default function MissionControl() {
           <Radar size={20} className="text-brand" /> Mission Control
         </h2>
         <span className="text-sm text-muted">Drag ⠿ to move · resize from any edge · or hit Auto-arrange to tidy.</span>
-        {(ov?.projects || []).some((p) => p.awaiting_input) && (
-          <button className="chip text-warn border-warn/50 animate-pulse hover:bg-warn/20"
-            onClick={jumpToWaiting} title="Jump to a session waiting for your answer">
-            <HelpCircle size={11} /> {(ov?.projects || []).filter((p) => p.awaiting_input).length} waiting
-          </button>
-        )}
+        {/* count only VISIBLE cards: a hidden session shouldn't keep nagging "waiting" when you
+            can't see it and the jump target wouldn't be on screen anyway */}
+        {(() => {
+          const hidden = layout.hidden || [];
+          const waiting = (ov?.projects || []).filter((p) => p.awaiting_input && !hidden.includes(p.id));
+          return waiting.length > 0 ? (
+            <button className="chip text-warn border-warn/50 animate-pulse hover:bg-warn/20"
+              onClick={jumpToWaiting} title="Jump to a session waiting for your answer">
+              <HelpCircle size={11} /> {waiting.length} waiting
+            </button>
+          ) : null;
+        })()}
         <div className="ml-auto flex items-center gap-2">
           <button className={cls("btn-ghost !px-2 flex items-center gap-1", notify && "text-brand")} onClick={toggleNotify}
             title={notify ? "Desktop notifications on — click to mute" : "Notify me when a session finishes or needs an answer"}>
@@ -394,6 +438,15 @@ export default function MissionControl() {
             )}
           </div>
 
+          {/* exact column snap — 2 / 3 / 4 cards per row, edges flush */}
+          <div className="inline-flex rounded-md border border-line overflow-hidden shrink-0" title="Snap all cards into equal columns">
+            {[2, 3, 4].map((n) => (
+              <button key={n} type="button" onClick={() => applyColumns(n)}
+                className={cls("px-2 py-1 text-[11px] transition-colors",
+                  layout.cols === n && !layout.tidy ? "bg-brand-600 text-white" : "bg-panel2 text-muted hover:text-text")}
+                title={`${n} cards per row`}>{n}&times;</button>
+            ))}
+          </div>
           <button className={cls("btn-ghost", layout.tidy && "text-brand")} onClick={autoArrange} title="Auto-arrange (tidy columns by last used)">
             <LayoutGrid size={15} /> Auto-arrange
           </button>
@@ -731,14 +784,41 @@ function ProjectCard({
             <span className={cls("truncate", p.exists && "cursor-pointer hover:text-brand hover:underline decoration-dotted")}
               onDoubleClick={() => p.exists && p.path && openInWorkspace(p.path)}
               title={p.exists ? "Double-click to open in Workspace" : p.name}>{p.name}</span>
-            {p.agents_active > 0 && <span className="chip text-brand"><Bot size={11} /> {p.agents_active}</span>}
+            {/* Flat counting made an obedient fan-out look like a runaway: ask for 5, see 16.
+                Split it by ORIGIN — top-level spawns are what you asked for, nested ones were
+                spawned by those agents themselves. */}
+            {(p.agents_active > 0 || (p.agents_nested ?? 0) > 0) && (
+              <span className={cls("chip", (p.agents_nested ?? 0) > 0 ? "text-warn" : "text-brand")}
+                title={`${p.agents_active} agent${p.agents_active === 1 ? "" : "s"} writing right now.\n`
+                  + `This session spawned ${p.agents_top ?? 0} top-level agent${(p.agents_top ?? 0) === 1 ? "" : "s"}`
+                  + ((p.agents_nested ?? 0) > 0
+                    ? `, and those spawned ${p.agents_nested} more themselves (nested).\n`
+                      + `Nested agents are NOT part of a "max N agents" limit — that only binds the top level. `
+                      + `Use the Explore agent type (no Agent tool) if you need a hard cap.`
+                    : ".")}>
+                <Bot size={11} /> {p.agents_active}
+                {(p.agents_nested ?? 0) > 0 && (
+                  <span className="opacity-70 ml-0.5">{p.agents_top ?? 0}+{p.agents_nested}</span>
+                )}
+              </span>
+            )}
             {p.awaiting_input && (
               <span className="chip text-warn border-warn/50 animate-pulse"><HelpCircle size={11} /> waiting for you</span>
             )}
             <WorkingPulse working={p.working} />
           </div>
-          {!collapsed && <div className="text-[11px] text-muted font-mono truncate" title={p.path}>{p.path || p.id}</div>}
         </div>
+        {/* top-right: what is actually running here — model, effort and live context use.
+            Was a whole row of its own at the bottom of the header; up here it costs no rows. */}
+        {!collapsed && (p.model || p.ctx_max) && (
+          <div className="flex items-center gap-1.5 shrink-0 max-w-[60%] justify-end overflow-hidden">
+            {p.model && <ModelBadge model={p.model} />}
+            {p.ctx_max ? (
+              <ContextMeter className="min-w-0"
+                data={{ model: p.model, ctx_used: p.ctx_used, ctx_max: p.ctx_max, ctx_pct: p.ctx_pct, ctx_remaining: p.ctx_remaining }} />
+            ) : null}
+          </div>
+        )}
         <span className="text-[11px] text-muted shrink-0">{p.last_activity ? timeAgo(p.last_activity) : ""}</span>
       </div>
 
@@ -746,16 +826,24 @@ function ProjectCard({
         <>
           {/* compact actions row — next to version */}
           <div className="flex items-center gap-1.5 flex-wrap">
-            {p.cc_version && <span className="chip">cc {p.cc_version}</span>}
-            <IconBtn title="Open in VS Code" disabled={!p.exists} onClick={() => onOpen(p, "vscode")}><ExternalLink size={12} /> Code</IconBtn>
-            <IconBtn title="Open folder" disabled={!p.exists} onClick={() => onOpen(p, "folder")}><FolderOpen size={12} /></IconBtn>
+            {/* the folder button now carries the path itself — kills the separate path row while
+                keeping the folder one click away; the full path stays on hover */}
+            <IconBtn title={p.path ? `Open folder · ${p.path}` : "Open folder"} disabled={!p.exists} onClick={() => onOpen(p, "folder")}>
+              <FolderOpen size={12} /> <span className="font-mono truncate max-w-[200px]">{shortPath(p.path) || p.id}</span>
+            </IconBtn>
             {p.url ? (
               <IconBtn title={`Open ${p.url}`} href={p.url}><Globe size={12} /> :{p.port}</IconBtn>
             ) : (
               <span className="text-[10px] text-muted/60">no server</span>
             )}
             {p.git_branch && <span className="chip" title={p.git_last_commit}><GitBranch size={11} /> {p.git_branch}</span>}
-            {p.git_dirty > 0 && <span className="chip text-warn">{p.git_dirty} dirty</span>}
+            {p.git_dirty > 0 && (
+              <span className="chip text-warn"
+                title={`${p.git_dirty} file${p.git_dirty === 1 ? "" : "s"} changed but not committed yet (git status). Not an error — just uncommitted work.`}>
+                {p.git_dirty} uncommitted
+              </span>
+            )}
+            {p.cc_version && <span className="chip text-muted/70" title="Claude Code CLI version">cc {p.cc_version}</span>}
           </div>
 
           {p.git_last_commit && (
@@ -772,13 +860,7 @@ function ProjectCard({
             </div>
           )}
 
-          {(p.model || p.ctx_max) && (
-            <div className="flex items-center gap-2 flex-wrap">
-              {p.model && <ModelBadge model={p.model} />}
-              {p.ctx_max ? <ContextMeter data={{ model: p.model, ctx_used: p.ctx_used, ctx_max: p.ctx_max, ctx_pct: p.ctx_pct, ctx_remaining: p.ctx_remaining }} /> : null}
-            </div>
-          )}
-          <SessionFeed id={p.id} active={p.active} fast={sending} onAnswer={quickAnswer} />
+          <SessionFeed id={p.id} rootPath={p.path} active={p.active} fast={sending} onAnswer={quickAnswer} />
           <ChatComposer projectId={p.id} rootPath={p.path} rootName={p.name} variant="card" disabled={!claudeOk} onSendingChange={setSending} />
         </>
       )}

@@ -10,6 +10,7 @@ import {
   KeyRound,
   Palette,
   Plus,
+  Puzzle,
   RefreshCw,
   RotateCcw,
   Save,
@@ -26,6 +27,7 @@ import { STAGES } from "../types";
 import type { Generator, KeyInfo, ProviderInfo, SetupTask, StageType } from "../types";
 import { Empty, Section, Spinner, cls, fmtCost } from "../components/ui";
 import { THEMES } from "../theme";
+import { ChatModelsSection, PluginsSection } from "./SettingsPanes";
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -1153,27 +1155,65 @@ function AppearanceSection() {
   );
 }
 
+// A left rail instead of one long scroll: the settings page had nine stacked cards and
+// finding anything meant scrolling past all of them.
+const PANES: { id: string; label: string; icon: React.ReactNode; render: () => React.ReactNode }[] = [
+  {
+    id: "general", label: "General", icon: <SlidersHorizontal size={14} />,
+    render: () => (<><AppearanceSection /><ToolsSection /></>),
+  },
+  {
+    id: "models", label: "Models", icon: <Boxes size={14} />,
+    render: () => (<><ChatModelsSection /><ApiKeysSection /></>),
+  },
+  {
+    id: "plugins", label: "Plugins", icon: <Puzzle size={14} />,
+    render: () => <PluginsSection />,
+  },
+  {
+    id: "generation", label: "Asset engines", icon: <Sparkles size={14} />,
+    render: () => (<><DefaultProvidersSection /><SetupInstallSection /><GeneratorsCatalogSection /></>),
+  },
+  {
+    id: "providers", label: "Custom engines", icon: <Server size={14} />,
+    render: () => (<><CustomProvidersSection /><ProvidersOverviewSection /></>),
+  },
+  {
+    id: "cost", label: "Cost", icon: <DollarSign size={14} />,
+    render: () => <CostSection />,
+  },
+];
+
 export default function Settings() {
+  const [pane, setPane] = useState(() => {
+    try { return localStorage.getItem("settings-pane") || "general"; } catch { return "general"; }
+  });
+  const cur = PANES.find((p) => p.id === pane) || PANES[0];
+  const pick = (id: string) => {
+    setPane(id);
+    try { localStorage.setItem("settings-pane", id); } catch { /* ignore */ }
+  };
+
   return (
-    <div className="max-w-5xl mx-auto space-y-5 pb-12">
-      <div>
+    <div className="max-w-6xl mx-auto pb-12">
+      <div className="mb-4">
         <h2 className="text-lg font-semibold flex items-center gap-2">
           <SettingsIcon size={18} className="text-brand" /> Settings
         </h2>
-        <p className="text-sm text-muted mt-0.5">
-          API keys, default engines, local tools, custom AIs, providers, and cost tracking.
-        </p>
       </div>
-
-      <AppearanceSection />
-      <ApiKeysSection />
-      <DefaultProvidersSection />
-      <ToolsSection />
-      <SetupInstallSection />
-      <GeneratorsCatalogSection />
-      <CustomProvidersSection />
-      <ProvidersOverviewSection />
-      <CostSection />
+      <div className="flex gap-5 items-start">
+        <nav className="w-44 shrink-0 sticky top-4 space-y-0.5">
+          {PANES.map((p) => (
+            <button key={p.id} onClick={() => pick(p.id)}
+              className={cls("w-full text-left px-3 py-2 rounded-lg text-sm flex items-center gap-2 transition-colors",
+                p.id === cur.id ? "bg-panel2 text-text font-medium" : "text-muted hover:text-text hover:bg-panel2/50")}>
+              <span className={p.id === cur.id ? "text-brand" : ""}>{p.icon}</span>
+              {p.label}
+            </button>
+          ))}
+        </nav>
+        <div className="flex-1 min-w-0 space-y-5">{cur.render()}</div>
+      </div>
     </div>
   );
 }

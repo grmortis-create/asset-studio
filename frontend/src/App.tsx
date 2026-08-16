@@ -18,6 +18,7 @@ const PAGES: Record<string, React.LazyExoticComponent<React.FC>> = {
   workspace: lazy(() => import("./pages/Workspace")),
   workflows: lazy(() => import("./pages/Workflows")),
   chat: lazy(() => import("./pages/AskAI")),
+  plans: lazy(() => import("./pages/Plans")),
   image: lazy(() => import("./pages/ImageStudio")),
   studio2d: lazy(() => import("./pages/Studio2D")),
   studio3d: lazy(() => import("./pages/Studio3D")),
@@ -41,16 +42,24 @@ function PageLoading() {
 
 export default function App() {
   const tab = useStore((s) => s.tab);
-  const Page = PAGES[tab] || PAGES.dashboard;
+  const enabledTabs = useStore((s) => s.enabledTabs);
+  const loadPlugins = useStore((s) => s.loadPlugins);
+  // A disabled tab is never mounted, so Vite never fetches its chunk — that, not the
+  // hidden button, is what turning a plugin off actually saves.
+  const allowed = !enabledTabs || enabledTabs.includes(tab);
+  const Page = (allowed && PAGES[tab]) || PAGES.workspace;
   const showStatusBar = useStore((s) => s.showStatusBar);
   const setShowStatusBar = useStore((s) => s.setShowStatusBar);
   useEffect(() => {
+    loadPlugins();
     const onPop = () => useStore.setState({ tab: tabFromPath() });
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-  }, []);
-  const fullWidth = tab === "mission"; // canvas tab uses the whole window
-  const fullBleed = tab === "workspace" || tab === "chat" || tab === "workflows"; // these manage their own full-window layout
+  }, [loadPlugins]);
+  const effTab = allowed ? tab : "workspace";      // must match the page actually rendered
+  const fullWidth = effTab === "mission"; // canvas tab uses the whole window
+  // these manage their own full-window layout
+  const fullBleed = effTab === "workspace" || effTab === "chat" || effTab === "workflows" || effTab === "plans";
   return (
     <div className="h-screen flex flex-col bg-bg text-text">
       <TopNav />

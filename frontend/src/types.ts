@@ -378,6 +378,54 @@ export interface AgentInfo {
   note: string;
   install_cmd: string;
   install_url: string;
+  custom?: boolean;      // added by the user in Settings → Models
+  protocol?: string;     // "anthropic" | "openai"
+}
+
+// --- plugins: every optional part of the studio, on or off -----------------
+export interface PluginInfo {
+  id: string;
+  kind: "tab" | "service";
+  group: string;
+  label: string;
+  desc: string;
+  core: boolean;         // always on — turning it off would lock you out
+  enabled: boolean;
+  setting: string;       // the settings key a service toggle writes
+}
+
+// --- chat providers: any model, in the workspace, like Claude --------------
+export interface ChatProvider {
+  id: string;
+  name: string;
+  vendor: string;
+  protocol: string;      // "anthropic" = spoken directly | "openai" = through the bridge
+  base_url: string;
+  models: string[];
+  default_model: string;
+  context_window: number;   // 0 = unknown, so the agent keeps its safe 200k assumption
+  color: string;
+  note: string;
+  key_url: string;
+  preset?: string;
+  has_key?: boolean;
+  agent_id?: string;
+}
+
+export type ChatProviderInput = Omit<ChatProvider, "has_key" | "agent_id"> & { api_key?: string };
+
+// --- plans written in plan mode --------------------------------------------
+export interface PlanInfo {
+  id: string;
+  engine: string;        // which agent wrote it (claude / kimi / a custom provider)
+  file: string;
+  name: string;
+  title: string;
+  phases: string[];
+  mtime: number;
+  size: number;
+  root: string;          // the workspace it is about, matched by the paths it names
+  words: number;
 }
 
 export interface SlashCommand {

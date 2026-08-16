@@ -42,6 +42,12 @@ def project_context(project_id: str):
     return mission.project_context(project_id)
 
 
+@router.get("/projects/{project_id}/todos")
+def project_todos(project_id: str):
+    """The standing phase list (TodoWrite) behind the "3/9" counter, in full."""
+    return mission.project_todos(project_id)
+
+
 class OpenBody(BaseModel):
     path: str
     target: str = "vscode"  # "vscode" | "folder"

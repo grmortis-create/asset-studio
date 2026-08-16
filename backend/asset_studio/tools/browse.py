@@ -31,6 +31,20 @@ _BROWSERS = _DATA / "tools" / "ms-playwright"
 _VPY = _VENV / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
+def _out(line: str) -> None:
+    """Print without ever dying on the console encoding.
+
+    A Windows console is cp1252 by default, so one arrow or em-dash on the page — in a
+    title, a console message, or --js output — raised UnicodeEncodeError and threw away
+    the whole result line, screenshot path included. The run had already succeeded."""
+    try:
+        print(line, flush=True)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        sys.stdout.buffer.write(line.encode(enc, "replace") + b"\n")
+        sys.stdout.flush()
+
+
 def _ensure_ready() -> None:
     """Create the browser venv and install Chromium if missing. Idempotent."""
     env = {**os.environ, "PLAYWRIGHT_BROWSERS_PATH": str(_BROWSERS)}
@@ -162,11 +176,11 @@ def main() -> int:
         browser.close()
 
     if a.console and logs:
-        print("--- console ---")
+        _out("--- console ---")
         for ln in logs[:200]:
-            print(" ", ln[:300])
+            _out("  " + ln[:300])
     out["console_errors"] = errors[:50]
-    print("RESULT " + json.dumps(out, ensure_ascii=False, default=str))
+    _out("RESULT " + json.dumps(out, ensure_ascii=False, default=str))
     return 0
 
 

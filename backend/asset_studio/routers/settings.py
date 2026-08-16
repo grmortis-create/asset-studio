@@ -23,6 +23,7 @@ KNOWN_KEYS = {
     "replicate": "Replicate (optional)",
     "huggingface": "HuggingFace (hosted TRELLIS Space token)",
     "moonshot": "Moonshot / Kimi (enables the Kimi K3 chat agent)",
+    "dashscope": "Alibaba DashScope / Qwen (enables the Qwen chat agent)",
 }
 
 
@@ -35,12 +36,12 @@ class SettingsPatch(BaseModel):
     patch: dict[str, Any]
 
 
-@router.put("/settings")
-def update_settings(body: SettingsPatch):
-    result = settings.update(body.patch)
-    # Turning the Graphify toggle ON must actually make it work — kick off the Studio-owned install
-    # right away (background; no-op if already present) so a fresh PC doesn't sit there never working.
-    if body.patch.get("cc_graphify"):
+def _side_effects(patch: dict[str, Any]) -> None:
+    """Make a toggle that was just turned ON actually work, now — not on the next restart.
+    Shared by the settings and the plugins routes so both behave the same."""
+    # Kick off the Studio-owned install right away (background; no-op if already present) so a
+    # fresh PC doesn't sit there with Graphify on and never working.
+    if patch.get("cc_graphify"):
         try:
             from .. import graphify_index
             graphify_index.ensure_installed()
@@ -48,13 +49,63 @@ def update_settings(body: SettingsPatch):
             pass
     # Same for auto-learn: flipping it ON immediately kicks a scan (and the local-LLM
     # install if needed) so the first learned skills appear without waiting for the loop.
-    if body.patch.get("cc_autolearn"):
+    if patch.get("cc_autolearn"):
         try:
             from .. import autolearn
             autolearn.run_now()
         except Exception:
             pass
+    # Picking an output style must find the file there — write the bundled ones if they're missing.
+    if patch.get("cc_output_style"):
+        try:
+            from .. import output_styles
+            output_styles.ensure_installed()
+        except Exception:
+            pass
+    # The sweeper threads start at boot and re-read the setting every tick, so turning it OFF
+    # takes effect at once. Turning it ON after a boot where it never started needs this.
+    if patch.get("sweep_browser_windows"):
+        try:
+            from .. import window_sweeper
+            window_sweeper.start()
+        except Exception:
+            pass
+
+
+@router.put("/settings")
+def update_settings(body: SettingsPatch):
+    result = settings.update(body.patch)
+    _side_effects(body.patch)
     return result
+
+
+@router.get("/plugins")
+def list_plugins():
+    """Every optional part of the Studio and whether it is on. A disabled tab is not
+    mounted at all, so its code is never even downloaded."""
+    from .. import plugins
+    return {"plugins": plugins.list_plugins()}
+
+
+class PluginPatch(BaseModel):
+    patch: dict[str, bool]
+
+
+@router.put("/plugins")
+def update_plugins(body: PluginPatch):
+    from .. import plugins
+    applied = plugins.set_enabled(body.patch)
+    _side_effects(applied)          # a helper turned on here must start working immediately
+    return {"plugins": plugins.list_plugins(), "applied": applied}
+
+
+@router.get("/output-styles")
+def list_output_styles():
+    """Installed output styles (~/.claude/output-styles/*.md) + the active one, for the chat
+    toggle. Drop a new .md in that folder and it shows up here — no code change needed."""
+    from .. import output_styles
+    return {"active": (settings.get("cc_output_style") or "").strip(),
+            "styles": output_styles.list_styles()}
 
 
 @router.get("/graphify/status")

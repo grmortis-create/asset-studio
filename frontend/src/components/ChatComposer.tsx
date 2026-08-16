@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  AtSign, Bot, Brain, Check, ChevronDown, Clock, Copy, Database, ExternalLink, FileText, GraduationCap, Hash,
-  Loader2, Network, Paperclip, Send, SlidersHorizontal, Square, Terminal, X,
+  AtSign, Bot, Brain, Check, ChevronDown, Clock, Copy, Database, ExternalLink, FileText, Hash,
+  Languages, Loader2, Network, Paperclip, Send, SlidersHorizontal, Square, Terminal, X,
 } from "lucide-react";
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
@@ -19,8 +19,15 @@ import { VoiceButton } from "./VoiceButton";
 const MODELS: [string, string][] = [["default", "Default"], ["claude-opus-5", "Opus 5"], ["claude-opus-4-8", "Opus 4.8"], ["opus", "Opus (auto)"], ["claude-fable-5", "Fable 5"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]];
 // Kimi runs through the same Claude Code engine (Moonshot endpoint) — model rides the spawn env
 const KIMI_MODELS: [string, string][] = [["default", "Kimi K3"], ["kimi-k3", "Kimi K3 (pinned)"], ["kimi-k2-turbo-preview", "Kimi K2 Turbo"]];
+// Qwen rides the SAME Claude Code engine (DashScope's Anthropic-compatible endpoint), so the model
+// travels via ANTHROPIC_MODEL in the spawn env — these are DashScope ids, not Anthropic ones.
+// Every id below was verified live against the endpoint before being listed here.
+const QWEN_MODELS: [string, string][] = [["default", "Qwen3.8 Max"], ["qwen3.8-max", "Qwen3.8 Max (pinned)"], ["qwen3-max", "Qwen3 Max"], ["qwen3-coder-plus", "Qwen3 Coder Plus"], ["qwen3-max-preview", "Qwen3 Max Preview"]];
 const EFFORTS: [string, string][] = [["default", "Default"], ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["xhigh", "X-High"], ["max", "Max"], ["ultracode", "Ultracode"]];
 const MODES = ["default", "plan", "acceptEdits", "bypassPermissions"];
+// An engine the user added in Settings → Models. It runs the same Claude Code loop, so it gets the
+// same effort / mode / thinking controls; only the model list comes from the provider.
+const isAltEngine = (a: AgentInfo | null) => !!a && (a.custom || a.id === "kimi" || a.id === "qwen");
 // Codex (OpenAI) — its own model / reasoning-effort / approval vocabulary
 const CODEX_MODELS: [string, string][] = [["default", "Default"], ["gpt-5-codex", "gpt-5-codex"], ["gpt-5", "gpt-5"], ["o3", "o3"], ["o4-mini", "o4-mini"]];
 const CODEX_EFFORTS: [string, string][] = [["default", "Default"], ["minimal", "Minimal"], ["low", "Low"], ["medium", "Medium"], ["high", "High"]];
@@ -31,6 +38,23 @@ const EMPTY_INFLIGHT: { full: string; images: string[] }[] = [];
 const SCHED_PRESETS: [number, string][] = [[5, "5m"], [15, "15m"], [30, "30m"], [60, "1h"], [120, "2h"], [240, "4h"]];
 
 type Trigger = { type: "file" | "slash"; query: string; start: number } | null;
+
+// An unsent message must survive leaving the tab — the composer unmounts with the page, so the
+// draft and its undo stack are kept per project instead of in component state.
+function readDraft(projectId: string): { msg: string; files: string[]; images: string[]; undo: string[] } {
+  const out = { msg: "", files: [] as string[], images: [] as string[], undo: [] as string[] };
+  try {
+    const d = JSON.parse(localStorage.getItem(`cc-draft-${projectId}`) || "null");
+    if (typeof d?.msg === "string") out.msg = d.msg;
+    if (Array.isArray(d?.files)) out.files = d.files;
+    if (Array.isArray(d?.images)) out.images = d.images;
+  } catch { /* corrupt entry — start clean rather than block the composer */ }
+  try {
+    const u = JSON.parse(localStorage.getItem(`cc-undo-${projectId}`) || "[]");
+    if (Array.isArray(u)) out.undo = u.filter((x) => typeof x === "string");
+  } catch { /* ignore */ }
+  return out;
+}
 
 export function ChatComposer({
   projectId, rootPath, rootName, variant = "panel", disabled, onSendingChange,
@@ -67,6 +91,11 @@ export function ChatComposer({
   // state (installing… / ready / failed) instead of the old "enable it and hope" with no feedback.
   const [gpyStatus, setGpyStatus] = useState<{ available: boolean; installing: boolean; error: string } | null>(null);
   const [alStatus, setAlStatus] = useState<Awaited<ReturnType<typeof api.autolearnStatus>> | null>(null);
+  // output style — a system-prompt overlay that changes HOW Claude writes ("" = off, Claude's own
+  // voice). Same ~/.claude/output-styles/*.md files `/output-style` uses, so the list is whatever
+  // is installed there; the Studio ships ASD-STE100 (Simplified Technical English).
+  const [ostyle, setOstyle] = useState(() => localStorage.getItem("cc-output-style") || "");
+  const [ostyles, setOstyles] = useState<Awaited<ReturnType<typeof api.outputStyles>>["styles"]>([]);
   // voice input mode: "translate" = any speech → English (incl. Greek); "transcribe" = keep spoken language
   const [voiceTask, setVoiceTask] = useState(() => localStorage.getItem("cc-voice-task") || "translate");
   const [agentId, setAgentId] = useState(() => localStorage.getItem("cc-agent") || "claude");
@@ -110,12 +139,23 @@ export function ChatComposer({
 
   const agent = agents.find((a) => a.id === agentId) || null;
   const agentAvail = agent ? agent.available : agentId === "claude" ? !disabled : true;
-  // when Codex is installed, show a compact Claude|Codex switch so you pick the agent with one
-  // click (no "/codex" needed) — what you type then goes to the selected one, live in the feed.
-  const codexAvail = agents.some((a) => a.id === "codex" && a.available);
+  // Model list per agent. A user-added provider supplies its own; an id that is not listed can
+  // still be typed into the provider and sent, so this is a convenience, not a limit.
+  const [customModels, setCustomModels] = useState<Record<string, [string, string][]>>({});
+  const modelsFor = (id: string): [string, string][] =>
+    customModels[id] || (id === "codex" ? CODEX_MODELS : id === "kimi" ? KIMI_MODELS
+      : id === "qwen" ? QWEN_MODELS : MODELS);
 
   useEffect(() => {
     api.missionAgents().then((r) => setAgents(r.agents)).catch(() => {});
+    api.chatProviders().then((r) => {
+      const m: Record<string, [string, string][]> = {};
+      for (const p of r.providers) {
+        m[p.id] = [["default", p.default_model || "Provider default"] as [string, string],
+          ...p.models.map((x) => [x, x] as [string, string])];
+      }
+      setCustomModels(m);
+    }).catch(() => {});
   }, []);
   useEffect(() => {
     api.missionSlash(projectId).then((r) => setSlash(r.commands)).catch(() => {});
@@ -170,6 +210,7 @@ export function ChatComposer({
     setTrigger(null);
   }
   function onChange(e: React.ChangeEvent<HTMLTextAreaElement>) {
+    snapshot(msg);            // remember the text BEFORE this keystroke, so Ctrl+Z returns to it
     setMsg(e.target.value);
     recompute(e.target.value, e.target.selectionStart || e.target.value.length);
     setMi(0);
@@ -211,7 +252,86 @@ export function ChatComposer({
     setTimeout(() => ta.current?.focus(), 0);
   }
 
+  // ---- undo / redo for the message box ----
+  // A controlled <textarea> loses the browser's own undo stack (React re-writes `value`, and
+  // clearing it on send wipes what is left), so Ctrl+Z did nothing and a sent message was gone for
+  // good. Keep our own stack: snapshots while you type, plus a snapshot of the text at send — so
+  // Ctrl+Z right after sending brings the message back to edit or re-send.
+  const undoRef = useRef<string[]>([]);
+  const redoRef = useRef<string[]>([]);
+  const lastSnap = useRef(0);
+
+  // ---- draft survival across tab switches ----
+  // Moving to another tab UNMOUNTS this composer (pages are lazy-loaded per tab), so an unsent
+  // message died with it — and Ctrl+Z could not bring back something that no longer existed.
+  // Both the draft and the undo stack live in localStorage, per project, so leaving and coming
+  // back restores exactly what was there. Attachments ride along: losing those is the same bug.
+  const draftKey = `cc-draft-${projectId}`;
+  const undoKey = `cc-undo-${projectId}`;
+  function persistUndo() {
+    if (!projectId) return;
+    try { localStorage.setItem(undoKey, JSON.stringify(undoRef.current.slice(-30))); } catch { /* quota */ }
+  }
+  // Restore DURING render, not in an effect. React's sanctioned "adjust state when a prop changes"
+  // pattern: it discards this render and re-runs with the restored values, so effects below never
+  // observe the previous project's text. An effect here would run AFTER the save effect had already
+  // seen the old text paired with the new project's key, and written one project's draft onto another.
+  const draftFor = useRef("");
+  if (projectId && draftFor.current !== projectId) {
+    draftFor.current = projectId;
+    const d = readDraft(projectId);
+    setMsg(d.msg); setFiles(d.files); setImages(d.images);
+    undoRef.current = d.undo;
+    redoRef.current = [];
+  }
+  useEffect(() => {                                  // save, debounced — this fires per keystroke
+    if (!projectId || draftFor.current !== projectId) return;
+    const t = window.setTimeout(() => {
+      try {
+        if (msg || files.length || images.length) localStorage.setItem(draftKey, JSON.stringify({ msg, files, images }));
+        else localStorage.removeItem(draftKey);
+      } catch { /* out of quota — a lost draft beats a broken composer */ }
+    }, 250);
+    return () => window.clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [msg, files, images, projectId]);
+
+  function snapshot(text: string, force = false) {
+    const stack = undoRef.current;
+    if (stack[stack.length - 1] === text) return;
+    const now = Date.now();
+    // coalesce a burst of typing into one step; a forced snapshot (send) always gets its own
+    if (!force && now - lastSnap.current < 500 && stack.length) stack[stack.length - 1] = text;
+    else stack.push(text);
+    lastSnap.current = now;
+    if (stack.length > 100) stack.shift();
+    redoRef.current = [];
+    persistUndo();
+  }
+  function undo() {
+    const stack = undoRef.current;
+    while (stack.length && stack[stack.length - 1] === msg) stack.pop();
+    const prev = stack.pop();
+    if (prev === undefined) return;
+    redoRef.current.push(msg);
+    setMsg(prev);
+    persistUndo();
+  }
+  function redo() {
+    const next = redoRef.current.pop();
+    if (next === undefined) return;
+    undoRef.current.push(msg);
+    setMsg(next);
+    persistUndo();
+  }
+
   function onKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if ((e.ctrlKey || e.metaKey) && (e.key === "z" || e.key === "Z")) {
+      e.preventDefault();
+      if (e.shiftKey) redo(); else undo();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && (e.key === "y" || e.key === "Y")) { e.preventDefault(); redo(); return; }
     if (menuOpen) {
       if (e.key === "ArrowDown") { e.preventDefault(); setMi((i) => (i + 1) % menuItems.length); return; }
       if (e.key === "ArrowUp") { e.preventDefault(); setMi((i) => (i - 1 + menuItems.length) % menuItems.length); return; }
@@ -335,6 +455,7 @@ export function ChatComposer({
     let full = text || "(see attached)";
     if (files.length) full += "\n\nReferenced files — please Read:\n" + files.map((f, i) => `  ${i + 1}. ${f}`).join("\n");
     const payload = { full, images: [...images] };
+    snapshot(msg, true);      // Ctrl+Z after sending brings the message back to edit or re-send
     setMsg(""); setImages([]); setFiles([]); setTrigger(null);   // clear instantly — keep typing
     pushInflight(projectId, payload);
     dispatch(payload, ov);   // fire now — Claude queues it; no waiting for the previous turn
@@ -385,6 +506,35 @@ export function ChatComposer({
     api.updateSettings({ cc_graphify: v }).catch(() => {});
     toast(v ? "Graphify ON — I'll use the code knowledge-graph for search (takes effect next message)" : "Graphify OFF", v ? "ok" : "info");
   }
+  function applyStyle(id: string) {
+    setOstyle(id); localStorage.setItem("cc-output-style", id);
+    api.updateSettings({ cc_output_style: id }).catch(() => {});
+    const nm = ostyles.find((s) => s.id === id)?.name || id;
+    toast(id ? `Output style: ${nm} — applies from your next message` : "Output style off — my normal voice", id ? "ok" : "info");
+  }
+  function toggleOutputStyle() {
+    if (ostyle) { applyStyle(""); return; }
+    // ON picks the last style you used, else the bundled ASD-STE100, else whatever is installed
+    const last = localStorage.getItem("cc-output-style-last") || "";
+    const pick = ostyles.find((s) => s.id === last)?.id || ostyles.find((s) => s.id === "asd-ste100")?.id || ostyles[0]?.id;
+    if (!pick) { toast("No output styles installed — drop a .md into ~/.claude/output-styles/", "warn"); return; }
+    localStorage.setItem("cc-output-style-last", pick);
+    applyStyle(pick);
+  }
+  // Load the installed styles when the settings popover opens, and re-sync from the backend —
+  // it owns what actually gets injected, so it wins over a stale localStorage value.
+  useEffect(() => {
+    if (!cfg) return;
+    let alive = true;
+    api.outputStyles().then((r) => {
+      if (!alive) return;
+      setOstyles(r.styles || []);
+      if ((r.active || "") !== ostyle) { setOstyle(r.active || ""); localStorage.setItem("cc-output-style", r.active || ""); }
+      if (r.active) localStorage.setItem("cc-output-style-last", r.active);
+    }).catch(() => {});
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cfg]);
   // While Graphify is on, poll its real install/health so the toggle can show installing…/ready/failed.
   // Stops polling once it's settled (available and not installing).
   useEffect(() => {
@@ -474,8 +624,27 @@ export function ChatComposer({
         <div className="absolute bottom-full left-2 mb-1 z-40 card p-2 w-60 space-y-2 text-xs shadow-card">
           <div><label className="label !mb-0.5">Model</label>
             <select className="input !py-1 text-xs" value={model} onChange={(e) => setLS(`cc-model-${agentId}`, e.target.value, setModel)}>
-              {(agentId === "codex" ? CODEX_MODELS : agentId === "kimi" ? KIMI_MODELS : MODELS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
-          {(agentId === "claude" || agentId === "kimi") && <>
+              {modelsFor(agentId).map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
+          {/* set-once preferences, moved out of the input row so it stops feeling crowded */}
+          <div className="flex items-center justify-between gap-2">
+            <label className="label !mb-0">Voice language</label>
+            <button className="chip !text-[10px]"
+              title={voiceTask === "translate"
+                ? "Speech is auto-translated to English (any language, incl. Greek). Click to keep the spoken language."
+                : "Speech is kept as spoken. Click to auto-translate it to English."}
+              onClick={() => { const v = voiceTask === "translate" ? "transcribe" : "translate"; setVoiceTask(v); localStorage.setItem("cc-voice-task", v); }}>
+              {voiceTask === "translate" ? "→ English" : "as spoken"}
+            </button>
+          </div>
+          {agentId === "claude" && (
+            <label className="flex items-center gap-1.5 cursor-pointer text-muted"
+              title={alStatus
+                ? `${alStatus.pending} queued · ${alStatus.skills_written} saved this run · ${alStatus.llm.available ? "local LLM ready" : alStatus.llm.installing ? "local LLM installing" : "local LLM not set up"}`
+                : "Mine your sessions for validated learnings and save them as skills (zero tokens: local harvester + local LLM)"}>
+              <input type="checkbox" checked={autolearn} onChange={toggleAutolearn} /> auto-learn skills
+            </label>
+          )}
+          {(agentId === "claude" || isAltEngine(agent)) && <>
             <div><label className="label !mb-0.5 flex items-center gap-1">Effort <span className="text-muted/60 font-normal normal-case">· thinking depth</span></label>
               <select className="input !py-1 text-xs" value={effort} onChange={(e) => setLS(`cc-effort-${agentId}`, e.target.value, setEffort)}>
                 {EFFORTS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
@@ -520,6 +689,35 @@ export function ChatComposer({
                 <span className="h-4 w-4 rounded-full bg-white shadow" />
               </span>
             </button>
+            {/* output style — swaps my writing voice for a controlled one (ASD-STE100 &c.) */}
+            <div className="rounded-md border border-line bg-panel2/40 overflow-hidden">
+              <button className="w-full flex items-center gap-2 px-2 py-1.5 hover:bg-panel2" onClick={toggleOutputStyle}
+                title="A system-prompt overlay that changes HOW I write — never what I can do. Same ~/.claude/output-styles/*.md files as /output-style. Costs a few hundred tokens per message while on.">
+                <Languages size={14} className={cls("shrink-0", ostyle ? "text-brand" : "text-muted/60")} />
+                <span className="text-left min-w-0">
+                  <span className={cls("block text-xs font-medium", !ostyle && "text-muted")}>Output style</span>
+                  <span className="block text-[10px] text-muted/70 leading-tight truncate">
+                    {ostyle ? (ostyles.find((s) => s.id === ostyle)?.name || ostyle) : "my normal voice"}
+                  </span>
+                </span>
+                <span className={cls("ml-auto flex items-center h-5 w-9 rounded-full transition-colors px-0.5 shrink-0", ostyle ? "bg-brand-600 justify-end" : "bg-line justify-start")}>
+                  <span className="h-4 w-4 rounded-full bg-white shadow" />
+                </span>
+              </button>
+              {ostyle && (
+                <div className="px-2 pb-1.5 space-y-1">
+                  {ostyles.length > 1 && (
+                    <select className="input !py-1 text-xs" value={ostyle}
+                      onChange={(e) => { localStorage.setItem("cc-output-style-last", e.target.value); applyStyle(e.target.value); }}>
+                      {ostyles.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+                    </select>
+                  )}
+                  <p className="text-[10px] text-muted/70 leading-snug">
+                    {ostyles.find((s) => s.id === ostyle)?.description || "Custom style."}
+                  </p>
+                </div>
+              )}
+            </div>
             <div><label className="label !mb-0.5">Permission mode</label>
               <select className="input !py-1 text-xs" value={mode} onChange={(e) => setLS(`cc-mode-${agentId}`, e.target.value, setMode)}>
                 {MODES.map((m) => <option key={m} value={m}>{m}</option>)}</select></div>
@@ -548,7 +746,7 @@ export function ChatComposer({
                     {ca && !ca.available && <span className="chip text-[9px] text-muted ml-1">not installed</span>}
                   </div>
                   <select className="input !py-1 text-xs w-full" value={compGet(cid, "model", "default")} onChange={(e) => compSet(cid, "model", e.target.value)}>
-                    {(cid === "codex" ? CODEX_MODELS : MODELS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                    {modelsFor(cid).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                   </select>
                   {cid === "codex" && (
                     <div className="flex gap-1">
@@ -672,7 +870,7 @@ export function ChatComposer({
         <div className="flex gap-1.5 flex-wrap mb-2">
           {images.map((p, i) => (
             <div key={p} className="relative">
-              <img src={api.wsRaw(p)} className="h-12 w-12 object-cover rounded border border-line" />
+              <img src={api.wsRaw(p, rootPath)} className="h-12 w-12 object-cover rounded border border-line" />
               <button className="absolute -top-1 -right-1 bg-panel border border-line rounded-full p-0.5 text-muted hover:text-danger"
                 onClick={() => setImages((im) => im.filter((_, j) => j !== i))}><X size={10} /></button>
             </div>
@@ -694,54 +892,34 @@ export function ChatComposer({
           <span className="absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full border border-panel" style={{ background: agent?.color || "#888" }} />
           {companions.filter((c) => c !== agentId).length > 0 && <span className="absolute -top-1 -right-1 min-w-[14px] h-[14px] px-0.5 rounded-full bg-accent text-[9px] text-white flex items-center justify-center font-semibold">+{companions.filter((c) => c !== agentId).length}</span>}
         </button>
-        {/* quick agent switch — what you type goes to the picked agent (no "/codex" needed) */}
-        {codexAvail && (
-          <div className="inline-flex rounded-md border border-line overflow-hidden text-[11px] shrink-0 self-end" title="Pick which agent this chat sends to">
-            {(["claude", "codex"] as const).map((a) => (
-              <button key={a} type="button" onClick={() => setLS("cc-agent", a, setAgentId)}
-                className={cls("px-2 py-1.5 capitalize transition-colors", agentId === a ? "bg-brand-600 text-white" : "bg-panel2 text-muted hover:text-text")}>
-                {a}
-              </button>
-            ))}
-          </div>
-        )}
+        {/* (the Claude|Codex quick-switch lived here — removed: the agent button above already
+            picks the agent, and it cost the input ~90px of width for a duplicate control) */}
         {/* settings */}
-        <button className={btn} title={`${model}${(agentId === "claude" || agentId === "kimi") ? ` · ${effort} · ${mode}` : ""}`} onClick={() => { setCfg((v) => !v); setAgentMenu(false); }}>
+        <button className={cls(btn, "relative", autolearn && "!text-brand/90")}
+          title={`${model}${(agentId === "claude" || isAltEngine(agent)) ? ` · ${effort} · ${mode}` : ""}${autolearn ? " · auto-learn on" : ""}`}
+          onClick={() => { setCfg((v) => !v); setAgentMenu(false); }}>
           <SlidersHorizontal size={15} />
+          {/* auto-learn moved into this popover; its live "working" pulse rides the settings
+              button so the signal survives without costing a permanent slot in the row */}
+          {autolearn && (alStatus?.llm?.installing || alStatus?.distilling || alStatus?.scanning) && (
+            <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-warn animate-pulse" />
+          )}
         </button>
-        {/* auto-learn toggle — zero-token mining of validated learnings into skills (local
-            harvester + local LLM polisher; Claude's in-session saving stays as a bonus layer) */}
-        {agentId === "claude" && (
-          <button className={cls(btn, "relative", autolearn && "!text-brand !border-brand/50 !bg-brand/10")} onClick={toggleAutolearn}
-            title={!autolearn
-              ? "Auto-learn OFF — turn on to mine your sessions for validated learnings and save them as skills (zero tokens: local harvester + local LLM)"
-              : alStatus?.llm?.installing
-                ? `Auto-learn ON — setting up the local model (${alStatus.llm.step || "installing"}${alStatus.llm.model_pct ? ` ${alStatus.llm.model_pct}%` : ""}); mining continues meanwhile`
-                : alStatus
-                  ? `Auto-learn ON — ${alStatus.pending} learning${alStatus.pending === 1 ? "" : "s"} queued · ${alStatus.skills_written} saved this run · ${alStatus.llm.available ? "local LLM ready (Qwen3-4B, CPU)" : alStatus.llm.error ? "LLM unavailable — template mode" : "local LLM not set up yet"}`
-                  : "Auto-learn ON — mining sessions for validated learnings (zero tokens)"}>
-            <GraduationCap size={15} />
-            {autolearn && (alStatus?.llm?.installing || alStatus?.distilling || alStatus?.scanning) && (
-              <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-warn animate-pulse" />
-            )}
-          </button>
-        )}
         <textarea ref={ta}
           className={cls("input flex-1 resize-none font-sans", compact ? "text-xs !py-2" : "text-sm")}
           style={{ minHeight: minH, maxHeight: maxH }}
-          placeholder={sending ? "working… type & Enter to send another (it'll be picked up next)" : menuHint(agentId, agent?.name, rootName)}
+          // the full hint wraps to three lines in a Mission-Control card and eats the chat area,
+          // so the compact variant gets a short one (the long form stays in the Workspace panel)
+          placeholder={sending
+            ? (compact ? "working… Enter queues another" : "working… type & Enter to send another (it'll be picked up next)")
+            : (compact ? `Message ${rootName || "this session"}…` : menuHint(agentId, agent?.name, rootName, isAltEngine(agent)))}
           value={msg} onPaste={onPaste} onChange={onChange} onKeyDown={onKeyDown}
           onFocus={() => { setCfg(false); setAgentMenu(false); setSchedOpen(false); }} />
         {/* voice input — click to record, click again to stop & transcribe (local Whisper; Greek→English) */}
         <VoiceButton className={btn} task={voiceTask}
           onText={(t) => { setMsg((m) => (m && !/\s$/.test(m) ? m + " " : m) + t); setTimeout(() => ta.current?.focus(), 0); }} />
-        <button type="button" className="self-end shrink-0 rounded-md border border-line text-[10px] font-semibold px-1 text-muted hover:text-text"
-          title={voiceTask === "translate"
-            ? "Voice → English (any language, incl. Greek). Click to keep the spoken language instead."
-            : "Voice kept as spoken. Click to auto-translate speech to English."}
-          onClick={() => { const v = voiceTask === "translate" ? "transcribe" : "translate"; setVoiceTask(v); localStorage.setItem("cc-voice-task", v); }}>
-          {voiceTask === "translate" ? "→EN" : "raw"}
-        </button>
+        {/* (the →EN / raw voice-language toggle moved into the settings popover — it is a
+            preference you set once, not a per-message action worth a permanent slot) */}
         <label className={cls(btn, "cursor-pointer", !rootPath && "opacity-40 pointer-events-none")} title="Attach image (or drag & drop / paste)">
           <Paperclip size={15} />
           <input type="file" accept="image/*" multiple className="hidden"
@@ -780,9 +958,12 @@ function fmtClock(ms: number) {
     : d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 }
 
-function menuHint(agentId: string, name?: string, rootName?: string) {
-  const who = (agentId === "claude" || agentId === "kimi")
-    ? (rootName ? `Message ${rootName}${agentId === "kimi" ? " (Kimi K3)" : ""}` : "Message this session")
+function menuHint(agentId: string, name?: string, rootName?: string, alt?: boolean) {
+  // An alternate engine works inside the project like Claude does, so the placeholder must say
+  // "Message <project>" — naming the engine only when it isn't Claude.
+  const inProject = agentId === "claude" || alt;
+  const who = inProject
+    ? (rootName ? `Message ${rootName}${agentId === "claude" ? "" : ` (${name || agentId})`}` : "Message this session")
     : `Ask ${name || agentId}`;
   return `${who}…  (@ files · / commands · Ctrl+V image · Enter to send)`;
 }

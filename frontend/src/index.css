@@ -224,3 +224,16 @@ body {
 /* agent drawer: fade the scrim + slide the panel in from the right */
 @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
 @keyframes slideInRight { from { transform: translateX(100%); } to { transform: translateX(0); } }
+
+/* ── Prism syntax tokens (chat code blocks) ───────────────────────────────────
+   prismjs was already a dependency but nothing imported it, so highlighted code
+   had no colours. Themed from the app palette so light/dark both work. */
+.token.comment, .token.prolog, .token.doctype, .token.cdata { color: rgb(var(--c-muted)); font-style: italic; }
+.token.punctuation { color: rgb(var(--c-text)); opacity: .55; }
+.token.property, .token.tag, .token.constant, .token.symbol, .token.deleted { color: rgb(var(--c-danger)); }
+.token.boolean, .token.number, .token.regex, .token.variable { color: rgb(var(--c-warn)); }
+.token.selector, .token.attr-name, .token.string, .token.char, .token.builtin, .token.inserted { color: rgb(var(--c-ok)); }
+.token.operator, .token.entity, .token.url, .token.function, .token.class-name { color: rgb(var(--c-accent)); }
+.token.atrule, .token.attr-value, .token.keyword { color: rgb(var(--c-brand)); }
+.token.important, .token.bold { font-weight: 600; }
+.token.italic { font-style: italic; }

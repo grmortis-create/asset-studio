@@ -8,6 +8,7 @@ export type TabId =
   | "workspace"
   | "workflows"
   | "chat"
+  | "plans"
   | "image"
   | "studio2d"
   | "studio3d"
@@ -78,14 +79,31 @@ interface AppState {
   pushInflight: (pid: string, m: { full: string; images: string[] }) => void;
   dropInflight: (pid: string, m: { full: string; images: string[] }) => void;
   clearInflight: (pid: string) => void;
+
+  // Settings → Plugins. null = not fetched yet, which must read as "show everything":
+  // hiding tabs for the first moment of every launch would flash the whole nav bar.
+  enabledTabs: TabId[] | null;
+  setEnabledTabs: (t: TabId[]) => void;
+  loadPlugins: () => Promise<void>;
 }
 
 let toastSeq = 1;
 
 const TAB_SLUGS: TabId[] = [
-  "dashboard", "mission", "workspace", "workflows", "chat", "image", "studio2d", "studio3d", "texture", "rig",
+  "dashboard", "mission", "workspace", "workflows", "chat", "plans", "image", "studio2d", "studio3d", "texture", "rig",
   "pipeline", "catalog", "jobs", "compare", "servers", "settings",
 ];
+// Last known plugin state, so a reload paints the right tabs immediately instead of
+// showing a disabled tab until the fetch lands.
+const TABS_LS = "studio-enabled-tabs";
+function cachedTabs(): TabId[] | null {
+  try {
+    const raw = localStorage.getItem(TABS_LS);
+    if (!raw) return null;
+    const ids = JSON.parse(raw) as string[];
+    return Array.isArray(ids) && ids.length ? (ids.filter((i) => TAB_SLUGS.includes(i as TabId)) as TabId[]) : null;
+  } catch { return null; }
+}
 export function tabFromPath(): TabId {
   if (typeof location === "undefined") return "dashboard";
   const p = location.pathname.replace(/^\/+/, "").split("/")[0];
@@ -119,6 +137,22 @@ export const useStore = create<AppState>((set, get) => ({
 
   feedJump: null,
   jumpToPrompt: (id, key) => set((s) => ({ feedJump: { id, key, nonce: (s.feedJump?.nonce || 0) + 1 } })),
+
+  enabledTabs: cachedTabs(),
+  setEnabledTabs: (t) => {
+    try { localStorage.setItem(TABS_LS, JSON.stringify(t)); } catch { /* ignore */ }
+    set({ enabledTabs: t });
+    // Standing on a tab that was just turned off would leave a blank window.
+    const cur = get().tab;
+    if (!t.includes(cur)) get().setTab("workspace");
+  },
+  loadPlugins: async () => {
+    try {
+      const { api } = await import("../api/client");
+      const r = await api.plugins();
+      get().setEnabledTabs(r.plugins.filter((p) => p.kind === "tab" && p.enabled).map((p) => p.id as TabId));
+    } catch { /* backend not up yet — the cached list stands */ }
+  },
 
   theme: getStoredTheme(),
   setTheme: (t) => {

@@ -64,13 +64,18 @@ def search(root: str = Query(...), q: str = Query("", alias="q"), limit: int = 4
 
 
 @router.get("/raw")
-def raw(path: str = Query(...)):
+def raw(path: str = Query(...), root: str = Query("")):
     # View-only byte serving (inline chat thumbnails). Uses the same resolver as reveal/open so a
     # bare filename, or a render that lives outside every project, still displays — matching what
     # the chat links already do. `run` stays strictly project-scoped via _locate().
-    rp = _guard(workspace._locate_for_view, path)
+    # `root` is the workspace the link came from: a bare name like "final.png" resolves inside its
+    # OWN project instead of the first open project that happens to contain that name.
+    rp = _guard(workspace._locate_for_view, path, root)
     mt = mimetypes.guess_type(rp.name)[0] or "application/octet-stream"
-    return FileResponse(rp, media_type=mt)
+    # The URL is the path as WRITTEN, so two different files can share one. Without an explicit
+    # policy the browser applies heuristic freshness and can keep showing the first image it
+    # cached under that URL. "no-cache" only forces revalidation — a 304 still costs nothing.
+    return FileResponse(rp, media_type=mt, headers={"Cache-Control": "no-cache"})
 
 
 @router.get("/model")

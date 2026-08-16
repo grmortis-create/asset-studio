@@ -107,9 +107,26 @@ def claude_projects_dir() -> Path:
 # isolated from the real Claude ones AND from each other. An "<engine>--" project-id prefix
 # routes every feed/live/context/rewind lookup into that universe — which is exactly what
 # makes an alternate engine's chat render identically to a Claude chat.
+# Providers the user adds in Settings → Models join this map at runtime, so a custom
+# engine gets the same isolation without a single extra line in the feed code.
 KIMI_PREFIX = "kimi--"
 QWEN_PREFIX = "qwen--"
-ALT_HOMES = {KIMI_PREFIX: "kimi-home", QWEN_PREFIX: "qwen-home"}
+BUILTIN_ALT_HOMES = {KIMI_PREFIX: "kimi-home", QWEN_PREFIX: "qwen-home"}
+ALT_HOMES = BUILTIN_ALT_HOMES      # kept for callers that only need the built-ins
+
+
+def alt_homes() -> dict[str, str]:
+    """{prefix: home dir name} for every alternate engine — built-in and user-added."""
+    out = dict(BUILTIN_ALT_HOMES)
+    try:
+        from . import chat_providers
+        for p in chat_providers.all_providers():
+            pid = str(p.get("id", ""))
+            if pid:
+                out[chat_providers.prefix(pid)] = chat_providers.home_dirname(pid)
+    except Exception:
+        pass
+    return out
 
 
 def _alt_home(dirname: str) -> Path:
@@ -118,27 +135,30 @@ def _alt_home(dirname: str) -> Path:
 
 
 def kimi_home() -> Path:
-    return _alt_home(ALT_HOMES[KIMI_PREFIX])
+    return _alt_home(BUILTIN_ALT_HOMES[KIMI_PREFIX])
 
 
 def qwen_home() -> Path:
-    return _alt_home(ALT_HOMES[QWEN_PREFIX])
+    return _alt_home(BUILTIN_ALT_HOMES[QWEN_PREFIX])
 
 
 def alt_prefix(project_id: str) -> str:
-    """The alternate-engine prefix carried by this id ('' for a normal Claude project)."""
-    for p in ALT_HOMES:
-        if project_id.startswith(p):
-            return p
-    return ""
+    """The alternate-engine prefix carried by this id ('' for a normal Claude project).
+    Longest match wins so an id like 'glm-air--' can never be swallowed by 'glm--'."""
+    best = ""
+    for p in alt_homes():
+        if project_id.startswith(p) and len(p) > len(best):
+            best = p
+    return best
 
 
 def project_dir(project_id: str) -> tuple[Path, Path, str]:
     """(projects_root, this_project_dir, bare_id) — prefix-aware. The bare id is the dir
-    name inside whichever universe (claude / kimi / qwen) the prefix selects."""
+    name inside whichever engine universe (claude / kimi / qwen / a custom one) the
+    prefix selects."""
     p = alt_prefix(project_id)
     if p:
-        root = _alt_home(ALT_HOMES[p]) / "projects"
+        root = _alt_home(alt_homes()[p]) / "projects"
         bare = project_id[len(p):]
         return root, root / bare, bare
     root = claude_projects_dir()
@@ -164,23 +184,97 @@ def _iter_head(jsonl: Path, maxlines: int = 400):
         return
 
 
+# Weight limits for one transcript line. A big line is almost always a tool_result carrying a
+# base64 screenshot the agent Read: the feed renders NOTHING for those (``_result_text`` returns
+# "" for an image block), so they are pure weight. Measured on a real project: 128 such lines held
+# 125.7 MB of a 133.5 MB transcript — 94% — and the remaining 6% carried every prompt and answer.
+# Size ALONE is not the test, because a large Read of a real file is genuine content the feed does
+# show. So a big line is only dropped when it actually looks like an image payload.
+_MAX_ENTRY_BYTES = 192 * 1024            # under this, always keep
+_HARD_ENTRY_BYTES = 4 * 1024 * 1024      # over this, drop whatever it is (nothing renders it)
+_IMG_MARKS = (b'"type": "image"', b'"type":"image"', b"base64")
+
+
+def _is_ballast(raw: bytes) -> bool:
+    """Is this oversized line an embedded image rather than readable content?
+    A substring scan over a megabyte is a C-level memchr — cheap next to parsing it."""
+    n = len(raw)
+    if n <= _MAX_ENTRY_BYTES:
+        return False
+    if n > _HARD_ENTRY_BYTES:
+        return True
+    return any(m in raw for m in _IMG_MARKS)
+
+_LINE_IDX: dict[str, dict] = {}      # path -> {"at": bytes indexed, "lines": [(offset, length)]}
+_LINE_IDX_MAX = 8
+
+
+def _useful_lines(p: Path, size: int) -> list[tuple[int, int]]:
+    """(offset, length) of every line worth parsing, built ONCE per file and then extended.
+
+    Only the bytes appended since the last call are scanned, so an active session costs the size
+    of its new messages, not the size of its transcript."""
+    key = str(p)
+    st = _LINE_IDX.get(key)
+    if st is None or st["at"] > size:            # new file, or rotated/truncated → start over
+        st = {"at": 0, "lines": []}
+    if size > st["at"]:
+        try:
+            with open(p, "rb") as fh:
+                fh.seek(st["at"])
+                pos = st["at"]
+                for raw in fh:
+                    if not raw.endswith(b"\n"):
+                        break                    # half-written final line — re-read it next time
+                    n = len(raw)
+                    if raw.strip() and not _is_ballast(raw):
+                        st["lines"].append((pos, n))
+                    pos += n
+                st["at"] = pos
+        except OSError:
+            return st["lines"]
+    if key not in _LINE_IDX and len(_LINE_IDX) >= _LINE_IDX_MAX:
+        _LINE_IDX.clear()
+    _LINE_IDX[key] = st
+    return st["lines"]
+
+
 def _tail_entries(jsonl: Path, kb: int = 96) -> list[dict]:
+    """The newest entries, budgeting on USEFUL bytes instead of raw file bytes.
+
+    Seeking back `kb` raw kilobytes assumed a transcript is mostly conversation. It is not: one
+    screenshot the agent Read is a single ~1.2 MB line, and a project with a few dozen of them is
+    almost entirely image payload. The old budget therefore bought almost no history — a 133 MB
+    transcript holding 10 prompts showed ONE, and the rest looked deleted. Skipping the oversized
+    lines (which display as nothing anyway) makes the same budget reach far further back."""
     try:
-        sz = jsonl.stat().st_size
-        with open(jsonl, "rb") as fh:
-            fh.seek(max(0, sz - kb * 1024))
-            data = fh.read().decode("utf-8", "ignore")
+        size = jsonl.stat().st_size
     except OSError:
         return []
-    out = []
-    for line in data.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            out.append(json.loads(line))
-        except Exception:
-            pass
+    idx = _useful_lines(jsonl, size)
+    budget = kb * 1024
+    want: list[tuple[int, int]] = []
+    total = 0
+    for off, n in reversed(idx):
+        want.append((off, n))
+        total += n
+        if total >= budget:
+            break
+    want.reverse()
+    out: list[dict] = []
+    try:
+        with open(jsonl, "rb") as fh:
+            for off, n in want:
+                fh.seek(off)
+                line = fh.read(n).strip()
+                if not line:
+                    continue
+                try:
+                    out.append(json.loads(line))
+                except Exception:
+                    pass
+    except OSError:
+        pass
     return out
 
 

@@ -835,8 +835,22 @@ _ALT_ENGINES = {
 }
 
 
+def _alt_engine(prefix: str) -> dict:
+    """Engine spec for a prefix — built-in first, then whatever the user added in
+    Settings → Models. Raises KeyError for an unknown prefix, like the dict it replaced."""
+    spec = _ALT_ENGINES.get(prefix)
+    if spec:
+        return spec
+    from . import chat_providers
+    spec = chat_providers.engines().get(prefix)
+    if not spec:
+        raise KeyError(prefix)
+    dirname = str(spec["home_dirname"])
+    return {**spec, "home": lambda d=dirname: mission._alt_home(d)}
+
+
 def _alt_model(prefix: str, model: str) -> str:
-    spec = _ALT_ENGINES[prefix]
+    spec = _alt_engine(prefix)
     return model if (model and model != "default") else str(settings.get(spec["setting"], spec["default_model"]))
 
 
@@ -861,7 +875,7 @@ def _alt_identity_note(prefix: str, model: str) -> str:
     """Claude Code's built-in system prompt states "You are Claude Code" — an alternate engine
     dutifully repeats it and tells the user it is Claude, which is exactly how a Qwen answer gets
     mistaken for a Claude one. Correct ONLY the identity; everything else about the harness is true."""
-    spec = _ALT_ENGINES[prefix]
+    spec = _alt_engine(prefix)
     m = _alt_model(prefix, model)
     return (f"IDENTITY CORRECTION: you are NOT Claude and NOT made by Anthropic. This CLI harness is "
             f"Anthropic's Claude Code, but the model actually serving this conversation is {m}, made by "
@@ -877,12 +891,16 @@ def _alt_env(prefix: str, model: str) -> dict:
     engine's sessions/context/usage never mix with the real Claude ones. The model rides
     ANTHROPIC_MODEL because the CLI's --model validates against Anthropic ids."""
     from . import keychain
-    spec = _ALT_ENGINES[prefix]
+    spec = _alt_engine(prefix)
     key = keychain.get_key(str(spec["key"])) or ""
     home = spec["home"]()          # type: ignore[operator]
     home.mkdir(parents=True, exist_ok=True)
     m = _alt_model(prefix, model)
-    return {
+    # A local engine (Ollama, LM Studio) has no key, but the CLI refuses to start without
+    # some token — send a placeholder. The bridge ignores it and uses the stored key, if any.
+    if not key and str(spec.get("protocol", "")) == "openai":
+        key = "studio-local"
+    env = {
         "CLAUDE_CONFIG_DIR": str(home),
         "ANTHROPIC_BASE_URL": str(spec["base"]),
         "ANTHROPIC_AUTH_TOKEN": key,
@@ -890,6 +908,13 @@ def _alt_env(prefix: str, model: str) -> dict:
         "ANTHROPIC_MODEL": m,
         "ANTHROPIC_SMALL_FAST_MODEL": m,
     }
+    # The CLI does not recognise a third-party model id, so it assumes a 200k window and
+    # auto-compacts there — throwing away context a 1M-window model could still hold.
+    # Telling it the real number is the documented fix for exactly this warning.
+    window = int(spec.get("context_window") or 0)
+    if window > 0:
+        env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(window)
+    return env
 
 
 def _kimi_env(model: str) -> dict:   # kept for existing call sites
@@ -905,6 +930,26 @@ _ALT_AGENTS = {
              "Qwen needs a DashScope API key — add it in Settings → API Keys → "
              "'Alibaba DashScope / Qwen' (get one at dashscope-intl.console.aliyun.com)."),
 }
+
+
+def alt_agent(agent_id: str) -> Optional[tuple[str, str, str]]:
+    """(session-universe prefix, keychain key, 'add a key' message) for an alternate
+    engine — built-in or user-added — or None if this id is not one.
+
+    A local OpenAI-protocol engine needs no key at all, so it reports no requirement.
+    """
+    built = _ALT_AGENTS.get(agent_id)
+    if built:
+        return built
+    from . import chat_providers
+    p = chat_providers.get(agent_id)
+    if not p:
+        return None
+    local = str(p.get("base_url", "")).startswith(("http://127.0.0.1", "http://localhost", "http://0.0.0.0"))
+    need = "" if local else (
+        f"{p.get('name') or agent_id} needs an API key — add it in Settings → Models → "
+        f"{p.get('name') or agent_id}" + (f" (get one at {p['key_url']})" if p.get("key_url") else "."))
+    return (chat_providers.prefix(agent_id), chat_providers.key_name(agent_id), need)
 
 
 _BTW_CARRY_MAX_AGE = 1800.0   # don't resurrect a note older than 30 min (stale crash leftover)
@@ -1482,7 +1527,20 @@ def _run_one_companion(project_id: str, cwd: str, user_message: str, peer_resp: 
                        comp: str, model: str, effort: str, permission_mode: str) -> None:
     from . import agents
     set_companion(project_id, comp, "(reviewing…)", running=True)
-    exe = agents.detect(comp)
+    # An alternate engine (Kimi, Qwen, a user-added provider) IS the claude CLI, pointed at
+    # another endpoint — build_args has no entry for it, so route it explicitly.
+    alt = alt_agent(comp)
+    env = None
+    if alt:
+        prefix, keyname, need_key = alt
+        from . import keychain
+        if need_key and not keychain.has_key(keyname):
+            set_companion(project_id, comp, f"[{need_key}]", running=False)
+            return
+        exe = agents.detect("claude")
+        env = {**os.environ, **_alt_env(prefix, model)}
+    else:
+        exe = agents.detect(comp)
     if not exe:
         sp = agents.spec(comp) or {}
         set_companion(project_id, comp,
@@ -1490,14 +1548,18 @@ def _run_one_companion(project_id: str, cwd: str, user_message: str, peer_resp: 
                       f"{sp.get('install_cmd', '')}]", running=False)
         return
     prompt = _companion_prompt(user_message, peer_resp, comp)
-    args = agents.build_args(comp, exe, prompt, cwd, model=model, effort=effort, permission_mode=permission_mode)
+    if alt:
+        args = [exe, "--print", "--permission-mode", permission_mode or "default", prompt]
+    else:
+        args = agents.build_args(comp, exe, prompt, cwd, model=model, effort=effort,
+                                 permission_mode=permission_mode)
     nf = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     try:
         # stdin MUST be closed: codex reads the prompt from stdin when one is attached
         # ("Reading additional input from stdin..."), so an inherited stdin hangs the
         # co-run until the 15-minute timeout instead of answering.
         r = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=900,
-                           stdin=subprocess.DEVNULL, creationflags=nf)
+                           stdin=subprocess.DEVNULL, creationflags=nf, env=env)
         text = (r.stdout or "").strip()
         if r.returncode != 0 and (r.stderr or "").strip():
             text = (text + "\n\n[stderr] " + r.stderr.strip()).strip()
@@ -1546,7 +1608,7 @@ def send(
     if images:
         refs = "\n".join(f"  {i + 1}. {p}" for i, p in enumerate(images))
         message = (message.strip() + "\n\nAttached screenshot(s) — please Read these image files:\n" + refs).strip()
-    if thinking and agent in ("claude", "kimi", "qwen"):
+    if thinking and (agent == "claude" or alt_agent(agent)):
         message = (message.strip() + "\n\nultrathink").strip()  # max extended-thinking budget
     if not message.strip():
         return {"ok": False, "error": "empty message"}
@@ -1555,10 +1617,11 @@ def send(
     # API, in an isolated session universe (the "<engine>--" id prefix). After this remap the whole
     # streaming/feed/live/effort/btw pipeline below is reused verbatim — which is why an alternate
     # engine's messages render in the feed exactly like Claude's.
-    if agent in _ALT_AGENTS:
+    alt = alt_agent(agent)
+    if alt:
         from . import keychain
-        prefix, keyname, need_key_err = _ALT_AGENTS[agent]
-        if not keychain.has_key(keyname):
+        prefix, keyname, need_key_err = alt
+        if need_key_err and not keychain.has_key(keyname):
             return {"ok": False, "needs_install": True, "agent": agent, "error": need_key_err}
         project_id = prefix + project_id
         agent = "claude"

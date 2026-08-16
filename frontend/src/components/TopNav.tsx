@@ -48,12 +48,13 @@ function UsageMeter() {
 }
 
 // Top buttons are text-only (no icons) with short labels; the full name shows on hover.
-const TABS: { id: TabId; label: string; short?: string }[] = [
+const ALL_TABS: { id: TabId; label: string; short?: string }[] = [
   { id: "dashboard", label: "Dashboard" },
   { id: "mission", label: "Mission Control", short: "Control" },
   { id: "workspace", label: "Workspace" },
   { id: "workflows", label: "Workflows" },
   { id: "chat", label: "Ask AI" },
+  { id: "plans", label: "Plans" },
   { id: "image", label: "Image" },
   { id: "studio2d", label: "2D Studio", short: "2D" },
   { id: "studio3d", label: "3D Studio", short: "3D" },
@@ -69,6 +70,10 @@ const TABS: { id: TabId; label: string; short?: string }[] = [
 
 export default function TopNav() {
   const { tab, setTab, jobs, missionFont, setMissionFont, wsFont, setWsFont } = useStore();
+  const enabledTabs = useStore((s) => s.enabledTabs);
+  // Settings → Plugins decides what's here. Before the list has loaded (null) show
+  // everything, so the bar never flashes half-empty on launch.
+  const TABS = enabledTabs ? ALL_TABS.filter((t) => enabledTabs.includes(t.id)) : ALL_TABS;
   const running = activeJobs(jobs).length;
   // feed text-size stepper: shows on Mission Control + Workspace; each has its own size
   const showFont = tab === "mission" || tab === "workspace";

@@ -81,6 +81,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "cc_autolearn": True,
     # inject the persistent auto-memory (MEMORY.md) on sends; OFF = tell Claude not to read/use/update it.
     "cc_memory": True,
+    # active output style — a system-prompt overlay that changes HOW Claude writes, never what it may
+    # do. Claude Code's own ~/.claude/output-styles/<id>.md format, so a style set here is the same one
+    # `/output-style` uses in a terminal. "" = off (Claude's default voice). Bundled: "asd-ste100".
+    "cc_output_style": "",
     # surface graphify: when ON, Claude is told a queryable knowledge graph exists for the project and to
     # prefer `graphify query` over broad grep/read (self-heals: installs graphifyy on first use if missing).
     # ON by default — re-discovery (re-grepping what's already mapped) is the #1 token sink on code
@@ -92,6 +96,19 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_compact_at": 0.92,
     # context window in tokens; 0 = auto (200k, or 1M if a session exceeds 200k)
     "context_window": 0,
+    # browser used by the workspace "open in browser" button. Blank = auto-detect Chrome on any
+    # drive, then fall back to the OS default. May be the exe or the folder that holds it.
+    "chrome_path": "",
+    # feature toggles from Settings → Plugins: {tab_id: bool}. Absent = on, so a tab added by a
+    # newer build never disappears because an older settings file has not heard of it.
+    # Background helpers keep their own keys (cc_graphify, cc_autolearn…) and are listed there too.
+    "plugins": {},
+    # microphone button in the chat box (local Whisper). Off = the button is hidden and the
+    # model is never loaded, so it holds no GPU memory.
+    "voice_enabled": True,
+    # move automation browser windows that open themselves off the main screen (the sweeper
+    # re-reads this every tick, so the toggle takes effect without a restart)
+    "sweep_browser_windows": True,
     # cost tracking ledger settings
     "currency": "USD",
     "web_size_budget_kb": 5000,
