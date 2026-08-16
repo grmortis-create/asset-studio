@@ -64,6 +64,18 @@ def claude_status():
     return cc_session.status()
 
 
+@router.get("/projects/{project_id}/speed")
+def project_speed(project_id: str, limit: int = 400, all_projects: bool = False):
+    """Output tokens per second: live for the current turn, plus every finished turn grouped by
+    model and effort — so 'is Fable faster than Opus at max?' is a number, not a guess."""
+    from .. import speed
+    live = cc_session.live_state(project_id)
+    return {"live": {"working": bool(live.get("working")), "tps": live.get("tps", 0.0),
+                     "tokens": live.get("tokens", 0), "gen_s": live.get("gen_s", 0.0),
+                     "elapsed": live.get("elapsed", 0.0), "model": live.get("model", "")},
+            **speed.summary("" if all_projects else project_id, limit)}
+
+
 @router.get("/agents")
 def agents_list():
     """Installed/available AI coding agents (Claude, Codex, Gemini, Cursor…)."""

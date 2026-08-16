@@ -48,6 +48,7 @@ import { ContextMeter } from "../components/ContextMeter";
 import { ChatComposer } from "../components/ChatComposer";
 import { WorkingPulse } from "../components/WorkingPulse";
 import { ModelBadge } from "../components/ModelBadge";
+import { SpeedMeter } from "../components/SpeedMeter";
 import { CodeEditor } from "../components/CodeEditor";
 import ModelViewer from "../components/ModelViewer";
 
@@ -930,7 +931,8 @@ export default function Workspace() {
                   )}
                 </div>
               )}
-              {activeRoot?.id && <ContextMeter projectId={feedId} className="ml-auto" onCompact={compactNow} refreshSignal={ctxNonce} />}
+              {activeRoot?.id && <SpeedMeter projectId={feedId} className="ml-auto" />}
+              {activeRoot?.id && <ContextMeter projectId={feedId} className="ml-1" onCompact={compactNow} refreshSignal={ctxNonce} />}
             </div>
             {activeRoot
               ? <SessionFeed id={feedId} rootPath={activeRoot?.path || ""} active fast onAnswer={answerQuestion} font={wsFont}

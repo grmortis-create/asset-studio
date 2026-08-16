@@ -118,6 +118,14 @@ export const api = {
   wsStartDev: (path: string) =>
     req<{ ok: boolean; url?: string; script?: string; error?: string; log?: string[] }>(
       "/api/workspace/dev-server", { method: "POST", body: JSON.stringify({ path }) }),
+  // output tokens per second: live for the current turn + every finished turn by model/effort
+  missionSpeed: (projectId: string, allProjects = false) =>
+    req<{
+      live: { working: boolean; tps: number; tokens: number; gen_s: number; elapsed: number; model: string };
+      by_model: { model: string; effort: string; turns: number; tokens: number; gen_s: number; tps: number; best: number }[];
+      recent: { ts: number; model_short: string; effort: string; tokens: number; gen_s: number; wall_s: number; tps: number; wall_tps: number }[];
+      turns: number;
+    }>(`/api/mission/projects/${encodeURIComponent(projectId)}/speed${allProjects ? "?all_projects=true" : ""}`),
   missionTodos: (projectId: string) =>
     req<{ todos: { content: string; status: string; active_form: string }[]; ts?: string; done: number; total: number }>(
       `/api/mission/projects/${encodeURIComponent(projectId)}/todos`),

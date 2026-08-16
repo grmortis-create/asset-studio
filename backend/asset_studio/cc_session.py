@@ -56,6 +56,9 @@ class _Live:
                  "outstanding", "turn_active", "lock", "alive", "last_write", "last_result",
                  # live progress (from --include-partial-messages): real-time tokens + activity
                  "turn_committed", "cur_tokens", "cur_chars", "activity", "turn_started",
+                 # generation-only timing: tokens/second means nothing measured over a turn
+                 # that spent two minutes inside a tool, so only message windows are clocked
+                 "gen_s", "msg_started", "turn_model", "turn_msgs",
                  # live streaming of the visible answer + the per-block token baseline + block kind
                  "cur_text", "cur_block_base", "cur_kind",
                  # True while the current turn is a /compact (so the UI shows "Compacting…")
@@ -83,6 +86,10 @@ class _Live:
         self.cur_chars = 0           # chars streamed this block (live token estimate = chars//4)
         self.activity = ""           # what Claude is doing this instant (Thinking / Editing …)
         self.turn_started = 0.0      # epoch when the current turn began (for a live elapsed timer)
+        self.gen_s = 0.0             # seconds this turn spent actually generating
+        self.msg_started = 0.0       # epoch of the message being generated right now
+        self.turn_model = ""         # the model that ACTUALLY served this turn
+        self.turn_msgs = 0
         self.cur_text = ""           # the visible answer text streaming RIGHT NOW (text_delta)
         self.cur_block_base = 0      # cur_tokens banked when this content block started
         self.cur_kind = ""           # current content-block type: thinking / text / tool_use
@@ -639,6 +646,10 @@ def _live_progress(live: "_Live", typ: str, ev: dict) -> None:
             e = ev.get("event") or {}
             et = e.get("type")
             if et == "message_start":
+                live.msg_started = time.time()          # a generation window opens
+                m = (e.get("message") or {}).get("model")
+                if m:
+                    live.turn_model = str(m)            # what the endpoint really served
                 live.cur_chars = 0
                 live.cur_text = ""
                 live.cur_kind = ""
@@ -679,6 +690,10 @@ def _live_progress(live: "_Live", typ: str, ev: dict) -> None:
                 if u.get("output_tokens") is not None:
                     live.cur_tokens = int(u.get("output_tokens") or 0)   # snap to the EXACT count
             elif et == "message_stop":
+                if live.msg_started:
+                    live.gen_s += time.time() - live.msg_started
+                    live.msg_started = 0.0
+                live.turn_msgs += 1
                 live.turn_committed += live.cur_tokens   # message done → bank the exact count
                 live.cur_tokens = 0
                 live.cur_chars = 0
@@ -708,8 +723,15 @@ def live_state(project_id: str) -> dict:
         # (the full text lands in the transcript when the message completes)
         text = "" if compacting else (live.cur_text[-6000:] if busy else "")
         kind = live.cur_kind if busy else ""
+        # Generation-only seconds: banked windows plus the one open right now. Dividing by
+        # `elapsed` instead would rate a model by how slow its TOOLS were.
+        gen = live.gen_s + ((time.time() - live.msg_started) if live.msg_started else 0.0)
+        model = live.turn_model
+    tps = round(tokens / gen, 1) if (busy and gen > 0.4 and tokens > 0) else 0.0
     return {"working": busy, "tokens": int(tokens), "activity": activity, "compacting": compacting,
-            "elapsed": round(elapsed, 1), "text": text, "kind": kind}
+            "elapsed": round(elapsed, 1), "text": text, "kind": kind,
+            # live output speed — what the model is actually producing per second right now
+            "tps": tps, "gen_s": round(gen, 1), "model": model}
 
 
 def _publish_live(live: "_Live", force: bool = False) -> None:
@@ -765,11 +787,29 @@ def _live_reader(live: "_Live") -> None:
                     live.turn_active = False   # turn finished
                     live.last_result = time.time()   # busy clears unless a newer write is pending
                     live.turn_committed += live.cur_tokens   # bank any uncommitted live tokens
+                    if live.msg_started:                     # a window left open by an aborted message
+                        live.gen_s += time.time() - live.msg_started
+                        live.msg_started = 0.0
+                    turn = {"tokens": live.turn_committed, "gen_s": live.gen_s,
+                            "wall_s": max(0.0, live.last_result - live.turn_started),
+                            "model": live.turn_model or (live.sig[2] if len(live.sig) > 2 else ""),
+                            "effort": (live.sig[5] if len(live.sig) > 5 else "default"),
+                            "msgs": live.turn_msgs, "compacting": bool(live.compacting)}
                     live.cur_tokens = 0
                     live.cur_text = ""
                     live.cur_kind = ""
                     live.compacting = False
                     live.activity = ""
+                # how fast this model/effort really is — recorded per turn so the numbers can be
+                # compared later. A /compact is excluded: it is one long internal op, not a reply.
+                if not turn["compacting"]:
+                    try:
+                        from . import speed
+                        speed.record(live.project_id, str(turn["model"]), str(turn["effort"]),
+                                     int(turn["tokens"]), float(turn["gen_s"]),
+                                     float(turn["wall_s"]), int(turn["msgs"]))
+                    except Exception:
+                        pass
                 # A turn error MIGHT be auth — but it's just as likely a 429, a tool failure, a refusal,
                 # or code the user is writing that merely mentions "401"/"unauthorized". NEVER pop the
                 # login modal from turn text; if it looks auth-ish, VERIFY against the real account and
@@ -1036,6 +1076,10 @@ def _write_msg(live: "_Live", text: str, compact: bool = False) -> bool:
                 live.turn_started = live.last_write   # so "Thinking… 3s" shows during the pre-output
                 live.activity = "Thinking"            # load phase, before any tokens stream
                 live.turn_committed = 0
+                live.gen_s = 0.0
+                live.msg_started = 0.0
+                live.turn_model = ""
+                live.turn_msgs = 0
                 live.cur_tokens = 0
                 live.cur_chars = 0
                 live.cur_block_base = 0
