@@ -457,9 +457,30 @@ def refresh(workspace_path: str) -> bool:
         return False         # this build is skipped — the next refresh after install completes builds
     now = time.time()
     with _LOCK:
-        st = _state.setdefault(ws, {"running": False, "last": 0.0})
+        st = _state.setdefault(ws, {"running": False, "last": 0.0, "pending": False})
         if st["running"] or (now - st["last"]) < _MIN_INTERVAL:
+            # The rate limit used to DROP the request, so the last change in a burst never got
+            # built: deleting a file right after creating one left the deleted symbol in the graph
+            # until something unrelated triggered a rebuild. A graph that confidently points at a
+            # file that no longer exists is worse than a slightly late one, so the request is
+            # remembered and run once the interval passes. One follow-up, not a queue.
+            if not st.get("pending"):
+                st["pending"] = True
+                delay = max(0.5, _MIN_INTERVAL - (now - st["last"]) + 0.5)
+                threading.Timer(delay, _run_pending, args=(ws,)).start()
             return False
         st["running"] = True
+        st["pending"] = False
     threading.Thread(target=_run, args=(ws,), daemon=True).start()
     return True
+
+
+def _run_pending(ws: str) -> None:
+    """Run the build that the rate limit deferred, if nothing else has run it meanwhile."""
+    with _LOCK:
+        st = _state.setdefault(ws, {"running": False, "last": 0.0, "pending": False})
+        st["pending"] = False
+        if st["running"]:
+            return
+        st["running"] = True
+    threading.Thread(target=_run, args=(ws,), daemon=True).start()
