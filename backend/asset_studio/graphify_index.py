@@ -13,6 +13,7 @@ piles up. graphify's own detector skips ``node_modules`` / ``.venv`` / ``data`` 
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -20,7 +21,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from .config import DATA_DIR
 
@@ -55,8 +56,14 @@ from graphify.export import to_json
 # average line length). A workspace .graphifyignore (gitignore-ish globs) can add more.
 _SKIP_DIRS = {"vendor", "vendored", "third_party", "third-party", "thirdparty", "external",
               "externals", "bower_components", "jspm_packages", "site-packages", ".next",
-              ".nuxt", ".svelte-kit", ".output", "coverage", "minified", "__pycache__"}
-_SKIP_NAME = re.compile(r"\.(min|bundle|chunk|vendor)\.(js|mjs|cjs|css)$", re.I)
+              ".nuxt", ".svelte-kit", ".output", "coverage", "minified", "__pycache__",
+              # BUILT OUTPUT. A bundle is the same code again with the names destroyed, so it
+              # both doubles the graph and poisons it: searching a real symbol returned "P", "N",
+              # "I" out of deploy/public/.../brainrots-BfRVxtfb.js instead of the source.
+              "dist", "build", "out", "deploy", "_site", "release", "win-unpacked", "target"}
+_SKIP_NAME = re.compile(r"\.(min|bundle|chunk|vendor)\.(js|mjs|cjs|css)$"
+                        # Vite/Rollup/webpack emit a content hash: brainrots-BfRVxtfb.js
+                        r"|-[A-Za-z0-9_-]{8,}\.(js|mjs|cjs|css)$", re.I)
 
 def _load_ignore(root):
     pats = []
@@ -105,7 +112,7 @@ def _skip(p, root, ignore):
         return False
     if size > 1500000:                        # a >1.5 MB single source file is a built/bundled artifact
         return True
-    if size > 30000 and _minified(p):
+    if size > 8000 and _minified(p):
         return True
     return False
 
@@ -138,6 +145,149 @@ rep = generate(G, comm, coh, labels, gods, surp, det, {"input": 0, "output": 0},
 (out / "GRAPH_REPORT.md").write_text(rep, encoding="utf-8")
 print("ok", G.number_of_nodes(), "nodes", G.number_of_edges(), "edges", "dropped", dropped, "vendored/built")
 """
+
+
+# ---------------------------------------------------------------------------
+# Querying the graph — the part that was missing
+# ---------------------------------------------------------------------------
+# The graph is only useful if ASKING it is cheap. graph.json is ~2.4 MB here, which is ~475k
+# tokens: reading it costs half a context window, so "read graph.json" was the most expensive
+# action available and grep beat it every time. Loading it SERVER-side costs nothing, and the
+# answer to a real question ("where is find_entries, what calls it") is a few hundred tokens.
+_GRAPH_CACHE: dict[str, Any] = {"key": None, "data": None}
+
+
+def _graph_path(root: str) -> Path:
+    return Path(root) / "graphify-out" / "graph.json"
+
+
+def _load(root: str) -> Optional[dict]:
+    p = _graph_path(root)
+    try:
+        st = p.stat()
+        key = (str(p), st.st_mtime, st.st_size)
+    except OSError:
+        return None
+    if _GRAPH_CACHE["key"] == key:
+        return _GRAPH_CACHE["data"]        # type: ignore[return-value]
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    nodes = data.get("nodes") or []
+    # networkx node-link format calls edges "links" — reading data["edges"] returns nothing and
+    # makes a perfectly good graph look empty.
+    links = data.get("links") or data.get("edges") or []
+    by_id = {str(n.get("id")): n for n in nodes}
+    out_e: dict[str, list] = {}
+    in_e: dict[str, list] = {}
+    for l in links:
+        s, t = str(l.get("source")), str(l.get("target"))
+        out_e.setdefault(s, []).append(l)
+        in_e.setdefault(t, []).append(l)
+    data = {"nodes": nodes, "links": links, "by_id": by_id, "out": out_e, "in": in_e}
+    _GRAPH_CACHE["key"], _GRAPH_CACHE["data"] = key, data
+    return data
+
+
+def _brief(n: dict) -> dict:
+    """A node in the fewest tokens that still lets you open the code."""
+    return {"name": n.get("label") or n.get("id"),
+            "at": f"{n.get('source_file', '')}:{str(n.get('source_location', '')).lstrip('L')}".rstrip(":"),
+            "id": n.get("id")}
+
+
+def query(root: str, q: str = "", to: str = "", limit: int = 12) -> dict:
+    """Answer one question about the code graph, small enough to paste into a prompt.
+
+    ``q`` alone      → where that symbol is, what it uses, what uses it.
+    ``q`` + ``to``   → a shortest path between two symbols (how A reaches B).
+    no ``q``         → a map of the codebase: size plus the most connected nodes.
+    """
+    g = _load(root)
+    if g is None:
+        # Self-healing: asking a project that has never been indexed STARTS the build instead of
+        # just refusing. "Graphify should always work in every project" only holds if the first
+        # question triggers it — a workspace the user never opened in the Studio would otherwise
+        # answer "no graph" forever. Fire-and-forget; it is debounced and rate-limited.
+        started = False
+        try:
+            from .config import settings
+            if settings.get("cc_graphify", True) and Path(root).is_dir():
+                started = bool(refresh(root))
+        except Exception:
+            pass
+        return {"ok": False, "building": started,
+                "error": ("no graph for this project yet — a build has just been started, try again "
+                          "in a minute; grep in the meantime" if started else
+                          "no graph yet for this project")}
+    nodes, by_id, out_e, in_e = g["nodes"], g["by_id"], g["out"], g["in"]
+    if not q:
+        deg = sorted(nodes, key=lambda n: len(out_e.get(str(n.get("id")), []))
+                     + len(in_e.get(str(n.get("id")), [])), reverse=True)
+        files: dict[str, int] = {}
+        for n in nodes:
+            f = str(n.get("source_file") or "")
+            if f:
+                files[f] = files.get(f, 0) + 1
+        return {"ok": True, "nodes": len(nodes), "links": len(g["links"]),
+                "files": len(files),
+                "biggest_files": [{"file": f, "symbols": c} for f, c in
+                                  sorted(files.items(), key=lambda kv: -kv[1])[:10]],
+                "most_connected": [_brief(n) for n in deg[:12]]}
+
+    ql = q.lower().strip()
+    hits = [n for n in nodes
+            if ql in str(n.get("label", "")).lower() or ql in str(n.get("id", "")).lower()]
+    if not hits:                                   # fall back to file-path matching
+        hits = [n for n in nodes if ql in str(n.get("source_file", "")).lower()][:limit]
+    if not hits:
+        return {"ok": True, "q": q, "matches": [], "hint": "nothing by that name in the graph"}
+    hits.sort(key=lambda n: len(str(n.get("label", ""))))
+
+    if to:
+        tl = to.lower().strip()
+        goals = {str(n.get("id")) for n in nodes
+                 if tl in str(n.get("label", "")).lower() or tl in str(n.get("id", "")).lower()}
+        if not goals:
+            return {"ok": True, "q": q, "to": to, "path": [], "hint": f"no node matching {to!r}"}
+        from collections import deque
+        start = str(hits[0].get("id"))
+        prev: dict[str, Optional[str]] = {start: None}
+        dq = deque([start])
+        found = None
+        while dq:
+            cur = dq.popleft()
+            if cur in goals:
+                found = cur
+                break
+            for l in out_e.get(cur, []) + in_e.get(cur, []):
+                for nxt in (str(l.get("target")), str(l.get("source"))):
+                    if nxt not in prev:
+                        prev[nxt] = cur
+                        dq.append(nxt)
+        if not found:
+            return {"ok": True, "q": q, "to": to, "path": [], "hint": "no connection found"}
+        chain, cur = [], found
+        while cur is not None:
+            chain.append(cur)
+            cur = prev[cur]
+        chain.reverse()
+        return {"ok": True, "q": q, "to": to,
+                "path": [_brief(by_id[c]) for c in chain if c in by_id]}
+
+    top = str(hits[0].get("id"))
+    uses = [by_id[str(l.get("target"))] for l in out_e.get(top, [])[:limit]
+            if str(l.get("target")) in by_id]
+    used_by = [by_id[str(l.get("source"))] for l in in_e.get(top, [])[:limit]
+               if str(l.get("source")) in by_id]
+    same_file = [n for n in nodes
+                 if n.get("source_file") == hits[0].get("source_file") and n is not hits[0]][:limit]
+    return {"ok": True, "q": q,
+            "matches": [_brief(n) for n in hits[:limit]],
+            "uses": [_brief(n) for n in uses],
+            "used_by": [_brief(n) for n in used_by],
+            "same_file": [_brief(n) for n in same_file]}
 
 
 def _pipx_venvs_dir() -> Optional[Path]:

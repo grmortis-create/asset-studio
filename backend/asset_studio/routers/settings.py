@@ -108,6 +108,17 @@ def list_output_styles():
             "styles": output_styles.list_styles()}
 
 
+@router.get("/graphify/query")
+def graphify_query(root: str, q: str = "", to: str = "", limit: int = 12):
+    """Ask the code graph a question and get an answer small enough to work with.
+
+    This exists because reading graph.json is ~475k tokens on a real project — half a context
+    window — so the graph was technically available and practically unusable. A query costs a
+    few hundred tokens: where a symbol is, what it uses, what uses it, or a path between two."""
+    from .. import graphify_index
+    return graphify_index.query(root, q=q, to=to, limit=limit)
+
+
 @router.get("/graphify/status")
 def graphify_status():
     """Is graphify usable, and is a background install running / did it fail — for the toggle UI."""

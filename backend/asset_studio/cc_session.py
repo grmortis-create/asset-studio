@@ -359,20 +359,33 @@ def _graphify_note() -> str:
     installing graphify (background, zero-token, no pipx/PATH) — so this note steers Claude to USE
     the graph (reading graph.json needs no CLI at all), NOT to install anything itself (that pipx
     self-install was the thing that silently failed on fresh PCs)."""
+    host = str(settings.get("host") or "127.0.0.1")
+    if host in ("0.0.0.0", "::"):
+        host = "127.0.0.1"
+    base = f"http://{host}:{settings.get('port') or 8777}/api/graphify/query"
     return (
-        "GRAPHIFY is enabled for this project: the Studio maintains a queryable code knowledge-graph at "
-        "`graphify-out/graph.json` (+ GRAPH_REPORT.md) at the workspace root and rebuilds it in the "
-        "background as code changes. PREFER it over broad grepping/reading to locate code, symbols, and how "
-        "things connect — far cheaper on context. **Read `graphify-out/graph.json` directly** (always works, "
-        "no tooling needed); if the `graphify` CLI happens to be on PATH you may also use `graphify explain "
-        "\"<node>\"` / `graphify path \"A\" \"B\"`. If graph.json isn't there yet, the Studio is still building "
-        "it (the first build after enabling can take a minute — on a fresh machine it's installing graphify "
-        "in the background first); grep meanwhile and switch to the graph once it appears. Do NOT pip/pipx-"
-        "install graphify yourself — the Studio handles that. "
-        "PROPAGATE TO AGENTS: subagents and Workflow agents do NOT inherit this note — when you delegate "
-        "(Task tool or Workflow scripts), tell each agent in its prompt to read `graphify-out/graph.json` "
-        "(or use `graphify query/explain/path`) to locate code instead of broad grep/read sweeps. This is "
-        "where the biggest token savings are: a fan-out of N agents each re-discovering the repo is N× the waste."
+        "GRAPHIFY — USE IT FIRST, BEFORE ANY GREP OR GLOB, TO LOCATE CODE.\n"
+        "This project has a live code knowledge-graph that the Studio keeps current in the background. "
+        "Querying it is a single cheap curl; it answers 'where is X', 'what calls X', 'what does X use', "
+        "and 'how does A reach B' with exact file:line.\n"
+        f"  curl -s --get '{base}' --data-urlencode 'root=<ABSOLUTE WORKSPACE PATH>' "
+        "--data-urlencode 'q=<symbol or file>'\n"
+        f"  curl -s --get '{base}' --data-urlencode 'root=<PATH>' --data-urlencode 'q=<A>' "
+        "--data-urlencode 'to=<B>'      # shortest path between two symbols\n"
+        f"  curl -s --get '{base}' --data-urlencode 'root=<PATH>'                      "
+        "# a map: size, biggest files, most-connected symbols\n"
+        "A query costs a few hundred tokens and returns in milliseconds.\n"
+        "DO NOT read `graphify-out/graph.json` yourself — it is MEGABYTES (hundreds of thousands of "
+        "tokens) and reading it is far more expensive than the grep you were avoiding. That file is the "
+        "server's data, not something to open. Query the endpoint instead.\n"
+        "Use it for: finding a function/class/component, seeing a symbol's callers before changing it, "
+        "and orienting in an unfamiliar area. Grep is still right for string/content searches (an error "
+        "message, a TODO, a config value) — the graph indexes SYMBOLS, not arbitrary text.\n"
+        "If a query returns no graph yet, the Studio is still building it (first build takes ~a minute); "
+        "grep meanwhile and switch over once it answers. Do NOT pip/pipx-install graphify yourself.\n"
+        "PROPAGATE TO AGENTS: subagents and Workflow agents do NOT inherit this note — put the curl "
+        "command above in each agent's prompt when you delegate. A fan-out of N agents each re-discovering "
+        "the repo by grep is N× the waste, and it is the single biggest token sink on a large codebase."
     )
 
 
