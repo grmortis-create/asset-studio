@@ -383,6 +383,10 @@ def _graphify_note() -> str:
         "message, a TODO, a config value) — the graph indexes SYMBOLS, not arbitrary text.\n"
         "If a query returns no graph yet, the Studio is still building it (first build takes ~a minute); "
         "grep meanwhile and switch over once it answers. Do NOT pip/pipx-install graphify yourself.\n"
+        "This is ENFORCED, not just advised: a PreToolUse hook answers a symbol-shaped Grep from the "
+        "graph automatically, and refuses a Read of graph.json. The hook is wired per session via "
+        "`--settings` (data/btw/<project>.settings.json) — `~/.claude/settings.json` will show "
+        "`hooks: {}` and that is NOT evidence the hook is missing.\n"
         "PROPAGATE TO AGENTS: subagents and Workflow agents do NOT inherit this note — put the curl "
         "command above in each agent's prompt when you delegate. A fan-out of N agents each re-discovering "
         "the repo by grep is N× the waste, and it is the single biggest token sink on a large codebase."
@@ -1391,7 +1395,7 @@ def _btw_settings_file(project_id: str) -> Path:
     # has a real answer. Subagents fire hooks too, so they get it as well.
     if settings.get("cc_graphify"):
         gh = Path(__file__).resolve().parent / "graph_hook.py"
-        pre.append({"matcher": "Grep", "hooks": [
+        pre.append({"matcher": "Grep|Read", "hooks": [
             {"type": "command", "command": f'"{sys.executable}" "{gh}"', "timeout": 8}]})
     cfg = {"hooks": {"PreToolUse": pre, "PostToolUse": entry}}
     sf = _BTW_DIR / f"{project_id}.settings.json"

@@ -40,12 +40,51 @@ def _settings_port() -> tuple[str, int, bool]:
     return host, int(data.get("port") or 8777), bool(data.get("cc_graphify", True))
 
 
+def _deny_reading_the_graph(payload: dict, host: str, port: int) -> int:
+    """Refuse a Read of graph.json — the one case where blocking is right.
+
+    The file is megabytes; the Read tool puts ALL of it in context (~475k tokens here, half a
+    window) and there is never a reason to want that: every question it could answer, the query
+    endpoint answers in a few hundred. Deny returns this message to the model instead of the
+    file, which is the whole point — a warning would arrive alongside the damage, not instead
+    of it. Bash is deliberately NOT covered: parsing the file in a script only puts what you
+    PRINT into context, which is cheap and legitimate."""
+    ti = payload.get("tool_input") or {}
+    target = str(ti.get("file_path") or "").replace("\\", "/").lower()
+    if not target.endswith("graphify-out/graph.json"):
+        return 0
+    size = ""
+    try:
+        size = f" ({Path(str(ti.get('file_path'))).stat().st_size / 1024 / 1024:.1f} MB)"
+    except OSError:
+        pass
+    root = str(payload.get("cwd") or "").strip()
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason":
+            f"Reading graph.json{size} would put the whole graph in your context for nothing. "
+            f"Ask it instead: curl -s --get 'http://{host}:{port}/api/graphify/query' "
+            f"--data-urlencode 'root={root}' --data-urlencode 'q=<symbol>' — that returns "
+            f"file:line, callers and callees in a few hundred tokens. Omit q for a map of the "
+            f"codebase (node/link/file counts, biggest files, most-connected symbols). If you "
+            f"genuinely need the raw structure, parse it in Bash and print only what you need.",
+    }}))
+    return 0
+
+
 def main() -> int:
     try:
         payload = json.load(sys.stdin)
     except Exception:
         return 0
-    if str(payload.get("tool_name") or "") != "Grep":
+    tool = str(payload.get("tool_name") or "")
+    host, port, enabled = _settings_port()
+    if not enabled:
+        return 0
+    if tool == "Read":
+        return _deny_reading_the_graph(payload, host, port)
+    if tool != "Grep":
         return 0
     ti = payload.get("tool_input") or {}
     pattern = str(ti.get("pattern") or "").strip()
@@ -55,10 +94,6 @@ def main() -> int:
     root = str(payload.get("cwd") or "").strip()
     if not root or not (Path(root) / "graphify-out" / "graph.json").exists():
         return 0                      # no graph for this project — say nothing
-    host, port, enabled = _settings_port()
-    if not enabled:
-        return 0
-
     qs = urllib.parse.urlencode({"root": root, "q": pattern, "limit": 4})
     try:
         with urllib.request.urlopen(f"http://{host}:{port}/api/graphify/query?{qs}",
