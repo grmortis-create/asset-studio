@@ -235,6 +235,10 @@ export interface CCProject {
   todo_done: number;
   todo_in_progress: string;
   agents_active: number;
+  /** spawns made by the MAIN session — i.e. what you actually asked for */
+  agents_top?: number;
+  /** spawns made BY those agents (children spawning their own children) */
+  agents_nested?: number;
   port?: number | null;
   url?: string | null;
 }
@@ -275,16 +279,24 @@ export interface TreeEntry {
 }
 export interface FileResult {
   path: string;
-  kind: "text" | "image" | "binary" | "toobig";
+  /** "model" = .glb/.gltf, rendered by <model-viewer> instead of the code editor */
+  kind: "text" | "image" | "binary" | "toobig" | "model";
   text?: string;
   size: number;
   mtime?: number;
   ext?: string;
+  /** the editor can offer a live Preview toggle for this file (HTML today) */
+  previewable?: boolean;
+  /** mesh that isn't glTF (.obj/.stl/.ply) — fetch it via /api/workspace/model, which converts */
+  convert?: boolean;
 }
 
 export interface FeedDiffLine {
-  t: "add" | "del";
-  s: string;
+  /** "ctx" = unchanged context around a change; "gap" = elided unchanged lines */
+  t: "add" | "del" | "ctx" | "gap";
+  s?: string;
+  n?: number;   // line number in the OLD file (del / ctx)
+  m?: number;   // line number in the NEW file (add / ctx)
 }
 export interface FeedTodo {
   content: string;
@@ -294,6 +306,8 @@ export interface FeedEvent {
   kind: "thinking" | "text" | "tool" | "result" | "user" | "question";
   ts: string;
   id?: string;   // transcript uuid (user messages) — used to rewind the conversation here
+  /** a /btw side-note delivered mid-turn by the hook (recovered from the attachment entry) */
+  btw?: boolean;
   text?: string;
   tool?: string;
   title?: string;
@@ -302,6 +316,8 @@ export interface FeedEvent {
   icon?: string;
   ok?: boolean;
   tokens?: number;
+  /** the model stopped at its output limit (stop_reason: max_tokens) — the answer really is cut */
+  cut?: boolean;
   diff?: { added: number; removed: number; hunks: FeedDiffLine[] };
   todos?: FeedTodo[];
   options?: { label: string; description?: string }[];
@@ -310,6 +326,8 @@ export interface FeedEvent {
 export interface FeedResponse {
   id: string;
   lines: FeedEvent[];
+  /** a /btw written but not yet delivered — shown at once, before the hook consumes it */
+  btw_pending?: string;
   working?: boolean;
   tokens?: number;
   agents_active?: number;

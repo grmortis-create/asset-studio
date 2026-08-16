@@ -98,6 +98,16 @@ export const api = {
     req<{ available: boolean; installing: boolean; error: string; venv: string }>("/api/graphify/status"),
   graphifyPrebuild: (path: string) =>
     req<{ scheduled: boolean }>("/api/graphify/prebuild", { method: "POST", body: JSON.stringify({ path }) }),
+  wsOpenBrowser: (path: string) =>
+    req<{ ok: boolean; url: string; browser: string; error?: string }>("/api/workspace/open-browser",
+      { method: "POST", body: JSON.stringify({ path }) }),
+  wsPreviewUrl: (path: string) =>
+    req<{ url: string }>(`/api/workspace/preview-url?path=${encodeURIComponent(path)}`),
+  missionTodos: (projectId: string) =>
+    req<{ todos: { content: string; status: string; active_form: string }[]; ts?: string; done: number; total: number }>(
+      `/api/mission/projects/${encodeURIComponent(projectId)}/todos`),
+  outputStyles: () =>
+    req<{ active: string; styles: { id: string; name: string; description: string; bundled: boolean; words: number }[] }>("/api/output-styles"),
   autolearnStatus: () =>
     req<{ enabled: boolean; pending: number; skills_written: number; scanning: boolean; distilling: boolean;
           llm: { available: boolean; installing: boolean; error: string; model_pct: number; step: string } }>("/api/autolearn/status"),
@@ -149,6 +159,8 @@ export const api = {
   wsSearch: (root: string, q: string, limit = 30) =>
     req<{ root: string; entries: import("../types").SearchEntry[] }>(`/api/workspace/search?root=${encodeURIComponent(root)}&q=${encodeURIComponent(q)}&limit=${limit}`),
   wsRaw: (path: string) => `/api/workspace/raw?path=${encodeURIComponent(path)}`,
+  // .obj/.stl/.ply converted to GLB server-side so the 3D view can render them
+  wsModel: (path: string) => `/api/workspace/model?path=${encodeURIComponent(path)}`,
   wsWrite: (path: string, text: string) =>
     req<{ path: string; size: number; mtime: number; ok: boolean }>("/api/workspace/file", { method: "PUT", body: JSON.stringify({ path, text }) }),
   wsMkdir: (path: string) => req<any>("/api/workspace/mkdir", { method: "POST", body: JSON.stringify({ path }) }),

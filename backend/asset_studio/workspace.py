@@ -7,6 +7,7 @@ dirs (home / Downloads / Desktop / Documents). Anything else is refused.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -15,13 +16,17 @@ from pathlib import Path
 from typing import Optional
 
 from . import mission
-from .config import settings
+from .config import DATA_DIR, settings
 
 # directories we never expand/list (huge / noise)
 _SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist",
               ".turbo", ".cache", "build", ".idea", ".pytest_cache"}
 _TEXT_MAX = 1_500_000  # 1.5 MB text cap
 _IMG_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".ico"}
+# what <model-viewer> can actually render in the editor pane (see read_file)
+_MODEL_EXT = {".glb", ".gltf"}
+_MESH_EXT = {".obj", ".stl", ".ply", ".off"}   # converted to GLB on the fly so they're viewable
+_HTML_EXT = {".html", ".htm"}
 
 
 def _project_roots() -> list[Path]:
@@ -180,13 +185,44 @@ def read_file(path: str) -> dict:
     size, mtime = st.st_size, st.st_mtime
     if ext in _IMG_EXT:
         return {"path": str(rp), "kind": "image", "size": size, "mtime": mtime}
+    # 3D before the size gate: a GLB is binary AND usually over _TEXT_MAX, so it would otherwise
+    # report "too large" / "binary" and never reach the viewer. Only the two formats
+    # <model-viewer> actually renders — .obj/.fbx/.stl stay binary rather than open to a blank box.
+    if ext in _MODEL_EXT:
+        return {"path": str(rp), "kind": "model", "size": size, "mtime": mtime}
+    # Other meshes (.obj/.stl/.ply) aren't glTF, so the viewer can't read them directly —
+    # but trimesh (already a dependency) converts them to GLB on demand, so they open in the
+    # same 3D view instead of dead-ending as "binary file". `convert` tells the UI to fetch
+    # the converted bytes from /api/workspace/model rather than the raw file.
+    if ext in _MESH_EXT:
+        return {"path": str(rp), "kind": "model", "size": size, "mtime": mtime, "convert": True}
     if size > _TEXT_MAX:
-        return {"path": str(rp), "kind": "toobig", "size": size, "mtime": mtime}
+        # Still previewable when it is HTML: the preview serves the file over http and never reads
+        # it into the editor, so the text cap has nothing to do with it. A big generated page was
+        # exactly the case that showed "File too large to open here" and offered no way to look at it.
+        return {"path": str(rp), "kind": "toobig", "size": size, "mtime": mtime,
+                "previewable": ext in _HTML_EXT}
     try:
         text = rp.read_text(encoding="utf-8")
-        return {"path": str(rp), "kind": "text", "text": text, "size": size, "mtime": mtime, "ext": ext}
+        # `previewable` = the editor can offer a live Preview toggle beside the code. HTML stays a
+        # TEXT tab on purpose: you must still be able to edit and save it, unlike an image or a GLB.
+        return {"path": str(rp), "kind": "text", "text": text, "size": size, "mtime": mtime,
+                "ext": ext, "previewable": ext in _HTML_EXT}
     except (UnicodeDecodeError, OSError):
         return {"path": str(rp), "kind": "binary", "size": size, "mtime": mtime}
+
+
+def preview_url(path: str) -> dict:
+    """Localhost URL that serves this file's FOLDER, for the in-app preview iframe.
+
+    An ES-module page (`import './foo.js'`, import maps) is blocked by CORS from a `file://`
+    document, so a preview must go over http. This reuses the same throwaway static server that
+    "Run" already uses — one per folder, reaped when idle."""
+    rp = _check_browse(path)
+    if rp.is_dir():
+        raise IsADirectoryError(str(rp))
+    from . import preview_server
+    return {"url": preview_server.serve_file(rp)}
 
 
 def stat_file(path: str) -> dict:
@@ -331,10 +367,48 @@ def _find_by_name(root: Path, name: str, cap: int = 60, maxdepth: int = 7,
     return hits
 
 
+def _try_relative(p: Path, roots: "list[Path]") -> "Optional[Path]":
+    """Join a RELATIVE path onto each open root and return the first one that exists.
+
+    Chat links are relative far more often than absolute — `budget-studio/BudgetStudio.html`, or
+    `catalog/.../scripts/build.cjs` printed inside a command that had already `cd`-ed somewhere.
+    Resolving those against the backend's own working directory is meaningless, which is why
+    clicking them did nothing. Trying them under every open root needs no per-project setup, so it
+    works in an existing workspace and a brand-new one alike."""
+    if p.is_absolute():
+        return None
+    parts = [x for x in p.parts if x not in (".", "")]
+    if not parts:
+        return None
+    for r in roots:
+        try:
+            cand = r.joinpath(*parts)
+            if cand.exists():
+                return cand.resolve()
+        except OSError:
+            continue
+    return None
+
+
+def _tail_score(hit: Path, wanted: Path) -> int:
+    """How many trailing segments of the requested path this hit matches. A link that says
+    `scripts/build.cjs` must beat an unrelated `build.cjs` sitting somewhere else in the tree."""
+    a = [x.lower() for x in hit.parts]
+    b = [x.lower() for x in wanted.parts]
+    n = 0
+    while n < len(a) and n < len(b) and a[-1 - n] == b[-1 - n]:
+        n += 1
+    return n
+
+
 def _locate(path: str) -> Path:
-    """Resolve a UI-supplied path to a real file, with a basename-search fallback for files that
-    live in a subfolder of the project. Stays inside browse roots (security preserved)."""
+    """Resolve a UI-supplied path to a real file: exact, then relative to an open root, then a
+    basename search for files living in a subfolder. Stays inside browse roots (security preserved)."""
     p = Path(path)
+    roots = [r for r in _browse_roots() if r.exists()]
+    rel = _try_relative(p, roots)
+    if rel is not None:
+        return rel
     if not _within(p, _browse_roots()):
         raise PermissionError("path is outside any open project/folder")
     rp = p.resolve()
@@ -343,14 +417,44 @@ def _locate(path: str) -> Path:
     name = p.name
     if not name or "." not in name:
         raise FileNotFoundError(str(rp))
-    roots = [r for r in _browse_roots() if r.exists()]
     owner = next((r for r in roots if r == rp.parent or r in rp.parents), None)
     for r in ([owner] if owner else roots):
         hits = _find_by_name(r, name)
         if hits:
-            hits.sort(key=lambda h: len(h.parts))   # shallowest = most likely the one meant
+            # closest match to what was actually written, then shallowest
+            hits.sort(key=lambda h: (-_tail_score(h, p), len(h.parts)))
             return hits[0].resolve()
     raise FileNotFoundError(f"couldn't find {name} in {owner.name if owner else 'the open folders'}")
+
+
+def _extra_view_roots() -> "list[Path]":
+    """Extra places a chat-mentioned file legitimately lives, beyond the open projects: the
+    Studio's own data dir (job outputs, uploads) and the local ComfyUI output tree. Widening
+    the SEARCH is safe because this resolver is view-only — `run` still uses _locate()."""
+    cands: list[Path] = []
+    try:
+        from .config import DATA_DIR, settings
+        cands.append(Path(DATA_DIR))
+        for key in ("comfy_output_dir", "comfy_dir", "comfy_path"):
+            v = str(settings.get(key, "") or "").strip()
+            if v:
+                cands.append(Path(v))
+                cands.append(Path(v) / "output")
+    except Exception:
+        pass
+    cands.append(Path.home() / "ComfyUI" / "output")
+    out: list[Path] = []
+    seen: set[str] = set()
+    for c in cands:
+        try:
+            if c.is_dir():
+                r = c.resolve()
+                if str(r).lower() not in seen:
+                    seen.add(str(r).lower())
+                    out.append(r)
+        except Exception:
+            continue
+    return out
 
 
 def _locate_for_view(path: str) -> Path:
@@ -359,19 +463,36 @@ def _locate_for_view(path: str) -> Path:
     folders), so an existing absolute path is allowed as-is. A relative or slightly-off path still
     resolves by basename search WITHIN the browse roots (we never wander the whole disk)."""
     p = Path(path)
+    if p.is_absolute():
+        try:
+            rp = p.resolve()
+        except Exception:
+            rp = p
+        if rp.exists():
+            return rp                   # any existing absolute path is fine to reveal/open
+    # relative first: joining onto the open roots is far more likely to be right than resolving
+    # against the backend's own working directory, which is never what a chat link meant
+    rel = _try_relative(p, [r for r in [*_browse_roots(), *_extra_view_roots()] if r.exists()])
+    if rel is not None:
+        return rel
     try:
         rp = p.resolve()
     except Exception:
         rp = p
     if rp.exists():
-        return rp                       # any existing path is fine to reveal/open
+        return rp
     name = p.name
     if name and "." in name:
-        for r in _browse_roots():
+        # Browse roots first (the open projects), THEN the Studio's own output areas. A file the
+        # assistant names in chat by bare filename very often lives outside every project —
+        # generated renders and meshes under data/jobs, or ComfyUI's output tree — and searching
+        # only the projects is why "it opens only when the full path is given".
+        for r in [*_browse_roots(), *_extra_view_roots()]:
             if r.exists():
                 hits = _find_by_name(r, name, skip=_VIEW_SKIP_DIRS)   # searches dist/build too
                 if hits:
-                    hits.sort(key=lambda h: len(h.parts))
+                    # closest match to the path as written, then shallowest, then newest
+                    hits.sort(key=lambda h: (-_tail_score(h, p), len(h.parts), -h.stat().st_mtime))
                     return hits[0].resolve()
     raise FileNotFoundError(f"couldn't find {p.name or path}")
 
@@ -436,6 +557,59 @@ def _open_url(url: str) -> None:
         subprocess.Popen(["open", url])
     else:
         subprocess.Popen(["xdg-open", url])
+
+
+def _find_chrome() -> str:
+    """Path to chrome.exe, or '' to fall back to the default browser.
+
+    The ``chrome_path`` setting wins and may point at either the exe or the folder holding it —
+    people copy the folder out of the address bar, so accept both. Otherwise probe the usual
+    installs, including a non-system drive (Chrome is often not on C:)."""
+    cand: list[str] = []
+    raw = str(settings.get("chrome_path", "") or "").strip().strip('"')
+    if raw:
+        cand += [raw, str(Path(raw) / "chrome.exe")]
+    if os.name == "nt":
+        for drive in ("C:", "D:", "E:", "F:"):
+            cand.append(rf"{drive}\Program Files\Google\Chrome\Application\chrome.exe")
+            cand.append(rf"{drive}\Program Files (x86)\Google\Chrome\Application\chrome.exe")
+        cand.append(os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"))
+    else:
+        cand += ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                 shutil.which("google-chrome") or "", shutil.which("chromium") or ""]
+    for c in cand:
+        try:
+            if c and Path(c).is_file():
+                return c
+        except OSError:
+            continue
+    return ""
+
+
+def open_in_browser(path: str) -> dict:
+    """Serve a file (or a whole folder) over http and open it in a real browser window.
+
+    This is the "see it for real" button. It always goes through the local static server, never
+    ``file://`` — an ES-module page is blocked by CORS from file://, which is the failure people
+    hit and cannot explain. Chrome is preferred because that is what the user tests in; the OS
+    default is the fallback. The server is started on demand and reused per folder."""
+    rp = _locate(path)
+    from . import preview_server
+    if rp.is_dir():
+        port = preview_server.serve_dir(str(rp))
+        url = f"http://127.0.0.1:{port}/"
+    else:
+        url = preview_server.serve_file(rp)
+    exe = _find_chrome()
+    try:
+        if exe:
+            import subprocess
+            subprocess.Popen([exe, url], close_fds=True)
+        else:
+            _open_url(url)
+    except Exception as e:  # noqa: BLE001 — report the url even when the launch fails
+        return {"ok": False, "url": url, "browser": exe or "default", "error": str(e)}
+    return {"ok": True, "url": url, "browser": exe or "default"}
 
 
 def run(path: str) -> dict:
@@ -511,6 +685,28 @@ def remove_root(path: str) -> dict:
     cur = [x for x in (settings.get("workspace_roots") or []) if str(Path(x).resolve()) != sp]
     settings.update({"workspace_roots": cur})
     return {"ok": True}
+
+
+def mesh_as_glb(path: str) -> Path:
+    """Convert a non-glTF mesh (.obj/.stl/.ply/.off) to GLB so the built-in 3D view can show
+    it. Cached under data/cache/mesh by path+mtime+size, so re-opening a tab is instant and a
+    re-exported file reconverts automatically."""
+    rp = _check_browse(path)
+    if rp.suffix.lower() not in _MESH_EXT:
+        raise ValueError(f"not a convertible mesh: {rp.name}")
+    st = rp.stat()
+    key = hashlib.sha1(f"{rp}|{st.st_mtime_ns}|{st.st_size}".encode("utf-8", "ignore")).hexdigest()[:16]
+    out = DATA_DIR / "cache" / "mesh" / f"{rp.stem}-{key}.glb"
+    if out.exists():
+        return out
+    import trimesh
+    scene = trimesh.load(str(rp), force="scene")   # keeps sub-meshes + any .mtl materials
+    data = scene.export(file_type="glb")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(".part")
+    tmp.write_bytes(data)
+    tmp.replace(out)
+    return out
 
 
 def rename_root(path: str, new_name: str) -> dict:

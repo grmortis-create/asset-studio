@@ -21,6 +21,11 @@ import {
   GripVertical,
   History,
   Image as ImageIcon,
+  Box,
+  Code2,
+  Eye,
+  Globe,
+  ListChecks,
   MessageSquare,
   Plus,
   RefreshCw,
@@ -33,7 +38,7 @@ import {
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
 import type { Checkpoint, CheckpointChange, FileResult, Session, Skill, TreeEntry, WorkspaceRoot } from "../types";
-import { ccClaudePref, cls, timeAgo } from "../components/ui";
+import { ccClaudePref, cls, pollWhileVisible, timeAgo } from "../components/ui";
 
 type SessMode = { type: "live" } | { type: "session"; id: string } | { type: "new" };
 import { SessionFeed } from "../components/SessionFeed";
@@ -43,12 +48,14 @@ import { ChatComposer } from "../components/ChatComposer";
 import { WorkingPulse } from "../components/WorkingPulse";
 import { ModelBadge } from "../components/ModelBadge";
 import { CodeEditor } from "../components/CodeEditor";
+import ModelViewer from "../components/ModelViewer";
 
-interface OpenTab { path: string; name: string; kind: FileResult["kind"] | "prompts" | "checkpoints" | "skills"; text: string; dirty: boolean; mtime: number; diskChanged?: boolean; }
+interface OpenTab { path: string; name: string; kind: FileResult["kind"] | "prompts" | "checkpoints" | "skills" | "todos"; text: string; dirty: boolean; mtime: number; diskChanged?: boolean; previewable?: boolean; convert?: boolean; }
 
 const PROMPTS_TAB = "__prompts__";
 const CKPT_TAB = "__checkpoints__";
 const SKILLS_TAB = "__skills__";
+const TODOS_TAB = "__todos__";
 
 // apply the user's saved workspace order + hidden list (drag-to-reorder / removed projects)
 const wsNorm = (s: string) => (s || "").replace(/\\/g, "/").toLowerCase();
@@ -61,6 +68,11 @@ function applyRootPrefs(list: WorkspaceRoot[]): WorkspaceRoot[] {
   return visible.slice().sort((a, b) => idx(a.path) - idx(b.path));
 }
 
+// Chat agents that are the SAME Claude Code engine pointed at another vendor's Anthropic-compatible
+// endpoint. Each gets its own session universe, addressed by this project-id prefix. Must stay in
+// sync with mission.ALT_HOMES on the backend.
+const ALT_FEED_PREFIX: Record<string, string> = { kimi: "kimi--", qwen: "qwen--" };
+
 export default function Workspace() {
   const [roots, setRoots] = useState<WorkspaceRoot[]>([]);
   const [activeRoot, setActiveRoot] = useState<WorkspaceRoot | null>(null);
@@ -68,6 +80,15 @@ export default function Workspace() {
   const [reloadKey, setReloadKey] = useState(0);
   const [wsDrag, setWsDrag] = useState(false);   // highlight the explorer while dragging files/folders over it
   const [tabs, setTabs] = useState<OpenTab[]>([]);
+  // "3/9" for the Phases button — the counter was already parsed backend-side but had no home in
+  // the Workspace, so a build plan was only visible for the one moment it scrolled past in the feed.
+  const [todoCount, setTodoCount] = useState<{ done: number; total: number } | null>(null);
+  // which open HTML tabs are showing the rendered page instead of the source (per path, so two
+  // open files keep their own choice), and a nonce to force the iframe to re-fetch after a save.
+  const [previewOn, setPreviewOn] = useState<Record<string, boolean>>({});
+  const [previewNonce, setPreviewNonce] = useState(0);
+  // the http URL the workspace is being served on, once the browser button has been used
+  const [servedUrl, setServedUrl] = useState("");
   const [activePath, setActivePath] = useState<string | null>(null);
   const [editorW, setEditorW] = useState(() => Number(localStorage.getItem("ws-editorW")) || 580);
   const [showExplorer, setShowExplorer] = useState(() => localStorage.getItem("ws-explorer") !== "0");
@@ -83,7 +104,20 @@ export default function Workspace() {
     const iv = window.setInterval(() => { if (!document.hidden) f(); }, 2000);
     return () => { window.removeEventListener("cc-agent", f); window.clearInterval(iv); };
   }, []);
-  const feedId = activeRoot ? (chatAgent === "kimi" ? `kimi--${activeRoot.id}` : activeRoot.id) : "";
+  // Alternate engines (Kimi / Qwen) live in their own Claude-Code session universe behind an
+  // "<engine>--" id prefix, so the feed/context/live lookups must use the prefixed id — that's
+  // what makes their messages render here exactly like Claude's.
+  const feedId = activeRoot ? ((ALT_FEED_PREFIX[chatAgent] || "") + activeRoot.id) : "";
+  // keep the Phases badge live while Claude works (same visibility-gated poll the context meter uses)
+  useEffect(() => {
+    if (!feedId) { setTodoCount(null); return; }
+    let alive = true;
+    const stop = pollWhileVisible(() => api.missionTodos(feedId)
+      .then((r) => { if (alive) setTodoCount(r.total ? { done: r.done, total: r.total } : null); })
+      .catch(() => {}), 8000);
+    return () => { alive = false; stop(); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [feedId]);
   const togglePin = (r: WorkspaceRoot) => setPinned((ps) => { const k = wsNorm(r.path); const next = ps.includes(k) ? ps.filter((x) => x !== k) : [...ps, k]; try { localStorage.setItem("ws-pinned", JSON.stringify(next)); } catch { /* ignore */ } return next; });
   const [showTree, setShowTree] = useState(() => localStorage.getItem("ws-showtree") !== "0");
   const toggleTree = () => setShowTree((v) => { const n = !v; try { localStorage.setItem("ws-showtree", n ? "1" : "0"); } catch { /* ignore */ } return n; });
@@ -210,7 +244,9 @@ export default function Workspace() {
         ? Promise.resolve<OpenTab>({ path: CKPT_TAB, name: "Checkpoints", kind: "checkpoints", text: "", dirty: false, mtime: 0 })
         : p === SKILLS_TAB
         ? Promise.resolve<OpenTab>({ path: SKILLS_TAB, name: "Skills", kind: "skills", text: "", dirty: false, mtime: 0 })
-        : api.wsFile(p).then((f) => ({ path: p, name: p.split(/[\\/]/).pop() || p, kind: f.kind, text: f.text || "", dirty: false, mtime: f.mtime || 0 }))
+        : p === TODOS_TAB
+        ? Promise.resolve<OpenTab>({ path: TODOS_TAB, name: "Phases", kind: "todos", text: "", dirty: false, mtime: 0 })
+        : api.wsFile(p).then((f) => ({ path: p, name: p.split(/[\\/]/).pop() || p, kind: f.kind, text: f.text || "", dirty: false, mtime: f.mtime || 0, previewable: f.previewable, convert: f.convert }))
           .catch(() => null)))
       .then((loaded) => {
         const valid = loaded.filter(Boolean) as OpenTab[];
@@ -227,7 +263,12 @@ export default function Workspace() {
     if (tabs.some((t) => t.path === entry.path)) return;
     try {
       const f = await api.wsFile(entry.path);
-      setTabs((ts) => [...ts, { path: entry.path, name: entry.name, kind: f.kind, text: f.text || "", dirty: false, mtime: f.mtime || 0 }]);
+      // carry previewable/convert — without previewable the Preview button never appears, which
+      // is why a big generated page could only ever say "File too large to open here"
+      setTabs((ts) => [...ts, { path: entry.path, name: entry.name, kind: f.kind, text: f.text || "",
+                                dirty: false, mtime: f.mtime || 0, previewable: f.previewable, convert: f.convert }]);
+      // nothing else can be shown for an over-cap page, so open it rendered straight away
+      if (f.kind === "toobig" && f.previewable) setPreviewOn((p) => ({ ...p, [entry.path]: true }));
     } catch (e: any) {
       toast(`Open failed: ${/404/.test(e.message || "") ? `file not found — ${entry.path}` : e.message}`, "danger");
     }
@@ -452,6 +493,26 @@ export default function Workspace() {
     setTabs((ts) => ts.some((t) => t.path === SKILLS_TAB) ? ts
       : [...ts, { path: SKILLS_TAB, name: "Skills", kind: "skills", text: "", dirty: false, mtime: 0 }]);
   }
+  // "see it for real": serve over http (never file://, which breaks ES modules) and open Chrome.
+  // Targets the open HTML file when there is one, else the whole workspace folder.
+  async function openInBrowser() {
+    const tab = tabs.find((t) => t.path === activePath);
+    const target = tab?.previewable ? tab.path : (activeRoot?.path || "");
+    if (!target) { toast("Open a workspace first.", "warn"); return; }
+    try {
+      const r = await api.wsOpenBrowser(target);
+      setServedUrl(r.url);
+      if (r.ok) toast(`Opened ${r.url}${r.browser !== "default" ? " in Chrome" : ""}`, "ok");
+      else toast(r.error || `Serving at ${r.url}, but the browser did not launch`, "warn");
+    } catch (e: any) {
+      toast(e?.message || "could not open the browser", "danger");
+    }
+  }
+  function openTodos() {
+    setActivePath(TODOS_TAB);
+    setTabs((ts) => ts.some((t) => t.path === TODOS_TAB) ? ts
+      : [...ts, { path: TODOS_TAB, name: "Phases", kind: "todos", text: "", dirty: false, mtime: 0 }]);
+  }
 
   // conversations: reset to live when switching projects
   useEffect(() => { setSessMode({ type: "live" }); }, [activeRoot?.id]);
@@ -637,6 +698,17 @@ export default function Workspace() {
         {/* activity bar */}
         <div className="w-11 shrink-0 bg-panel border-r border-line flex flex-col items-center py-2 gap-1 select-none">
           <button className={cls("p-2 rounded", showExplorer ? "text-brand bg-panel2" : "text-muted hover:text-text")} title="Toggle the file explorer" onClick={toggleExplorer}><FolderTree size={20} /></button>
+          {/* Phases — the TodoWrite plan behind the "3/9" counter. The badge shows it without opening. */}
+          <button className={cls("p-2 rounded relative", todoCount ? "text-brand hover:text-brand-600" : "text-muted hover:text-text")}
+            title={todoCount ? `Build phases — ${todoCount.done}/${todoCount.total} done. Click to read them.` : "Build phases — the plan Claude is working through"}
+            onClick={openTodos}>
+            <ListChecks size={20} />
+            {todoCount && (
+              <span className="absolute -bottom-0.5 -right-0.5 px-1 rounded bg-brand-600 text-white text-[9px] leading-[13px] font-mono tabular-nums">
+                {todoCount.done}/{todoCount.total}
+              </span>
+            )}
+          </button>
           <button className="p-2 rounded text-muted hover:text-text" title="Prompt history — list of every prompt you sent (click to jump the feed)" onClick={openPrompts}><History size={20} /></button>
           <button className="p-2 rounded text-muted hover:text-text" title="Checkpoints — review & undo what Claude changed" onClick={openCheckpoints}><RotateCcw size={20} /></button>
           <button className="p-2 rounded text-muted hover:text-text" title="Skills — enable/disable Claude skills (game-dev, UI/UX…)" onClick={openSkills}><Wand2 size={20} /></button>
@@ -716,6 +788,13 @@ export default function Workspace() {
               {/* feedId (not activeRoot.id) so the working indicator tracks the SAME session the
                   feed renders — in Kimi mode they are different universes */}
               {activeRoot?.id && <WorkingPulse projectId={feedId} className="ml-2" />}
+              {activeRoot && (
+                <button className="ml-2 px-1.5 h-5 rounded border border-line bg-panel2/60 text-[10px] font-mono text-muted hover:text-brand hover:border-brand/50 flex items-center gap-1 shrink-0"
+                  title={`Serve this ${tabs.find((t) => t.path === activePath)?.previewable ? "page" : "workspace"} over http and open it in Chrome. Starts the server if it is not running.${servedUrl ? `\nLast: ${servedUrl}` : ""}`}
+                  onClick={openInBrowser}>
+                  <Globe size={11} /> {servedUrl ? servedUrl.replace(/^https?:\/\//, "").replace(/\/$/, "") : "localhost"}
+                </button>
+              )}
               {activeRoot?.id && <ContextMeter projectId={feedId} className="ml-auto" onCompact={compactNow} refreshSignal={ctxNonce} />}
             </div>
             {activeRoot
@@ -742,7 +821,7 @@ export default function Workspace() {
                         className={cls("group flex items-center gap-1.5 px-3 border-r border-line cursor-pointer text-xs whitespace-nowrap",
                           activePath === t.path ? "bg-bg text-text" : "bg-panel text-muted hover:text-text")}
                         onClick={() => setActivePath(t.path)}>
-                        {t.kind === "image" ? <ImageIcon size={12} /> : t.kind === "prompts" ? <History size={12} /> : t.kind === "checkpoints" ? <RotateCcw size={12} /> : t.kind === "skills" ? <Wand2 size={12} /> : <FileIcon size={12} />}
+                        {t.kind === "image" ? <ImageIcon size={12} /> : t.kind === "model" ? <Box size={12} /> : t.kind === "todos" ? <ListChecks size={12} /> : t.kind === "prompts" ? <History size={12} /> : t.kind === "checkpoints" ? <RotateCcw size={12} /> : t.kind === "skills" ? <Wand2 size={12} /> : <FileIcon size={12} />}
                         {t.name}{t.dirty && <span className="text-warn">●</span>}
                         {t.diskChanged && <span className="text-accent" title="changed on disk">↻</span>}
                         <button className="opacity-0 group-hover:opacity-100 hover:text-danger" onClick={(e) => { e.stopPropagation(); closeTab(t.path); }}><X size={12} /></button>
@@ -750,6 +829,19 @@ export default function Workspace() {
                     ))}
                   </div>
                   <div className="flex items-center shrink-0 border-l border-line bg-panel">
+                    {activeTab?.previewable && (
+                      <>
+                        <button className={cls("px-2.5 text-xs flex items-center gap-1", previewOn[activeTab.path] ? "text-brand" : "text-muted hover:text-text")}
+                          title={previewOn[activeTab.path] ? "Show the source" : "Render this page (served over http, so ES modules and relative files work)"}
+                          onClick={() => setPreviewOn((m) => ({ ...m, [activeTab.path]: !m[activeTab.path] }))}>
+                          {previewOn[activeTab.path] ? <><Code2 size={13} /> Code</> : <><Eye size={13} /> Preview</>}
+                        </button>
+                        {previewOn[activeTab.path] && (
+                          <button className="px-2 text-xs text-muted hover:text-text border-l border-line" title="Reload the preview"
+                            onClick={() => setPreviewNonce((n) => n + 1)}><RefreshCw size={13} /></button>
+                        )}
+                      </>
+                    )}
                     {activeTab?.kind === "text" && (
                       <button className="px-3 text-xs text-muted hover:text-text flex items-center gap-1"
                         onClick={() => saveTab(activeTab.path)} title="Save (Ctrl+S)"><Save size={13} /> Save</button>
@@ -770,12 +862,23 @@ export default function Workspace() {
                   )}
                   <div className="flex-1 min-h-0">
                   {!activeTab ? null
-                    : activeTab.kind === "prompts" ? (
+                    /* preview wins over every kind — a too-large HTML has no editor to fall back
+                       to, and serving it over http never needed to read the file in the first place */
+                    : activeTab.previewable && previewOn[activeTab.path] ? (
+                      <HtmlPreview path={activeTab.path} nonce={previewNonce} />
+                    ) : activeTab.kind === "prompts" ? (
                       activeRoot ? <PromptHistory root={activeRoot} /> : null
                     ) : activeTab.kind === "checkpoints" ? (
                       activeRoot ? <CheckpointsPanel root={activeRoot} /> : null
                     ) : activeTab.kind === "skills" ? (
                       activeRoot ? <SkillsPanel root={activeRoot} /> : null
+                    ) : activeTab.kind === "todos" ? (
+                      <TodosPanel projectId={feedId} />
+                    ) : activeTab.kind === "model" ? (
+                      <div className="h-full p-3">
+                        {/* .obj/.stl/.ply aren't glTF — serve them through the converter endpoint */}
+                        <ModelViewer src={activeTab.convert ? api.wsModel(activeTab.path) : api.wsRaw(activeTab.path)} className="h-full w-full" />
+                      </div>
                     ) : activeTab.kind === "image" ? (
                       <div className="h-full overflow-auto flex items-center justify-center p-4"
                         style={{ backgroundImage: "repeating-conic-gradient(#1a1e2b 0% 25%, #13161f 0% 50%)", backgroundSize: "24px 24px" }}>
@@ -800,6 +903,75 @@ export default function Workspace() {
       </div>
     </div>
   );
+}
+
+// The standing build plan (Claude Code's TodoWrite). The feed renders it once as it happens and
+// then it scrolls away, so a long job's "3/9" had nothing behind it. This is the copy you can
+// come back to. Polls only while the tab is visible.
+function TodosPanel({ projectId }: { projectId: string }) {
+  const [data, setData] = useState<Awaited<ReturnType<typeof api.missionTodos>> | null>(null);
+  useEffect(() => {
+    if (!projectId) return;
+    let alive = true;
+    const stop = pollWhileVisible(() => api.missionTodos(projectId)
+      .then((r) => { if (alive) setData(r); }).catch(() => {}), 5000);
+    return () => { alive = false; stop(); };
+  }, [projectId]);
+
+  if (!data) return <div className="p-4 text-xs text-muted">Reading the session…</div>;
+  if (!data.todos.length) return (
+    <div className="p-6 text-sm text-muted max-w-lg">
+      <div className="font-medium text-text mb-1">No build phases yet</div>
+      Claude writes a phase list when it plans a job with several steps. It appears here the moment
+      it does, and updates as each phase completes.
+    </div>
+  );
+  const pct = data.total ? Math.round((100 * data.done) / data.total) : 0;
+  const secs = data.ts ? Date.parse(data.ts) / 1000 : NaN;
+  const ic = (s: string) => (s === "completed" ? "✓" : s === "in_progress" ? "◐" : "○");
+  const col = (s: string) => (s === "completed" ? "text-ok" : s === "in_progress" ? "text-brand" : "text-muted");
+  return (
+    <div className="h-full overflow-auto p-4">
+      <div className="flex items-center gap-2 mb-3">
+        <span className="text-sm font-semibold">Build phases</span>
+        <span className="font-mono text-xs text-muted tabular-nums">{data.done}/{data.total}</span>
+        <div className="h-1.5 w-40 rounded bg-panel2 overflow-hidden shrink-0">
+          <div className="h-full bg-brand-600 transition-all" style={{ width: `${pct}%` }} />
+        </div>
+        {Number.isFinite(secs) && <span className="text-[10px] text-muted/70 ml-auto">updated {timeAgo(secs)}</span>}
+      </div>
+      <ol className="space-y-1.5">
+        {data.todos.map((t, i) => (
+          <li key={i} className={cls("flex gap-2 text-sm rounded px-2 py-1.5",
+            t.status === "in_progress" ? "bg-brand/10 border border-brand/30" : "border border-transparent")}>
+            <span className={cls("select-none shrink-0 font-mono", col(t.status))}>{ic(t.status)}</span>
+            <span className="text-[10px] text-muted/60 font-mono shrink-0 pt-0.5 tabular-nums">{i + 1}</span>
+            <span className={cls("min-w-0", col(t.status), t.status === "completed" && "line-through opacity-70")}>
+              {t.status === "in_progress" && t.active_form ? t.active_form : t.content}
+            </span>
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
+// Rendered HTML beside the source. Served over http (never file://) so import maps, ES modules and
+// relative assets resolve exactly as they will when the page ships.
+function HtmlPreview({ path, nonce }: { path: string; nonce: number }) {
+  const [url, setUrl] = useState("");
+  const [err, setErr] = useState("");
+  useEffect(() => {
+    let alive = true;
+    setErr("");
+    api.wsPreviewUrl(path)
+      .then((r) => { if (alive) setUrl(`${r.url}${r.url.includes("?") ? "&" : "?"}_=${nonce}`); })
+      .catch((e: any) => { if (alive) setErr(e?.message || "could not serve this folder"); });
+    return () => { alive = false; };
+  }, [path, nonce]);
+  if (err) return <div className="p-4 text-sm text-danger">Preview failed: {err}</div>;
+  if (!url) return <div className="p-4 text-xs text-muted">Starting the preview server…</div>;
+  return <iframe src={url} title="preview" className="w-full h-full border-0 bg-white" />;
 }
 
 function TreeNode({ entry, depth, onOpen, activePath, onContext, onDropImport, nonce }: {
@@ -865,10 +1037,13 @@ function isRealPrompt(text: string): boolean {
 
 // Table-of-contents of every prompt you sent in this session (summarized).
 // Click one to scroll the Claude feed (middle pane) to that exchange + its result.
-interface PromptItem { key: string; text: string; ts: string; n: number; answer: string }
+interface PromptItem { key: string; text: string; ts: string; n: number; answer: string; btw?: boolean }
 
 function PromptHistory({ root }: { root: WorkspaceRoot }) {
   const [prompts, setPrompts] = useState<PromptItem[]>([]);
+  // a /btw already sent but not yet picked up by the hook — listed at once, so a side-note is
+  // never invisible between the moment you send it and the moment Claude reaches a tool boundary
+  const [btwPending, setBtwPending] = useState("");
   const [showAnswers, setShowAnswers] = useState(() => localStorage.getItem("ph-answers") === "1");
   const jumpToPrompt = useStore((s) => s.jumpToPrompt);
   const listRef = useRef<HTMLDivElement>(null);
@@ -878,12 +1053,14 @@ function PromptHistory({ root }: { root: WorkspaceRoot }) {
     let alive = true;
     const load = () => api.missionFeed(root.id, 2000).then((r) => {
       if (!alive) return;
+      setBtwPending((r.btw_pending || "").trim());
       const lines = r.lines || [];
       const items: PromptItem[] = [];
       let n = 0;
       for (let i = 0; i < lines.length; i++) {
         const e = lines[i];
         if (e.kind !== "user" || !isRealPrompt(e.text || "")) continue;
+        if (e.btw) { items.push({ key: `btw-${i}`, text: e.text || "", ts: e.ts, n, answer: "", btw: true }); continue; }
         n++;
         let answer = "";
         for (let j = i + 1; j < lines.length; j++) {        // my reply = the LAST assistant text
@@ -891,7 +1068,7 @@ function PromptHistory({ root }: { root: WorkspaceRoot }) {
           if (a.kind === "user" && isRealPrompt(a.text || "")) break;
           if (a.kind === "text" && (a.text || "").trim()) answer = a.text || "";
         }
-        items.push({ key: (e.text || "").slice(0, 120), text: e.text || "", ts: e.ts, n, answer });
+        items.push({ key: `p-${i}`, text: e.text || "", ts: e.ts, n, answer });
       }
       setPrompts(items);
     }).catch(() => {});
@@ -927,9 +1104,27 @@ function PromptHistory({ root }: { root: WorkspaceRoot }) {
         )}
       </div>
       <div ref={listRef} className="flex-1 min-h-0 overflow-auto p-2 space-y-1">
-        {prompts.length === 0 && <div className="text-muted/60 text-xs px-1 py-3">No prompts in this session yet.</div>}
-        {prompts.map((p) => (
-          <div key={p.n} className="group rounded-md border border-line bg-panel/40 hover:border-warn/50 transition-colors overflow-hidden">
+        {btwPending && (
+          <div className="rounded-md border border-warn/50 bg-warn/10 px-2 py-1.5">
+            <div className="flex items-center gap-2 text-[10px] text-warn">
+              <span>↪ side-note</span>
+              <span className="ml-auto">waiting — goes in at the next tool step</span>
+            </div>
+            <div className="text-text/85 text-[12px] mt-0.5 leading-snug whitespace-pre-wrap">{btwPending}</div>
+          </div>
+        )}
+        {prompts.length === 0 && !btwPending && <div className="text-muted/60 text-xs px-1 py-3">No prompts in this session yet.</div>}
+        {prompts.map((p) => p.btw ? (
+          // a side-note: not a prompt of its own, so it carries no number and no answer
+          <div key={p.key} className="rounded-md border border-accent/40 bg-accent/5 px-2 py-1.5">
+            <div className="flex items-center gap-2 text-[10px] text-accent/90">
+              <span>↪ side-note</span><span className="font-mono text-muted">{p.ts}</span>
+              <span className="ml-auto text-muted/70">delivered</span>
+            </div>
+            <div className="text-text/85 text-[12px] mt-0.5 leading-snug">{summarize(p.text, 200)}</div>
+          </div>
+        ) : (
+          <div key={p.key} className="group rounded-md border border-line bg-panel/40 hover:border-warn/50 transition-colors overflow-hidden">
             {/* your prompt — click to jump to it (gold) */}
             <button onClick={() => jumpToPrompt(root.id, "u:" + p.text.slice(0, 120))}
               className="w-full text-left px-2 py-1.5 hover:bg-panel2">
