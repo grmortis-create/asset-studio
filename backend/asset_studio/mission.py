@@ -18,6 +18,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -25,7 +26,7 @@ from typing import Any, Optional
 
 from pydantic import BaseModel
 
-from .config import settings
+from .config import DATA_DIR, settings
 
 PROJECT_ACTIVE_WINDOW = 600   # s — project counted "active" if touched within
 AGENT_ACTIVE_WINDOW = 180     # s — agent transcript counted "running" if written within
@@ -64,6 +65,8 @@ class CCProject(BaseModel):
     todo_done: int = 0
     todo_in_progress: str = ""
     agents_active: int = 0
+    agents_top: int = 0        # spawns made by the main session (what you actually asked for)
+    agents_nested: int = 0     # spawns made BY those agents (children spawning their own)
     port: Optional[int] = None
     url: Optional[str] = None
 
@@ -98,24 +101,45 @@ def claude_projects_dir() -> Path:
     return home / "projects"
 
 
-# --- Kimi engine: a parallel Claude-Code universe -----------------------------
-# Kimi K3 runs through the SAME claude CLI (Moonshot's Anthropic-compatible endpoint)
-# with its own CLAUDE_CONFIG_DIR, so its sessions/context/usage are fully isolated.
-# A "kimi--" project-id prefix routes every feed/live/context/rewind lookup there.
+# --- Alternate engines: parallel Claude-Code universes ------------------------
+# Kimi K3 and Qwen run through the SAME claude CLI (each vendor's Anthropic-compatible
+# endpoint) with their own CLAUDE_CONFIG_DIR, so their sessions/context/usage are fully
+# isolated from the real Claude ones AND from each other. An "<engine>--" project-id prefix
+# routes every feed/live/context/rewind lookup into that universe — which is exactly what
+# makes an alternate engine's chat render identically to a Claude chat.
 KIMI_PREFIX = "kimi--"
+QWEN_PREFIX = "qwen--"
+ALT_HOMES = {KIMI_PREFIX: "kimi-home", QWEN_PREFIX: "qwen-home"}
+
+
+def _alt_home(dirname: str) -> Path:
+    from .config import DATA_DIR
+    return DATA_DIR / dirname
 
 
 def kimi_home() -> Path:
-    from .config import DATA_DIR
-    return DATA_DIR / "kimi-home"
+    return _alt_home(ALT_HOMES[KIMI_PREFIX])
+
+
+def qwen_home() -> Path:
+    return _alt_home(ALT_HOMES[QWEN_PREFIX])
+
+
+def alt_prefix(project_id: str) -> str:
+    """The alternate-engine prefix carried by this id ('' for a normal Claude project)."""
+    for p in ALT_HOMES:
+        if project_id.startswith(p):
+            return p
+    return ""
 
 
 def project_dir(project_id: str) -> tuple[Path, Path, str]:
-    """(projects_root, this_project_dir, bare_id) — prefix-aware. The bare id is the
-    dir name inside whichever universe (claude / kimi) the prefix selects."""
-    if project_id.startswith(KIMI_PREFIX):
-        root = kimi_home() / "projects"
-        bare = project_id[len(KIMI_PREFIX):]
+    """(projects_root, this_project_dir, bare_id) — prefix-aware. The bare id is the dir
+    name inside whichever universe (claude / kimi / qwen) the prefix selects."""
+    p = alt_prefix(project_id)
+    if p:
+        root = _alt_home(ALT_HOMES[p]) / "projects"
+        bare = project_id[len(p):]
         return root, root / bare, bare
     root = claude_projects_dir()
     return root, root / project_id, project_id
@@ -219,6 +243,71 @@ def _git(path: str, args: list[str], timeout: float = 4.0) -> str:
         return r.stdout.strip() if r.returncode == 0 else ""
     except Exception:
         return ""
+
+
+# --- which conversation is "the" one for a project ---------------------------
+# The Studio used to continue whichever transcript was touched LAST. That means any
+# other tool working in the same folder (e.g. the VS Code Claude panel used to rescue
+# the app after a crash) silently hijacks which conversation the Studio resumes — the
+# user then lands in an old thread with none of their recent history. So we pin the
+# conversation the STUDIO itself is using and prefer it; newest is only the fallback
+# (first ever run, or the pinned conversation was deleted).
+_ACTIVE_F = DATA_DIR / "sessions" / "active_session.json"
+_active_lock = threading.Lock()
+_active_cache: dict = {"mtime": -1.0, "map": {}}
+
+
+def _load_active() -> dict:
+    try:
+        mt = _ACTIVE_F.stat().st_mtime
+        if mt != _active_cache["mtime"]:
+            data = json.loads(_ACTIVE_F.read_text(encoding="utf-8"))
+            _active_cache["map"] = data if isinstance(data, dict) else {}
+            _active_cache["mtime"] = mt
+    except Exception:
+        pass
+    return _active_cache["map"]
+
+
+def remember_active_session(project_id: str, session_id: str) -> None:
+    """Pin the conversation the Studio is actually running for this project."""
+    if not project_id or not session_id:
+        return
+    with _active_lock:
+        m = dict(_load_active())
+        if m.get(project_id) == session_id:
+            return
+        m[project_id] = session_id
+        try:
+            _ACTIVE_F.parent.mkdir(parents=True, exist_ok=True)
+            tmp = _ACTIVE_F.with_suffix(".tmp")
+            tmp.write_text(json.dumps(m), encoding="utf-8")
+            tmp.replace(_ACTIVE_F)
+            _active_cache["map"] = m
+            _active_cache["mtime"] = _ACTIVE_F.stat().st_mtime
+        except OSError:
+            pass
+
+
+def active_session_id(project_id: str) -> Optional[str]:
+    """The pinned conversation id — only if its transcript still exists."""
+    sid = _load_active().get(project_id)
+    if not sid:
+        return None
+    _, pdir, _ = project_dir(project_id)
+    return sid if (pdir / f"{sid}.jsonl").exists() else None
+
+
+def active_transcript(project_id: str, jsonls: list) -> Optional[Path]:
+    """The transcript the Studio should read/continue: pinned when valid, else newest."""
+    if not jsonls:
+        return None
+    sid = active_session_id(project_id)
+    if sid:
+        for f in jsonls:
+            if f.stem == sid:
+                return f
+    return max(jsonls, key=lambda f: f.stat().st_mtime)
 
 
 def _git_info(path: str) -> dict:
@@ -512,6 +601,41 @@ def _clean(text: str, cap: int = 8000) -> str:
     return t[:cap]
 
 
+# CSI / OSC escapes + stray control chars. Without this, coloured CLI output (npm, pip, git)
+# reaches the feed as literal "[32m…[39m" garbage next to an unprintable box glyph.
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _clean_out(text: str, cap: int = 4000) -> str:
+    """Cleaner for tool OUTPUT (bash stdout, file reads, grep hits).
+
+    Deliberately NOT `_clean`: that collapses every run of spaces/tabs, which flattens the
+    indentation of any code it passes through — the reason file reads looked shapeless in the
+    feed. Here indentation is preserved and only ANSI/control noise is removed."""
+    t = _ANSI_RE.sub("", text or "")
+    t = t.replace("\r\n", "\n").replace("\r", "\n")
+    t = re.sub(r"[ \t]+\n", "\n", t)          # trailing whitespace only
+    t = re.sub(r"\n{3,}", "\n\n", t).strip("\n")
+    return t[:cap]
+
+
+def _clean_md(text: str, cap: int = 24000) -> str:
+    """Cleaner for MESSAGE text (mine and yours).
+
+    Two reasons this is not `_clean`:
+      * `_clean` collapses every run of spaces/tabs, which flattens fenced code blocks and the
+        leading indentation that nested bullets are detected from — the markdown arrives shapeless.
+      * its 8000-char cap silently swallowed the tail of long answers (19k-char replies were cut
+        with no indication, so the answer merely *looked* incomplete).
+    Here whitespace is preserved and an over-cap cut is announced instead of hidden."""
+    t = _ANSI_RE.sub("", text or "")
+    t = t.replace("\r\n", "\n").replace("\r", "\n")
+    t = re.sub(r"\n{4,}", "\n\n\n", t).strip("\n")
+    if len(t) > cap:
+        t = t[:cap].rstrip() + "\n\n… (truncated for display — the full text is in the transcript)"
+    return t
+
+
 def _tool_brief(block: dict) -> str:
     name = block.get("name", "tool")
     inp = block.get("input") or {}
@@ -524,25 +648,62 @@ def _tool_brief(block: dict) -> str:
     return name
 
 
-def _diff_stat(old: str, new: str, cap: int = 20):
+def _diff_stat(old: str, new: str, cap: int = 36, ctx: int = 3):
+    """Unified-style rows: changed lines PLUS up to `ctx` unchanged lines around each change,
+    so an edit reads in place instead of a wall of red followed by a wall of green.
+
+    Every row carries line numbers — `n` = line in the OLD file, `m` = line in the NEW file —
+    and a {"t": "gap"} row marks unchanged lines that were elided between hunks. `added` /
+    `removed` remain exact totals even when the row list is capped."""
     import difflib
 
     ol = (old or "").split("\n")
     nl = (new or "").split("\n")
     added = removed = 0
-    hunks: list[dict] = []
-    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(a=ol, b=nl).get_opcodes():
+    rows: list[dict] = []
+
+    def push(row: dict) -> None:
+        if len(rows) < cap:
+            rows.append(row)
+
+    ops = difflib.SequenceMatcher(a=ol, b=nl).get_opcodes()
+    for k, (tag, i1, i2, j1, j2) in enumerate(ops):
+        if tag == "equal":
+            seg = ol[i1:i2]
+            n = len(seg)
+            first, last = k == 0, k == len(ops) - 1
+            if first and last:
+                continue                       # identical text — nothing to show
+
+            def emit(rng) -> None:             # old/new indices advance together in an equal run
+                for t in rng:
+                    push({"t": "ctx", "s": seg[t][:260], "n": i1 + t + 1, "m": j1 + t + 1})
+
+            if first:                          # only the tail of the run leads into the change
+                start = max(0, n - ctx)
+                if start > 0:
+                    push({"t": "gap"})
+                emit(range(start, n))
+            elif last:                         # only the head of the run trails the change
+                emit(range(0, min(ctx, n)))
+                if n > ctx:
+                    push({"t": "gap"})
+            elif n > ctx * 2:                  # between two changes — keep both edges
+                emit(range(0, ctx))
+                push({"t": "gap"})
+                emit(range(n - ctx, n))
+            else:
+                emit(range(0, n))
+            continue
         if tag in ("replace", "delete"):
-            for ln in ol[i1:i2]:
+            for t, ln in enumerate(ol[i1:i2]):
                 removed += 1
-                if len(hunks) < cap:
-                    hunks.append({"t": "del", "s": ln[:260]})
+                push({"t": "del", "s": ln[:260], "n": i1 + t + 1})
         if tag in ("replace", "insert"):
-            for ln in nl[j1:j2]:
+            for t, ln in enumerate(nl[j1:j2]):
                 added += 1
-                if len(hunks) < cap:
-                    hunks.append({"t": "add", "s": ln[:260]})
-    return added, removed, hunks
+                push({"t": "add", "s": ln[:260], "m": j1 + t + 1})
+    return added, removed, rows
 
 
 def _tool_event(b: dict, ts: str) -> dict:
@@ -556,7 +717,8 @@ def _tool_event(b: dict, ts: str) -> dict:
         if name == "Write":
             lines = (inp.get("content", "") or "").split("\n")
             ev["diff"] = {"added": len(lines), "removed": 0,
-                          "hunks": [{"t": "add", "s": l[:260]} for l in lines[:20]]}
+                          "hunks": [{"t": "add", "s": l[:260], "m": i + 1}
+                                    for i, l in enumerate(lines[:24])]}
         elif name == "MultiEdit":
             a = r = 0
             hunks: list[dict] = []
@@ -783,6 +945,41 @@ def _context_info(entries: list[dict]) -> dict:
     }
 
 
+def project_todos(project_id: str) -> dict:
+    """The CURRENT phase list (Claude Code's TodoWrite) for a project, complete.
+
+    The feed already renders a TodoWrite event as it happens, but it scrolls away, so "3/9" in the
+    header has nothing behind it. This is the standing list. It reads a bigger tail than the context
+    meter does, because the newest TodoWrite is often many tool calls back."""
+    root, pdir, _ = project_dir(project_id)
+    try:
+        pdir = pdir.resolve()
+        if root.resolve() not in pdir.parents:
+            return {"todos": []}
+    except Exception:
+        return {"todos": []}
+    jsonls = list(pdir.glob("*.jsonl")) if pdir.exists() else []
+    if not jsonls:
+        return {"todos": []}
+    newest = active_transcript(project_id, jsonls)   # todos come from the pinned chat
+    for o in reversed(_tail_entries(newest, kb=512)):
+        m = o.get("message") or {}
+        c = m.get("content")
+        if not isinstance(c, list):
+            continue
+        for b in c:
+            if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "TodoWrite":
+                items = (b.get("input") or {}).get("todos") or []
+                todos = [{"content": str(t.get("content", "")),
+                          "status": str(t.get("status", "")),
+                          "active_form": str(t.get("activeForm", "") or "")}
+                         for t in items if isinstance(t, dict)]
+                return {"todos": todos, "ts": o.get("timestamp", ""),
+                        "done": sum(1 for t in todos if t["status"] == "completed"),
+                        "total": len(todos)}
+    return {"todos": [], "done": 0, "total": 0}
+
+
 def project_context(project_id: str) -> dict:
     root, pdir, _ = project_dir(project_id)
     try:
@@ -794,13 +991,14 @@ def project_context(project_id: str) -> dict:
     jsonls = list(pdir.glob("*.jsonl")) if pdir.exists() else []
     if not jsonls:
         return {}
-    newest = max(jsonls, key=lambda f: f.stat().st_mtime)
+    newest = active_transcript(project_id, jsonls)   # context meter follows the pinned chat
     tail = _tail_entries(newest, kb=128)
     info = _context_info(tail)
     awaiting = _awaiting_input(tail)
     info["awaiting_input"] = awaiting
     info["working"] = _is_working(tail, newest.stat().st_mtime, awaiting, project_id)
     info["agents_active"] = _active_agent_count(pdir)
+    info["agents_top"], info["agents_nested"] = _spawn_origin(pdir)
     info["tokens"] = _turn_tokens(tail)
     try:   # lazy (cc_session imports mission) — flag a /compact in progress for the meter
         from . import cc_session
@@ -902,7 +1100,16 @@ def list_sessions(project_id: str) -> list[dict]:
                     break
         out.append({"id": jl.stem, "ts": st.st_mtime, "size": st.st_size,
                     "title": title or "(empty conversation)", "active": False})
-    if out:
+    # flag the conversation the Studio is actually continuing (pinned), not just the
+    # most recently touched file — those differ when another tool wrote to this folder
+    sid = active_session_id(project_id)
+    marked = False
+    if sid:
+        for o in out:
+            if o["id"] == sid:
+                o["active"] = marked = True
+                break
+    if out and not marked:
         out[0]["active"] = True
     return out
 
@@ -936,7 +1143,118 @@ def _active_agent_count(pdir: Path) -> int:
     return n
 
 
+def _count_spawns(path: Path) -> int:
+    """Agent/Task spawn calls recorded in one transcript. Pre-filters on raw bytes so only the
+    handful of lines that could hold a tool_use are ever JSON-parsed — these files run to
+    hundreds of KB each and this is called from the overview poll."""
+    n = 0
+    try:
+        with open(path, "rb") as fh:
+            for raw in fh:
+                if b'"tool_use"' not in raw or (b'"Agent"' not in raw and b'"Task"' not in raw):
+                    continue
+                try:
+                    o = json.loads(raw.decode("utf-8", "replace"))
+                except Exception:
+                    continue
+                c = (o.get("message") or {}).get("content")
+                if isinstance(c, list):
+                    n += sum(1 for b in c if isinstance(b, dict) and b.get("type") == "tool_use"
+                             and b.get("name") in ("Agent", "Task"))
+    except OSError:
+        pass
+    return n
+
+
+_SPAWN_CACHE: dict = {}
+
+
+def _spawn_origin(pdir: Path) -> "tuple[int, int]":
+    """(top_level, nested) agent spawns for this project's newest session.
+
+    Transcripts carry NO parent->child link — an agent file records its own agentId and its TYPE
+    ("general-purpose"), never who spawned it — so attribution is done by ORIGIN: spawn calls made
+    by the main session are top-level; spawn calls made from inside an agent transcript are nested.
+    That is what explains "I asked for 5 agents and 16 appeared": 5 top-level, and those 5 spawned
+    11 more between them. Flat counting makes obedient fan-out look like a runaway."""
+    try:
+        sessions = list(pdir.glob("*.jsonl"))
+        if not sessions:
+            return 0, 0
+        newest = max(sessions, key=lambda f: f.stat().st_mtime)
+        sdir = pdir / newest.stem
+        agents = list(sdir.rglob("agent-*.jsonl")) if sdir.is_dir() else []
+        key = (str(newest), newest.stat().st_mtime_ns, len(agents),
+               max((a.stat().st_mtime_ns for a in agents), default=0))
+    except OSError:
+        return 0, 0
+    hit = _SPAWN_CACHE.get(key)
+    if hit is not None:
+        return hit
+    val = (_count_spawns(newest), sum(_count_spawns(a) for a in agents))
+    if len(_SPAWN_CACHE) > 8:
+        _SPAWN_CACHE.clear()
+    _SPAWN_CACHE[key] = val
+    return val
+
+
 _EMPTY_FEED = {"lines": [], "working": False, "tokens": 0, "agents_active": 0, "agent": "", "agent_log": ""}
+
+
+_TAIL_CACHE: dict = {}          # (path, mtime_ns, size, kb) -> parsed entries
+_TAIL_CACHE_MAX = 6
+
+
+def _tail_entries_cached(p: Path, kb: int) -> list:
+    """`_tail_entries` memoised on the file's exact identity (mtime_ns + size). The feed polls
+    every ~300-900ms while a turn runs; between two polls the transcript is usually byte-identical,
+    and re-reading + json-parsing megabytes of tail for an unchanged file is pure waste. Any write
+    changes mtime_ns or size, so a stale hit is not possible."""
+    try:
+        st = p.stat()
+        key = (str(p), st.st_mtime_ns, st.st_size, kb)
+    except OSError:
+        return _tail_entries(p, kb=kb)
+    hit = _TAIL_CACHE.get(key)
+    if hit is not None:
+        return hit
+    val = _tail_entries(p, kb=kb)
+    if len(_TAIL_CACHE) >= _TAIL_CACHE_MAX:
+        _TAIL_CACHE.clear()         # tiny, whole-file keyed — simplest correct eviction
+    _TAIL_CACHE[key] = val
+    return val
+
+
+# the first line btw_hook.py writes into `additionalContext`; matched case-insensitively because
+# the marker has been retyped more than once and a case slip silently hides every note again
+_BTW_HOOK_MARK = "live side-note from the user"
+
+
+def _btw_from_hook(entry: dict) -> str:
+    """The user's own words out of a delivered /btw hook attachment, or ''.
+
+    Shape (verified against a real transcript — the hook fields are NESTED, not top level):
+        {"type":"attachment", "attachment":{"hookEvent":"PostToolUse", "toolUseID":…,
+          "stdout":"{\\"hookSpecificOutput\\":{\\"additionalContext\\":\\"↪ LIVE side-note …\\"}}"}}
+    The wrapper text around the note is instruction for the model, not something to show, so
+    only the middle — between the marker line and the trailing "— Take it into account" — is kept."""
+    att = entry.get("attachment")
+    if not isinstance(att, dict) or str(att.get("hookEvent") or "") != "PostToolUse":
+        return ""
+    raw = att.get("stdout")
+    if not isinstance(raw, str) or _BTW_HOOK_MARK not in raw.lower():
+        return ""
+    try:
+        ctx = ((json.loads(raw) or {}).get("hookSpecificOutput") or {}).get("additionalContext") or ""
+    except (json.JSONDecodeError, TypeError):
+        return ""
+    if _BTW_HOOK_MARK not in ctx.lower():
+        return ""
+    body = ctx.split("\n", 1)[1] if "\n" in ctx else ""
+    cut = body.find("\n— Take it into account")
+    if cut >= 0:
+        body = body[:cut]
+    return body.strip()
 
 
 def project_feed(project_id: str, limit: int = 150, session: str = "") -> dict:
@@ -962,13 +1280,23 @@ def project_feed(project_id: str, limit: int = 150, session: str = "") -> dict:
         if cand.exists() and cand.parent == pdir:
             newest = cand
     if newest is None:
-        newest = max(jsonls, key=lambda f: f.stat().st_mtime)
+        newest = active_transcript(project_id, jsonls)   # pinned conversation, not "last touched"
     kb = min(24576, 200 + limit * 8)  # up to ~24MB tail so "full history" gets the whole convo
-    entries = _tail_entries(newest, kb=kb)
+    entries = _tail_entries_cached(newest, kb)
     events: list[dict] = []
     for o in entries:
         typ = o.get("type")
         ts = (o.get("timestamp") or "")[11:19]
+        # A LIVE /btw is delivered by the PostToolUse hook, so the transcript records it as an
+        # `attachment` carrying the hook's stdout — NOT as a `user` message. Every consumer that
+        # filters on kind=="user" (the prompt history, above all) therefore dropped it forever.
+        # Unwrap it back into a user line so the note appears where the user looks for it.
+        if typ == "attachment":
+            note = _btw_from_hook(o)
+            if note:
+                events.append({"kind": "user", "ts": ts, "text": note, "btw": True,
+                               "id": o.get("uuid") or ""})
+            continue
         m = o.get("message") or {}
         c = m.get("content")
         usage = m.get("usage") or {}
@@ -982,11 +1310,11 @@ def project_feed(project_id: str, limit: int = 150, session: str = "") -> dict:
                     if not isinstance(b, dict):
                         continue
                     if b.get("type") == "text" and (b.get("text") or "").strip():
-                        events.append({"kind": "user", "ts": ts, "text": _clean(b["text"]), "id": uid})
+                        events.append({"kind": "user", "ts": ts, "text": _clean_md(b["text"]), "id": uid})
                     elif b.get("type") == "tool_result":
                         txt, ok = _result_text(b)
                         if txt.strip():
-                            events.append({"kind": "result", "ts": ts, "ok": ok, "text": _clean(txt, 800)})
+                            events.append({"kind": "result", "ts": ts, "ok": ok, "text": _clean_out(txt)})
         elif typ == "assistant" and isinstance(c, list):
             thought = False
             for b in c:
@@ -994,21 +1322,31 @@ def project_feed(project_id: str, limit: int = 150, session: str = "") -> dict:
                     continue
                 bt = b.get("type")
                 if bt in ("thinking", "redacted_thinking"):
-                    if not thought:  # one marker per turn (Claude Code stores thinking text stripped)
+                    txt = _clean(b.get("thinking") or "")
+                    # Claude redacts its chain of thought, so its blocks arrive EMPTY — collapse
+                    # those into ONE "Thinking…" marker per turn (otherwise the feed fills with
+                    # blank markers). Engines that DO return reasoning text (Qwen via DashScope)
+                    # get every block through, or only the first slice would ever be visible.
+                    if txt or not thought:
                         thought = True
-                        ev = {"kind": "thinking", "ts": ts, "text": _clean(b.get("thinking") or "")}
+                        ev = {"kind": "thinking", "ts": ts, "text": txt}
                         if out_tok:
                             ev["tokens"] = out_tok
                         events.append(ev)
                 elif bt == "text" and (b.get("text") or "").strip():
-                    events.append({"kind": "text", "ts": ts, "text": _clean(b["text"])})
+                    ev = {"kind": "text", "ts": ts, "text": _clean_md(b["text"])}
+                    # the MODEL stopped at its output limit — surface it, otherwise a genuinely
+                    # cut-off answer is indistinguishable from a Studio display problem
+                    if (m.get("stop_reason") or "") == "max_tokens":
+                        ev["cut"] = True
+                    events.append(ev)
                 elif bt == "tool_use":
                     if b.get("name") in ("AskUserQuestion", "ExitPlanMode"):
                         events.append(_question_event(b, ts))
                     else:
                         events.append(_tool_event(b, ts))
         elif typ == "assistant" and isinstance(c, str) and c.strip():
-            events.append({"kind": "text", "ts": ts, "text": _clean(c)})
+            events.append({"kind": "text", "ts": ts, "text": _clean_md(c)})
 
     awaiting = _awaiting_input(entries)
     try:
@@ -1018,7 +1356,19 @@ def project_feed(project_id: str, limit: int = 150, session: str = "") -> dict:
         companions = cc_session.companion_state(project_id)
     except Exception:
         last_ag, agent_log, companions = "", "", {}
+    # A /btw written but not yet consumed by the hook. Surfacing it makes the note visible the
+    # INSTANT it is sent, instead of only at the next tool boundary. It disappears from here the
+    # moment it is delivered, and reappears above as a real feed line — never both at once.
+    btw_pending = ""
+    try:
+        from . import cc_session
+        nf = cc_session._btw_note_file(project_id)
+        if nf.exists():
+            btw_pending = nf.read_text(encoding="utf-8").strip()
+    except Exception:
+        btw_pending = ""
     return {
+        "btw_pending": btw_pending,
         "lines": events[-limit:],
         "working": _is_working(entries, newest.stat().st_mtime, awaiting, project_id),
         "tokens": _turn_tokens(entries),

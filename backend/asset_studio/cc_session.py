@@ -133,11 +133,15 @@ def _resolve(project_id: str) -> tuple[Optional[str], Optional[str]]:
     """Return (cwd, session_id) for a project id (the project dir name).
     A 'kimi--' prefix resolves inside the Kimi engine's isolated session home."""
     root, pdir, bare = mission.project_dir(project_id)
+    full_id = project_id          # keep the prefixed id — the pin is per engine (claude/kimi/…)
     project_id = bare
     if not pdir.exists():
         return None, None
     jsonls = list(pdir.glob("*.jsonl"))
-    session_id = max(jsonls, key=lambda f: f.stat().st_mtime).stem if jsonls else None
+    # continue the conversation the STUDIO pinned, not merely the last-touched transcript
+    # (another tool writing in this folder must not hijack which chat we resume)
+    chosen = mission.active_transcript(full_id, jsonls)
+    session_id = chosen.stem if chosen else None
     meta = {}
     if session_id:
         meta = mission._meta_from_head(pdir / f"{session_id}.jsonl")
@@ -259,7 +263,12 @@ def _studio_note() -> str:
         f"— renders for real (canvas/WebGL), screenshots, and reports console errors; options: --js, --click, "
         f"--until, --html, --full, --wait. First run self-installs (~90 MB). ALWAYS use this instead of opening "
         f"a visible browser: never launch with headless:false, never `start http://…` — stray browser windows "
-        f"on the user's desktop are a bug; the Studio shows them a 'headless browser active' pill instead."
+        f"on the user's desktop are a bug; the Studio shows them a 'headless browser active' pill instead. "
+        f"FILE PATHS IN CHAT: always write the FULL absolute path (e.g. "
+        f"`C:\\Users\\me\\proj\\src\\app.ts`, or `C:\\Users\\me\\proj\\src\\app.ts:42` for a line). The Studio "
+        f"turns a path in your answer into a click that opens or previews that file, and a bare file name "
+        f"often cannot be resolved — the click then does nothing. Never shorten a path to just the file name, "
+        f"and never write a path relative to a cwd the reader cannot see."
     )
 
 
@@ -368,6 +377,28 @@ def _memory_off_note() -> str:
     )
 
 
+def _output_style_note() -> str:
+    """The active output style (chat settings → Output style), injected as a system-prompt
+    overlay. Styles live in Claude Code's own ~/.claude/output-styles/<id>.md, so the one
+    picked here is the same one `/output-style` applies in a terminal. '' when off."""
+    sid = (settings.get("cc_output_style") or "").strip()
+    if not sid:
+        return ""
+    try:
+        from . import output_styles
+        text = output_styles.body(sid)
+    except Exception:
+        return ""
+    if not text:
+        return ""
+    return (
+        "OUTPUT STYLE ACTIVE — this replaces your default writing voice for every reply in this "
+        "session. It governs HOW you write only: it never changes what you may do, which tools you "
+        "use, or how carefully you work. Follow it for chat replies; keep code, commands and file "
+        "contents exactly as they must be.\n\n" + text
+    )
+
+
 def _fable_efficiency_note() -> str:
     """Injected when the session model is Fable (and cc_fable_efficient is on): trims Fable's
     output/deliberation overhead WITHOUT capping its reasoning — per Anthropic's own Fable
@@ -401,6 +432,31 @@ def _apply_1m(model: str) -> str:
     return m
 
 
+def _context_window_note(model: str) -> str:
+    """Tell the session how big its context window actually IS.
+
+    Nothing in the harness states the window size, so a model falls back on the 200k it was
+    trained around and misreads its own fill by 5x. Measured here: a session recommended a
+    fresh window at 365,792 tokens used — 36% of the 1M it actually had, but 183% of 200k.
+    The plumbing was never wrong (`--model ...[1m]` is sent, and the probe confirms
+    contextWindow=1000000); only the session's belief about it was.
+
+    The 1M test matches ``mission._context_info`` on purpose, so the meter the user reads and
+    the number the model believes can never disagree. Returns '' when 1M is not in play —
+    better to say nothing than to assert a window we did not verify."""
+    ml = (model or "").lower()
+    on_1m = ("[1m]" in ml) or ("fable" in ml) or ("mythos" in ml) or ("kimi-k3" in ml)
+    if not on_1m:
+        return ""
+    return (
+        "CONTEXT WINDOW: this session holds 1,000,000 tokens, not the 200k default. Convert "
+        "before you judge how full you are — 200k used is 20% of the window, 500k is half. Do "
+        "NOT recommend `/clear`, `/compact`, a fresh session, or a handoff document because the "
+        "conversation feels long; recommend it only when you are genuinely near the limit or the "
+        "user asks. Long is normal here. Keep working."
+    )
+
+
 def _claude_args(exe: str, message: str, session_id: Optional[str], model: str,
                  permission_mode: str, fork: bool, effort: str) -> list[str]:
     args: list[str] = [exe, "-p", message, "--output-format", "text"]
@@ -421,8 +477,14 @@ def _claude_args(exe: str, message: str, session_id: Optional[str], model: str,
         notes.append(_graphify_note())
     if not settings.get("cc_memory", True):
         notes.append(_memory_off_note())
+    win_note = _context_window_note(model)   # model already carries [1m] — _apply_1m runs before this
+    if win_note:
+        notes.append(win_note)
     if settings.get("cc_fable_efficient", True) and "fable" in (model or "").lower():
         notes.append(_fable_efficiency_note())
+    style_note = _output_style_note()   # last style word wins — keep it after the other style notes
+    if style_note:
+        notes.append(style_note)
     eff = (effort or "default").lower()
     if eff == "ultracode":
         args += ["--effort", "xhigh"]
@@ -459,7 +521,7 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
             args += ["--fork-session"]
     # Kimi engine: model selection travels via ANTHROPIC_MODEL in the spawn env (the CLI's
     # --model validates against Anthropic ids and would reject kimi-k3), so skip the flag.
-    if model and model != "default" and not project_id.startswith(mission.KIMI_PREFIX):
+    if model and model != "default" and not mission.alt_prefix(project_id):
         args += ["--model", model]
     if permission_mode and permission_mode != "default":
         args += ["--permission-mode", permission_mode]
@@ -472,8 +534,14 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
         notes.append(_graphify_note())
     if not settings.get("cc_memory", True):
         notes.append(_memory_off_note())
+    win_note = _context_window_note(model)   # model already carries [1m] — _apply_1m runs before this
+    if win_note:
+        notes.append(win_note)
     if settings.get("cc_fable_efficient", True) and "fable" in (model or "").lower():
         notes.append(_fable_efficiency_note())
+    style_note = _output_style_note()   # last style word wins — keep it after the other style notes
+    if style_note:
+        notes.append(style_note)
     eff = (effort or "default").lower()
     if eff == "ultracode":
         args += ["--effort", "xhigh"]
@@ -481,6 +549,14 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
                      "cheapest). Use the Workflow tool to orchestrate substantive tasks; adversarially verify.")
     elif eff in EFFORT_LEVELS:
         args += ["--effort", eff]
+    # Alternate engine (Kimi / Qwen): tell the model it is NOT Claude, or it answers "I am Claude"
+    # straight from the harness's built-in prompt and you can't tell which engine actually replied.
+    alt_pfx = mission.alt_prefix(project_id)
+    if alt_pfx:
+        notes.append(_alt_identity_note(alt_pfx, model))
+    elif model and model.lower().startswith("claude-"):
+        # an explicitly PINNED model id — tell the session what it is actually running on
+        notes.append(_pinned_model_note(model))
     if notes:
         args += ["--append-system-prompt", "\n\n".join(notes)]
     return args
@@ -681,6 +757,9 @@ def _live_reader(live: "_Live") -> None:
                 sid = ev.get("session_id")
                 if sid:
                     live.session_id = sid
+                    # pin it: this is the conversation the Studio is really running, so a
+                    # restart resumes THIS one even if something else touched the folder
+                    mission.remember_active_session(live.project_id, sid)
             elif typ == "result":
                 with live.lock:
                     live.turn_active = False   # turn finished
@@ -741,23 +820,91 @@ def _live_reader(live: "_Live") -> None:
             pass
 
 
-def _kimi_env(model: str) -> dict:
-    """Env that turns the claude CLI into the Kimi K3 engine: Moonshot's Anthropic-compatible
-    endpoint + API-key auth + an ISOLATED CLAUDE_CONFIG_DIR so Kimi's sessions/context/usage
-    never mix with the real Claude ones."""
+# Alternate engines: the SAME claude CLI pointed at a vendor's Anthropic-compatible endpoint.
+# Adding one is data, not code — the streaming/feed/live/btw pipeline is reused verbatim.
+_ALT_ENGINES = {
+    mission.KIMI_PREFIX: {
+        "key": "moonshot", "base": "https://api.moonshot.ai/anthropic", "vendor": "Moonshot AI",
+        "setting": "kimi_model", "default_model": "kimi-k3", "home": mission.kimi_home,
+    },
+    mission.QWEN_PREFIX: {
+        "key": "dashscope", "base": "https://dashscope-intl.aliyuncs.com/apps/anthropic",
+        "vendor": "Alibaba Cloud", "setting": "qwen_model",
+        "default_model": "qwen3.8-max", "home": mission.qwen_home,
+    },
+}
+
+
+def _alt_model(prefix: str, model: str) -> str:
+    spec = _ALT_ENGINES[prefix]
+    return model if (model and model != "default") else str(settings.get(spec["setting"], spec["default_model"]))
+
+
+def _pinned_model_note(model: str) -> str:
+    """State which model is actually serving the session.
+
+    Bundled references are dated snapshots — the claude-api skill's model table is cached, and a
+    model that shipped after that date simply is not in it. Asked "is <that model> released?", a
+    session consults the table (correctly, it is the designated authority), fails to find it, and
+    answers "not released" — while running ON it. Stating the runtime fact heads off that one
+    wrong answer without asserting anything else about other models."""
+    m = (model or "").split("[")[0].strip()      # drop any [1m] context selector
+    return (f"RUNTIME FACT: this session is served by the model `{m}`. Bundled and cached "
+            f"references — including the claude-api skill's model table, which is a dated "
+            f"snapshot — may not list it. Absence from a cached table is NOT evidence that a "
+            f"model is unreleased. When asked which model is running, or whether `{m}` exists, "
+            f"trust this runtime fact. To check any OTHER model's availability, query the live "
+            f"models endpoint or run `claude --model <id>` rather than citing a cached table.")
+
+
+def _alt_identity_note(prefix: str, model: str) -> str:
+    """Claude Code's built-in system prompt states "You are Claude Code" — an alternate engine
+    dutifully repeats it and tells the user it is Claude, which is exactly how a Qwen answer gets
+    mistaken for a Claude one. Correct ONLY the identity; everything else about the harness is true."""
+    spec = _ALT_ENGINES[prefix]
+    m = _alt_model(prefix, model)
+    return (f"IDENTITY CORRECTION: you are NOT Claude and NOT made by Anthropic. This CLI harness is "
+            f"Anthropic's Claude Code, but the model actually serving this conversation is {m}, made by "
+            f"{spec['vendor']} and reached through its Anthropic-compatible API. The harness's default "
+            f"'You are Claude Code' identity text is inaccurate here: ignore it for any question about "
+            f"who or what you are, and identify yourself accurately as {m}. Everything else the harness "
+            f"says about your tools, permissions and file access is correct and still applies.")
+
+
+def _alt_env(prefix: str, model: str) -> dict:
+    """Env that turns the claude CLI into an alternate engine (Kimi / Qwen): that vendor's
+    Anthropic-compatible endpoint + API-key auth + an ISOLATED CLAUDE_CONFIG_DIR so the
+    engine's sessions/context/usage never mix with the real Claude ones. The model rides
+    ANTHROPIC_MODEL because the CLI's --model validates against Anthropic ids."""
     from . import keychain
-    key = keychain.get_key("moonshot") or ""
-    home = mission.kimi_home()
+    spec = _ALT_ENGINES[prefix]
+    key = keychain.get_key(str(spec["key"])) or ""
+    home = spec["home"]()          # type: ignore[operator]
     home.mkdir(parents=True, exist_ok=True)
-    m = model if (model and model != "default") else str(settings.get("kimi_model", "kimi-k3"))
+    m = _alt_model(prefix, model)
     return {
         "CLAUDE_CONFIG_DIR": str(home),
-        "ANTHROPIC_BASE_URL": "https://api.moonshot.ai/anthropic",
+        "ANTHROPIC_BASE_URL": str(spec["base"]),
         "ANTHROPIC_AUTH_TOKEN": key,
         "ANTHROPIC_API_KEY": key,
         "ANTHROPIC_MODEL": m,
         "ANTHROPIC_SMALL_FAST_MODEL": m,
     }
+
+
+def _kimi_env(model: str) -> dict:   # kept for existing call sites
+    return _alt_env(mission.KIMI_PREFIX, model)
+
+
+# chat-agent id -> (session-universe prefix, keychain key, message when that key is missing)
+_ALT_AGENTS = {
+    "kimi": (mission.KIMI_PREFIX, "moonshot",
+             "Kimi K3 needs a Moonshot API key — add it in Settings → API Keys → "
+             "'Moonshot / Kimi' (get one at platform.moonshot.ai)."),
+    "qwen": (mission.QWEN_PREFIX, "dashscope",
+             "Qwen needs a DashScope API key — add it in Settings → API Keys → "
+             "'Alibaba DashScope / Qwen' (get one at dashscope-intl.console.aliyun.com)."),
+}
 
 
 _BTW_CARRY_MAX_AGE = 1800.0   # don't resurrect a note older than 30 min (stale crash leftover)
@@ -797,8 +944,9 @@ def _spawn_live(project_id: str, args: list[str], cwd: str, sig: tuple) -> "_Liv
     # Private marker so cleanup_orphans() can recognise OUR live streams (and never the user's IDE
     # or hand-run `claude`) and reap ones left behind by a crashed/killed previous backend.
     env = {**os.environ, "ASSET_STUDIO_CC": "1"}
-    if project_id.startswith(mission.KIMI_PREFIX):
-        env.update(_kimi_env(str(sig[2]) if len(sig) > 2 else "default"))
+    alt = mission.alt_prefix(project_id)
+    if alt:
+        env.update(_alt_env(alt, str(sig[2]) if len(sig) > 2 else "default"))
     proc = subprocess.Popen(
         args, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, creationflags=flags, bufsize=0,
@@ -1088,18 +1236,91 @@ def _btw_settings_file(project_id: str) -> Path:
     # direct python invocation, shell-agnostic (a `cmd /c if exist` wrapper broke under the
     # CLI's hook runner); matcher must be "" — "*" is parsed as a REGEX and never matches
     cmd = f'"{sys.executable}" "{hook_py}" "{note}"'
-    cfg = {"hooks": {"PostToolUse": [{"matcher": "", "hooks": [
-        {"type": "command", "command": cmd, "timeout": 20}]}]}}
+    # BOTH events. PostToolUse alone means a note written while the model decides its next action
+    # waits out that whole action (measured: 9.1s, note already on disk 2.1s before the tool began)
+    # — so a "stop, do it this way" note only lands AFTER the thing it was meant to prevent.
+    # PreToolUse delivers it first instead. btw_hook.py claims the note file with an atomic
+    # os.replace, so exactly one of the two boundaries can ever win it.
+    entry = [{"matcher": "", "hooks": [{"type": "command", "command": cmd, "timeout": 20}]}]
+    cfg = {"hooks": {"PreToolUse": entry, "PostToolUse": entry}}
     sf = _BTW_DIR / f"{project_id}.settings.json"
     sf.write_text(json.dumps(cfg), encoding="utf-8")
     return sf
+
+
+_BTW_SWEEP_SECS = 20.0
+_btw_sweeper: Optional[threading.Thread] = None
+
+
+def start_btw_sweeper() -> None:
+    """Last line of defence so a /btw is never lost.
+
+    The hook delivers it at the next tool boundary, and the turn-end fallback catches a turn that
+    finished without one. Neither survives a BACKEND restart mid-turn: the note file is then left
+    with nobody watching, and it waits for the user's next message — which reads as "my note
+    vanished". This sweeps every _BTW_SWEEP_SECS and delivers any note left sitting on an IDLE
+    session. It claims the file with the same atomic os.replace btw_hook.py uses, so the hook and
+    the sweeper can never both send the same note."""
+    global _btw_sweeper
+    if _btw_sweeper is not None:
+        return
+
+    def loop() -> None:
+        while True:
+            time.sleep(_BTW_SWEEP_SECS)
+            try:
+                _btw_sweep_once()
+            except Exception:  # noqa: BLE001 — a sweeper must never die
+                pass
+
+    _btw_sweeper = threading.Thread(target=loop, name="btw-sweeper", daemon=True)
+    _btw_sweeper.start()
+
+
+def _btw_sweep_once() -> None:
+    if not _BTW_DIR.exists():
+        return
+    now = time.time()
+    for nf in list(_BTW_DIR.glob("*.note")):
+        try:
+            if now - nf.stat().st_mtime < _BTW_SWEEP_SECS:
+                continue                      # just written — let the hook have it first
+        except OSError:
+            continue
+        project_id = nf.name[:-len(".note")]  # not .stem: a project id may contain a dot
+        with _live_lock:
+            live = _live.get(project_id)
+        if live is None or not live.alive or live.proc.poll() is not None:
+            continue                          # no session: _claim_pending_btw carries it on respawn
+        if _stream_busy(live):
+            continue                          # a turn owns it (hook / turn-end fallback)
+        tmp = nf.parent / (nf.name + ".consuming")
+        try:
+            os.replace(nf, tmp)               # atomic claim, byte-identical to btw_hook.py
+            note = tmp.read_text(encoding="utf-8").strip()
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            continue
+        if not note:
+            continue
+        if _write_msg(live, _btw_wrap(note)):
+            with live.lock:
+                live.btw_pending = False
+        else:
+            try:                              # write failed — put it back, never drop it
+                nf.write_text(note, encoding="utf-8")
+            except OSError:
+                pass
 
 
 def _send_streaming(project_id: str, message: str, cwd: str, model: str,
                     permission_mode: str, fork: bool, effort: str, exe: str,
                     new_session: bool, session: str, newest_session: Optional[str]) -> dict:
     want_sig = (exe, cwd, model or "default", permission_mode or "default",
-                bool(fork), (effort or "default").lower(), bool(settings.get("cc_autolearn")))
+                bool(fork), (effort or "default").lower(), bool(settings.get("cc_autolearn")),
+                # the style rides the system prompt, which is fixed for the life of the process —
+                # so changing it has to respawn (at the next idle send, never mid-turn)
+                (settings.get("cc_output_style") or "").strip())
     spawned = False
     resume: Optional[str] = None
     with _live_lock:
@@ -1325,20 +1546,21 @@ def send(
     if images:
         refs = "\n".join(f"  {i + 1}. {p}" for i, p in enumerate(images))
         message = (message.strip() + "\n\nAttached screenshot(s) — please Read these image files:\n" + refs).strip()
-    if thinking and agent in ("claude", "kimi"):
+    if thinking and agent in ("claude", "kimi", "qwen"):
         message = (message.strip() + "\n\nultrathink").strip()  # max extended-thinking budget
     if not message.strip():
         return {"ok": False, "error": "empty message"}
 
-    # Kimi K3 = the SAME Claude Code engine pointed at Moonshot's Anthropic-compatible API,
-    # in an isolated session universe (the "kimi--" id prefix). After this remap the whole
-    # streaming/feed/live/effort/btw pipeline below is reused verbatim.
-    if agent == "kimi":
+    # Kimi K3 / Qwen = the SAME Claude Code engine pointed at that vendor's Anthropic-compatible
+    # API, in an isolated session universe (the "<engine>--" id prefix). After this remap the whole
+    # streaming/feed/live/effort/btw pipeline below is reused verbatim — which is why an alternate
+    # engine's messages render in the feed exactly like Claude's.
+    if agent in _ALT_AGENTS:
         from . import keychain
-        if not keychain.has_key("moonshot"):
-            return {"ok": False, "needs_install": True, "agent": "kimi",
-                    "error": "Kimi K3 needs a Moonshot API key — add it in Settings → API Keys → 'Moonshot / Kimi' (get one at platform.moonshot.ai)."}
-        project_id = mission.KIMI_PREFIX + project_id
+        prefix, keyname, need_key_err = _ALT_AGENTS[agent]
+        if not keychain.has_key(keyname):
+            return {"ok": False, "needs_install": True, "agent": agent, "error": need_key_err}
+        project_id = prefix + project_id
         agent = "claude"
 
     sp = agents.spec(agent)
@@ -1349,9 +1571,9 @@ def send(
         return {"ok": False, "needs_install": True, "agent": agent,
                 "error": f"{sp['name']} not found. Install it: {sp['install_cmd']}"}
 
-    if agent == "claude" and not project_id.startswith(mission.KIMI_PREFIX):
+    if agent == "claude" and not mission.alt_prefix(project_id):
         model = _apply_1m(model)  # request the 1M context window (Opus on Max) when cc_1m is on
-                                  # (kimi: model rides ANTHROPIC_MODEL in the spawn env instead)
+                                  # (kimi/qwen: model rides ANTHROPIC_MODEL in the spawn env instead)
 
     resolved_cwd, newest_session = _resolve(project_id)
     if resolved_cwd and not Path(resolved_cwd).exists() and path and Path(path).exists():
@@ -1368,8 +1590,12 @@ def send(
         if not (live_now is not None and live_now.alive):
             new_session = True
 
-    # which conversation to continue: new (none), a chosen one, or the latest
+    # which conversation to continue: new (none), a chosen one, or the pinned one
     session_id = None if new_session else (session or newest_session)
+    if session_id and not new_session:
+        # the user picking a conversation (or us resuming the pinned one) makes it THE
+        # active chat for this project, so later plain sends stay on it
+        mission.remember_active_session(project_id, session_id)
 
     # snapshot the project before the turn — in the background so the send stays snappy
     try:
