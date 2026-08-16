@@ -152,6 +152,8 @@ export default function Workspace() {
     setUnseen((u) => { if (!u.has(aid)) return u; const nu = new Set(u); nu.delete(aid); return nu; });
   }, [activeRoot?.id]);
   const splitRef = useRef<HTMLDivElement>(null);
+  const editorPaneRef = useRef<HTMLDivElement>(null);   // width written directly while dragging
+  const [resizing, setResizing] = useState(false);      // drives the drag overlay (see below)
   const restored = useRef(false);
   const toast = useStore((s) => s.toast);
   const wsFont = useStore((s) => s.wsFont);
@@ -622,20 +624,50 @@ export default function Workspace() {
     });
   }
 
+  // Resizing used to setState on EVERY pointermove, so each mouse pixel re-rendered the whole
+  // workspace (chat feed + Monaco + 3D view) — that was the drag lag. Now the drag writes the
+  // width straight to the DOM once per animation frame and commits ONE React update at the end.
+  // Pointer capture keeps events coming while the cursor is over the preview iframe / 3D canvas
+  // (those swallow window-level pointer events, which made the divider feel stuck).
   function startResize(e: React.PointerEvent) {
     e.preventDefault();
+    const bar = e.currentTarget as HTMLElement;
     const rect = splitRef.current!.getBoundingClientRect();
-    function move(ev: PointerEvent) {
-      const w = Math.max(320, Math.min(rect.right - ev.clientX, rect.width - 380));
+    const pane = editorPaneRef.current;
+    try { bar.setPointerCapture(e.pointerId); } catch { /* older engines */ }
+    setResizing(true);
+    let w = editorW;
+    let raf = 0;
+    const paint = () => { raf = 0; if (pane) pane.style.width = `${w}px`; };
+    const move = (ev: PointerEvent) => {
+      const raw = rect.right - ev.clientX;
+      // drag past the edge to collapse it away; otherwise a small floor so it can get properly
+      // narrow (the old 320px floor is why it wouldn't go smaller)
+      w = raw < 120 ? 0 : Math.max(160, Math.min(raw, rect.width - 220));
+      if (!raf) raf = requestAnimationFrame(paint);
+    };
+    const up = (ev: PointerEvent) => {
+      try { bar.releasePointerCapture(ev.pointerId); } catch { /* ignore */ }
+      bar.removeEventListener("pointermove", move);
+      bar.removeEventListener("pointerup", up);
+      bar.removeEventListener("lostpointercapture", up);
+      if (raf) cancelAnimationFrame(raf);
+      setResizing(false);
       setEditorW(w);
-    }
-    function up() {
-      window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", up);
-      setEditorW((w) => { localStorage.setItem("ws-editorW", String(w)); return w; });
-    }
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up);
+      localStorage.setItem("ws-editorW", String(w));
+    };
+    bar.addEventListener("pointermove", move);
+    bar.addEventListener("pointerup", up);
+    bar.addEventListener("lostpointercapture", up);
+  }
+
+  // double-click the divider: collapse the editor away / bring it back at a sane width
+  function toggleEditorPane() {
+    setEditorW((w) => {
+      const next = w > 0 ? 0 : Math.min(580, Math.max(320, Math.round(window.innerWidth * 0.4)));
+      localStorage.setItem("ws-editorW", String(next));
+      return next;
+    });
   }
 
   const activeTab = tabs.find((t) => t.path === activePath) || null;
@@ -809,9 +841,19 @@ export default function Workspace() {
           {/* resizer + file editor */}
           {fileOpen && (
             <>
-              <div className="w-1 shrink-0 cursor-col-resize bg-line hover:bg-brand active:bg-brand transition-colors"
-                onPointerDown={startResize} title="Drag to resize" />
-              <div className="shrink-0 flex flex-col min-w-0" style={{ width: editorW }}>
+              {/* wider grab strip (the 4px one was fiddly to catch) — the visible line stays thin */}
+              <div className="w-2 -mx-0.5 shrink-0 cursor-col-resize flex justify-center group z-10 touch-none"
+                onPointerDown={startResize} onDoubleClick={toggleEditorPane}
+                title="Drag to resize · drag past the edge to hide · double-click to collapse/restore">
+                <div className={cls("w-1 h-full transition-colors", resizing ? "bg-brand" : "bg-line group-hover:bg-brand")} />
+              </div>
+              {/* while dragging, this overlay stops the preview iframe / 3D canvas from eating the
+                  pointer and kills text selection, so the divider tracks the cursor smoothly */}
+              {resizing && <div className="fixed inset-0 z-[999] cursor-col-resize select-none" />}
+              {/* width 0 collapses it (NOT display:none — the pane must stay laid out so dragging
+                  the divider back out reveals it live instead of only on release) */}
+              <div ref={editorPaneRef} className="shrink-0 flex flex-col min-w-0 overflow-hidden"
+                style={{ width: editorW }}>
                 <div className="h-8 shrink-0 bg-panel border-b border-line flex items-stretch">
                   {/* only the TABS scroll — Save / Close all stay pinned on the right, so they
                       never scroll out of reach when many files are open */}
