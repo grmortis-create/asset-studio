@@ -99,7 +99,7 @@ export const api = {
   graphifyPrebuild: (path: string) =>
     req<{ scheduled: boolean }>("/api/graphify/prebuild", { method: "POST", body: JSON.stringify({ path }) }),
   wsOpenBrowser: (path: string) =>
-    req<{ ok: boolean; url: string; browser: string; error?: string }>("/api/workspace/open-browser",
+    req<{ ok: boolean; url: string; browser: string; error?: string; entry?: string }>("/api/workspace/open-browser",
       { method: "POST", body: JSON.stringify({ path }) }),
   wsPreviewUrl: (path: string) =>
     req<{ url: string }>(`/api/workspace/preview-url?path=${encodeURIComponent(path)}`),

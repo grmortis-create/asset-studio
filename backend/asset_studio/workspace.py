@@ -586,6 +586,80 @@ def _find_chrome() -> str:
     return ""
 
 
+# folders that never hold the thing you want to play, and page names that usually do
+_ENTRY_SKIP = {"node_modules", ".git", ".venv", "venv", "__pycache__", "dist-electron", "coverage",
+               ".next", ".turbo", ".cache", "graphify-out", "test", "tests", "docs", "doc",
+               "example", "examples", "backup", "backups", "old", "reference", "references"}
+_ENTRY_HINTS = (("game", 18), ("dist", 14), ("public", 12), ("build", 10), ("web", 8),
+                ("www", 8), ("client", 6), ("app", 6), ("src", 3))
+
+
+_ENTRY_STALE = {"legacy", "template", "templates", "demo", "sample", "samples", "graybox",
+                "prototype", "proto", "archive", "old", "wip", "sandbox", "scratch", "attempt",
+                "backup", "deprecated", "unused"}
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def _entry_score(rel: Path, project: str = "") -> int:
+    parts = [p.lower() for p in rel.parts]
+    name, folders = parts[-1], parts[:-1]
+    score = 100 - (len(parts) - 1) * 12          # shallower wins
+    if name == "index.html":
+        score += 40
+    elif name in ("game.html", "play.html", "main.html", "demo.html"):
+        score += 25
+    for hint, bonus in _ENTRY_HINTS:
+        if hint in folders:
+            score += bonus
+    proj = _norm(project)
+    for f in folders:
+        # "_something" is the universal "parked / not the live one" convention, and
+        # legacy/template/demo folders are exactly what people DON'T want to open
+        if f.startswith("_"):
+            score -= 30
+        if any(w in f for w in _ENTRY_STALE):
+            score -= 25
+        # a folder named after the project is almost always the real game (games/hordefall/)
+        if proj and len(proj) > 3 and (_norm(f) == proj or proj in _norm(f)):
+            score += 20
+    return score
+
+
+def find_entry(folder) -> Optional[Path]:
+    """The page that IS the game/app in this project — what the localhost button should open.
+
+    Serving a project folder used to land on a bare directory listing, so a game living in
+    ``game/index.html`` (or ``dist/``) needed manual clicking to reach. Candidates are ranked by
+    depth plus folder hints, skipping vendor/test/doc noise."""
+    root = Path(folder)
+    cands: list[tuple[int, float, Path]] = []
+    stack = [(root, 0)]
+    while stack and len(cands) < 500:
+        d, depth = stack.pop()
+        try:
+            entries = list(d.iterdir())
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if e.is_dir():
+                    if depth < 3 and not e.name.startswith(".") and e.name.lower() not in _ENTRY_SKIP:
+                        stack.append((e, depth + 1))
+                elif e.suffix.lower() in (".html", ".htm"):
+                    # ties are common (several games in one repo) — break them by mtime, i.e.
+                    # the one actually being worked on
+                    cands.append((_entry_score(e.relative_to(root), root.name), e.stat().st_mtime, e))
+            except OSError:
+                continue
+    if not cands:
+        return None
+    cands.sort(key=lambda c: (c[0], c[1]), reverse=True)
+    return cands[0][2]
+
+
 def open_in_browser(path: str) -> dict:
     """Serve a file (or a whole folder) over http and open it in a real browser window.
 
@@ -595,9 +669,15 @@ def open_in_browser(path: str) -> dict:
     default is the fallback. The server is started on demand and reused per folder."""
     rp = _locate(path)
     from . import preview_server
+    entry = None
     if rp.is_dir():
-        port = preview_server.serve_dir(str(rp))
-        url = f"http://127.0.0.1:{port}/"
+        # open the GAME, not a directory listing: find the project's real entry page
+        entry = find_entry(rp)
+        if entry is not None:
+            url = preview_server.serve_file(entry)
+        else:
+            port = preview_server.serve_dir(str(rp))
+            url = f"http://127.0.0.1:{port}/"
     else:
         url = preview_server.serve_file(rp)
     exe = _find_chrome()
@@ -609,7 +689,13 @@ def open_in_browser(path: str) -> dict:
             _open_url(url)
     except Exception as e:  # noqa: BLE001 — report the url even when the launch fails
         return {"ok": False, "url": url, "browser": exe or "default", "error": str(e)}
-    return {"ok": True, "url": url, "browser": exe or "default"}
+    rel = ""
+    if entry is not None:
+        try:
+            rel = str(entry.relative_to(rp)).replace("\\", "/")
+        except ValueError:
+            rel = entry.name
+    return {"ok": True, "url": url, "browser": exe or "default", "entry": rel}
 
 
 def run(path: str) -> dict:

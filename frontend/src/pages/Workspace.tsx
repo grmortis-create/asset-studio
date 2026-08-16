@@ -504,7 +504,9 @@ export default function Workspace() {
     try {
       const r = await api.wsOpenBrowser(target);
       setServedUrl(r.url);
-      if (r.ok) toast(`Opened ${r.url}${r.browser !== "default" ? " in Chrome" : ""}`, "ok");
+      // say WHICH page opened — the folder's entry is detected, so this is how you notice
+      // if a project with several games picked a different one than you expected
+      if (r.ok) toast(`Opened ${r.entry ? `${r.entry} — ` : ""}${r.url}${r.browser !== "default" ? " in Chrome" : ""}`, "ok");
       else toast(r.error || `Serving at ${r.url}, but the browser did not launch`, "warn");
     } catch (e: any) {
       toast(e?.message || "could not open the browser", "danger");
