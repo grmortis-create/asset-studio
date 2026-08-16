@@ -197,11 +197,44 @@ def _brief(n: dict) -> dict:
             "id": n.get("id")}
 
 
-def query(root: str, q: str = "", to: str = "", limit: int = 12) -> dict:
+# A project usually holds an older copy of itself. Ranking by name alone made `buildClouds`
+# resolve to rot-haul-LEGACY/src/render/world.ts ahead of the live rot-rush file — so the answer
+# pointed confidently at code the user abandoned, which is worse than no answer.
+_STALE_PATH = ("legacy", "backup", "archive", "deprecated", "old", "vendor", "third_party",
+               "node_modules", "dist", "build", "demo", "sample", "prototype", "graybox",
+               "wip", "sandbox", "scratch", "attempt", "unused", "copy", "bak")
+
+
+def _rank(n: dict, root: str, ql: str) -> tuple:
+    """Sort key for a match: exactness first, then the LIVE tree over a parked copy, then the
+    file most recently worked on."""
+    rel = str(n.get("source_file") or "").replace("\\", "/")
+    segs = rel.lower().split("/")
+    label = str(n.get("label") or "").lower().rstrip("()")
+    score = 0
+    if label == ql:
+        score += 60
+    elif label.startswith(ql):
+        score += 25
+    for s in segs[:-1]:
+        if any(w in s for w in _STALE_PATH):
+            score -= 45
+        if s.startswith("_"):
+            score -= 15
+    score -= len(segs)                       # shallower slightly preferred
+    try:
+        mtime = (Path(root) / rel).stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    return (-score, -mtime, len(str(n.get("label") or "")))
+
+
+def query(root: str, q: str = "", to: str = "", limit: int = 12, path: str = "") -> dict:
     """Answer one question about the code graph, small enough to paste into a prompt.
 
     ``q`` alone      → where that symbol is, what it uses, what uses it.
     ``q`` + ``to``   → a shortest path between two symbols (how A reaches B).
+    ``path``         → restrict to a subtree ("rot-rush/src"), for a repo holding several apps.
     no ``q``         → a map of the codebase: size plus the most connected nodes.
     """
     g = _load(root)
@@ -241,9 +274,17 @@ def query(root: str, q: str = "", to: str = "", limit: int = 12) -> dict:
             if ql in str(n.get("label", "")).lower() or ql in str(n.get("id", "")).lower()]
     if not hits:                                   # fall back to file-path matching
         hits = [n for n in nodes if ql in str(n.get("source_file", "")).lower()][:limit]
+    if path:
+        pl = path.replace("\\", "/").lower()
+        hits = [n for n in hits if pl in str(n.get("source_file", "")).replace("\\", "/").lower()]
     if not hits:
-        return {"ok": True, "q": q, "matches": [], "hint": "nothing by that name in the graph"}
-    hits.sort(key=lambda n: len(str(n.get("label", ""))))
+        return {"ok": True, "q": q, "matches": [],
+                # the boundary is worth stating: it is AST-derived, so it holds declarations,
+                # not locals inside a function, not CSS classes, not dynamic dispatch
+                "hint": "not in the graph — it indexes declared symbols (functions, classes, "
+                        "methods, exports), NOT local variables inside a function, CSS classes or "
+                        "strings. Grep for those."}
+    hits.sort(key=lambda n: _rank(n, root, ql))
 
     if to:
         tl = to.lower().strip()

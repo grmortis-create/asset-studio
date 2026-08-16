@@ -1383,7 +1383,17 @@ def _btw_settings_file(project_id: str) -> Path:
     # PreToolUse delivers it first instead. btw_hook.py claims the note file with an atomic
     # os.replace, so exactly one of the two boundaries can ever win it.
     entry = [{"matcher": "", "hooks": [{"type": "command", "command": cmd, "timeout": 20}]}]
-    cfg = {"hooks": {"PreToolUse": entry, "PostToolUse": entry}}
+    pre = list(entry)
+    # Grep for a SYMBOL → hand back what the graph already knows, before the grep runs. This is
+    # the enforcement the system-prompt note could not provide: the note is advice the model may
+    # skip, this is executed by the harness. It never blocks — the graph misses local closures,
+    # CSS and dynamic dispatch, where grep is the correct tool — and it stays silent unless it
+    # has a real answer. Subagents fire hooks too, so they get it as well.
+    if settings.get("cc_graphify"):
+        gh = Path(__file__).resolve().parent / "graph_hook.py"
+        pre.append({"matcher": "Grep", "hooks": [
+            {"type": "command", "command": f'"{sys.executable}" "{gh}"', "timeout": 8}]})
+    cfg = {"hooks": {"PreToolUse": pre, "PostToolUse": entry}}
     sf = _BTW_DIR / f"{project_id}.settings.json"
     sf.write_text(json.dumps(cfg), encoding="utf-8")
     return sf
