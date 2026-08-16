@@ -81,6 +81,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "cc_autolearn": True,
     # inject the persistent auto-memory (MEMORY.md) on sends; OFF = tell Claude not to read/use/update it.
     "cc_memory": True,
+    # Fast mode: Claude Opus with faster output (it does NOT drop to a smaller model). Applies to
+    # the Opus models only — Fable/Sonnet/Haiku ignore it. Headless sessions must opt in, so the
+    # Studio writes the opt-in into the per-session settings file it already passes.
+    "cc_fast_mode": False,
     # active output style — a system-prompt overlay that changes HOW Claude writes, never what it may
     # do. Claude Code's own ~/.claude/output-styles/<id>.md format, so a style set here is the same one
     # `/output-style` uses in a terminal. "" = off (Claude's default voice). Bundled: "asd-ste100".

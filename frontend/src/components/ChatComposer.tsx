@@ -1,7 +1,26 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  AtSign, Bot, Brain, Check, ChevronDown, Clock, Copy, Database, ExternalLink, FileText, Hash,
-  Languages, Loader2, Network, Paperclip, Send, SlidersHorizontal, Square, Terminal, X,
+  AtSign,
+  Bot,
+  Brain,
+  Check,
+  ChevronDown,
+  Clock,
+  Copy,
+  Database,
+  ExternalLink,
+  FileText,
+  Hash,
+  Languages,
+  Loader2,
+  Network,
+  Paperclip,
+  Send,
+  SlidersHorizontal,
+  Square,
+  Terminal,
+  X,
+  Zap,
 } from "lucide-react";
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
@@ -25,6 +44,9 @@ const KIMI_MODELS: [string, string][] = [["default", "Kimi K3"], ["kimi-k3", "Ki
 const QWEN_MODELS: [string, string][] = [["default", "Qwen3.8 Max"], ["qwen3.8-max", "Qwen3.8 Max (pinned)"], ["qwen3-max", "Qwen3 Max"], ["qwen3-coder-plus", "Qwen3 Coder Plus"], ["qwen3-max-preview", "Qwen3 Max Preview"]];
 const EFFORTS: [string, string][] = [["default", "Default"], ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["xhigh", "X-High"], ["max", "Max"], ["ultracode", "Ultracode"]];
 const MODES = ["default", "plan", "acceptEdits", "bypassPermissions"];
+// Models where fast mode actually engages. Checked against the CLI: opus-5, opus-5[1m] and
+// opus-4-8 report fast_mode_state "on"; fable-5, sonnet and haiku stay "off".
+const FAST_MODELS = /^(claude-)?opus(-|$)|^claude-opus-|^opus$/i;
 // An engine the user added in Settings → Models. It runs the same Claude Code loop, so it gets the
 // same effort / mode / thinking controls; only the model list comes from the provider.
 const isAltEngine = (a: AgentInfo | null) => !!a && (a.custom || a.id === "kimi" || a.id === "qwen");
@@ -87,6 +109,9 @@ export function ChatComposer({
   const [autolearn, setAutolearn] = useState(() => localStorage.getItem("cc-autolearn") !== "0");
   const [memory, setMemory] = useState(() => localStorage.getItem("cc-memory") !== "0");
   const [graphify, setGraphify] = useState(() => localStorage.getItem("cc-graphify") === "1");
+  // Fast mode — Opus with faster output (NOT a smaller model). Opus-only: the CLI reports it
+  // off for Fable/Sonnet/Haiku, so the row says so rather than pretending it applies.
+  const [fastMode, setFastMode] = useState(false);
   // graphify install/health — the Studio installs it itself (self-contained venv), so show the real
   // state (installing… / ready / failed) instead of the old "enable it and hope" with no feedback.
   const [gpyStatus, setGpyStatus] = useState<{ available: boolean; installing: boolean; error: string } | null>(null);
@@ -147,6 +172,7 @@ export function ChatComposer({
       : id === "qwen" ? QWEN_MODELS : MODELS);
 
   useEffect(() => {
+    api.settings().then((st) => setFastMode(!!st?.cc_fast_mode)).catch(() => {});
     api.missionAgents().then((r) => setAgents(r.agents)).catch(() => {});
     api.chatProviders().then((r) => {
       const m: Record<string, [string, string][]> = {};
@@ -506,6 +532,13 @@ export function ChatComposer({
     api.updateSettings({ cc_graphify: v }).catch(() => {});
     toast(v ? "Graphify ON — I'll use the code knowledge-graph for search (takes effect next message)" : "Graphify OFF", v ? "ok" : "info");
   }
+  function toggleFastMode() {
+    const v = !fastMode;
+    setFastMode(v);
+    api.updateSettings({ cc_fast_mode: v }).catch(() => {});
+    toast(v ? "Fast mode ON — Opus answers faster (same model). Applies from your next message."
+            : "Fast mode OFF", v ? "ok" : "info");
+  }
   function applyStyle(id: string) {
     setOstyle(id); localStorage.setItem("cc-output-style", id);
     api.updateSettings({ cc_output_style: id }).catch(() => {});
@@ -668,6 +701,26 @@ export function ChatComposer({
                 <span className="block text-[10px] text-muted/70 leading-tight">read &amp; update persistent memory</span>
               </span>
               <span className={cls("ml-auto flex items-center h-5 w-9 rounded-full transition-colors px-0.5 shrink-0", memory ? "bg-brand-600 justify-end" : "bg-line justify-start")}>
+                <span className="h-4 w-4 rounded-full bg-white shadow" />
+              </span>
+            </button>
+            {/* fast mode — Opus, faster output. Opus-only, so the row states which models it covers. */}
+            <button className="w-full flex items-center gap-2 rounded-md border border-line bg-panel2/40 px-2 py-1.5 hover:bg-panel2"
+              onClick={toggleFastMode}
+              title={"Fast mode runs Claude Opus with faster output — it does NOT swap to a smaller model.\n"
+                + "Applies to: Opus 5, Opus 5 [1m], Opus 4.8.\n"
+                + "Fable 5, Sonnet and Haiku ignore it (verified against the CLI)."}>
+              <Zap size={14} className={cls("shrink-0", fastMode ? "text-brand" : "text-muted/60")} />
+              <span className="text-left min-w-0">
+                <span className={cls("block text-xs font-medium", !fastMode && "text-muted")}>Fast mode</span>
+                <span className={cls("block text-[10px] leading-tight",
+                  fastMode && !FAST_MODELS.test(model) ? "text-warn/90" : "text-muted/70")}>
+                  {fastMode && !FAST_MODELS.test(model)
+                    ? `on — but ${model === "default" ? "the default model" : model} ignores it (Opus only)`
+                    : "Opus, faster output · same model"}
+                </span>
+              </span>
+              <span className={cls("ml-auto flex items-center h-5 w-9 rounded-full transition-colors px-0.5 shrink-0", fastMode ? "bg-brand-600 justify-end" : "bg-line justify-start")}>
                 <span className="h-4 w-4 rounded-full bg-white shadow" />
               </span>
             </button>

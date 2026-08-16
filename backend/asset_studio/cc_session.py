@@ -1397,7 +1397,13 @@ def _btw_settings_file(project_id: str) -> Path:
         gh = Path(__file__).resolve().parent / "graph_hook.py"
         pre.append({"matcher": "Grep|Read", "hooks": [
             {"type": "command", "command": f'"{sys.executable}" "{gh}"', "timeout": 8}]})
-    cfg = {"hooks": {"PreToolUse": pre, "PostToolUse": entry}}
+    cfg: dict = {"hooks": {"PreToolUse": pre, "PostToolUse": entry}}
+    # Fast mode. A headless/SDK session is refused with "sdk_opt_in_required" unless
+    # flagSettings.fastMode is set, and BOTH keys are needed — verified against the CLI:
+    # flagSettings alone still reports off, the pair reports fast_mode_state="on".
+    if settings.get("cc_fast_mode"):
+        cfg["flagSettings"] = {"fastMode": True}
+        cfg["fastMode"] = True
     sf = _BTW_DIR / f"{project_id}.settings.json"
     sf.write_text(json.dumps(cfg), encoding="utf-8")
     return sf
@@ -1475,7 +1481,10 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
                 bool(fork), (effort or "default").lower(), bool(settings.get("cc_autolearn")),
                 # the style rides the system prompt, which is fixed for the life of the process —
                 # so changing it has to respawn (at the next idle send, never mid-turn)
-                (settings.get("cc_output_style") or "").strip())
+                (settings.get("cc_output_style") or "").strip(),
+                # fast mode is read from the settings file at startup, so the same applies:
+                # without this the toggle would appear to do nothing until something else respawned
+                bool(settings.get("cc_fast_mode")))
     spawned = False
     resume: Optional[str] = None
     with _live_lock:
