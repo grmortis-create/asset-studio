@@ -250,6 +250,75 @@ def _agent_label(af: Path) -> str:
     return af.stem.replace("agent-", "")[:12]
 
 
+_USAGE_CACHE: dict[str, tuple] = {}      # path -> (mtime, size, tokens, tool_calls, prompt)
+_USAGE_CACHE_MAX = 400
+
+
+def _agent_usage(af: Path) -> tuple[int, int, str]:
+    """(output tokens, tool calls, the FULL prompt) read from one agent's transcript.
+
+    The consolidated journal — which is where per-agent tokens normally come from — is only
+    written when a run FINISHES. So while a run was live, every agent reported 0 tokens: exactly
+    when you are watching, the number was meaningless. The transcript is on disk the whole time,
+    so the same figures are derived from it.
+
+    Cheap on purpose: a substring test skips lines that cannot contain either, so a large
+    transcript costs a scan rather than a full JSON parse, and the result is cached on the file's
+    (mtime, size) — a live agent only re-reads when it has actually written something."""
+    try:
+        st = af.stat()
+    except OSError:
+        return (0, 0, "")
+    key = str(af)
+    hit = _USAGE_CACHE.get(key)
+    if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
+        return (hit[2], hit[3], hit[4])
+    tokens = tools = 0
+    prompt = ""
+    try:
+        with af.open("rb") as fh:
+            for i, raw in enumerate(fh):
+                if i == 0:
+                    prompt = _first_prompt(raw)
+                if b'"output_tokens"' not in raw and b'"tool_use"' not in raw:
+                    continue          # nothing we need on this line — skip the parse
+                try:
+                    o = json.loads(raw)
+                except Exception:
+                    continue
+                msg = o.get("message") or {}
+                u = msg.get("usage") or {}
+                if u.get("output_tokens"):
+                    tokens += int(u.get("output_tokens") or 0)
+                for b in (msg.get("content") or []):
+                    if isinstance(b, dict) and b.get("type") == "tool_use":
+                        tools += 1
+    except OSError:
+        return (0, 0, prompt)
+    if len(_USAGE_CACHE) >= _USAGE_CACHE_MAX:
+        _USAGE_CACHE.clear()
+    _USAGE_CACHE[key] = (st.st_mtime, st.st_size, tokens, tools, prompt)
+    return (tokens, tools, prompt)
+
+
+def _first_prompt(raw: bytes) -> str:
+    """The COMPLETE first user message — what the workflow script actually told this agent to do.
+    ``_agent_label`` truncates the same text to 140 chars for the card; this is the full thing."""
+    try:
+        o = json.loads(raw)
+    except Exception:
+        return ""
+    c = (o.get("message") or {}).get("content")
+    if isinstance(c, str):
+        return c.strip()
+    if isinstance(c, list):
+        parts = [b.get("text", "") for b in c
+                 if isinstance(b, dict) and b.get("type") == "text" and (b.get("text") or "").strip()]
+        if parts:
+            return "\n".join(parts).strip()
+    return ""
+
+
 def _dir_liveness(ad: Optional[Path], now: float) -> tuple[bool, int, float]:
     """(is_live, running_count, newest_mtime) from a run's agent transcripts (mtime = activity)."""
     if not ad:
@@ -288,13 +357,17 @@ def _agents_from_dir(ad: Path, now: float, since: float = 0.0) -> list[dict]:
             continue
         running = (now - mt) < LIVE_WINDOW
         label = _agent_label(af)
+        # real figures from the transcript — the journal that normally carries them does not
+        # exist until the run finishes, which is why a live run used to show 0 tokens per agent
+        tokens, tools, prompt = _agent_usage(af)
         agents.append({
             "index": len(agents), "agentId": af.stem.replace("agent-", ""), "label": label,
             "phaseIndex": 0, "phaseTitle": "", "model": "",
             "state": "running" if running else "done",
             "rawState": "running" if running else "done",
-            "tokens": 0, "toolCalls": 0, "durationMs": 0,
-            "lastTool": "", "lastToolSummary": "", "promptPreview": label, "resultPreview": "",
+            "tokens": tokens, "toolCalls": tools, "durationMs": 0,
+            "lastTool": "", "lastToolSummary": "", "promptPreview": prompt or label,
+            "resultPreview": "",
             "startedAt": None, "queuedAt": None, "lastProgressAt": int(mt * 1000), "attempt": 1,
         })
     return agents
@@ -380,7 +453,11 @@ def _summarize_dir(pid: str, pdir: Path, run_id: str, ad: Path, full: bool = Fal
         "agentCount": len(agents),
         "done": done, "error": 0, "running": running,
         "phaseCount": len(phases), "curPhase": 0,
-        "totalTokens": 0, "totalToolCalls": 0, "durationMs": 0,
+        # Roll the agents up, or the header reads "0 tokens" while the cards below it add up to
+        # thousands — the run-level figure comes from the journal, which does not exist yet.
+        "totalTokens": sum(a["tokens"] for a in agents),
+        "totalToolCalls": sum(a["toolCalls"] for a in agents),
+        "durationMs": 0,
         "startMs": 0,
         "updatedMs": int(newest * 1000),
         "errorMsg": "",
@@ -575,10 +652,14 @@ def agent_tail(project_id: str, run_id: str, agent_id: str, kb: int = 80) -> dic
                 break
     if af is None:
         return {"events": [], "error": "agent transcript not found"}
+    # The FULL prompt this agent was given. The journal only carries a preview, and the card only
+    # shows 140 characters, so "what exactly did it ask this agent to do" was unanswerable from
+    # the UI. It is the first line of the transcript, read separately from the tail below.
+    tokens, tools, prompt = _agent_usage(af)
     try:
         raw = af.read_bytes()[-kb * 1024:].decode("utf-8", "ignore")
     except OSError as e:
-        return {"events": [], "error": str(e)}
+        return {"events": [], "prompt": prompt, "error": str(e)}
     events: list[dict] = []
     for line in raw.splitlines():
         line = line.strip()
@@ -616,4 +697,5 @@ def agent_tail(project_id: str, run_id: str, agent_id: str, kb: int = 80) -> dic
                     detail = inp.get("pattern") or ""
                 events.append({"kind": "tool", "tool": name,
                                "verb": _TOOL_VERB.get(name, name), "text": str(detail)[:160]})
-    return {"events": events[-80:], "file": af.name}
+    return {"events": events[-80:], "file": af.name, "prompt": prompt,
+            "tokens": tokens, "toolCalls": tools}

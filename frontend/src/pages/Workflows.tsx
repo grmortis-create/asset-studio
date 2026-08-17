@@ -579,12 +579,19 @@ function Section({ title, icon: Icon, defaultOpen, children }: { title: string; 
 // ───────── agent drawer (click an agent) ─────────
 function AgentDrawer({ agent, pid, rid, onClose }: { agent: WorkflowAgent; pid: string; rid: string; onClose: () => void }) {
   const [events, setEvents] = useState<WorkflowAgentEvent[] | null>(null);
+  // the COMPLETE prompt this agent was given — the card and the journal only carry a preview
+  const [fullPrompt, setFullPrompt] = useState("");
+  const [showFull, setShowFull] = useState(false);
   const [loading, setLoading] = useState(true);
   useEffect(() => {
     let alive = true;
-    setLoading(true); setEvents(null);
-    api.workflowAgent(pid, rid, agent.agentId).then((r) => { if (alive) { setEvents(r.events || []); setLoading(false); } })
-      .catch(() => { if (alive) { setEvents([]); setLoading(false); } });
+    setLoading(true); setEvents(null); setFullPrompt(""); setShowFull(false);
+    api.workflowAgent(pid, rid, agent.agentId).then((r) => {
+      if (!alive) return;
+      setEvents(r.events || []);
+      setFullPrompt(r.prompt || "");
+      setLoading(false);
+    }).catch(() => { if (alive) { setEvents([]); setLoading(false); } });
     return () => { alive = false; };
   }, [pid, rid, agent.agentId]);
   const st = AG[agent.state as AgState] || AG.queued;
@@ -612,12 +619,36 @@ function AgentDrawer({ agent, pid, rid, onClose }: { agent: WorkflowAgent; pid: 
           <button onClick={onClose} className="text-muted hover:text-text p-0.5"><X size={16} /></button>
         </div>
         <div className="flex-1 overflow-y-auto p-3 space-y-3">
-          {agent.promptPreview && (
-            <div>
-              <div className="text-[10px] uppercase tracking-wide text-muted/70 mb-1 flex items-center gap-1"><Cpu size={11} /> task</div>
-              <p className="text-[12px] text-text/85 whitespace-pre-wrap break-words bg-panel2/50 rounded-lg p-2 border border-line max-h-40 overflow-auto">{agent.promptPreview}</p>
-            </div>
-          )}
+          {(fullPrompt || agent.promptPreview) && (() => {
+            // The journal stores a preview and the card shows 140 chars, so "what exactly was
+            // this agent told to do" was unanswerable. The full first user message is read from
+            // the transcript; long prompts collapse until asked for.
+            const text = fullPrompt || agent.promptPreview;
+            const long = text.length > 400;
+            const shown = long && !showFull ? text.slice(0, 400).trimEnd() + "…" : text;
+            return (
+              <div>
+                <div className="text-[10px] uppercase tracking-wide text-muted/70 mb-1 flex items-center gap-1">
+                  <Cpu size={11} /> prompt
+                  <span className="ml-auto normal-case tracking-normal text-muted/60">
+                    {text.length.toLocaleString()} chars
+                  </span>
+                </div>
+                <p className={cls("text-[12px] text-text/85 whitespace-pre-wrap break-words bg-panel2/50 rounded-lg p-2 border border-line overflow-auto",
+                  showFull ? "max-h-[26rem]" : "max-h-40")}>{shown}</p>
+                <div className="flex items-center gap-2 mt-1">
+                  {long && (
+                    <button className="text-[11px] text-brand hover:underline"
+                      onClick={() => setShowFull((v) => !v)}>
+                      {showFull ? "see less" : "see more"}
+                    </button>
+                  )}
+                  <button className="text-[11px] text-muted hover:text-text"
+                    onClick={() => { navigator.clipboard?.writeText(text); }}>copy</button>
+                </div>
+              </div>
+            );
+          })()}
           <div>
             <div className="text-[10px] uppercase tracking-wide text-muted/70 mb-1 flex items-center gap-1"><Activity size={11} /> timeline</div>
             {loading ? (

@@ -340,7 +340,7 @@ export const api = {
   workflow: (projectId: string, runId: string) =>
     req<WorkflowDetail>(`/api/workflows/${encodeURIComponent(projectId)}/${encodeURIComponent(runId)}`),
   workflowAgent: (projectId: string, runId: string, agentId: string) =>
-    req<{ events: WorkflowAgentEvent[]; file?: string; error?: string }>(
+    req<{ events: WorkflowAgentEvent[]; file?: string; error?: string; prompt?: string; tokens?: number; toolCalls?: number }>(
       `/api/workflows/${encodeURIComponent(projectId)}/${encodeURIComponent(runId)}/agent/${encodeURIComponent(agentId)}`),
 
   // --- Claude login state + in-app re-login (when auth fails with a 401) ---
