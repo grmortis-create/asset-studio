@@ -36,7 +36,12 @@ from . import mission
 # with the Control tab — same signal, so they must agree (this was 90s here vs 180s in Control before).
 LIVE_WINDOW = float(mission.AGENT_ACTIVE_WINDOW)   # agent transcript touched within this ⇒ live
 LOOSE_PREFIX = "sub-"                    # synthetic run id for a batch of plain Task-tool subagents
-LOOSE_SHOW_WINDOW = 600.0                # within a live loose batch, list agents active in the last 10 min
+LOOSE_SHOW_WINDOW = 600.0                # agents within 10 min of the batch's own activity belong to it
+# A loose fan-out has no journal, so when its agents went idle the whole run VANISHED from the
+# tab — you could watch it work and then never review it. The transcripts are still on disk, so
+# a finished batch stays listed (marked done) for this long, newest first and capped.
+LOOSE_KEEP_WINDOW = 14 * 24 * 3600.0
+LOOSE_MAX_RUNS = 15
 _DONE_STATUS = {"completed", "killed", "error", "failed", "canceled", "cancelled"}
 
 # parse caches: a finished journal is re-read only when its mtime changes; live (journal-less) runs
@@ -371,7 +376,8 @@ def _dir_liveness(ad: Optional[Path], now: float) -> tuple[bool, int, float]:
     return (running > 0, running, newest)
 
 
-def _agents_from_dir(ad: Path, now: float, since: float = 0.0) -> list[dict]:
+def _agents_from_dir(ad: Path, now: float, since: float = 0.0,
+                     until: float = 0.0) -> list[dict]:
     """Build the agent list straight from per-agent transcripts (live runs have no journal).
     ``since`` (epoch secs, 0 = no cut) keeps only agents touched after it — used to scope a loose
     subagent batch to its recent agents instead of a whole session's accumulated history."""
@@ -386,6 +392,8 @@ def _agents_from_dir(ad: Path, now: float, since: float = 0.0) -> list[dict]:
         except OSError:
             continue
         if since and mt < since:
+            continue
+        if until and mt > until:
             continue
         running = (now - mt) < LIVE_WINDOW
         label = _agent_label(af)
@@ -534,6 +542,52 @@ def _summarize_dir(pid: str, pdir: Path, run_id: str, ad: Path, full: bool = Fal
 
 
 # --- parsing: loose Task-tool subagents (a fan-out, NOT a Workflow-tool run) ---
+def _loose_batches(subdir: Path) -> list[tuple[float, float, list]]:
+    """A session's subagents/ accumulates EVERY Task agent it ever spawned, so one folder is
+    usually several separate fan-outs. Cluster them by activity gap — measured on a real session:
+    3 agents, a 4-hour gap, 6 agents, an hour gap, 3 agents — three runs, not twelve loose files.
+    Returns (first_mtime, last_mtime, files) per batch, oldest first."""
+    try:
+        fs = sorted(((f.stat().st_mtime, f) for f in subdir.glob("agent-*.jsonl")),
+                    key=lambda x: x[0])
+    except OSError:
+        return []
+    batches: list[tuple[float, float, list]] = []
+    cur: list = []
+    for mt, f in fs:
+        if cur and (mt - cur[-1][0]) > LOOSE_SHOW_WINDOW:
+            batches.append((cur[0][0], cur[-1][0], [x[1] for x in cur]))
+            cur = []
+        cur.append((mt, f))
+    if cur:
+        batches.append((cur[0][0], cur[-1][0], [x[1] for x in cur]))
+    return batches
+
+
+def _loose_run_id(session_id: str, first_mt: float) -> str:
+    """Stable id for one batch. Anchored to its FIRST activity, so a live batch keeps the same id
+    as more agents join it (anchoring to the newest would change it mid-run and drop the UI's
+    selection)."""
+    return f"{LOOSE_PREFIX}{session_id}@{int(first_mt)}"
+
+
+def _loose_anchor(run_id: str) -> float:
+    """The batch timestamp out of a batch run id, or 0 for an old id with no suffix."""
+    raw = run_id[len(LOOSE_PREFIX):]
+    if "@" in raw:
+        try:
+            return float(raw.split("@", 1)[1])
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
+def _split_loose_id(run_id: str) -> str:
+    """The session id back out of a batch run id (ids carry an @<timestamp> suffix)."""
+    raw = run_id[len(LOOSE_PREFIX):]
+    return raw.split("@", 1)[0]
+
+
 def _loose_stats(subdir: Path, now: float) -> tuple[int, int, float]:
     """(agents_in_show_window, running_now, newest_mtime) for a session's plain subagents — the
     agent-*.jsonl DIRECTLY under subagents/ (a NON-recursive glob, so subagents/workflows/wf_*/ is
@@ -541,13 +595,17 @@ def _loose_stats(subdir: Path, now: float) -> tuple[int, int, float]:
     total = running = 0
     newest = 0.0
     try:
+        mtimes = []
         for af in subdir.glob("agent-*.jsonl"):
             try:
-                mt = af.stat().st_mtime
+                mtimes.append(af.stat().st_mtime)
             except OSError:
                 continue
-            newest = max(newest, mt)
-            if (now - mt) < LOOSE_SHOW_WINDOW:
+        newest = max(mtimes) if mtimes else 0.0
+        for mt in mtimes:
+            # grouped around the batch's OWN last activity, so a finished fan-out still has its
+            # agents (anchoring this to `now` made an idle batch report zero of them)
+            if (newest - mt) < LOOSE_SHOW_WINDOW:
                 total += 1
                 if (now - mt) < LIVE_WINDOW:
                     running += 1
@@ -557,16 +615,17 @@ def _loose_stats(subdir: Path, now: float) -> tuple[int, int, float]:
 
 
 def _loose_summary(pid: str, pdir: Path, sid: str, subdir: Path,
-                   total: int, running: int, newest: float, now: float, full: bool = False) -> dict:
+                   total: int, running: int, newest: float, now: float, full: bool = False,
+                   first: float = 0.0) -> dict:
     """Summarize a batch of loose Task-tool subagents as a synthetic run (runId 'sub-<session>')."""
     is_live = running > 0
     out = {
-        "runId": LOOSE_PREFIX + sid,
+        "runId": _loose_run_id(sid, first or newest),
         "project_id": pid,
         "project_name": _project_name(pid, pdir),
         "name": "subagents",
-        "task": "live Task-tool subagents",
-        "description": "A live fan-out of Task-tool subagents (not a Workflow-tool run).",
+        "task": ("live Task-tool subagents" if is_live else "Task-tool subagents"),
+        "description": "A fan-out of Task-tool subagents (not a Workflow-tool run).",
         "status": "running" if is_live else "done",
         "live": bool(is_live),
         "agentCount": total,
@@ -578,7 +637,8 @@ def _loose_summary(pid: str, pdir: Path, sid: str, subdir: Path,
         "errorMsg": "",
     }
     if full:
-        agents = _agents_from_dir(subdir, now, since=now - LOOSE_SHOW_WINDOW)
+        agents = _agents_from_dir(subdir, now, since=(first or newest) - 1,
+                                  until=newest + 1)
         out["agents"] = agents
         out["phases"] = _phases({}, agents)
         out["phaseCount"] = len(out["phases"])
@@ -603,6 +663,7 @@ def _loose_runs(now: float, full: bool = False):
     root = _projects_root()
     if not root.exists():
         return
+    found = []
     for pdir in root.iterdir():
         if not pdir.is_dir():
             continue
@@ -611,11 +672,15 @@ def _loose_runs(now: float, full: bool = False):
         except OSError:
             continue
         for subdir in subdirs:
-            total, running, newest = _loose_stats(subdir, now)
-            if running <= 0:      # not live right now → not a run (matches Control's active window)
-                continue
-            yield _loose_summary(pdir.name, pdir, subdir.parent.name, subdir,
-                                 total, running, newest, now, full)
+            for first, last, files in _loose_batches(subdir):
+                if (now - last) > LOOSE_KEEP_WINDOW:
+                    continue          # too old to be worth listing
+                running = sum(1 for f in files if (now - f.stat().st_mtime) < LIVE_WINDOW)
+                found.append((last, first, pdir, subdir, len(files), running))
+    found.sort(key=lambda x: -x[0])
+    for last, first, pdir, subdir, total, running in found[:LOOSE_MAX_RUNS]:
+        yield _loose_summary(pdir.name, pdir, subdir.parent.name, subdir,
+                             total, running, last, now, full, first=first)
 
 
 # --- public api -------------------------------------------------------------
@@ -657,14 +722,27 @@ def get_workflow(project_id: str, run_id: str) -> Optional[dict]:
     pdir = root / project_id
     if not pdir.exists():
         return None
-    if run_id.startswith(LOOSE_PREFIX):       # synthetic loose Task-subagent run ("sub-<session>")
-        sid = "".join(c for c in run_id[len(LOOSE_PREFIX):] if c.isalnum() or c in "-_")
+    if run_id.startswith(LOOSE_PREFIX):       # synthetic loose Task-subagent run
+        sid = "".join(c for c in _split_loose_id(run_id) if c.isalnum() or c in "-_")
         subdir = pdir / sid / "subagents"
         if not subdir.is_dir():
             return None
         now = time.time()
-        total, running, newest = _loose_stats(subdir, now)
-        return _loose_summary(project_id, pdir, sid, subdir, total, running, newest, now, full=True)
+        # Pick the BATCH this id names. Using session-wide stats here showed one agent out of the
+        # whole folder, because the window then collapsed onto the single newest transcript.
+        batches = _loose_batches(subdir)
+        if not batches:
+            return None
+        anchor = _loose_anchor(run_id)
+        pick = None
+        if anchor:
+            pick = min(batches, key=lambda b: abs(b[0] - anchor))
+            if abs(pick[0] - anchor) > LOOSE_SHOW_WINDOW:
+                pick = None
+        first, last, files = pick or batches[-1]
+        running = sum(1 for f in files if (now - f.stat().st_mtime) < LIVE_WINDOW)
+        return _loose_summary(project_id, pdir, sid, subdir, len(files), running, last, now,
+                              full=True, first=first)
     jp = _find_journal(pdir, run_id)
     ad = _run_agent_dir(pdir, run_id)
     if jp is not None:
@@ -689,7 +767,9 @@ def agent_tail(project_id: str, run_id: str, agent_id: str, kb: int = 80) -> dic
     if not pdir.exists():
         return {"events": [], "error": "project not found"}
     if run_id.startswith(LOOSE_PREFIX):       # loose Task-subagent → transcript sits under subagents/
-        sid = "".join(c for c in run_id[len(LOOSE_PREFIX):] if c.isalnum() or c in "-_")
+        # strip the @<timestamp> batch suffix first: filtering it out character-by-character
+        # glued the digits onto the session id and pointed at a folder that does not exist
+        sid = "".join(c for c in _split_loose_id(run_id) if c.isalnum() or c in "-_")
         d = pdir / sid / "subagents"
     else:
         d = _run_agent_dir(pdir, run_id)
