@@ -566,21 +566,30 @@ def _locate_for_view(path: str, prefer: str = "") -> Path:
         rp = p
     if rp.exists():
         return rp
-    # Then the other open projects, THEN the Studio's own output areas. A file the assistant names
-    # by bare filename very often lives outside every project — generated renders and meshes under
-    # data/jobs, or ComfyUI's output tree — and searching only the projects is why "it opens only
-    # when the full path is given".
-    for r in rest:
+    # Then the Studio's own output areas — a file named by bare filename very often lives outside
+    # every project (renders and meshes under data/jobs, ComfyUI's output tree), which is why
+    # searching only the projects meant "it opens only when the full path is given".
+    #
+    # When the caller SAID which project the link came from, the search stops there. Wandering on
+    # into other projects is what made a chat show a confidently wrong image: STUDIO has no
+    # favicon.ico, so the thumbnail happily served WOLT's. Showing nothing is correct — the UI
+    # hides an image it cannot load, and "not found" is the truth.
+    tail = rest if home is None else [r for r in _extra_view_roots() if r.exists()]
+    for r in tail:
         hit = _best_by_name(r, p)
         if hit is not None:
             return hit
-    raise FileNotFoundError(f"couldn't find {p.name or path}")
+    raise FileNotFoundError(f"couldn't find {p.name or path}"
+                            + (f" in {Path(prefer).name}" if home is not None else ""))
 
 
-def open_file(path: str) -> dict:
+def open_file(path: str, root: str = "") -> dict:
     """Open a chat-referenced file in the OS default app (image viewer, PDF reader, …). Safe for any
-    existing file — the user explicitly clicked it. Images/renders often live outside the project."""
-    rp = _locate_for_view(path)
+    existing file — the user explicitly clicked it. Images/renders often live outside the project.
+
+    ``root`` is the workspace the link came from, so a name several projects share opens the one
+    from THIS chat — the same scoping the inline thumbnail already uses."""
+    rp = _locate_for_view(path, root)
     if rp.is_dir():
         return reveal(str(rp))
     import subprocess
@@ -597,9 +606,10 @@ def open_file(path: str) -> dict:
     return {"ok": True, "path": str(rp)}
 
 
-def reveal(path: str) -> dict:
-    """Open the path in the OS file explorer (a folder opens; a file is revealed/selected)."""
-    rp = _locate_for_view(path)
+def reveal(path: str, root: str = "") -> dict:
+    """Open the path in the OS file explorer (a folder opens; a file is revealed/selected).
+    ``root`` scopes an ambiguous name to the project the link came from."""
+    rp = _locate_for_view(path, root)
     import subprocess
     import sys as _sys
     try:

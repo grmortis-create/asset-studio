@@ -511,14 +511,15 @@ function FileLink({ path }: { path: string }) {
   const isImage = ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "avif", "tiff", "tif"].includes(ext);
 
   // relative paths (".studio-uploads/x.png") → absolute, resolved against this feed's project root
-  async function resolve(): Promise<string> {
+  // The path AS WRITTEN, plus the project it was written in. Joining it onto the root here was
+  // wrong: a bare `final.png` that lives in a subfolder became `<root>/final.png`, which does not
+  // exist, so "open" and "show in folder" failed or fell back to a whole-disk name search and
+  // found another project's copy. The backend already resolves a name inside a given project
+  // correctly — it just needed to be told which project.
+  function target(): { path: string; root: string } {
     const p = path.replace(/\\/g, "/");
-    if (/^([A-Za-z]:\/|\/)/.test(p)) return p;
-    // the feed already knows its root — skip the round-trip when it does
-    if (projectPath) return `${projectPath.replace(/\\/g, "/")}/${p.replace(/^\.\//, "")}`;
-    const roots = await api.wsRoots().catch(() => [] as { id: string; path: string }[]);
-    const r = roots.find((x) => x.id === pid);
-    return r ? `${r.path.replace(/\\/g, "/")}/${p.replace(/^\.\//, "")}` : p;
+    if (/^([A-Za-z]:\/|\/)/.test(p)) return { path: p, root: "" };   // absolute: nothing to resolve
+    return { path, root: projectPath || "" };
   }
   const toast = (m: string, k?: "ok" | "danger") => useStore.getState().toast(m, k);
   const openIt = () => { setMenu(null); useStore.getState().openFileInWorkspace(path, pid || undefined); };
@@ -526,18 +527,18 @@ function FileLink({ path }: { path: string }) {
     setMenu(null);
     // OS default viewer via the backend — works for images ANYWHERE, incl. renders/outputs that
     // live outside the project (the in-editor path is browse-root-bound and rejects those).
-    try { await api.wsOpen(await resolve()); }
+    try { const t = target(); await api.wsOpen(t.path, t.root); }
     catch (e: any) { toast(`Open failed: ${e.message}`, "danger"); }
   };
   const revealIt = async () => {
     setMenu(null);
-    try { await api.wsReveal(await resolve()); }
+    try { const t = target(); await api.wsReveal(t.path, t.root); }
     catch (e: any) { toast(`Show in folder failed: ${e.message}`, "danger"); }
   };
   const runIt = async () => {
     setMenu(null);
     try {
-      const r = await api.wsRun(await resolve());
+      const r = await api.wsRun(target().path);
       if (r.url) toast(`Serving → ${r.url}`, "ok");
       else toast(`Running ${path.split(/[\\/]/).pop()}…`, "ok");
     } catch (e: any) { toast(`Run failed: ${e.message}`, "danger"); }
@@ -591,7 +592,7 @@ function FileLink({ path }: { path: string }) {
               ? <button className={cls(item, "text-ok font-medium")} onClick={openImageIt}><ImageIcon size={13} /> Open image</button>
               : <button className={item} onClick={openIt}><FileText size={13} /> Open in editor</button>}
             <button className={item} onClick={revealIt}><FolderOpen size={13} /> Show in folder (Explorer)</button>
-            <button className={item} onClick={async () => copyIt(await resolve())}><Copy size={13} /> Copy full path</button>
+            <button className={item} onClick={async () => { const t = target(); copyIt(t.root ? await api.wsResolve(t.path, t.root).then((r) => r.path).catch(() => t.path) : t.path); }}><Copy size={13} /> Copy full path</button>
             <button className={item} onClick={() => copyIt(path)}><Copy size={13} /> Copy as written</button>
           </div>
         </>,

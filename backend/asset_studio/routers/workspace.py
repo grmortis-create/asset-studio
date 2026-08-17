@@ -98,6 +98,8 @@ def write(body: WriteBody):
 
 class PathBody(BaseModel):
     path: str
+    # the workspace the link came from; scopes a name several projects share
+    root: str = ""
 
 
 @router.post("/mkdir")
@@ -147,9 +149,16 @@ def copy(body: DestBody):
     return _guard(workspace.copy, body.path, body.dest_dir)
 
 
+@router.get("/resolve")
+def resolve_path(path: str = Query(...), root: str = Query("")):
+    """Where a chat link actually points, without opening anything — for "copy full path".
+    Same resolver as the thumbnail and reveal, so all three agree on which file is meant."""
+    return {"path": str(_guard(workspace._locate_for_view, path, root))}
+
+
 @router.post("/reveal")
 def reveal(body: PathBody):
-    return _guard(workspace.reveal, body.path)
+    return _guard(workspace.reveal, body.path, body.root)
 
 
 @router.post("/open-browser")
@@ -212,7 +221,7 @@ def run(body: PathBody):
 @router.post("/open")
 def open_file(body: PathBody):
     """Open a chat-referenced file in the OS default app (image viewer, etc.) — works out-of-project."""
-    return _guard(workspace.open_file, body.path)
+    return _guard(workspace.open_file, body.path, body.root)
 
 
 class ImportBody(BaseModel):
