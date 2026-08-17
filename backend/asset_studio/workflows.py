@@ -254,7 +254,7 @@ _USAGE_CACHE: dict[str, tuple] = {}      # path -> (mtime, size, tokens, tool_ca
 _USAGE_CACHE_MAX = 400
 
 
-def _agent_usage(af: Path) -> tuple[int, int, str]:
+def _agent_usage(af: Path) -> tuple[int, int, str, str, dict, dict, float, float]:
     """(output tokens, tool calls, the FULL prompt) read from one agent's transcript.
 
     The consolidated journal — which is where per-agent tokens normally come from — is only
@@ -268,37 +268,69 @@ def _agent_usage(af: Path) -> tuple[int, int, str]:
     try:
         st = af.stat()
     except OSError:
-        return (0, 0, "")
+        return (0, 0, "", "", {}, {}, 0.0, 0.0)
     key = str(af)
     hit = _USAGE_CACHE.get(key)
     if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
-        return (hit[2], hit[3], hit[4])
+        return hit[2:]
     tokens = tools = 0
     prompt = ""
+    model = ""
+    counts: dict[str, int] = {}
+    files: dict[str, int] = {}
+    first_ts = last_ts = 0.0
     try:
         with af.open("rb") as fh:
             for i, raw in enumerate(fh):
                 if i == 0:
                     prompt = _first_prompt(raw)
-                if b'"output_tokens"' not in raw and b'"tool_use"' not in raw:
+                if (b'"output_tokens"' not in raw and b'"tool_use"' not in raw
+                        and b'"model"' not in raw and b'"timestamp"' not in raw):
                     continue          # nothing we need on this line — skip the parse
                 try:
                     o = json.loads(raw)
                 except Exception:
                     continue
+                ts = _ts_ms(o.get("timestamp"))
+                if ts:
+                    first_ts = ts if not first_ts else min(first_ts, ts)
+                    last_ts = max(last_ts, ts)
                 msg = o.get("message") or {}
+                if not model and msg.get("model"):
+                    model = str(msg["model"])      # what is ACTUALLY serving this agent
                 u = msg.get("usage") or {}
                 if u.get("output_tokens"):
                     tokens += int(u.get("output_tokens") or 0)
                 for b in (msg.get("content") or []):
                     if isinstance(b, dict) and b.get("type") == "tool_use":
                         tools += 1
+                        nm = str(b.get("name") or "tool")
+                        counts[nm] = counts.get(nm, 0) + 1
+                        # which files it CHANGED — the most useful thing to know about an agent
+                        # after the fact, and it is already sitting in the tool input
+                        if nm in ("Edit", "Write", "NotebookEdit") and len(files) < 60:
+                            fp = (b.get("input") or {}).get("file_path")
+                            if fp:
+                                files[str(fp)] = files.get(str(fp), 0) + 1
     except OSError:
-        return (0, 0, prompt)
+        return (0, 0, prompt, "", {}, {}, 0.0, 0.0)
     if len(_USAGE_CACHE) >= _USAGE_CACHE_MAX:
         _USAGE_CACHE.clear()
-    _USAGE_CACHE[key] = (st.st_mtime, st.st_size, tokens, tools, prompt)
-    return (tokens, tools, prompt)
+    val = (tokens, tools, prompt, model, counts, files, first_ts, last_ts)
+    _USAGE_CACHE[key] = (st.st_mtime, st.st_size, *val)
+    return val
+
+
+def _ts_ms(ts) -> float:
+    """A transcript timestamp as epoch ms (they are ISO strings), or 0."""
+    if isinstance(ts, (int, float)):
+        return float(ts) if ts > 1e11 else float(ts) * 1000
+    if isinstance(ts, str) and ts:
+        try:
+            return datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp() * 1000
+        except Exception:
+            return 0.0
+    return 0.0
 
 
 def _first_prompt(raw: bytes) -> str:
@@ -359,13 +391,16 @@ def _agents_from_dir(ad: Path, now: float, since: float = 0.0) -> list[dict]:
         label = _agent_label(af)
         # real figures from the transcript — the journal that normally carries them does not
         # exist until the run finishes, which is why a live run used to show 0 tokens per agent
-        tokens, tools, prompt = _agent_usage(af)
+        tokens, tools, prompt, model, tool_counts, files, first_ts, last_ts = _agent_usage(af)
         agents.append({
             "index": len(agents), "agentId": af.stem.replace("agent-", ""), "label": label,
-            "phaseIndex": 0, "phaseTitle": "", "model": "",
+            "phaseIndex": 0, "phaseTitle": "", "model": model,
             "state": "running" if running else "done",
             "rawState": "running" if running else "done",
-            "tokens": tokens, "toolCalls": tools, "durationMs": 0,
+            "tokens": tokens, "toolCalls": tools,
+            "durationMs": int(last_ts - first_ts) if (first_ts and last_ts > first_ts) else 0,
+            "startedMs": int(first_ts) if first_ts else 0,
+            "toolCounts": tool_counts, "files": files,
             "lastTool": "", "lastToolSummary": "", "promptPreview": prompt or label,
             "resultPreview": "",
             "startedAt": None, "queuedAt": None, "lastProgressAt": int(mt * 1000), "attempt": 1,
@@ -434,6 +469,32 @@ def _summarize(pid: str, pdir: Path, jp: Path, agent_dir: Optional[Path], full: 
     return out
 
 
+def _rollup(out: dict, agents: list[dict], newest: float) -> None:
+    """Header figures derived from the agents themselves.
+
+    Tokens, tool calls, elapsed and start all normally come from the consolidated journal, which
+    is only written when a run FINISHES — so a live run showed "0 TOKENS · 0 TOOL CALLS · 0s
+    ELAPSED" in the header while the agent cards underneath it read 182k and 47 tools. The agents
+    already carry the real numbers; the header just has to add them up."""
+    out["totalTokens"] = sum(a.get("tokens") or 0 for a in agents)
+    out["totalToolCalls"] = sum(a.get("toolCalls") or 0 for a in agents)
+    starts = [a["startedMs"] for a in agents if a.get("startedMs")]
+    if starts:
+        out["startMs"] = min(starts)
+        # elapsed = first agent started -> last activity seen, which for a live run keeps ticking
+        out["durationMs"] = max(0, int(newest * 1000) - out["startMs"])
+    tools: dict[str, int] = {}
+    for a in agents:
+        for k, v in (a.get("toolCounts") or {}).items():
+            tools[k] = tools.get(k, 0) + v
+    out["toolCounts"] = sorted(({"name": k, "count": v} for k, v in tools.items()),
+                               key=lambda x: -x["count"])
+    models = sorted({a.get("model") for a in agents if a.get("model")})
+    out["models"] = models
+    if models and not out.get("defaultModel"):
+        out["defaultModel"] = models[0]
+
+
 def _summarize_dir(pid: str, pdir: Path, run_id: str, ad: Path, full: bool = False) -> dict:
     """Summary for a run that has only per-agent transcripts (i.e. it's running, no journal yet)."""
     now = time.time()
@@ -455,13 +516,11 @@ def _summarize_dir(pid: str, pdir: Path, run_id: str, ad: Path, full: bool = Fal
         "phaseCount": len(phases), "curPhase": 0,
         # Roll the agents up, or the header reads "0 tokens" while the cards below it add up to
         # thousands — the run-level figure comes from the journal, which does not exist yet.
-        "totalTokens": sum(a["tokens"] for a in agents),
-        "totalToolCalls": sum(a["toolCalls"] for a in agents),
-        "durationMs": 0,
-        "startMs": 0,
+        "totalTokens": 0, "totalToolCalls": 0, "durationMs": 0, "startMs": 0,
         "updatedMs": int(newest * 1000),
         "errorMsg": "",
     }
+    _rollup(out, agents, newest)
     if full:
         out["phases"] = phases
         out["agents"] = agents
@@ -526,6 +585,7 @@ def _loose_summary(pid: str, pdir: Path, sid: str, subdir: Path,
         out["agentCount"] = len(agents)
         out["done"] = sum(1 for a in agents if a["state"] == "done")
         out["running"] = sum(1 for a in agents if a["state"] == "running")
+        _rollup(out, agents, newest)
         out["logs"] = []
         out["defaultModel"] = ""
         out["scriptName"] = ""
@@ -655,7 +715,7 @@ def agent_tail(project_id: str, run_id: str, agent_id: str, kb: int = 80) -> dic
     # The FULL prompt this agent was given. The journal only carries a preview, and the card only
     # shows 140 characters, so "what exactly did it ask this agent to do" was unanswerable from
     # the UI. It is the first line of the transcript, read separately from the tail below.
-    tokens, tools, prompt = _agent_usage(af)
+    tokens, tools, prompt, _model, tool_counts, files, _f, _l = _agent_usage(af)
     try:
         raw = af.read_bytes()[-kb * 1024:].decode("utf-8", "ignore")
     except OSError as e:
@@ -698,4 +758,9 @@ def agent_tail(project_id: str, run_id: str, agent_id: str, kb: int = 80) -> dic
                 events.append({"kind": "tool", "tool": name,
                                "verb": _TOOL_VERB.get(name, name), "text": str(detail)[:160]})
     return {"events": events[-80:], "file": af.name, "prompt": prompt,
-            "tokens": tokens, "toolCalls": tools}
+            "tokens": tokens, "toolCalls": tools,
+            # what it actually reached for, most-used first — the "tools" tab
+            "toolCounts": sorted(({"name": k, "count": v} for k, v in tool_counts.items()),
+                                 key=lambda x: -x["count"]),
+            "files": sorted(({"path": k, "count": v} for k, v in files.items()),
+                            key=lambda x: -x["count"])}

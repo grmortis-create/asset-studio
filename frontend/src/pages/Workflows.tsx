@@ -1,8 +1,30 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  Activity, AlertTriangle, Bot, CheckCircle2, ChevronDown, ChevronRight, Circle, Clock, Cpu, Hash,
-  Layers, Loader2, Network, Search, ScrollText, ShieldCheck, Sparkles,
-  Square, Telescope, Workflow as WorkflowIcon, Wrench, X, XCircle, Zap,
+  Activity,
+  AlertTriangle,
+  Bot,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Circle,
+  Clock,
+  Cpu,
+  FileText,
+  Hash,
+  Layers,
+  Loader2,
+  Network,
+  ScrollText,
+  Search,
+  ShieldCheck,
+  Sparkles,
+  Square,
+  Telescope,
+  Workflow as WorkflowIcon,
+  Wrench,
+  X,
+  XCircle,
+  Zap,
 } from "lucide-react";
 import { api } from "../api/client";
 import { cls } from "../components/ui";
@@ -582,14 +604,20 @@ function AgentDrawer({ agent, pid, rid, onClose }: { agent: WorkflowAgent; pid: 
   // the COMPLETE prompt this agent was given — the card and the journal only carry a preview
   const [fullPrompt, setFullPrompt] = useState("");
   const [showFull, setShowFull] = useState(false);
+  const [tools, setTools] = useState<{ name: string; count: number }[]>([]);
+  const [files, setFiles] = useState<{ path: string; count: number }[]>([]);
+  const [tab, setTab] = useState<"timeline" | "tools" | "prompt">("timeline");
   const [loading, setLoading] = useState(true);
   useEffect(() => {
     let alive = true;
     setLoading(true); setEvents(null); setFullPrompt(""); setShowFull(false);
+    setTools([]); setFiles([]); setTab("timeline");
     api.workflowAgent(pid, rid, agent.agentId).then((r) => {
       if (!alive) return;
       setEvents(r.events || []);
       setFullPrompt(r.prompt || "");
+      setTools(r.toolCounts || []);
+      setFiles(r.files || []);
       setLoading(false);
     }).catch(() => { if (alive) { setEvents([]); setLoading(false); } });
     return () => { alive = false; };
@@ -618,54 +646,118 @@ function AgentDrawer({ agent, pid, rid, onClose }: { agent: WorkflowAgent; pid: 
           </div>
           <button onClick={onClose} className="text-muted hover:text-text p-0.5"><X size={16} /></button>
         </div>
+        <div className="flex items-center gap-1 px-3 pt-2 border-b border-line">
+          {([["timeline", "Timeline"], ["tools", "Tools"], ["prompt", "Prompt"]] as const).map(([id, label]) => (
+            <button key={id} onClick={() => setTab(id)}
+              className={cls("px-2.5 py-1.5 text-[11px] font-medium border-b-2 -mb-px transition-colors",
+                tab === id ? "border-brand text-text" : "border-transparent text-muted hover:text-text")}>
+              {label}
+              {id === "tools" && tools.length > 0 && (
+                <span className="ml-1 text-[9px] text-muted/70">{agent.toolCalls}</span>
+              )}
+            </button>
+          ))}
+        </div>
         <div className="flex-1 overflow-y-auto p-3 space-y-3">
-          {(fullPrompt || agent.promptPreview) && (() => {
-            // The journal stores a preview and the card shows 140 chars, so "what exactly was
-            // this agent told to do" was unanswerable. The full first user message is read from
-            // the transcript; long prompts collapse until asked for.
-            const text = fullPrompt || agent.promptPreview;
-            const long = text.length > 400;
-            const shown = long && !showFull ? text.slice(0, 400).trimEnd() + "…" : text;
+          {tab === "timeline" && (
+            <>
+              {loading ? (
+                <div className="text-muted/60 text-xs flex items-center gap-2 py-3"><Loader2 size={13} className="animate-spin" /> reading agent transcript…</div>
+              ) : events && events.length ? (
+                <div className="space-y-1.5">{events.map((e, i) => <AgentEventRow key={i} e={e} />)}</div>
+              ) : (
+                <div className="text-muted/50 text-xs py-2">No transcript captured for this agent.</div>
+              )}
+              {agent.resultPreview && (
+                <div>
+                  <div className="text-[10px] uppercase tracking-wide text-muted/70 mb-1 flex items-center gap-1"><Sparkles size={11} /> result</div>
+                  <pre className="text-[11px] text-text/80 whitespace-pre-wrap break-words font-mono bg-panel2/50 rounded-lg p-2 border border-line max-h-52 overflow-auto">{agent.resultPreview}</pre>
+                </div>
+              )}
+            </>
+          )}
+
+          {tab === "tools" && (() => {
+            const top = tools[0]?.count || 1;
             return (
-              <div>
-                <div className="text-[10px] uppercase tracking-wide text-muted/70 mb-1 flex items-center gap-1">
-                  <Cpu size={11} /> prompt
-                  <span className="ml-auto normal-case tracking-normal text-muted/60">
-                    {text.length.toLocaleString()} chars
-                  </span>
+              <>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {[["model", agent.model ? modelShort(agent.model) : "—"],
+                    ["tokens", fmtTok(agent.tokens)],
+                    ["tool calls", String(agent.toolCalls)],
+                    ["active for", agent.durationMs > 0 ? fmtDur(agent.durationMs) : "—"]].map(([k, v]) => (
+                    <div key={k} className="rounded-lg border border-line bg-panel2/40 px-2 py-1.5">
+                      <div className="text-[9px] uppercase tracking-wide text-muted/70">{k}</div>
+                      <div className="text-[12px] font-mono truncate">{v}</div>
+                    </div>
+                  ))}
                 </div>
-                <p className={cls("text-[12px] text-text/85 whitespace-pre-wrap break-words bg-panel2/50 rounded-lg p-2 border border-line overflow-auto",
-                  showFull ? "max-h-[26rem]" : "max-h-40")}>{shown}</p>
-                <div className="flex items-center gap-2 mt-1">
-                  {long && (
-                    <button className="text-[11px] text-brand hover:underline"
-                      onClick={() => setShowFull((v) => !v)}>
-                      {showFull ? "see less" : "see more"}
-                    </button>
-                  )}
-                  <button className="text-[11px] text-muted hover:text-text"
-                    onClick={() => { navigator.clipboard?.writeText(text); }}>copy</button>
+
+                <div>
+                  <div className="text-[10px] uppercase tracking-wide text-muted/70 mb-1 flex items-center gap-1">
+                    <Wrench size={11} /> tools used
+                  </div>
+                  {tools.length ? (
+                    <div className="space-y-1">
+                      {tools.map((t) => (
+                        <div key={t.name} className="flex items-center gap-2">
+                          <span className="text-[11px] font-mono w-24 shrink-0 truncate">{t.name}</span>
+                          <span className="flex-1 h-1.5 rounded-full bg-panel2 overflow-hidden">
+                            <span className="block h-full rounded-full bg-brand-600"
+                              style={{ width: `${Math.max(4, (t.count / top) * 100)}%` }} />
+                          </span>
+                          <span className="text-[11px] font-mono text-muted w-8 text-right">{t.count}</span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : <div className="text-muted/50 text-xs">No tool calls recorded.</div>}
                 </div>
-              </div>
+
+                {!!files.length && (
+                  <div>
+                    <div className="text-[10px] uppercase tracking-wide text-muted/70 mb-1 flex items-center gap-1">
+                      <FileText size={11} /> files it changed
+                    </div>
+                    <div className="space-y-0.5">
+                      {files.map((f) => (
+                        <div key={f.path} className="flex items-center gap-2 text-[11px]">
+                          <span className="font-mono text-muted w-8 shrink-0 text-right">{f.count}×</span>
+                          <span className="font-mono truncate text-text/85" title={f.path}>
+                            {f.path.split(/[\\/]/).slice(-2).join("/")}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </>
             );
           })()}
-          <div>
-            <div className="text-[10px] uppercase tracking-wide text-muted/70 mb-1 flex items-center gap-1"><Activity size={11} /> timeline</div>
-            {loading ? (
-              <div className="text-muted/60 text-xs flex items-center gap-2 py-3"><Loader2 size={13} className="animate-spin" /> reading agent transcript…</div>
-            ) : events && events.length ? (
-              <div className="space-y-1.5">
-                {events.map((e, i) => <AgentEventRow key={i} e={e} />)}
-              </div>
-            ) : (
-              <div className="text-muted/50 text-xs py-2">No transcript captured for this agent.</div>
-            )}
-          </div>
-          {agent.resultPreview && (
-            <div>
-              <div className="text-[10px] uppercase tracking-wide text-muted/70 mb-1 flex items-center gap-1"><Sparkles size={11} /> result</div>
-              <pre className="text-[11px] text-text/80 whitespace-pre-wrap break-words font-mono bg-panel2/50 rounded-lg p-2 border border-line max-h-52 overflow-auto">{agent.resultPreview}</pre>
-            </div>
+
+          {tab === "prompt" && (
+            fullPrompt || agent.promptPreview ? (() => {
+              const text = fullPrompt || agent.promptPreview;
+              const long = text.length > 1200;
+              const shown = long && !showFull ? text.slice(0, 1200).trimEnd() + "…" : text;
+              return (
+                <div>
+                  <div className="text-[10px] uppercase tracking-wide text-muted/70 mb-1 flex items-center gap-1">
+                    <Cpu size={11} /> what it was told to do
+                    <span className="ml-auto normal-case tracking-normal text-muted/60">{text.length.toLocaleString()} chars</span>
+                  </div>
+                  <p className="text-[12px] text-text/85 whitespace-pre-wrap break-words bg-panel2/50 rounded-lg p-2 border border-line">{shown}</p>
+                  <div className="flex items-center gap-2 mt-1">
+                    {long && (
+                      <button className="text-[11px] text-brand hover:underline" onClick={() => setShowFull((v) => !v)}>
+                        {showFull ? "see less" : "see more"}
+                      </button>
+                    )}
+                    <button className="text-[11px] text-muted hover:text-text"
+                      onClick={() => { navigator.clipboard?.writeText(text); }}>copy</button>
+                  </div>
+                </div>
+              );
+            })() : <div className="text-muted/50 text-xs py-2">No prompt captured.</div>
           )}
         </div>
       </div>
