@@ -106,7 +106,7 @@ export function EnginePane() {
       <Section title="Engine window" desc="The Studio Engine is a window of its own: Asset, Edit and Game tabs over every project.">
         <Row label="Open on" hint="The tab the window shows when it opens. A link from an agent still opens the Edit tab.">
           <Sel value={p.open_tab}
-            options={[{ v: "asset", l: "Asset" }, { v: "edit", l: "Edit" }, { v: "game", l: "Game" }, { v: "last", l: "Last used" }]}
+            options={[{ v: "asset", l: "Asset" }, { v: "edit", l: "Edit" }, { v: "game", l: "Game" }, { v: "library", l: "Library" }, { v: "last", l: "Last used" }]}
             onChange={(v) => setPref({ open_tab: v }, v === "last" ? "The window opens on the last used tab." : "The window opens on the " + cap(v) + " tab.")} />
         </Row>
         <Row label="Game view size" hint="The frame the Game tab shows a game in. Agents open a game on the live link at the same size, and a phone size gives them the touch layout.">

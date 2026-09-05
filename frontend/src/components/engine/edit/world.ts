@@ -442,6 +442,18 @@ export class EditWorld {
     return true;
   }
 
+  /** Look through the camera a mirrored game brought with it (marked by the snapshot), if any.
+   *  Stays put when already looking through it, so a refresh does not toggle out. */
+  lookThroughGameCamera(): boolean {
+    for (const [k, o] of this.objs) {
+      if (o?.isCamera && o.userData?.studioGameCamera) {
+        if (this.nav.through === k) return true;
+        return this.lookThrough(k);
+      }
+    }
+    return false;
+  }
+
   leaveCamera() {
     const cam = this.nav.through ? this.objs.get(this.nav.through) : null;
     if (cam) {
@@ -612,9 +624,71 @@ export class EditWorld {
     this.nav.frame(c, r, margin);
   }
 
+  /** Meshes that wrap the whole scene — a skydome, a fog sphere, a giant backdrop. */
+  private shells = new Set<any>();
+
+  /** Find the shells of a mirrored game and get them out of the way.
+   *
+   *  Dino Smash live opened on one white sphere with "82 parts under 24px": the sky dome. Framed
+   *  AROUND the dome, the game inside is a dot, and a dome whose sky shader did not survive the
+   *  snapshot is drawn as a white ball in front of everything. A shell is kept — listed, pickable,
+   *  editable — but drawn from the inside, see-through, and left out of the framing, so what you
+   *  see and move is the game. A mesh is a shell when it is far bigger than the typical part and its
+   *  box holds the centres of most of the others. */
+  tameShells() {
+    const T = this.T;
+    this.shells.clear();
+    const info: { m: any; r: number; box: any }[] = [];
+    this.subject.traverse((o: any) => {
+      if (!o.isMesh || !o.geometry) return;
+      const box = new T.Box3().setFromObject(o);
+      if (box.isEmpty()) return;
+      const r = box.getSize(new T.Vector3()).length() / 2;
+      if (isFinite(r) && r > 0) info.push({ m: o, r, box });
+    });
+    if (info.length < 4) return;
+    const radii = info.map((x) => x.r).sort((a, b) => a - b);
+    const median = radii[Math.floor(radii.length / 2)];
+    const centres = info.map((x) => x.box.getCenter(new T.Vector3()));
+    for (let i = 0; i < info.length; i++) {
+      const x = info[i];
+      if (x.r < median * 8) continue;
+      // A shell wraps in every direction. A flat island the whole game stands on is huge too,
+      // and holds every centre, but it is the ground, not the sky: leave it alone.
+      const size = x.box.getSize(new T.Vector3());
+      const lo = Math.min(size.x, size.y, size.z), hi = Math.max(size.x, size.y, size.z);
+      if (hi <= 0 || lo / hi < 0.3) continue;
+      let inside = 0;
+      for (let j = 0; j < info.length; j++) if (j !== i && x.box.containsPoint(centres[j])) inside++;
+      if (inside >= (info.length - 1) * 0.6) this.shells.add(x.m);
+    }
+    for (const m of this.shells) {
+      const mats = Array.isArray(m.material) ? m.material : [m.material];
+      for (const mt of mats) {
+        if (!mt) continue;
+        mt.side = T.BackSide;
+        mt.transparent = true;
+        mt.opacity = Math.min(mt.opacity ?? 1, 0.35);
+        mt.depthWrite = false;
+        mt.needsUpdate = true;
+      }
+      m.userData.__shell = true;
+    }
+  }
+
+  /** Is this object one of the shells? (The outliner and the stats can say so.) */
+  isShell(o: any): boolean { return this.shells.has(o); }
+
   private boundsOf(o: any): { center: any; radius: number; size: any } | null {
     const T = this.T;
-    const box = new T.Box3().setFromObject(o);
+    const box = new T.Box3();
+    if (this.shells.size && o === this.subject) {
+      // The game, not its sky: every mesh that is not a shell.
+      o.traverse((c: any) => { if (c.isMesh && !this.shells.has(c)) box.expandByObject(c); });
+      if (box.isEmpty()) box.setFromObject(o);
+    } else {
+      box.setFromObject(o);
+    }
     if (box.isEmpty()) return null;
     const size = box.getSize(new T.Vector3());
     return { center: box.getCenter(new T.Vector3()), radius: Math.max(1e-4, size.length() / 2), size };
@@ -727,6 +801,8 @@ export class EditWorld {
    */
   private afterBuild(out: any) {
     this.subject.updateMatrixWorld(true);
+    // A mirrored game brings its sky with it; an asset built from a file does not have one.
+    if (this.isLive) this.tameShells(); else this.shells.clear();
     const s = this.studioWorld;
     let world: { background: any; fog: any; environment: any } | null = null;
     const returned = Array.isArray(out) ? out.find((o: any) => o?.isScene) : out?.isScene ? out : null;

@@ -233,5 +233,58 @@ h = engine.history(limit=5, type="sheet")
 check("the history answers the type filter", h.get("ok") and all(r["type"] == "sheet" for r in h["items"]))
 check("and counts the shelves", isinstance(h.get("by_type"), dict) and isinstance(h.get("by_subject"), dict))
 
+print("\nThe Library: what a project already has")
+import tempfile as _tf
+from asset_studio import assets_index as _ai
+_proj = Path(_tf.mkdtemp(prefix="engine-lib-"))
+(_proj / "src").mkdir()
+(_proj / "assets" / "dinos").mkdir(parents=True)
+(_proj / "node_modules" / "x").mkdir(parents=True)
+(_proj / "src" / "economy.js").write_text("""
+export const SPECIES = [
+  { id: 'trex', name: 'Baby T-Rex', icon: 'x', color: 0xff0000, scale: 1.0, belly: 0xffffff },
+  { id: 'bronto', name: 'Lazy Bronto', icon: 'x', color: 0x00ff00, scale: 1.5, belly: 0xffffff },
+];
+export const UPGRADES = [
+  { id: 'power', name: 'POWER', icon: 'x', base: 1, per: 2 },
+  { id: 'speed', name: 'SPEED', icon: 'x', base: 1, per: 2 },
+];
+export function upgradeCost(u, lvl) { return u.base * lvl; }
+""", encoding="utf-8")
+(_proj / "src" / "dinos.js").write_text("""
+import * as THREE from 'three';
+export function buildDino(spec) { const g = new THREE.Group(); g.add(new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial())); return g; }
+export function toonMat(c) { return new THREE.MeshToonMaterial({ color: c }); }
+export function lerp(a, b, t) { return a + (b - a) * t; }
+export class Dino { constructor(spec) { this.mesh = buildDino(spec); } }
+""", encoding="utf-8")
+(_proj / "src" / "tower.ts").write_text("export const makeStoneTower = (h: number) => { const e = new pc.Entity('tower'); e.addComponent('render', { type: 'box' }); return e; };\n", encoding="utf-8")
+(_proj / "assets" / "dinos" / "trex.glb").write_bytes(b"glTF" + b"\0" * 32)
+(_proj / "assets" / "wall.png").write_bytes(b"\x89PNG" + b"\0" * 16)
+(_proj / "node_modules" / "x" / "index.js").write_text("export function buildJunk(){ return new THREE.Mesh(); }", encoding="utf-8")
+try:
+    lib = _ai.list_assets(str(_proj), fresh=True)
+    names = {(a["type"], a["name"]) for a in lib["items"]}
+    check("the species table is listed, one entry each", ("spec", "Baby T-Rex") in names and ("spec", "Lazy Bronto") in names, sorted(names))
+    check("an upgrade table is not an asset", not any(t == "spec" and n in ("POWER", "SPEED") for t, n in names), sorted(names))
+    check("the builder is listed", ("code", "buildDino") in names)
+    check("a class that builds is listed", ("code", "Dino") in names)
+    check("a bare helper is not", ("code", "lerp") not in names and ("code", "upgradeCost") not in names)
+    check("a material helper is shelved as material", any(a["name"] == "toonMat" and a["subject"] == "material" for a in lib["items"]))
+    check("a PlayCanvas arrow builder is listed", ("code", "makeStoneTower") in names)
+    check("model and image files are listed", ("model", "trex") in names and ("image", "wall") in names)
+    check("node_modules is skipped", ("code", "buildJunk") not in names)
+    byn = {a["name"]: a for a in lib["items"]}
+    check("a dino is a creature from its table and folder", byn["Baby T-Rex"]["subject"] == "creature" and byn["trex"]["subject"] == "creature", (byn["Baby T-Rex"]["subject"], byn["trex"]["subject"]))
+    check("a stone tower is a building", byn["makeStoneTower"]["subject"] == "building", byn["makeStoneTower"]["subject"])
+    check("the engine is read off the file", byn["buildDino"]["engine"] == "three" and byn["makeStoneTower"]["engine"] == "playcanvas")
+    f2 = _ai.list_assets(str(_proj), subject="creature", q="rex")
+    check("the shelves and the search filter", {a["name"] for a in f2["items"]} == {"Baby T-Rex", "trex"}, [a["name"] for a in f2["items"]])
+    check("counts follow the search, not the shelf", f2["by_type"].get("spec") == 1 and f2["by_type"].get("model") == 1, f2["by_type"])
+    f3 = _ai.list_assets(str(_proj), subject="creature")
+    check("and without a search they cover the whole project", f3["by_type"].get("spec") == 2 and f3["by_type"].get("code") >= 3, f3["by_type"])
+finally:
+    shutil.rmtree(_proj, ignore_errors=True)
+
 print("\n  %d passed, %d failed, %d skipped" % (ok, fail, skip))
 sys.exit(1 if fail else 0)

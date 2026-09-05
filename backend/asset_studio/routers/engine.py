@@ -53,6 +53,15 @@ def tag(body: TagBody):
     return engine.retag(body.id, body.subject, body.tags)
 
 
+@router.get("/assets")
+def assets(project: str, type: str = "", subject: str = "", q: str = "", fresh: bool = False):
+    """What the project already HAS: builder functions and spec tables in its code, its model
+    files and its images — on the same shelves as the history, so a game's dinos are findable
+    whether or not the forge ever drew them."""
+    from .. import assets_index
+    return assets_index.list_assets(project, type, subject, q, fresh)
+
+
 @router.get("/generation")
 def generation(id: str):
     """One generation in full, including the code — which is what makes it replayable."""

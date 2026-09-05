@@ -26,7 +26,7 @@ export const VIEW_PRESETS: ViewSize[] = [
 
 export interface EnginePrefs {
   /** Which tab the window opens on. "last" remembers the one it was closed on. */
-  open_tab: "asset" | "edit" | "game" | "last";
+  open_tab: "asset" | "edit" | "game" | "library" | "last";
 
   // ---- the editor, as it opens
   shading: "wire" | "solid" | "material" | "rendered";
@@ -80,7 +80,7 @@ export function mergePrefs(raw: any): EnginePrefs {
   const r = raw && typeof raw === "object" ? raw : {};
   const D = ENGINE_DEFAULTS;
   return {
-    open_tab: oneOf(r.open_tab, ["asset", "edit", "game", "last"] as const, D.open_tab),
+    open_tab: oneOf(r.open_tab, ["asset", "edit", "game", "library", "last"] as const, D.open_tab),
     shading: oneOf(r.shading, ["wire", "solid", "material", "rendered"] as const, D.shading),
     solid_light: oneOf(r.solid_light, ["studio", "matcap", "flat"] as const, D.solid_light),
     space: oneOf(r.space, ["global", "local"] as const, D.space),

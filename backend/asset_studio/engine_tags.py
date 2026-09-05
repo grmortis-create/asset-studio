@@ -34,7 +34,9 @@ _KEYS: dict[str, tuple[str, ...]] = {
                   "princess", "prince", "farmer", "worker", "goblin", "orc", "elf", "dwarf", "skeleton",
                   "mannequin", "doll", "hair", "helmet", "armor", "armour", "cape", "boots", "glove"),
     "creature": ("creature", "monster", "beast", "dino", "dinosaur", "dragon", "lizard", "trex", "rex",
-                 "raptor", "animal", "dog", "cat", "bird", "fish", "spider", "snake", "wolf", "bear",
+                 "species", "anky", "ankylo", "bronto", "brachio", "diplo", "stego", "steggo", "trike", "tricera",
+                 "ptero", "spino", "dilo", "pachy", "velociraptor", "mosasaur", "plesio", "raptor", "mob", "critter",
+                 "animal", "dog", "cat", "bird", "fish", "spider", "snake", "wolf", "bear",
                  "horse", "cow", "pig", "sheep", "chicken", "duck", "frog", "turtle", "crab", "shark",
                  "whale", "capybara", "brainrot", "slime", "blob", "bug", "insect", "bee", "ant",
                  "tail", "claw", "fang", "wing", "sail", "maw", "tooth", "teeth", "tongue", "nostril",
@@ -61,8 +63,9 @@ _KEYS: dict[str, tuple[str, ...]] = {
                     "world", "stage", "track", "landscape", "skybox", "biome", "garden", "park", "beach",
                     "swamp", "jungle", "volcano", "platform", "pad", "belt", "ramp"),
     "weapon": ("weapon", "sword", "blade", "gun", "rifle", "pistol", "axe", "bow", "arrow", "shield",
-               "dagger", "knife", "spear", "hammer", "mace", "staff", "wand", "cannon", "turret", "missile",
-               "bomb", "grenade", "katana", "scythe", "crossbow", "blaster", "launcher", "bullet"),
+               "dagger", "knife", "spear", "hammer", "mallet", "club", "bat", "wrench", "mace", "staff", "wand",
+               "cannon", "turret", "missile", "bomb", "grenade", "katana", "scythe", "crossbow", "blaster",
+               "launcher", "bullet", "pickaxe", "sledge"),
     "ui": ("ui", "hud", "button", "icon", "menu", "panel", "cursor", "logo", "badge", "font", "title",
            "score", "healthbar", "minimap", "toolbar", "dialog", "popup", "tooltip", "slider", "joystick"),
     "effect": ("effect", "effects", "vfx", "fx", "explosion", "fire", "smoke", "spark", "sparks", "trail",
@@ -96,14 +99,37 @@ def tokens(text: str) -> list[str]:
     return [t for t in _SPLIT.split(_CAMEL.sub(" ", str(text)).lower()) if len(t) > 1]
 
 
+_PLURAL = {"enemies": "enemy", "species": "species", "wolves": "wolf", "knives": "knife", "leaves": "leaf",
+           "elves": "elf", "dwarves": "dwarf", "bodies": "body", "trophies": "trophy"}
+
+
+def _forms(w: str) -> tuple[str, ...]:
+    """The word, and its singular if it looks plural: "creatures" votes as "creature", "dinos" as "dino"."""
+    if w in _PLURAL:
+        return (w, _PLURAL[w])
+    if len(w) > 3 and w.endswith("ies"):
+        return (w, w[:-3] + "y")
+    if len(w) > 4 and w.endswith("es") and w[-3] in "sxz":
+        return (w, w[:-2])
+    if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
+        return (w, w[:-1])
+    return (w,)
+
+
 def _vote(words: Iterable[str], weight: float, score: dict[str, float]) -> None:
-    for w in words:
-        for subj, keys in _KEYS.items():
-            if w in keys:
-                score[subj] = score.get(subj, 0.0) + weight
-        if w in _BODY:
-            score["character"] = score.get("character", 0.0) + weight * 0.5
-            score["creature"] = score.get("creature", 0.0) + weight * 0.5
+    for raw in words:
+        for w in _forms(raw):
+            hit = False
+            for subj, keys in _KEYS.items():
+                if w in keys:
+                    score[subj] = score.get(subj, 0.0) + weight
+                    hit = True
+            if w in _BODY:
+                score["character"] = score.get("character", 0.0) + weight * 0.5
+                score["creature"] = score.get("creature", 0.0) + weight * 0.5
+                hit = True
+            if hit:
+                break
 
 
 def code_names(code: str) -> list[str]:
@@ -116,8 +142,12 @@ def code_names(code: str) -> list[str]:
     return out
 
 
-def guess_subject(label: str = "", code: str = "", material_names: Optional[Iterable[str]] = None) -> tuple[str, float]:
-    """The best-supported subject and its score; ("other", 0) when nothing says anything."""
+def guess_subject(label: str = "", code: str = "", material_names: Optional[Iterable[str]] = None,
+                  context: Optional[Iterable[str]] = None) -> tuple[str, float]:
+    """The best-supported subject and its score; ("other", 0) when nothing says anything.
+
+    `context` is what surrounds the thing — the table it sits in, the file, the folder. It weighs
+    a third of the name: a "creatures" folder shelves an unknown name, but never outvotes a known one."""
     score: dict[str, float] = {}
     # The label outweighs everything, and its LAST word a little more than its first: in "stone
     # tower" the tower is the thing and the stone is what it is made of.
@@ -126,6 +156,7 @@ def guess_subject(label: str = "", code: str = "", material_names: Optional[Iter
     names = code_names(code)
     _vote((t for n in names for t in tokens(n)), 1.0, score)
     _vote((t for n in (material_names or []) for t in tokens(str(n))), 2.0, score)
+    _vote((t for c in (context or []) for t in tokens(str(c))), 1.0, score)
     if not score:
         return "other", 0.0
     # "test" only wins outright — a "test" of a dino is still a dino to the person looking for it.

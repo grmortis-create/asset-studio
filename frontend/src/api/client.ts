@@ -230,6 +230,12 @@ export const api = {
   /** A person's word on what a generation depicts. It sticks; no later guess overwrites it. */
   engineTag: (id: string, subject: string, tags: string[]) =>
     req<{ ok: boolean; error?: string } & Partial<EngineGen>>("/api/engine/tag", { method: "POST", body: JSON.stringify({ id, subject, tags }) }),
+  /** What a project already has: builders and spec tables in its code, model files, images. */
+  engineAssets: (project: string, extra: { type?: string; subject?: string; q?: string; fresh?: boolean } = {}) =>
+    req<{ ok: boolean; error?: string; total: number; items: import("../types").LibraryAsset[];
+          by_type: Record<string, number>; by_subject: Record<string, number>; files_seen: number; truncated: boolean }>(
+      `/api/engine/assets?project=${encodeURIComponent(project)}&type=${encodeURIComponent(extra.type || "")}`
+      + `&subject=${encodeURIComponent(extra.subject || "")}&q=${encodeURIComponent(extra.q || "")}${extra.fresh ? "&fresh=1" : ""}`),
   engineGeneration: (id: string) =>
     req<{ ok: boolean; error?: string; id: string; code: string; engine: string; project: string;
           label: string; ts: number; sheet: string; views: string[]; stats: EngineStats }>(

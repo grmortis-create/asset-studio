@@ -16,6 +16,7 @@ import { MODULE_FILES, type EngineKind } from "../components/engine/studio";
 import Editor, { type EditorSource } from "../components/engine/edit/Editor";
 import { FilePicker, type Picked } from "../components/engine/edit/FilePicker";
 import { cachePrefs, mergePrefs, readCachedPrefs, watchPrefs, type EnginePrefs } from "../components/engine/prefs";
+import { Library } from "../components/engine/Library";
 
 // The Studio Engine window: a viewer over what the agents are making, in its own native window.
 //
@@ -24,7 +25,7 @@ import { cachePrefs, mergePrefs, readCachedPrefs, watchPrefs, type EnginePrefs }
 // mode is spelled out in place: a viewer that can do nothing about a problem must at least name it.
 
 type EngineState = Awaited<ReturnType<typeof api.engineState>>;
-type Mode = "asset" | "edit" | "game";
+type Mode = "asset" | "edit" | "game" | "library";
 
 const RESTART = "Restart the backend to use this — the engine endpoints are newer than the running process.";
 const is404 = (e: any) => /\b404\b/.test(String(e?.message || ""));
@@ -62,7 +63,7 @@ export default function Engine() {
     let last = "";
     try { last = localStorage.getItem("engine.lastMode") || ""; } catch { /* first visit */ }
     const want = p.open_tab === "last" ? last : p.open_tab;
-    return want === "edit" || want === "game" || want === "asset" ? want : "asset";
+    return want === "edit" || want === "game" || want === "asset" || want === "library" ? want : "asset";
   });
   const [prefs, setPrefs] = useState<EnginePrefs>(() => readCachedPrefs());
   const [selProject, setSelProject] = useState("");
@@ -163,6 +164,14 @@ export default function Engine() {
     } catch (e) { fail(e, "the history"); }
     finally { setHistLoading(false); }
   }, [fail, selProject, typeF, subjectF, dq]);
+  // A file from the Library opens in the Edit tab, the same way a deep link does.
+  const openInEditor = useCallback(async (p: string) => {
+    try {
+      const f = await api.wsFile(p);
+      setEditFile({ path: p, code: f.text || "" });
+      setMode("edit");
+    } catch (e) { fail(e, "the file"); }
+  }, [fail]);
   // The person corrected a shelf in the Inspector: show it in the strip at once, then let the
   // next load bring the counts in line.
   const onTagged = useCallback((row: EngineGen) => {
@@ -434,6 +443,8 @@ export default function Engine() {
           <button className={cls("tab", mode === "edit" && "tab-active")} onClick={() => setMode("edit")}
             title="Move around it, change its parameters, rig it and pose it">Edit</button>
           <button className={cls("tab", mode === "game" && "tab-active")} onClick={() => setMode("game")}>Game</button>
+          <button className={cls("tab", mode === "library" && "tab-active")} onClick={() => setMode("library")}
+            title="What the project already has: its species and props in code, its model files, its images">Library</button>
         </div>
         {mode === "edit" && (
           <FilePicker project={selP?.path || gen?.project || ""} current={editFile?.path || ""}
@@ -529,6 +540,8 @@ export default function Engine() {
         <main className="flex-1 min-w-0 relative bg-bg">
           {mode === "game" ? (
             <GameFrame project={selP} detail={detail} loading={detailLoading} onRefresh={() => loadDetail(selProject)} />
+          ) : mode === "library" ? (
+            <Library project={selP} onOpenFile={openInEditor} />
           ) : mode === "edit" ? (
             <Editor source={editSource} prefs={prefs} notice={editSource?.kind === "generation"
               ? "Editing a recorded run: it has no file, so parameter changes are live only. Open the source to save them."
@@ -541,7 +554,7 @@ export default function Engine() {
           )}
         </main>
 
-        {inspector && mode !== "edit" && (
+        {inspector && mode !== "edit" && mode !== "library" && (
           <aside className="w-[22rem] shrink-0 border-l border-line bg-panel overflow-y-auto">
             <Inspector item={selected} gen={gen} live={live} loading={genLoading} error={genErr} onTagged={onTagged}
               justMade={selected ? isJustMade(selected) : false} />

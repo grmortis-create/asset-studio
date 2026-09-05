@@ -291,7 +291,12 @@ export default function Editor({ source, notice, prefs }: Props) {
     w.applyOverrides(edits);
     setModErrors(w.applyMods(edits.mods).errors);
     if (edits.bones.length) w.buildRigFrom(edits.bones, w.rig?.mode || "parts", edits.pose);
-    if (why !== "params") w.frameAll();
+    if (why !== "params") {
+      // A mirrored game opens through its own camera: what the player sees is the view to edit
+      // in, not a frame around the whole island that makes every dino a dot. Orbit out of it, or
+      // press Numpad 0, and the orbit continues from where the camera stood.
+      if (!(source.kind === "live" && w.lookThroughGameCamera())) w.frameAll();
+    }
     setParts(w.parts());
     setStats(w.stats());
     setPhase("ready");
@@ -428,7 +433,7 @@ export default function Editor({ source, notice, prefs }: Props) {
       else {
         if ("log" in run) setLog((run as { log: string[] }).log.slice(0, 20));
         setModErrors(w.applyMods(edits.mods).errors);
-        w.frameAll();
+        if (!(source.kind === "live" && w.lookThroughGameCamera())) w.frameAll();
         setParts(w.parts());
         setStats(w.stats());
         setPhase("ready");
@@ -1503,14 +1508,43 @@ const SNAP_JS = (path: string, studio: string, at: string) => `(async () => {
   };
   const s = find();
   if (!s) return { error: "no three.js scene is reachable in the game yet" };
+  // The game's own camera rides along, so the mirror opens on what the player sees instead of a
+  // frame around the whole world that makes every creature a dot. Three does not require the
+  // camera to be in the scene, so it is hunted: on the engine object, in the scene, on window.
+  const findCam = () => {
+    try {
+      const r = window.__live && __live.reach && __live.reach(); const p = (r && r.at) || ${JSON.stringify(at)};
+      if (p) { const v = eval(p); if (v && v.isCamera) return v; for (const k of ["camera", "cam", "activeCamera", "mainCamera", "playerCamera"]) { const c = v && v[k]; if (c && c.isCamera) return c; } }
+    } catch (e) {}
+    try { let c = null; s.traverse((o) => { if (!c && o.isCamera) c = o; }); if (c) return c; } catch (e) {}
+    try { for (const k of Object.keys(window)) { const v = window[k]; if (v && v.isPerspectiveCamera) return v; if (v && typeof v === "object" && v.camera && v.camera.isCamera) return v.camera; } } catch (e) {}
+    return null;
+  };
+  const cam = findCam();
+  let inScene = false;
+  if (cam) { try { s.traverse((o) => { if (o === cam) inScene = true; }); } catch (e) {} }
+  if (cam && inScene) { cam.userData = Object.assign({}, cam.userData || {}, { studioGameCamera: true }); }
+  const withCam = (out) => {
+    try {
+      if (!cam || inScene || !out || !out.object) return out;
+      cam.updateMatrixWorld(true);
+      const cj = cam.toJSON().object;
+      cj.name = cj.name || "Game camera";
+      cj.matrix = cam.matrixWorld.toArray();
+      cj.userData = Object.assign({}, cj.userData || {}, { studioGameCamera: true });
+      delete cj.children;
+      out.object.children = (out.object.children || []).concat([cj]);
+    } catch (e) {}
+    return out;
+  };
   let str;
-  try { str = JSON.stringify(s.toJSON()); }
+  try { str = JSON.stringify(withCam(s.toJSON())); }
   catch (e) {
     const meta = { geometries: {}, materials: {}, textures: {}, images: {}, shapes: {}, skeletons: {}, animations: {}, nodes: {} };
     s.traverse((o) => { for (const m of [].concat(o.material || [])) if (m) for (const k in m) { const t = m[k]; if (t && t.isTexture && t.image) { if (!t.image.uuid) t.image.uuid = "img-" + Math.random().toString(36).slice(2); meta.images[t.image.uuid] = { uuid: t.image.uuid, url: "" }; } } });
     const out = s.toJSON(meta);
     for (const k of Object.keys(meta)) out[k] = Object.values(meta[k]);
-    str = JSON.stringify(out);
+    str = JSON.stringify(withCam(out));
   }
   const res = await fetch(${JSON.stringify(studio + "/api/workspace/file")}, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ path: ${JSON.stringify(path)}, text: str }) });
   return { length: str.length, wrote: res.ok, status: res.status, objects: s.children.length };

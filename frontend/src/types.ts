@@ -776,3 +776,25 @@ export interface EngineGen {
   subject_by?: "user" | "agent" | "auto";
   tags?: string[];
 }
+
+/** One thing a project already has, found by scanning it: a builder in code, one entry of a
+ *  spec table, a model file or an image. */
+export interface LibraryAsset {
+  id: string;
+  type: "code" | "spec" | "model" | "image";
+  name: string;
+  /** Project-relative, forward slashes. */
+  file: string;
+  /** Absolute, for opening and revealing. */
+  path: string;
+  line: number;
+  export: string;
+  table: string;
+  key: string;
+  index: number;
+  engine: string;
+  subject: string;
+  tags: string[];
+  size: number;
+  mtime: number;
+}
