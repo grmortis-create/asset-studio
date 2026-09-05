@@ -11,7 +11,7 @@ import { GameRail, normPath } from "../components/engine/GameRail";
 import { AssetViewport, type LiveInfo, type Replay } from "../components/engine/Viewport";
 import { GameFrame, type ProjectDetail } from "../components/engine/GameFrame";
 import { Inspector, type GenDetail } from "../components/engine/Inspector";
-import { HistoryStrip, keyOf, type KindFilter } from "../components/engine/HistoryStrip";
+import { HistoryStrip, keyOf, type TypeFilter } from "../components/engine/HistoryStrip";
 import { MODULE_FILES, type EngineKind } from "../components/engine/studio";
 import Editor, { type EditorSource } from "../components/engine/edit/Editor";
 import { FilePicker, type Picked } from "../components/engine/edit/FilePicker";
@@ -74,7 +74,16 @@ export default function Engine() {
   const [genErr, setGenErr] = useState("");
   /** The dev URL of the generation's project; null until looked up, so a replay never starts twice. */
   const [genDev, setGenDev] = useState<string | null>(null);
-  const [kind, setKind] = useState<KindFilter>("");
+  // The shelves: what kind of thing (3D asset, scene, picture, review sheet), what it depicts, and
+  // a search. The backend answers all of them over the whole history, so a chip counts everything
+  // ever made, not only the page that happens to be loaded.
+  const [typeF, setTypeF] = useState<TypeFilter>("");
+  const [subjectF, setSubjectF] = useState("");
+  const [query, setQuery] = useState("");
+  const [dq, setDq] = useState("");
+  const [facets, setFacets] = useState<{ by_type: Record<string, number>; by_subject: Record<string, number>; by_project: Record<string, number> }>(
+    { by_type: {}, by_subject: {}, by_project: {} });
+  useEffect(() => { const t = window.setTimeout(() => setDq(query), 250); return () => window.clearTimeout(t); }, [query]);
   const [follow, setFollow] = useState(true);
   const [inspector, setInspector] = useState(true);
   const [live, setLive] = useState<LiveInfo | null>(null);
@@ -147,12 +156,20 @@ export default function Engine() {
   }, [fail]);
   const loadHistory = useCallback(async () => {
     try {
-      const r = await api.engineHistory("", limitRef.current);
+      const r = await api.engineHistory(selProject, limitRef.current, "", { type: typeF, subject: subjectF, q: dq });
       setItems(r.items || []);
       setTotal(r.total || 0);
+      setFacets({ by_type: r.by_type || {}, by_subject: r.by_subject || {}, by_project: r.by_project || {} });
     } catch (e) { fail(e, "the history"); }
     finally { setHistLoading(false); }
-  }, [fail]);
+  }, [fail, selProject, typeF, subjectF, dq]);
+  // The person corrected a shelf in the Inspector: show it in the strip at once, then let the
+  // next load bring the counts in line.
+  const onTagged = useCallback((row: EngineGen) => {
+    setItems((is) => is.map((g) => (g.id === row.id ? { ...g, ...row } : g)));
+    setSelected((s) => (s && s.id === row.id ? { ...s, ...row } : s));
+    loadHistory();
+  }, [loadHistory]);
 
   useEffect(() => pollWhileVisible(loadState, 2000), [loadState]);
   useEffect(() => pollWhileVisible(loadProjects, 20000), [loadProjects]);
@@ -271,25 +288,20 @@ export default function Engine() {
 
   // ---- derived -----------------------------------------------------------------------------
   const selP = useMemo(() => projects.find((p) => normPath(p.path) === normPath(selProject)) || null, [projects, selProject]);
-  const byProject = useMemo(() => {
-    if (!selP) return items;
-    const k = normPath(selP.path);
-    return items.filter((g) => { const p = projectOf(g, projects); return !!p && normPath(p.path) === k; });
-  }, [items, projects, selP]);
-  const visible = useMemo(() => kind ? byProject.filter((g) => g.kind === kind) : byProject, [byProject, kind]);
-  const kindCounts = useMemo<Record<KindFilter, number>>(() => ({
-    "": byProject.length,
-    forge: byProject.filter((g) => g.kind === "forge").length,
-    review: byProject.filter((g) => g.kind === "review").length,
-  }), [byProject]);
+  // The backend already filtered by project, type, subject and search; the strip shows what came back.
+  const visible = items;
+  // Per-project counts come from the backend too, over everything ever made. Forge runs are
+  // counted under the project's folder name; review sheets under the slug they were rendered as.
   const railCounts = useMemo(() => {
     const m: Record<string, number> = {};
-    for (const g of items) {
-      const p = projectOf(g, projects);
-      if (p) { const k = normPath(p.path); m[k] = (m[k] || 0) + 1; }
+    const bp = facets.by_project;
+    for (const p of projects) {
+      const s = slug(p.name);
+      const n = (bp[p.name] || 0) + (s !== p.name ? (bp[s] || 0) : 0);
+      if (n) m[normPath(p.path)] = n;
     }
     return m;
-  }, [items, projects]);
+  }, [projects, facets.by_project]);
   const openPaths = useMemo(() => new Set((state?.tabs || []).map((t) => normPath(t.project))), [state?.tabs]);
   const isJustMade = useCallback((g: EngineGen) =>
     g.kind === "forge" && g.ts > openedAt.current && Date.now() / 1000 - g.ts < JUST_MADE_S, []);
@@ -531,7 +543,7 @@ export default function Engine() {
 
         {inspector && mode !== "edit" && (
           <aside className="w-[22rem] shrink-0 border-l border-line bg-panel overflow-y-auto">
-            <Inspector item={selected} gen={gen} live={live} loading={genLoading} error={genErr}
+            <Inspector item={selected} gen={gen} live={live} loading={genLoading} error={genErr} onTagged={onTagged}
               justMade={selected ? isJustMade(selected) : false} />
           </aside>
         )}
@@ -547,7 +559,8 @@ export default function Engine() {
         </button>
         {stripOpen ? (
           <HistoryStrip items={visible} total={total} selectedKey={selected ? keyOf(selected) : ""}
-            onSelect={(g) => selectItem(g, true)} kind={kind} onKind={setKind} counts={kindCounts}
+            onSelect={(g) => selectItem(g, true)} type={typeF} onType={setTypeF} typeCounts={facets.by_type}
+            subject={subjectF} onSubject={setSubjectF} subjectCounts={facets.by_subject} query={query} onQuery={setQuery}
             projectName={selP?.name || ""} onClearProject={() => setSelProject("")} isJustMade={isJustMade}
             canMore={items.length < total && limit < 500} onMore={() => setLimit(500)} loading={histLoading} />
         ) : (

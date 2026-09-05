@@ -221,11 +221,15 @@ export const api = {
   engineProject: (path: string) =>
     req<EngineProject & { ok: boolean; dev_url: string; dev_script: string; tab?: unknown }>(
       `/api/engine/project?path=${encodeURIComponent(path)}`),
-  engineHistory: (project = "", limit = 80, kind = "") =>
+  engineHistory: (project = "", limit = 80, kind = "", extra: { type?: string; subject?: string; q?: string } = {}) =>
     req<{ ok: boolean; total: number; items: EngineGen[];
           by_project: Record<string, number>; by_day: Record<string, number>;
-          by_kind: Record<string, number> }>(
-      `/api/engine/history?project=${encodeURIComponent(project)}&limit=${limit}&kind=${kind}`),
+          by_kind: Record<string, number>; by_type?: Record<string, number>; by_subject?: Record<string, number> }>(
+      `/api/engine/history?project=${encodeURIComponent(project)}&limit=${limit}&kind=${kind}`
+      + `&type=${encodeURIComponent(extra.type || "")}&subject=${encodeURIComponent(extra.subject || "")}&q=${encodeURIComponent(extra.q || "")}`),
+  /** A person's word on what a generation depicts. It sticks; no later guess overwrites it. */
+  engineTag: (id: string, subject: string, tags: string[]) =>
+    req<{ ok: boolean; error?: string } & Partial<EngineGen>>("/api/engine/tag", { method: "POST", body: JSON.stringify({ id, subject, tags }) }),
   engineGeneration: (id: string) =>
     req<{ ok: boolean; error?: string; id: string; code: string; engine: string; project: string;
           label: string; ts: number; sheet: string; views: string[]; stats: EngineStats }>(

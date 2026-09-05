@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Prism from "prismjs";
 import { AlertTriangle, Check, Copy, Image as ImageIcon, Loader2, Sparkles } from "lucide-react";
 import { api } from "../../api/client";
@@ -38,9 +38,51 @@ interface Props {
   loading: boolean;
   error: string;
   justMade: boolean;
+  /** The person corrected what this generation depicts; the list should show it at once. */
+  onTagged?: (row: EngineGen) => void;
 }
 
-export function Inspector({ item, gen, live, loading, error, justMade }: Props) {
+const SUBJECTS = ["character", "creature", "building", "prop", "vehicle", "environment", "weapon", "ui", "effect", "material", "test", "other"];
+
+/** The shelf a generation sits on, and the one place a wrong guess is corrected. A choice made
+ *  here is written to the record and never overwritten by a later guess. */
+function Retag({ item, onTagged }: { item: EngineGen; onTagged?: (row: EngineGen) => void }) {
+  const [subject, setSubject] = useState(item.subject || "other");
+  const [tags, setTags] = useState((item.tags || []).join(", "));
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const tagKey = (item.tags || []).join(",");
+  useEffect(() => { setSubject(item.subject || "other"); setTags((item.tags || []).join(", ")); }, [item.id, item.subject, tagKey]);   // eslint-disable-line react-hooks/exhaustive-deps
+  const save = async (s: string, t: string) => {
+    setBusy(true);
+    setErr("");
+    try {
+      const r = await api.engineTag(item.id, s, t.split(",").map((x) => x.trim()).filter(Boolean));
+      if (!r.ok) throw new Error(r.error || "could not save");
+      onTagged?.(r as unknown as EngineGen);
+    } catch (e: any) { setErr(String(e?.message || e)); }
+    finally { setBusy(false); }
+  };
+  const by = item.subject_by === "user" ? "your choice" : item.subject_by === "agent" ? "tagged by the agent" : "a guess from the name and the code";
+  return (
+    <div className="rounded-lg border border-line bg-panel2/50 px-2.5 py-2">
+      <div className="flex items-center gap-2 flex-wrap">
+        <span className="text-[10px] uppercase tracking-wide text-muted">Shows</span>
+        <select className="input !py-0 h-6 text-[11px]" value={subject} disabled={busy}
+          onChange={(e) => { setSubject(e.target.value); save(e.target.value, tags); }}>
+          {SUBJECTS.map((s) => <option key={s} value={s}>{s}</option>)}
+        </select>
+        <span className="text-[10px] text-muted">{by}</span>
+      </div>
+      <input className="input !py-0 h-6 text-[11px] w-full mt-1.5" value={tags} placeholder="tags, comma separated — anything worth finding it by" disabled={busy}
+        onChange={(e) => setTags(e.target.value)} onBlur={() => { if (tags !== (item.tags || []).join(", ")) save(subject, tags); }}
+        onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }} />
+      {err && <div className="text-[10px] text-danger mt-1">{err}</div>}
+    </div>
+  );
+}
+
+export function Inspector({ item, gen, live, loading, error, justMade, onTagged }: Props) {
   if (!item) {
     return (
       <div className="p-4 text-xs text-muted leading-relaxed">
@@ -69,6 +111,8 @@ export function Inspector({ item, gen, live, loading, error, justMade }: Props) 
           {!item.ok && <span className="text-danger flex items-center gap-1"><AlertTriangle size={11} /> the forge reported an error</span>}
         </div>
       </div>
+
+      {item.kind === "forge" && !!item.id && <Retag item={item} onTagged={onTagged} />}
 
       {item.sheet && (
         <a href={api.engineSheetUrl(item.sheet)} target="_blank" rel="noopener" title="Open the sheet at full size"

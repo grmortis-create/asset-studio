@@ -124,6 +124,10 @@ class ForgeBody(BaseModel):
     # view fits the entire asset, which prices small features down to a few pixels and out of the
     # review entirely; `findings` names the ones that happened to.
     focus: list = []
+    # The shelves in the Engine window: what the asset depicts (character, creature, building, prop,
+    # vehicle, environment, weapon, ui, effect) and any other words worth finding it by later.
+    tags: list = []
+    category: str = ""
 
 
 @router.post("/forge")
@@ -137,7 +141,8 @@ def forge(body: ForgeBody):
     return live.forge(body.project, body.js, body.views, body.width, body.height,
                       body.background, body.ground, body.engine, body.clear, body.margin,
                       body.label, body.quality, body.sky,
-                      body.variants, body.turntable, body.passes, body.ref, body.focus)
+                      body.variants, body.turntable, body.passes, body.ref, body.focus,
+                      body.tags, body.category)
 
 
 class ForgeClearBody(BaseModel):

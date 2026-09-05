@@ -770,4 +770,9 @@ export interface EngineGen {
   sheet: string; ok: boolean; views: string[]; replayable: boolean;
   triangles?: number | null; materials?: number | null; meshes?: number | null;
   flat?: boolean; framed?: string;
+  /** The shelves: what kind of thing it is, what it depicts, who decided that, and any tags. */
+  type?: "asset" | "scene" | "picture" | "sheet";
+  subject?: string;
+  subject_by?: "user" | "agent" | "auto";
+  tags?: string[];
 }

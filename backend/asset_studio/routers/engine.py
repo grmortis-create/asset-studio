@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 from fastapi.responses import FileResponse, PlainTextResponse
+from pydantic import BaseModel
 
 from .. import engine
 
@@ -34,9 +35,22 @@ def project(path: str):
 
 
 @router.get("/history")
-def history(project: str = "", limit: int = 80, kind: str = ""):
-    """Everything made so far, newest first, grouped by project, day and kind."""
-    return engine.history(project, limit, kind)
+def history(project: str = "", limit: int = 80, kind: str = "", type: str = "", subject: str = "", q: str = ""):
+    """Everything made so far, newest first, with counts per project, type and subject."""
+    return engine.history(project, limit, kind, type, subject, q)
+
+
+class TagBody(BaseModel):
+    id: str
+    subject: str = ""
+    tags: list = []
+
+
+@router.post("/tag")
+def tag(body: TagBody):
+    """The one write in this API: a person's word on what a generation depicts. Metadata only —
+    the sheet and the code are untouched — and it sticks over any later guess."""
+    return engine.retag(body.id, body.subject, body.tags)
 
 
 @router.get("/generation")

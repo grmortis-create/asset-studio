@@ -518,7 +518,7 @@ else:
         solo = serve((ENGINES / "three.html").read_text(encoding="utf-8"), "forge-solo")
         (solo / "three.module.js").write_bytes((ENGINES / "three.module.js").read_bytes())
         r2 = live.forge(str(solo), "add(new THREE.Mesh(new THREE.BoxGeometry(1,1,1), new THREE.MeshStandardMaterial()));",
-                        views=["3q"], width=160, height=160)
+                        views=["3q"], width=160, height=160, label="forge test (solo)", tags=["test"])
         check("the forge opens the project's page itself when nothing opened it first",
               r2.get("ok") and r2.get("engine") == "three", r2.get("error") or r2.get("engine"))
 

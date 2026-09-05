@@ -51,7 +51,8 @@ def enabled() -> bool:
 # Recording a generation
 # ---------------------------------------------------------------------------
 def record(project: str, label: str, code: str, engine: str, stats: dict, views: list,
-           sheet: str, ok: bool, error: str = "", engine_url: str = "") -> str:
+           sheet: str, ok: bool, error: str = "", engine_url: str = "",
+           tags: Optional[list] = None, category: str = "") -> str:
     """Write the generation beside its sheet. Returns the id, or "" if it could not be written.
 
     Deliberately best-effort: a forge that renders correctly must never fail because the history
@@ -77,6 +78,14 @@ def record(project: str, label: str, code: str, engine: str, stats: dict, views:
             "error": (error or "")[:2000],
             "code": code or "",
         }
+        # The shelves: what it is and what it depicts, from the agent's tags first, else a guess
+        # from the label, the code's own names and the material names.
+        try:
+            from . import engine_tags as _tags
+            rec.update(_tags.classify("forge", label or "", code or "", (stats or {}).get("material_names"),
+                                      tags, category))
+        except Exception:
+            pass
         p.with_suffix(".json").write_text(json.dumps(rec), encoding="utf-8")
         return rec["id"]
     except Exception:
@@ -110,64 +119,154 @@ def generation(gid: str) -> dict:
     return {"ok": True, **rec}
 
 
-def history(project: str = "", limit: int = 80, kind: str = "") -> dict:
-    """Everything that has been made, newest first, with the groupings the window shelves it by."""
+def _slug(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(name or "").lower()).strip("_")
+
+
+def _row(rec: dict) -> dict:
+    st = rec.get("stats") or {}
+    return {
+        "id": rec.get("id", ""), "kind": "forge", "ts": rec.get("ts", 0),
+        "project": rec.get("project", ""), "project_name": rec.get("project_name", ""),
+        "label": rec.get("label", ""), "engine": rec.get("engine", ""),
+        "sheet": rec.get("sheet", ""), "ok": rec.get("ok", True),
+        "views": rec.get("views", []),
+        "triangles": st.get("triangles"), "materials": st.get("materials"),
+        "meshes": st.get("meshes"), "flat": st.get("flat", False),
+        "framed": st.get("framed", ""), "replayable": bool(rec.get("code")),
+        "type": rec.get("type") or ("asset" if rec.get("code") else "picture"),
+        "subject": rec.get("subject") or "other", "subject_by": rec.get("subject_by") or "auto",
+        "tags": list(rec.get("tags") or []),
+    }
+
+
+def _forge_rows() -> list[dict]:
+    """Every forge record, its shelves filled in — and saved once, so a guess is not remade forever."""
+    from . import engine_tags as _tags
     rows: list[dict] = []
-    want = str(project or "").strip().lower()
-    try:
-        for jf in _LIVE_DIR.glob("*/forge-*.json"):
-            rec = _read(jf)
-            if not rec:
-                continue
-            if want and str(rec.get("project", "")).lower() != want:
-                continue
-            st = rec.get("stats") or {}
-            rows.append({
-                "id": rec.get("id", ""), "kind": "forge", "ts": rec.get("ts", 0),
-                "project": rec.get("project", ""), "project_name": rec.get("project_name", ""),
-                "label": rec.get("label", ""), "engine": rec.get("engine", ""),
-                "sheet": rec.get("sheet", ""), "ok": rec.get("ok", True),
-                "views": rec.get("views", []),
-                "triangles": st.get("triangles"), "materials": st.get("materials"),
-                "meshes": st.get("meshes"), "flat": st.get("flat", False),
-                "framed": st.get("framed", ""), "replayable": bool(rec.get("code")),
-            })
-    except Exception:
-        pass
-    # Review sheets have no code and cannot be replayed, but they ARE previous generations and
-    # leaving them out would make the history lie about what has been made.
-    #
-    # Only when no project was asked for, though. A review sheet records no project, so including
-    # them under a project filter returned 1017 rows for a project with one — every review sheet
-    # on the machine, presented as that project's history.
-    if not want and kind in ("", "all", "review"):
+    for jf in _LIVE_DIR.glob("*/forge-*.json"):
+        rec = _read(jf)
+        if not rec:
+            continue
         try:
-            for png in _REVIEW_DIR.glob("*/*.png"):
-                try:
-                    st = png.stat()
-                except OSError:
-                    continue
-                rows.append({"id": "", "kind": "review", "ts": st.st_mtime,
-                             "project": "", "project_name": png.parent.name,
-                             "label": png.stem, "engine": "", "sheet": str(png),
-                             "ok": True, "views": [], "replayable": False})
+            if _tags.apply(rec):
+                # Keep the file's own time: "latest" is judged by mtime, and a shelf label filled in
+                # today must not make a record from last month look like this morning's.
+                import os
+                st = jf.stat()
+                jf.write_text(json.dumps(rec), encoding="utf-8")
+                os.utime(jf, (st.st_atime, st.st_mtime))
         except Exception:
             pass
-    if kind and kind not in ("", "all"):
-        rows = [r for r in rows if r["kind"] == kind]
-    rows.sort(key=lambda r: r.get("ts", 0), reverse=True)
+        rows.append(_row(rec))
+    return rows
 
+
+def _review_rows() -> list[dict]:
+    """Review sheets have no record of their own; the file name is all there is to shelve them by."""
+    from . import engine_tags as _tags
+    rows: list[dict] = []
+    for png in _REVIEW_DIR.glob("*/*.png"):
+        try:
+            st = png.stat()
+        except OSError:
+            continue
+        subject, _score = _tags.guess_subject(png.stem)
+        rows.append({"id": "", "kind": "review", "ts": st.st_mtime,
+                     "project": "", "project_name": png.parent.name,
+                     "label": png.stem, "engine": "", "sheet": str(png),
+                     "ok": True, "views": [], "replayable": False,
+                     "type": "sheet", "subject": subject, "subject_by": "auto", "tags": []})
+    return rows
+
+
+def history(project: str = "", limit: int = 80, kind: str = "", type: str = "", subject: str = "",
+            q: str = "") -> dict:
+    """Everything that has been made, newest first, with the shelves the window sorts it onto.
+
+    Four facets: project, type (asset / scene / picture / sheet), subject (what it depicts) and a
+    free-text search. Counts per project are over everything; counts per type and per subject are
+    over the rows that pass the project and search filters, so a chip says how many it would show.
+
+    Review sheets have no project path, only the folder name they were rendered under. They belong
+    to a project's history all the same, so a project filter keeps the sheets whose folder is that
+    project's name — and drops the rest, which used to be every sheet on the machine.
+    """
+    want = str(project or "").strip().lower()
+    try:
+        forge = _forge_rows()
+    except Exception:
+        forge = []
+    try:
+        sheets = _review_rows() if kind in ("", "all", "review") else []
+    except Exception:
+        sheets = []
     by_project: dict[str, int] = {}
-    by_day: dict[str, int] = {}
-    by_kind: dict[str, int] = {}
-    for r in rows:
+    for r in forge + sheets:
         name = r.get("project_name") or "—"
         by_project[name] = by_project.get(name, 0) + 1
+    rows = forge
+    if want:
+        rows = [r for r in rows if str(r.get("project", "")).lower() == want]
+        ps = _slug(Path(want).name)
+        rows += [r for r in sheets if ps and _slug(r["project_name"]) == ps]
+    else:
+        rows = rows + sheets
+    if kind and kind not in ("", "all"):
+        rows = [r for r in rows if r["kind"] == kind]
+    needle = str(q or "").strip().lower()
+    if needle:
+        parts = needle.split()
+
+        def hit(r: dict) -> bool:
+            hay = " ".join([str(r.get("label", "")), str(r.get("project_name", "")), str(r.get("id", "")),
+                            str(r.get("subject", "")), str(r.get("type", "")), " ".join(r.get("tags") or []),
+                            str(r.get("engine", ""))]).lower()
+            return all(part in hay for part in parts)
+        rows = [r for r in rows if hit(r)]
+    by_type: dict[str, int] = {}
+    by_subject: dict[str, int] = {}
+    by_kind: dict[str, int] = {}
+    for r in rows:
+        by_type[r["type"]] = by_type.get(r["type"], 0) + 1
+        by_subject[r["subject"]] = by_subject.get(r["subject"], 0) + 1
+        by_kind[r["kind"]] = by_kind.get(r["kind"], 0) + 1
+    if type and type != "all":
+        rows = [r for r in rows if r["type"] == type]
+    if subject and subject != "all":
+        rows = [r for r in rows if r["subject"] == subject]
+    rows.sort(key=lambda r: r.get("ts", 0), reverse=True)
+    by_day: dict[str, int] = {}
+    for r in rows:
         day = time.strftime("%Y-%m-%d", time.localtime(r.get("ts", 0)))
         by_day[day] = by_day.get(day, 0) + 1
-        by_kind[r["kind"]] = by_kind.get(r["kind"], 0) + 1
     return {"ok": True, "total": len(rows), "items": rows[:max(1, min(500, int(limit or 80)))],
-            "by_project": by_project, "by_day": by_day, "by_kind": by_kind}
+            "by_project": by_project, "by_day": by_day, "by_kind": by_kind,
+            "by_type": by_type, "by_subject": by_subject}
+
+
+def retag(gid: str, subject: str = "", tags: Optional[list] = None) -> dict:
+    """A person's word on what a generation depicts. It sticks: no later guess overwrites it."""
+    from . import engine_tags as _tags
+    if not _ID_RE.match(str(gid or "")):
+        return {"ok": False, "error": "not a generation id"}
+    slug, stem = str(gid).split("/", 1)
+    path = _LIVE_DIR / slug / (stem + ".json")
+    rec = _read(path) if path.is_file() else None
+    if not rec:
+        return {"ok": False, "error": "no such generation"}
+    if subject:
+        if subject not in _tags.SUBJECTS:
+            return {"ok": False, "error": "unknown subject; one of " + ", ".join(_tags.SUBJECTS)}
+        rec["subject"], rec["subject_by"] = subject, "user"
+    if tags is not None:
+        rec["tags"] = _tags.normalise_tags(tags)
+    _tags.apply(rec)
+    try:
+        path.write_text(json.dumps(rec), encoding="utf-8")
+    except Exception as e:
+        return {"ok": False, "error": f"could not write: {e}"}
+    return {"ok": True, **_row(rec)}
 
 
 # ---------------------------------------------------------------------------

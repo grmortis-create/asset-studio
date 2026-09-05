@@ -932,7 +932,7 @@ def forge(project: str, js: str, views: Optional[list] = None, width: int = 640,
           label: str = "", quality: str = "", sky: bool = False,
           variants: Optional[list] = None, turntable: int = 0,
           passes: Optional[list] = None, ref: str = "",
-          focus: Optional[list] = None) -> dict:
+          focus: Optional[list] = None, tags: Optional[list] = None, category: str = "") -> dict:
     """Run code that makes an asset, and hand back a picture of what it made.
 
     This is the loop the Blender MCP gives a modelling agent, for a project whose assets are
@@ -1161,7 +1161,7 @@ def forge(project: str, js: str, views: Optional[list] = None, width: int = 640,
             from . import engine as _engine
             gid = _engine.record(project, label or "", js, built.get("engine", ""), stats, labels,
                                  str(out), bool(res.get("ok")), str(res.get("error", "")),
-                                 built.get("engine_url", ""))
+                                 built.get("engine_url", ""), tags=tags, category=category)
             if gid:
                 res["generation"] = gid
         except Exception:

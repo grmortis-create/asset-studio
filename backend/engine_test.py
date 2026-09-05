@@ -207,5 +207,31 @@ try:
 finally:
     shutil.rmtree(SHEET_DIR, ignore_errors=True)
 
+print("\nShelves: what it is and what it depicts")
+from asset_studio import engine_tags as tags   # noqa: E402
+s1, _ = tags.guess_subject("dino v3", "const g = new THREE.Group(); g.name='dino'", ["skin", "sail", "tooth"])
+check("a dino is a creature", s1 == "creature", s1)
+check("a tower is a building", tags.guess_subject("stone tower")[0] == "building")
+check("an unnamed run with nothing to go on is 'other'", tags.guess_subject("", "const m = 1;")[0] == "other")
+check("a smoke test is a test", tags.guess_subject("forge test")[0] == "test")
+check("but a test OF a dino is still a dino", tags.guess_subject("dino test", "", ["skin", "sail"])[0] == "creature")
+check("camelCase names are read", tags.guess_subject("", "function buildKnightHelmet(){}")[0] == "character")
+check("a review sheet is a sheet", tags.guess_type("review") == "sheet")
+check("code with fog and two lights is a scene",
+      tags.guess_type("forge", "", "new THREE.Fog(1,2,3); new THREE.DirectionalLight(); new THREE.AmbientLight();") == "scene")
+check("one thing is an asset", tags.guess_type("forge", "lantern", "add(new THREE.Mesh())") == "asset")
+check("a run kept without code is a picture", tags.guess_type("forge", "x", "", has_code=False) == "picture")
+c1 = tags.classify("forge", "hero", "", [], tags=["Character", "player 1"])
+check("an agent's tag decides", c1["subject"] == "character" and c1["subject_by"] == "agent", c1)
+check("tags are cleaned", c1["tags"] == ["character", "player-1"], c1["tags"])
+rec1 = {"kind": "forge", "label": "dino", "code": "x", "stats": {}, "subject": "building", "subject_by": "user"}
+tags.apply(rec1)
+check("a person's choice is never overwritten", rec1["subject"] == "building")
+rec2 = {"kind": "forge", "label": "dino", "code": "x", "stats": {"material_names": ["skin"]}}
+check("a bare record is filled in", tags.apply(rec2) and rec2["subject"] == "creature" and rec2["type"] == "asset", rec2)
+h = engine.history(limit=5, type="sheet")
+check("the history answers the type filter", h.get("ok") and all(r["type"] == "sheet" for r in h["items"]))
+check("and counts the shelves", isinstance(h.get("by_type"), dict) and isinstance(h.get("by_subject"), dict))
+
 print("\n  %d passed, %d failed, %d skipped" % (ok, fail, skip))
 sys.exit(1 if fail else 0)
