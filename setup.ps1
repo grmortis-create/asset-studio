@@ -30,20 +30,67 @@ try {
     foreach ($p in $stop) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
     if ($stop.Count -gt 0) { Start-Sleep -Milliseconds 1000 }
 
-    # 1) prerequisites: Python 3.10+ and Node.js
+    # 1) prerequisites: Python 3.10+, Node.js and Claude Code. Installed with winget when missing,
+    #    so a fresh PC needs nothing done by hand first.
     Step "Checking Python and Node..."
-    $py = $null
-    foreach ($c in @("python", "py")) { if (Get-Command $c -ErrorAction SilentlyContinue) { $py = $c; break } }
-    if (-not $py) { Fail "Python 3.10+ not found. Install it from https://www.python.org/downloads/ (tick 'Add python.exe to PATH'), then run this again." }
-    $pyVer = (& $py -c "import sys;print('%d.%d'%sys.version_info[:2])" 2>$null)
-    if (-not $pyVer) { Fail "Python is installed but will not run. Reinstall Python 3.10+ and tick 'Add python.exe to PATH'." }
-    $parts = $pyVer.Split('.')
-    if ([int]$parts[0] -lt 3 -or ([int]$parts[0] -eq 3 -and [int]$parts[1] -lt 10)) {
-        Fail ("Python " + $pyVer + " is too old - Asset Studio needs 3.10 or newer. Get it from https://www.python.org/downloads/.")
+    function Refresh-Path {
+        $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
     }
-    Good ("Python " + $pyVer)
-    if (-not (Get-Command npm -ErrorAction SilentlyContinue)) { Fail "Node.js not found. Install the LTS from https://nodejs.org/, then run this again." }
+    function Try-Winget($id, $what) {
+        if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { return $false }
+        Step ("Installing " + $what + " with winget (one time, a few minutes)...")
+        $eap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+        & winget install --id $id -e --silent --accept-package-agreements --accept-source-agreements --disable-interactivity 2>&1 | Out-Host
+        $ErrorActionPreference = $eap
+        Refresh-Path
+        return $true
+    }
+    function Find-Python {
+        # A python that really RUNS and is 3.10+. The Store's python.exe stub and a stale PATH entry both fail here.
+        $cands = @()
+        foreach ($c in @("py", "python", "python3")) { $g = Get-Command $c -ErrorAction SilentlyContinue; if ($g) { $cands += $g.Source } }
+        foreach ($d in @((Join-Path $env:LOCALAPPDATA "Programs\Python"), "C:\Program Files", "C:\")) {
+            if (Test-Path $d) {
+                Get-ChildItem $d -Directory -Filter "Python3*" -ErrorAction SilentlyContinue | Sort-Object Name -Descending |
+                    ForEach-Object { $cands += (Join-Path $_.FullName "python.exe") }
+            }
+        }
+        foreach ($c in $cands) {
+            if (-not (Test-Path $c)) { continue }
+            $isPy = ((Split-Path $c -Leaf) -ieq "py.exe")
+            $v = $null
+            try {
+                if ($isPy) { $v = (& $c -3 -c "import sys;print('%d.%d'%sys.version_info[:2])" 2>$null | Select-Object -First 1) }
+                else { $v = (& $c -c "import sys;print('%d.%d'%sys.version_info[:2])" 2>$null | Select-Object -First 1) }
+            } catch { $v = $null }
+            if ($v -and ("$v" -match '^(\d+)\.(\d+)$')) {
+                $maj = [int]$Matches[1]; $min = [int]$Matches[2]
+                if ($maj -gt 3 -or ($maj -eq 3 -and $min -ge 10)) { return @{ exe = $c; ver = "$v"; py3 = $isPy } }
+            }
+        }
+        return $null
+    }
+    $found = Find-Python
+    if (-not $found) {
+        if (Try-Winget "Python.Python.3.12" "Python 3.12") { $found = Find-Python }
+    }
+    if (-not $found) { Fail "Python 3.10+ not found and winget could not install it. Install it from https://www.python.org/downloads/ (tick 'Add python.exe to PATH'), then run this again." }
+    $pyExe = $found.exe; $pyVer = $found.ver
+    $pyArgs = @(); if ($found.py3) { $pyArgs = @("-3") }
+    Good ("Python " + $pyVer + " (" + $pyExe + ")")
+    if (-not (Get-Command npm -ErrorAction SilentlyContinue)) { Try-Winget "OpenJS.NodeJS.LTS" "Node.js LTS" | Out-Null }
+    if (-not (Get-Command npm -ErrorAction SilentlyContinue)) { Fail "Node.js not found and winget could not install it. Install the LTS from https://nodejs.org/, then run this again." }
     Good ("Node " + (node --version))
+    # Claude Code itself, so a new PC can send its first message. Logging in stays a one-time step.
+    if (-not (Get-Command claude -ErrorAction SilentlyContinue)) {
+        Step "Installing Claude Code (npm install -g @anthropic-ai/claude-code)..."
+        $eap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+        npm install -g @anthropic-ai/claude-code --no-fund --no-audit 2>&1 | Out-Host
+        $ErrorActionPreference = $eap
+        Refresh-Path
+        if (Get-Command claude -ErrorAction SilentlyContinue) { Good "Claude Code installed. Log in once: the app asks, or run 'claude' in a terminal." }
+        else { Write-Host "[!] Claude Code did not install; Settings in the app can install it later." -ForegroundColor Yellow }
+    }
 
     # 2) Python venv - create it, or REBUILD it if the existing one is broken/incomplete
     $venvGood = $false
@@ -57,7 +104,7 @@ try {
             catch { Fail "Could not replace the old environment - is Asset Studio still open? Close it (tray icon -> Quit) and run this again." }
         }
         else { Step "Creating the Python environment..." }
-        & $py -m venv $venvDir
+        & $pyExe @pyArgs -m venv $venvDir
         if (-not (Test-Path $venvPy)) { Fail "Could not create the Python environment. Reinstall Python 3.10+ and run this again." }
     }
     Good "Python environment ready."
@@ -157,10 +204,10 @@ print("MISSING_ROUTES " + ", ".join(missing) if missing else "IMPORT_OK %d route
     #     PC (that is why this step used to report "graphify is not installed yet").
     Step "Installing graphify (knowledge-graph for the Graphify toggle)..."
     try {   # best-effort: put `graphify` on PATH via pipx (fine if it fails; the venv install below covers it)
-        & $py -m pip install --user --quiet --upgrade pipx 2>&1 | Out-Null
-        & $py -m pipx install graphifyy 2>&1 | Out-Null
-        & $py -m pipx upgrade graphifyy 2>&1 | Out-Null
-        & $py -m pipx ensurepath 2>&1 | Out-Null
+        & $pyExe @pyArgs -m pip install --user --quiet --upgrade pipx 2>&1 | Out-Null
+        & $pyExe @pyArgs -m pipx install graphifyy 2>&1 | Out-Null
+        & $pyExe @pyArgs -m pipx upgrade graphifyy 2>&1 | Out-Null
+        & $pyExe @pyArgs -m pipx ensurepath 2>&1 | Out-Null
         $g = Get-Command graphify -ErrorAction SilentlyContinue
         if ($g) { & $g.Source install --platform claude 2>&1 | Out-Null }
     } catch {}

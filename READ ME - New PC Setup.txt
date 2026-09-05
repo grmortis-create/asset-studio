@@ -5,18 +5,25 @@ Asset Studio runs a small local server behind a native window. The launcher is
 smart: the first time on a new PC it installs everything itself, then opens.
 
 
-STEP 1  —  Install the prerequisites on the new PC (one time)
-------------------------------------------------------------
+STEP 1  —  Prerequisites (the setup installs them for you when it can)
+------------------------------------------------------------------------
+  The first run installs Python 3.12, Node.js LTS and Claude Code itself with
+  winget when they are missing, then the app's own packages. You only log in to
+  Claude once (the app asks, or run  claude  in a terminal).
+  If winget is not available on the PC, install these by hand and run again:
   * Python 3.10 or newer    ->  https://www.python.org/downloads/
         During install, TICK  "Add python.exe to PATH".
   * Node.js (LTS)           ->  https://nodejs.org/
-  * Claude Code CLI (needed to run/send sessions):
-        Open a terminal (PowerShell) and run:
-            npm install -g @anthropic-ai/claude-code
-        Then run:
-            claude
-        ...and log in once. (This also powers the usage bar. No VS Code needed —
-        the studio reads Claude Code's data from your user folder.)
+  * Claude Code CLI:   npm install -g @anthropic-ai/claude-code   then run  claude
+  No Chrome needed: the forge and the reviews use Edge (it is Chromium) when
+  Chrome is absent, and download a headless Chrome themselves on a PC with neither.
+
+  What agents know on a fresh install: the code graph, the web fetch and the
+  forge. Every other note (2D/3D generators, live game link, visual review,
+  auto-learn...) is off until you switch it on in Settings -> Planning & review
+  or Settings -> Studio engine. Your projects: the Studio opens the folders Claude
+  Code already knows, plus project folders it finds on the Desktop, in Documents
+  and Downloads. "Find my projects..." in the project menu does it again later.
 
 
 STEP 2  —  Copy this whole STUDIO folder to the new PC
