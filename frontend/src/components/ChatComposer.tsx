@@ -18,14 +18,14 @@ import {
   Send,
   SlidersHorizontal,
   Square,
+  SquareTerminal,
   Terminal,
   X,
-  Zap,
-} from "lucide-react";
+  Zap, Globe,} from "lucide-react";
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
 import type { AgentInfo, ScheduledJob, SearchEntry, SlashCommand, WorkspaceRoot } from "../types";
-import { cls } from "./ui";
+import { cls, pollWhileVisible } from "./ui";
 import { VoiceButton } from "./VoiceButton";
 
 // Every version we name is pinned by FULL id, never by a bare alias, so a label can't start lying when
@@ -35,7 +35,10 @@ import { VoiceButton } from "./VoiceButton";
 // anyone who wants to ride whatever Anthropic considers current — the header badge always reports the
 // model that actually ran, so the auto row is self-documenting. An id your Claude CLI doesn't know is
 // simply rejected (harmless); update it with `npm i -g @anthropic-ai/claude-code`.
-const MODELS: [string, string][] = [["default", "Default"], ["claude-opus-5", "Opus 5"], ["claude-opus-4-8", "Opus 4.8"], ["opus", "Opus (auto)"], ["claude-fable-5", "Fable 5"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]];
+// Fable 5.1 arrived with CLI 2.1.257 (1M native, June 2026 cutoff, cache reads at a quarter of
+// Fable 5's). It is rolling out per account, so a pick can still be refused — the backend records
+// that from the turn and the option below says so instead of the pick costing a message.
+const MODELS: [string, string][] = [["default", "Default"], ["claude-opus-5", "Opus 5"], ["claude-opus-4-8", "Opus 4.8"], ["opus", "Opus (auto)"], ["claude-fable-5-1", "Fable 5.1"], ["claude-fable-5", "Fable 5"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]];
 // Kimi runs through the same Claude Code engine (Moonshot endpoint) — model rides the spawn env
 const KIMI_MODELS: [string, string][] = [["default", "Kimi K3"], ["kimi-k3", "Kimi K3 (pinned)"], ["kimi-k2-turbo-preview", "Kimi K2 Turbo"]];
 // Qwen rides the SAME Claude Code engine (DashScope's Anthropic-compatible endpoint), so the model
@@ -45,7 +48,8 @@ const QWEN_MODELS: [string, string][] = [["default", "Qwen3.8 Max"], ["qwen3.8-m
 const EFFORTS: [string, string][] = [["default", "Default"], ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["xhigh", "X-High"], ["max", "Max"], ["ultracode", "Ultracode"]];
 const MODES = ["default", "plan", "acceptEdits", "bypassPermissions"];
 // Models where fast mode actually engages. Checked against the CLI: opus-5, opus-5[1m] and
-// opus-4-8 report fast_mode_state "on"; fable-5, sonnet and haiku stay "off".
+// opus-4-8 report fast_mode_state "on"; the Fable models, sonnet and haiku stay "off" —
+// and the 2.1.257 catalog agrees, listing `fast_mode` as an Opus-only capability.
 const FAST_MODELS = /^(claude-)?opus(-|$)|^claude-opus-|^opus$/i;
 // An engine the user added in Settings → Models. It runs the same Claude Code loop, so it gets the
 // same effort / mode / thinking controls; only the model list comes from the provider.
@@ -58,11 +62,59 @@ const CODEX_APPROVALS: [string, string][] = [["full-auto", "Full-auto · edits f
 // useSyncExternalStore loop forever (blank screen). Always fall back to this.
 const EMPTY_INFLIGHT: { full: string; images: string[] }[] = [];
 const SCHED_PRESETS: [number, string][] = [[5, "5m"], [15, "15m"], [30, "30m"], [60, "1h"], [120, "2h"], [240, "4h"]];
+// Monday-first, matching datetime.weekday() on the backend (Mon = 0). Pick no days and a
+// scheduled prompt stays the one-shot it has always been.
+const DAY_LABELS = ["M", "T", "W", "T", "F", "S", "S"];
+const FULL_DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 
 type Trigger = { type: "file" | "slash"; query: string; start: number } | null;
 
 // An unsent message must survive leaving the tab — the composer unmounts with the page, so the
 // draft and its undo stack are kept per project instead of in component state.
+// The chosen agent is remembered PER WORKSPACE. It used to be one global key, so picking Ox
+// Alpha in one project silently switched every other project to it -- and switching back left you
+// talking to the wrong model without noticing.
+const agentKey = (pid: string) => `cc-agent:${pid}`;
+const initialAgent = (pid: string) =>
+  (pid && localStorage.getItem(agentKey(pid))) || localStorage.getItem("cc-agent") || "claude";
+// The global key survives as the default for a workspace nobody has chosen for yet.
+// Writing it is also what tells the REST of the app: the Workspace page keeps its own copy of the
+// agent (the feed, model badge and context meter are all keyed on it), and it learns about a
+// change only from this key plus the "cc-agent" event. Setting agent state without going through
+// here leaves the chat on one engine and the feed showing another.
+const rememberAgent = (pid: string, a: string) => {
+  localStorage.setItem("cc-agent", a);
+  if (pid) localStorage.setItem(agentKey(pid), a);
+  window.dispatchEvent(new Event("cc-agent"));
+};
+
+// Model / effort / approval are bound to the FOLDER as well as the agent, so "Opus at high effort
+// in STUDIO" survives a trip to another workspace. The per-agent key stays as the fallback: an
+// existing setup carries over, and a workspace you have never configured starts from your usual
+// choice rather than from nothing.
+const prefKey = (kind: string, pid: string, a: string) => `cc-${kind}:${pid}:${a}`;
+const readPref = (kind: string, pid: string, a: string, fb: string) =>
+  (pid && localStorage.getItem(prefKey(kind, pid, a))) ||
+  localStorage.getItem(`cc-${kind}-${a}`) || fb;
+const writePref = (kind: string, pid: string, a: string, v: string) => {
+  localStorage.setItem(`cc-${kind}-${a}`, v);              // this agent's default everywhere
+  if (pid) localStorage.setItem(prefKey(kind, pid, a), v); // and pinned to this folder
+};
+const modeFallback = (a: string) => (a === "codex" ? "full-auto" : "acceptEdits");
+
+// Effort is saved per MODEL as well, matching what CLI 2.1.251 changed `/effort` to do. The right
+// effort is a property of the model, not of the person: Opus 5 multiplies its cost 1.6x from high
+// to max, Fable 1.91x, Sonnet 5.59x — so a level carried over from the last model is the wrong
+// level. The plain per-agent key stays as the fallback, so your existing choice is inherited by
+// the first model you use it on instead of being reset.
+const effortKey = (pid: string, a: string, m: string) => `cc-effort:${pid}:${a}:${m || "default"}`;
+const readEffort = (pid: string, a: string, m: string) =>
+  (pid && localStorage.getItem(effortKey(pid, a, m))) || readPref("effort", pid, a, "default");
+const writeEffort = (pid: string, a: string, m: string, v: string) => {
+  writePref("effort", pid, a, v);                            // the agent-wide fallback
+  if (pid) localStorage.setItem(effortKey(pid, a, m), v);    // and this model's own level
+};
+
 function readDraft(projectId: string): { msg: string; files: string[]; images: string[]; undo: string[] } {
   const out = { msg: "", files: [] as string[], images: [] as string[], undo: [] as string[] };
   try {
@@ -80,7 +132,7 @@ function readDraft(projectId: string): { msg: string; files: string[]; images: s
 
 export function ChatComposer({
   projectId, rootPath, rootName, variant = "panel", disabled, onSendingChange,
-  session = "", newSession = false, onSent, onClear,
+  session = "", newSession = false, onSent, onClear, cliLook, onTerminalCommand,
 }: {
   projectId: string;
   rootPath?: string;
@@ -92,26 +144,48 @@ export function ChatComposer({
   newSession?: boolean;
   onSent?: () => void;
   onClear?: () => void;
+  /** The look of the pane this composer sits in. Passing it is also what puts the per-project
+   *  Look toggle in the settings menu — a pane that does not paint the look must not offer it,
+   *  or the switch would do nothing you can see. */
+  cliLook?: boolean;
+  /** Run a command in the real CLI on this session. `/subtask` and `/fork` are drawn by the
+   *  interactive interface and the headless stream answers "isn't available in this
+   *  environment", so the composer hands them over rather than sending them into a refusal. */
+  onTerminalCommand?: (command: string) => void;
 }) {
   const compact = variant === "card";
   const toast = useStore((s) => s.toast);
   const setTab = useStore((s) => s.setTab);
+  // The CLI look moves the prompt marker into the box and puts the mode line under it; every
+  // control, key and shortcut below is the one it always was.
+  const studioCli = useStore((s) => s.skin) === "cli";
+  const cli = cliLook ?? studioCli;
+  const projectCli = useStore((s) => !!s.projectCli[projectId]);
+  const setProjectCli = useStore((s) => s.setProjectCli);
 
   const [msg, setMsg] = useState("");
   const [sending, setSending] = useState(false);
   const [cfg, setCfg] = useState(false);
   const [agentMenu, setAgentMenu] = useState(false);
-  const [model, setModel] = useState(() => { const a = localStorage.getItem("cc-agent") || "claude"; return localStorage.getItem(`cc-model-${a}`) || "default"; });
-  const [effort, setEffort] = useState(() => { const a = localStorage.getItem("cc-agent") || "claude"; return localStorage.getItem(`cc-effort-${a}`) || "default"; });
-  const [mode, setMode] = useState(() => { const a = localStorage.getItem("cc-agent") || "claude"; return localStorage.getItem(`cc-mode-${a}`) || (a === "codex" ? "full-auto" : "acceptEdits"); });
+  const [model, setModel] = useState(() => readPref("model", projectId, initialAgent(projectId), "default"));
+  const [effort, setEffort] = useState(() => {
+    const a = initialAgent(projectId);
+    return readEffort(projectId, a, readPref("model", projectId, a, "default"));
+  });
+  const [mode, setMode] = useState(() => { const a = initialAgent(projectId); return readPref("mode", projectId, a, modeFallback(a)); });
   const [fork, setFork] = useState(() => localStorage.getItem("cc-fork") === "1");
   const [thinking, setThinking] = useState(() => localStorage.getItem("cc-thinking") === "1");
   const [autolearn, setAutolearn] = useState(() => localStorage.getItem("cc-autolearn") !== "0");
   const [memory, setMemory] = useState(() => localStorage.getItem("cc-memory") !== "0");
   const [graphify, setGraphify] = useState(() => localStorage.getItem("cc-graphify") === "1");
+  const [webTools, setWebTools] = useState(() => localStorage.getItem("cc-web-tools") !== "0");
+  const [webStatus, setWebStatus] = useState<{ available: boolean; installing: boolean; error: string } | null>(null);
   // Fast mode — Opus with faster output (NOT a smaller model). Opus-only: the CLI reports it
   // off for Fable/Sonnet/Haiku, so the row says so rather than pretending it applies.
   const [fastMode, setFastMode] = useState(false);
+  // Settings -> Planning -> "Force plan mode". The backend applies it, so without this the
+  // selector would keep showing acceptEdits while every message ran in plan mode.
+  const [forcePlan, setForcePlan] = useState(false);
   // graphify install/health — the Studio installs it itself (self-contained venv), so show the real
   // state (installing… / ready / failed) instead of the old "enable it and hope" with no feedback.
   const [gpyStatus, setGpyStatus] = useState<{ available: boolean; installing: boolean; error: string } | null>(null);
@@ -123,7 +197,7 @@ export function ChatComposer({
   const [ostyles, setOstyles] = useState<Awaited<ReturnType<typeof api.outputStyles>>["styles"]>([]);
   // voice input mode: "translate" = any speech → English (incl. Greek); "transcribe" = keep spoken language
   const [voiceTask, setVoiceTask] = useState(() => localStorage.getItem("cc-voice-task") || "translate");
-  const [agentId, setAgentId] = useState(() => localStorage.getItem("cc-agent") || "claude");
+  const [agentId, setAgentId] = useState(() => initialAgent(projectId));
   // dual-agent: extra co-agents that run alongside the primary. They see each other's messages
   // and review each other. Options are stored per-agent (cc-<key>-<id>) so each keeps its own.
   const [companions, setCompanions] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem("cc-companions") || "[]"); } catch { return []; } });
@@ -132,6 +206,10 @@ export function ChatComposer({
   const compGet = (cid: string, key: string, def: string) => localStorage.getItem(`cc-${key}-${cid}`) || def;
   const compSet = (cid: string, key: string, v: string) => { localStorage.setItem(`cc-${key}-${cid}`, v); setCompNonce((n) => n + 1); };
   const [agents, setAgents] = useState<AgentInfo[]>([]);
+  // CLIs that draw their own full-screen interface. They are NOT in `agents`: that list is
+  // for engines the chat can render, and putting a terminal-only CLI in it would offer the
+  // user a send that nothing can receive.
+  const [termAgents, setTermAgents] = useState<{ id: string; name: string; color: string; installed: boolean; note: string }[]>([]);
   const [slash, setSlash] = useState<SlashCommand[]>([]);
   const [images, setImages] = useState<string[]>([]);
   const [files, setFiles] = useState<string[]>([]);
@@ -140,6 +218,8 @@ export function ChatComposer({
   // scheduled (delayed) send
   const [schedOpen, setSchedOpen] = useState(false);
   const [schedMin, setSchedMin] = useState(30);
+  const [repeatDays, setRepeatDays] = useState<number[]>([]);
+  const [repeatTime, setRepeatTime] = useState("09:00");
   const [schedTarget, setSchedTarget] = useState("");   // "" = current workspace
   const [roots, setRoots] = useState<WorkspaceRoot[]>([]);
   const [sched, setSched] = useState<ScheduledJob[]>([]);
@@ -160,7 +240,10 @@ export function ChatComposer({
   const poll = useRef<number | null>(null);
   const searchTimer = useRef<number | null>(null);
   const lastSend = useRef(0);
-  const setLS = (k: string, v: string, f: (v: string) => void) => { f(v); localStorage.setItem(k, v); if (k === "cc-agent") window.dispatchEvent(new Event("cc-agent")); };
+  const setLS = (k: string, v: string, f: (v: string) => void) => {
+    f(v); localStorage.setItem(k, v);
+    if (k === "cc-agent") { rememberAgent(projectId, v); window.dispatchEvent(new Event("cc-agent")); }
+  };
 
   const agent = agents.find((a) => a.id === agentId) || null;
   const agentAvail = agent ? agent.available : agentId === "claude" ? !disabled : true;
@@ -171,9 +254,28 @@ export function ChatComposer({
     customModels[id] || (id === "codex" ? CODEX_MODELS : id === "kimi" ? KIMI_MODELS
       : id === "qwen" ? QWEN_MODELS : MODELS);
 
+  // Models this account was refused on a real turn — learned by the backend from the CLI's own
+  // message, never probed. A model the CLI knows about can still be unreachable here while it
+  // rolls out, and picking it silently loses the message; the option carries the reason instead.
+  const [noAccess, setNoAccess] = useState<Record<string, { reason: string }>>({});
+  const blockedModel = (v: string) => noAccess[v.split("[")[0].toLowerCase()];
+
+  // Switching model brings that model's own saved effort with it (see effortKey above).
+  const pickModel = (v: string) => {
+    writePref("model", projectId, agentId, v);
+    setModel(v);
+    setEffort(readEffort(projectId, agentId, v));
+  };
+  const pickEffort = (v: string) => { writeEffort(projectId, agentId, model, v); setEffort(v); };
+
   useEffect(() => {
-    api.settings().then((st) => setFastMode(!!st?.cc_fast_mode)).catch(() => {});
+    api.settings().then((st) => {
+      setFastMode(!!st?.cc_fast_mode);
+      setForcePlan(!!st?.cc_force_plan);
+    }).catch(() => {});
     api.missionAgents().then((r) => setAgents(r.agents)).catch(() => {});
+    api.claudeStatus().then((s) => setNoAccess(s.model_access || {})).catch(() => {});
+    api.terminalAgents().then((r) => setTermAgents(r.agents || [])).catch(() => {});
     api.chatProviders().then((r) => {
       const m: Record<string, [string, string][]> = {};
       for (const p of r.providers) {
@@ -187,13 +289,35 @@ export function ChatComposer({
     api.missionSlash(projectId).then((r) => setSlash(r.commands)).catch(() => {});
   }, [projectId]);
   useEffect(() => () => { [poll, searchTimer].forEach((r) => r.current && window.clearInterval(r.current)); }, []);
-  // model / effort / approval are per-agent — reload them when the selected agent changes
+  // Switching workspace switches the agent with it. A stored choice wins. Failing that the
+  // transcripts say which engine actually ran in that folder, so a workspace you have used before
+  // lands on the right agent the first time rather than after you re-pick in every one.
   useEffect(() => {
-    setModel(localStorage.getItem(`cc-model-${agentId}`) || "default");
-    setEffort(localStorage.getItem(`cc-effort-${agentId}`) || "default");
-    setMode(localStorage.getItem(`cc-mode-${agentId}`) || (agentId === "codex" ? "full-auto" : "acceptEdits"));
+    if (!projectId) return;
+    const stored = localStorage.getItem(agentKey(projectId));
+    if (stored) { setAgentId(stored); rememberAgent(projectId, stored); return; }
+    if (!rootPath) return;
+    let alive = true;
+    api.lastAgent(rootPath).then((r) => {
+      const found = r?.agent;
+      if (!alive || !found) return;
+      if (agents.length && !agents.some((x) => x.id === found)) return;   // engine since removed
+      if (localStorage.getItem(agentKey(projectId))) return;              // user picked meanwhile
+      setAgentId(found);
+      rememberAgent(projectId, found);
+    }).catch(() => {});
+    return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agentId]);
+  }, [projectId, rootPath, agents.length]);
+
+  // model / effort / approval follow BOTH the agent and the workspace
+  useEffect(() => {
+    const m = readPref("model", projectId, agentId, "default");
+    setModel(m);
+    setEffort(readEffort(projectId, agentId, m));
+    setMode(readPref("mode", projectId, agentId, modeFallback(agentId)));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agentId, projectId]);
 
   // auto-grow the textarea with its content, up to a user-adjustable cap (drag the grip)
   const minH = compact ? 34 : 56;
@@ -411,9 +535,9 @@ export function ChatComposer({
   // Per-agent saved settings — so "/codex …" uses Codex's own model/effort/approval, not Claude's.
   function agentCfg(a: string) {
     return {
-      model: localStorage.getItem(`cc-model-${a}`) || "default",
-      effort: localStorage.getItem(`cc-effort-${a}`) || "default",
-      mode: localStorage.getItem(`cc-mode-${a}`) || (a === "codex" ? "full-auto" : "acceptEdits"),
+      model: readPref("model", projectId, a, "default"),
+      effort: readPref("effort", projectId, a, "default"),
+      mode: readPref("mode", projectId, a, modeFallback(a)),
     };
   }
   async function dispatch(payload: { full: string; images: string[] }, ov?: { agent: string; model: string; effort: string; mode: string }) {
@@ -459,7 +583,7 @@ export function ChatComposer({
       if (a !== agentId) ov = { agent: a, ...agentCfg(a) };
       // bare "/codex" (no prompt) → just switch the active agent
       if (!text && images.length === 0 && files.length === 0) {
-        setAgentId(a); localStorage.setItem("cc-agent", a);
+        setAgentId(a); rememberAgent(projectId, a);
         setMsg(""); setTrigger(null);
         return;
       }
@@ -472,8 +596,19 @@ export function ChatComposer({
       setAgentMenu(true);
       return;
     }
-    // /clear: clear instantly via a fresh conversation instead of round-tripping the command
-    if (effAgent === "claude" && text === "/clear" && onClear) {
+    // /clear: start a fresh conversation instead of round-tripping the command.
+    // This used to be gated to Claude, so on any other agent the words "/clear" were sent to the
+    // model as an ordinary message — the one command you reach for when a chat has grown too big
+    // to answer did nothing on exactly the agents most likely to need it.
+    // Commands the stream cannot run. Verified against the CLI: sent headlessly, /subtask comes
+    // back "/subtask isn't available in this environment." — so sending it would spend a turn to
+    // be told no. Hand it to the terminal, which runs the same session and can.
+    if (onTerminalCommand && /^\/(subtask|fork)/.test(text)) {
+      setMsg(""); setImages([]); setFiles([]); setTrigger(null);
+      onTerminalCommand(text);
+      return;
+    }
+    if ((text === "/clear" || text === "/new") && onClear) {
       setMsg(""); setImages([]); setFiles([]); setTrigger(null);
       onClear();
       return;
@@ -486,6 +621,20 @@ export function ChatComposer({
     pushInflight(projectId, payload);
     dispatch(payload, ov);   // fire now — Claude queues it; no waiting for the previous turn
   }
+  // Is a CLI process alive for this workspace, whoever started it? `sending` only knows about
+  // turns THIS tab sent, so after a reload — or when a turn has wedged and stopped reporting
+  // itself as working — the Stop button vanished exactly when it was needed. The backend knows.
+  const [liveSession, setLiveSession] = useState(false);
+  useEffect(() => {
+    if (!projectId) { setLiveSession(false); return; }
+    let alive = true;
+    const tick = () => api.liveStatus()
+      .then((r) => { if (alive) setLiveSession(projectId in (r.statuses || {})); })
+      .catch(() => {});
+    const stop = pollWhileVisible(tick, 5000);
+    return () => { alive = false; stop(); };
+  }, [projectId]);
+
   async function stop() { await api.sessionCancel(projectId).catch(() => {}); done(); }
 
   // ---- scheduled (delayed) send ----
@@ -503,8 +652,12 @@ export function ChatComposer({
       root_name: tgt ? tgt.name : (rootName || "this workspace"),
       message: full, send_at, model, permission_mode: mode, effort, fork, thinking,
       agent: agentId, new_session: newSession, session, images: [...images],
+      repeat_weekdays: repeatDays, repeat_time: repeatDays.length ? repeatTime : "",
     }).then(() => {
-      toast(`Scheduled for ${fmtClock(send_at * 1000)} → ${tgt ? tgt.name : (rootName || "this workspace")}`, "ok");
+      const where = tgt ? tgt.name : (rootName || "this workspace");
+      toast(repeatDays.length
+        ? `Repeating ${repeatDays.map((d) => DAY_LABELS[d]).join("/")} at ${repeatTime} → ${where}`
+        : `Scheduled for ${fmtClock(send_at * 1000)} → ${where}`, "ok");
       setMsg(""); setImages([]); setFiles([]); setSchedOpen(false);
       loadSched();
     }).catch((e: any) => toast(e.message || "schedule failed", "danger"));
@@ -531,6 +684,14 @@ export function ChatComposer({
     setGraphify(v); localStorage.setItem("cc-graphify", v ? "1" : "0");
     api.updateSettings({ cc_graphify: v }).catch(() => {});
     toast(v ? "Graphify ON — I'll use the code knowledge-graph for search (takes effect next message)" : "Graphify OFF", v ? "ok" : "info");
+  }
+  function toggleWebTools() {
+    const v = !webTools;
+    setWebTools(v); localStorage.setItem("cc-web-tools", v ? "1" : "0");
+    api.updateSettings({ cc_web_tools: v }).catch(() => {});
+    toast(v ? "Web tools ON — I can read pages that block robots, and search without an API key (takes effect next message)"
+            : "Web tools OFF — back to the model's own WebFetch, which a protected site refuses",
+          v ? "ok" : "info");
   }
   function toggleFastMode() {
     const v = !fastMode;
@@ -568,6 +729,19 @@ export function ChatComposer({
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cfg]);
+  // Same for the web tools: show installing…/ready/failed rather than a switch with no feedback.
+  useEffect(() => {
+    if (!webTools) { setWebStatus(null); return; }
+    let alive = true; let iv = 0;
+    const f = async () => {
+      const s = await api.webStatus().catch(() => null);
+      if (!alive || !s) return;
+      setWebStatus(s);
+      if (s.available && !s.installing) window.clearInterval(iv);
+    };
+    f(); iv = window.setInterval(() => { if (!document.hidden) f(); }, 4000);
+    return () => { alive = false; window.clearInterval(iv); };
+  }, [webTools]);
   // While Graphify is on, poll its real install/health so the toggle can show installing…/ready/failed.
   // Stops polling once it's settled (available and not installing).
   useEffect(() => {
@@ -616,7 +790,7 @@ export function ChatComposer({
   const sendBtn = compact ? "h-[34px] px-3 rounded-lg shrink-0" : "btn-primary !px-3 shrink-0";
 
   return (
-    <div className={cls("relative shrink-0", compact ? "" : "border-t border-line bg-panel/70 p-2")}
+    <div className={cls("composer-box relative shrink-0", compact ? "" : "border-t border-line bg-panel/70 p-2")}
       onDragOver={(e) => { if (rootPath) { e.preventDefault(); setDropping(true); } }}
       onDragLeave={() => setDropping(false)} onDrop={onDrop}>
 
@@ -635,7 +809,7 @@ export function ChatComposer({
 
       {/* autocomplete menu */}
       {menuOpen && (
-        <div className="absolute bottom-full left-2 right-2 mb-1 z-50 card p-1 max-h-56 overflow-auto shadow-card">
+        <div className="absolute bottom-12 left-2 right-2 z-50 card p-1 max-h-56 overflow-auto shadow-card">
           <div className="px-2 py-1 text-[10px] text-muted flex items-center gap-1">
             {trigger?.type === "file" ? <><AtSign size={10} /> add file as context</> : <><Hash size={10} /> slash commands</>}
           </div>
@@ -654,10 +828,55 @@ export function ChatComposer({
 
       {/* settings popover */}
       {cfg && (
-        <div className="absolute bottom-full left-2 mb-1 z-40 card p-2 w-60 space-y-2 text-xs shadow-card">
+        // Anchored to the BOTTOM of the composer, not the top.
+        //
+        // `bottom-full` put every one of these menus above the whole box — and the box grows
+        // upward as you type, so the same menu opened in a different place depending on how much
+        // you had written. With a long draft it opened near the top of the window, far from the
+        // button that opens it. Measuring from the bottom edge, which does not move, means it
+        // opens in the same place every time; a long menu now overlays the draft instead of
+        // running away from the cursor.
+        //
+        // It also grows upward and had already outgrown a 900px-tall window: the Model select was
+        // clipped behind the nav with no way to reach it. Cap it and scroll.
+        <div className="absolute bottom-12 left-2 z-40 card p-2 w-60 space-y-2 text-xs shadow-card max-h-[70vh] overflow-y-auto">
           <div><label className="label !mb-0.5">Model</label>
-            <select className="input !py-1 text-xs" value={model} onChange={(e) => setLS(`cc-model-${agentId}`, e.target.value, setModel)}>
-              {modelsFor(agentId).map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
+            <select className="input !py-1 text-xs" value={model} onChange={(e) => pickModel(e.target.value)}>
+              {modelsFor(agentId).map(([v, l]) => {
+                const b = blockedModel(v);
+                return <option key={v} value={v} title={b?.reason}>{l}{b ? " — no access yet" : ""}</option>;
+              })}</select>
+            {blockedModel(model) && (
+              <p className="text-[10px] text-warn/90 leading-snug mt-1">
+                {blockedModel(model)!.reason} The Studio found that out from the last turn and will
+                try again by itself once a day.
+              </p>)}</div>
+          {/* Look — per project, because a workspace is where you read the conversation. It paints
+              this pane only: the nav, the status bar and every other project stay as they are.
+              When the whole studio is already in the console look there is nothing to switch on,
+              so say that instead of showing a control that cannot do anything. */}
+          {cliLook !== undefined && (studioCli ? (
+            <div className="w-full flex items-center gap-2 rounded-md border border-line bg-panel2/40 px-2 py-1.5">
+              <SquareTerminal size={14} className="shrink-0 text-brand" />
+              <span className="text-left">
+                <span className="block text-xs font-medium">CLI look</span>
+                <span className="block text-[10px] text-muted/70 leading-tight">on for the whole studio · Settings &rarr; Look</span>
+              </span>
+            </div>
+          ) : (
+            <button className="w-full flex items-center gap-2 rounded-md border border-line bg-panel2/40 px-2 py-1.5 hover:bg-panel2"
+              title="Draw this workspace the way Claude Code draws it in a console — same chat, same project, same keys. Safe in the middle of a turn."
+              onClick={() => setProjectCli(projectId, !projectCli)}>
+              <SquareTerminal size={14} className={cls("shrink-0", projectCli ? "text-brand" : "text-muted/60")} />
+              <span className="text-left min-w-0">
+                <span className={cls("block text-xs font-medium", !projectCli && "text-muted")}>CLI look</span>
+                <span className="block text-[10px] text-muted/70 leading-tight truncate">console look for {rootName || "this project"}</span>
+              </span>
+              <span className={cls("ml-auto flex items-center h-5 w-9 rounded-full transition-colors px-0.5 shrink-0", projectCli ? "bg-brand-600 justify-end" : "bg-line justify-start")}>
+                <span className="h-4 w-4 rounded-full bg-white shadow" />
+              </span>
+            </button>
+          ))}
           {/* set-once preferences, moved out of the input row so it stops feeling crowded */}
           <div className="flex items-center justify-between gap-2">
             <label className="label !mb-0">Voice language</label>
@@ -679,7 +898,7 @@ export function ChatComposer({
           )}
           {(agentId === "claude" || isAltEngine(agent)) && <>
             <div><label className="label !mb-0.5 flex items-center gap-1">Effort <span className="text-muted/60 font-normal normal-case">· thinking depth</span></label>
-              <select className="input !py-1 text-xs" value={effort} onChange={(e) => setLS(`cc-effort-${agentId}`, e.target.value, setEffort)}>
+              <select className="input !py-1 text-xs" value={effort} onChange={(e) => pickEffort(e.target.value)}>
                 {EFFORTS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
             {/* extended-thinking toggle — maps to Claude Code's `ultrathink` (max thinking budget per message) */}
             <button className="w-full flex items-center gap-2 rounded-md border border-line bg-panel2/40 px-2 py-1.5 hover:bg-panel2"
@@ -709,7 +928,7 @@ export function ChatComposer({
               onClick={toggleFastMode}
               title={"Fast mode runs Claude Opus with faster output — it does NOT swap to a smaller model.\n"
                 + "Applies to: Opus 5, Opus 5 [1m], Opus 4.8.\n"
-                + "Fable 5, Sonnet and Haiku ignore it (verified against the CLI)."}>
+                + "Fable, Sonnet and Haiku ignore it (verified against the CLI)."}>
               <Zap size={14} className={cls("shrink-0", fastMode ? "text-brand" : "text-muted/60")} />
               <span className="text-left min-w-0">
                 <span className={cls("block text-xs font-medium", !fastMode && "text-muted")}>Fast mode</span>
@@ -742,6 +961,23 @@ export function ChatComposer({
                 <span className="h-4 w-4 rounded-full bg-white shadow" />
               </span>
             </button>
+            <button className="w-full flex items-center gap-2 rounded-md border border-line bg-panel2/40 px-2 py-1.5 hover:bg-panel2" onClick={toggleWebTools}>
+              <Globe size={14} className={cls("shrink-0", webTools ? "text-brand" : "text-muted/60")} />
+              <span className="text-left">
+                <span className={cls("block text-xs font-medium", !webTools && "text-muted")}>Web tools</span>
+                <span className={cls("block text-[10px] leading-tight",
+                  webTools && webStatus?.error ? "text-danger/80"
+                  : webTools && webStatus?.installing ? "text-warn/90" : "text-muted/70")}>
+                  {webTools && webStatus?.installing ? "installing the fetcher…"
+                    : webTools && webStatus?.error ? `install failed — ${webStatus.error.slice(0, 42)}`
+                    : webTools && webStatus?.available ? "ready · reads blocked pages, keyless search"
+                    : "read pages that block robots"}
+                </span>
+              </span>
+              <span className={cls("ml-auto flex items-center h-5 w-9 rounded-full transition-colors px-0.5 shrink-0", webTools ? "bg-brand-600 justify-end" : "bg-line justify-start")}>
+                <span className="h-4 w-4 rounded-full bg-white shadow" />
+              </span>
+            </button>
             {/* output style — swaps my writing voice for a controlled one (ASD-STE100 &c.) */}
             <div className="rounded-md border border-line bg-panel2/40 overflow-hidden">
               <button className="w-full flex items-center gap-2 px-2 py-1.5 hover:bg-panel2" onClick={toggleOutputStyle}
@@ -757,34 +993,35 @@ export function ChatComposer({
                   <span className="h-4 w-4 rounded-full bg-white shadow" />
                 </span>
               </button>
-              {ostyle && (
-                <div className="px-2 pb-1.5 space-y-1">
-                  {ostyles.length > 1 && (
-                    <select className="input !py-1 text-xs" value={ostyle}
-                      onChange={(e) => { localStorage.setItem("cc-output-style-last", e.target.value); applyStyle(e.target.value); }}>
-                      {ostyles.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-                    </select>
-                  )}
-                  <p className="text-[10px] text-muted/70 leading-snug">
-                    {ostyles.find((s) => s.id === ostyle)?.description || "Custom style."}
-                  </p>
+              {/* The style's own description used to print here, in full. It is a paragraph of
+                  prose about a setting you have already turned on, and the row above it already
+                  names the style — so it said nothing new and pushed everything below it down.
+                  The description still lives in the style file, where the CLI reads it. */}
+              {ostyle && ostyles.length > 1 && (
+                <div className="px-2 pb-1.5">
+                  <select className="input !py-1 text-xs" value={ostyle}
+                    onChange={(e) => { localStorage.setItem("cc-output-style-last", e.target.value); applyStyle(e.target.value); }}>
+                    {ostyles.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+                  </select>
                 </div>
               )}
             </div>
             <div><label className="label !mb-0.5">Permission mode</label>
-              <select className="input !py-1 text-xs" value={mode} onChange={(e) => setLS(`cc-mode-${agentId}`, e.target.value, setMode)}>
-                {MODES.map((m) => <option key={m} value={m}>{m}</option>)}</select></div>
+              <select className="input !py-1 text-xs" value={forcePlan ? "plan" : mode} disabled={forcePlan}
+                title={forcePlan ? "Settings \u2192 Planning forces plan mode for every message" : ""}
+                onChange={(e) => { writePref("mode", projectId, agentId, e.target.value); setMode(e.target.value); }}>
+                {MODES.map((m) => <option key={m} value={m}>{m}</option>)}</select>
+              {forcePlan && <div className="text-[10px] text-muted/70 mt-0.5">forced in Settings &rarr; Planning</div>}</div>
             <label className="flex items-center gap-1.5 cursor-pointer text-muted">
               <input type="checkbox" checked={fork} onChange={(e) => { setFork(e.target.checked); localStorage.setItem("cc-fork", e.target.checked ? "1" : "0"); }} /> new session (fork)
             </label>
-            <p className="text-[10px] text-muted/70 leading-snug"><b>Effort</b> = how hard Claude thinks every turn. The <b>Thinking</b> toggle adds Claude Code's <code>ultrathink</code> (maximum thinking budget) on top, per message. Ultracode = X-High + the Workflow tool.</p>
           </>}
           {agentId === "codex" && <>
             <div><label className="label !mb-0.5 flex items-center gap-1">Effort <span className="text-muted/60 font-normal normal-case">· reasoning</span></label>
-              <select className="input !py-1 text-xs" value={effort} onChange={(e) => setLS(`cc-effort-${agentId}`, e.target.value, setEffort)}>
+              <select className="input !py-1 text-xs" value={effort} onChange={(e) => pickEffort(e.target.value)}>
                 {CODEX_EFFORTS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
             <div><label className="label !mb-0.5">Approval / sandbox</label>
-              <select className="input !py-1 text-xs" value={mode} onChange={(e) => setLS(`cc-mode-${agentId}`, e.target.value, setMode)}>
+              <select className="input !py-1 text-xs" value={mode} onChange={(e) => { writePref("mode", projectId, agentId, e.target.value); setMode(e.target.value); }}>
                 {CODEX_APPROVALS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
             <p className="text-[10px] text-muted/70 leading-snug">Codex runs <code>codex exec</code> here with these flags. {agent?.note}</p>
           </>}
@@ -820,7 +1057,7 @@ export function ChatComposer({
 
       {/* agent picker menu */}
       {agentMenu && (
-        <div className="absolute bottom-full left-2 mb-1 z-40 card p-1.5 w-72 space-y-0.5 text-xs shadow-card">
+        <div className="absolute bottom-12 left-2 z-40 card p-1.5 w-72 space-y-0.5 text-xs shadow-card">
           <div className="px-1.5 py-1 text-[10px] text-muted">Send this chat with…</div>
           {agents.map((a) => (
             <div key={a.id} className={cls("rounded px-1.5 py-1.5", a.id === agentId && "bg-panel2")}>
@@ -851,12 +1088,49 @@ export function ChatComposer({
             </div>
           ))}
           <p className="px-1.5 pt-1 text-[10px] text-muted/70 leading-snug">Claude streams a full live transcript. Others run headless in the project folder; their output shows in the agent console.</p>
+
+          {/* Terminal-only CLIs. Picking one turns this pane INTO that agent: its own
+              full-screen interface, no composer. Stored under a "term:" prefix so no code
+              path that expects a streaming engine can ever pick it up by accident. */}
+          {termAgents.length > 0 && (
+            <>
+              <div className="px-1.5 pt-2 pb-1 text-[10px] text-muted uppercase tracking-wide border-t border-line mt-1">
+                Or open this in a terminal
+              </div>
+              {termAgents.map((t) => {
+                // Claude Code is the one that keeps the conversation. It was hidden here until
+                // the backend learned to resume: a bare `claude` opens a BLANK chat, which is
+                // the one thing you never want from a button sitting next to your history.
+                const mine = t.id === "claude";
+                return (
+                  <div key={t.id} className="rounded px-1.5 py-1.5 flex items-center gap-2">
+                    <span className="h-2.5 w-2.5 rounded-full shrink-0" style={{ background: t.color }} />
+                    <button className="font-medium hover:text-brand disabled:opacity-50 truncate"
+                      disabled={!t.installed}
+                      title={mine ? "Open THIS conversation in a real Claude Code terminal — same session, same project. Real slash commands and the real plan dialog. Everything you type there is back in this feed when you return."
+                                  : t.note}
+                      onClick={() => { setLS("cc-agent", "term:" + t.id, setAgentId); setAgentMenu(false); }}>
+                      {t.name}
+                    </button>
+                    <span className={cls("ml-auto chip text-[9px] shrink-0", mine && t.installed ? "text-brand" : "text-muted")}>
+                      {!t.installed ? "not installed" : mine ? "same conversation" : "own terminal"}
+                    </span>
+                  </div>
+                );
+              })}
+              <p className="px-1.5 pt-1 text-[10px] text-muted/70 leading-snug">
+                These replace this chat with their own interface. Claude Code carries this
+                conversation across and brings it back; the others start their own. Install any
+                missing one in Settings &rarr; Coding agents.
+              </p>
+            </>
+          )}
         </div>
       )}
 
       {/* schedule popover — set a delay + target workspace; the backend fires it via send() */}
       {schedOpen && (
-        <div className="absolute bottom-full right-2 mb-1 z-40 card p-2.5 w-72 space-y-2 text-xs shadow-card">
+        <div className="absolute bottom-12 right-2 z-40 card p-2.5 w-72 space-y-2 text-xs shadow-card">
           <div className="flex items-center gap-1.5 font-semibold text-text"><Clock size={13} className="text-brand" /> Schedule this prompt</div>
           <div>
             <label className="label !mb-1">Send in</label>
@@ -873,6 +1147,33 @@ export function ChatComposer({
               <span className="text-muted">minutes from now</span>
             </div>
             <div className="text-[11px] text-muted mt-1">&rarr; sends at <b className="text-text">{fmtClock(Date.now() + schedMin * 60000)}</b></div>
+          </div>
+          <div>
+            {/* Pick no days and this stays exactly the one-shot it has always been. */}
+            <label className="label !mb-1">Repeat on</label>
+            <div className="flex gap-1">
+              {DAY_LABELS.map((lbl, i) => {
+                const on = repeatDays.includes(i);
+                return (
+                  <button key={i} title={FULL_DAYS[i]}
+                    onClick={() => setRepeatDays((d) => on ? d.filter((x) => x !== i) : [...d, i].sort((a, b) => a - b))}
+                    className={cls("w-7 py-1 rounded-md border text-[11px]",
+                      on ? "border-brand bg-brand/15 text-brand" : "border-line hover:bg-panel2 text-muted")}>
+                    {lbl}
+                  </button>
+                );
+              })}
+            </div>
+            {repeatDays.length > 0 ? (
+              <div className="flex items-center gap-1.5 mt-1.5">
+                <span className="text-[11px] text-muted">at</span>
+                <input type="time" value={repeatTime} onChange={(e) => setRepeatTime(e.target.value)}
+                  className="input !py-1 w-24 text-xs" />
+                <span className="text-[11px] text-muted">every week</span>
+              </div>
+            ) : (
+              <div className="text-[10px] text-muted/70 mt-1">No days picked — sends once.</div>
+            )}
           </div>
           <div>
             <label className="label !mb-1">Workspace</label>
@@ -938,7 +1239,7 @@ export function ChatComposer({
         </div>
       )}
 
-      <div className="flex items-end gap-1.5">
+      <div className="composer-row flex items-end gap-1.5">
         {/* agent picker button */}
         <button className={cls(btn, "relative")} title={`Agent: ${agent?.name || agentId}${companions.filter((c) => c !== agentId).length ? ` + ${companions.filter((c) => c !== agentId).join(", ")} (co-run)` : ""}`} onClick={() => { setAgentMenu((v) => !v); setCfg(false); }}>
           <Bot size={15} />
@@ -958,8 +1259,14 @@ export function ChatComposer({
             <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-warn animate-pulse" />
           )}
         </button>
+        {/* the CLI draws a "> " inside the prompt box; the wrapper only positions that glyph —
+            the textarea keeps its own auto-grow height, so nothing about typing changes */}
+        <div className="composer-field relative flex-1 min-w-0 flex">
+        {cli && (
+          <span className="absolute left-3 top-2 text-brand select-none pointer-events-none leading-[1.45]">&gt;</span>
+        )}
         <textarea ref={ta}
-          className={cls("input flex-1 resize-none font-sans", compact ? "text-xs !py-2" : "text-sm")}
+          className={cls("input w-full resize-none", cli ? "!pl-7 cli-prompt-box" : "font-sans", compact ? "text-xs !py-2" : "text-sm")}
           style={{ minHeight: minH, maxHeight: maxH }}
           // the full hint wraps to three lines in a Mission-Control card and eats the chat area,
           // so the compact variant gets a short one (the long form stays in the Workspace panel)
@@ -968,6 +1275,7 @@ export function ChatComposer({
             : (compact ? `Message ${rootName || "this session"}…` : menuHint(agentId, agent?.name, rootName, isAltEngine(agent)))}
           value={msg} onPaste={onPaste} onChange={onChange} onKeyDown={onKeyDown}
           onFocus={() => { setCfg(false); setAgentMenu(false); setSchedOpen(false); }} />
+        </div>
         {/* voice input — click to record, click again to stop & transcribe (local Whisper; Greek→English) */}
         <VoiceButton className={btn} task={voiceTask}
           onText={(t) => { setMsg((m) => (m && !/\s$/.test(m) ? m + " " : m) + t); setTimeout(() => ta.current?.focus(), 0); }} />
@@ -978,8 +1286,11 @@ export function ChatComposer({
           <input type="file" accept="image/*" multiple className="hidden"
             onChange={(e) => { Array.from(e.target.files || []).forEach((f) => uploadBlob(f, f.name)); e.currentTarget.value = ""; }} />
         </label>
-        {sending && (
-          <button className={cls(btn, "text-danger border border-danger/40 bg-danger/10")} onClick={stop} title="Stop the current turn"><Square size={15} /></button>
+        {(sending || liveSession) && (
+          <button className={cls(btn, "text-danger border border-danger/40 bg-danger/10")}
+            onClick={stop}
+            title={sending ? "Stop the current turn"
+                           : "Stop the session running in this workspace"}><Square size={15} /></button>
         )}
         {/* schedule this prompt to send later */}
         <button className={cls(btn, "relative", schedOpen && "!text-brand !border-brand/50 !bg-brand/10")} title="Schedule this prompt to send later"
@@ -987,9 +1298,16 @@ export function ChatComposer({
           <Clock size={15} />
           {pendingCount > 0 && <span className="absolute -top-1 -right-1 min-w-[14px] h-[14px] px-0.5 rounded-full bg-brand text-[9px] text-white flex items-center justify-center font-semibold">{pendingCount}</span>}
         </button>
-        <button className={sendBtn} onClick={send} disabled={!msg.trim() && images.length === 0 && files.length === 0}
+        <button className={cls(sendBtn, "composer-send")} onClick={send} disabled={!msg.trim() && images.length === 0 && files.length === 0}
           title={!agentAvail ? `Install ${agent?.name} first` : sending ? "Send now (Claude picks it up after the current step)" : "Send"}><Send size={15} /></button>
       </div>
+
+      {/* The console keeps a status line under its prompt box — "⏵⏵ bypass permissions on ·
+          Opus 5 · high · STUDIO" — and this used to copy it. In a terminal that line is the only
+          place those four facts exist. Here they are all in the pane header a few centimetres
+          above it, so the copy was a second answer to a question already answered, taking a row
+          from the feed on every pane. The settings button beside the box opens the same popover
+          the line used to open. */}
 
       {!agentAvail && (
         <div className="text-[10px] text-warn mt-1 flex items-center gap-1">
@@ -1001,6 +1319,9 @@ export function ChatComposer({
     </div>
   );
 }
+
+// (cliModeLabel lived here — it spelled the permission mode the way the console does, for the
+//  status line under the prompt box. That line is gone, and it had no other caller.)
 
 function fmtClock(ms: number) {
   const d = new Date(ms);

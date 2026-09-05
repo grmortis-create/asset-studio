@@ -1,5 +1,6 @@
 // Typed REST client. Uses relative URLs so it works via the Vite proxy (dev),
 // the FastAPI-served build, and inside Electron (which loads the backend origin).
+import { announceSettings } from "../components/engine/prefs";
 import type {
   EntryInfo,
   AgentRun,
@@ -19,13 +20,52 @@ import type {
   WorkflowRun,
   WorkflowDetail,
   WorkflowAgentEvent,
+  SubAgent,
+  SubAgentClash,
+  SubAgentDetail,
+  EngineProject,
+  EngineGen,
+  EngineStats,
 } from "../types";
 
-async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    headers: { "Content-Type": "application/json" },
-    ...init,
-  });
+// EVERY REQUEST GETS A DEADLINE, because `fetch` has no timeout of its own.
+//
+// A browser opens at most six connections per origin over HTTP/1.1. When one endpoint became
+// slow enough that a poll started before the previous one had returned, six of them filled the
+// pool — and every other request in the app, the conversation feed included, sat in the
+// browser's queue behind them. A queued request never settles and never rejects, so a caller
+// holding a "one load at a time" latch waited on a promise that could not resolve: the chat
+// stayed empty, in every pane, with an idle CPU and a healthy backend, until Ctrl+R.
+//
+// A deadline turns that into a visible, recoverable error instead of a permanent freeze.
+//
+// GET is a read, and no read in this app has any business taking a minute and a half. POST is an
+// action and some legitimately run long — installing the CLI allows 900s, cloning a repo takes
+// as long as the network does — so those keep no deadline unless the caller sets one.
+const GET_TIMEOUT_MS = 90_000;
+
+type Init = RequestInit & { timeoutMs?: number };
+
+async function req<T>(path: string, init?: Init): Promise<T> {
+  const { timeoutMs, ...rest } = init || {};
+  const method = (rest.method || "GET").toUpperCase();
+  const ms = timeoutMs ?? (method === "GET" ? GET_TIMEOUT_MS : 0);
+  const ctl = ms > 0 ? new AbortController() : null;
+  const timer = ctl ? window.setTimeout(() => ctl.abort(), ms) : 0;
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      headers: { "Content-Type": "application/json" },
+      ...(ctl ? { signal: ctl.signal } : {}),
+      ...rest,
+    });
+  } catch (e: any) {
+    // Name the failure. "AbortError" tells the user nothing; the timeout is the finding.
+    if (e?.name === "AbortError") throw new Error(`timed out after ${Math.round(ms / 1000)}s`);
+    throw e;
+  } finally {
+    if (timer) window.clearTimeout(timer);
+  }
   if (!res.ok) {
     let detail = res.statusText;
     try {
@@ -49,8 +89,22 @@ export const api = {
   systemStats: () => req<SystemStats>("/api/system/stats"),
   systemInfo: () => req<any>("/api/system/info"),
   health: () => req<any>("/api/health"),
-  sysVersion: () => req<{ version: string; build: string }>("/api/system/version"),
-  sysRestart: () => req<{ ok: boolean; restarting: boolean }>("/api/system/restart", { method: "POST" }),
+  sysVersion: () => req<{ version: string; build: string;
+    /** the Python on disk has changed since this process imported it */
+    code_stale?: boolean; code_now?: string; uptime_s?: number;
+    /** when THIS backend process booted — it changing means the process was replaced */
+    started_at?: number;
+    busy?: { sessions: number; turns: number; agents: number; projects: string[];
+      /** background agents a restart would strand — they lose the channel they report through */
+      stranded?: { project: string; agent: string }[];
+      /** sessions with nobody holding their stdin - a restart really does end these. Only ever
+       *  a session started by a backend older than the keeper, so the list empties itself. */
+      unkeepered?: string[] } }>("/api/system/version", { timeoutMs: 12_000 }),
+  sysRestart: (force = false) => req<{ ok: boolean; restarting: boolean; error?: string;
+    /** refused because a restart would strand background agents; call again with force */
+    needs_force?: boolean;
+    busy?: { turns: number; agents: number } }>("/api/system/restart",
+    { method: "POST", body: JSON.stringify({ force }) }),
 
   // in-app installer
   setupTasks: () => req<{ tasks: import("../types").SetupTask[] }>("/api/setup/tasks"),
@@ -97,10 +151,18 @@ export const api = {
 
   // settings + keys
   settings: () => req<any>("/api/settings"),
+  /** Every note a session is told, with its switch and what it costs per turn. Newer than some
+   *  backends: the caller falls back to its own list on a 404. */
+  agentNotes: () => req<{ notes: { key: string; label: string; on: boolean; default: boolean; tokens: number; needs?: string }[]; total: number }>("/api/settings/agent-notes"),
+  // Saved, then announced: the Engine window is a window of its own, and it follows a change made
+  // here without being reopened.
   updateSettings: (patch: any) =>
-    req<any>("/api/settings", { method: "PUT", body: JSON.stringify({ patch }) }),
+    req<any>("/api/settings", { method: "PUT", body: JSON.stringify({ patch }) })
+      .then((r) => { announceSettings(patch); return r; }),
   graphifyStatus: () =>
     req<{ available: boolean; installing: boolean; error: string; venv: string }>("/api/graphify/status"),
+  webStatus: () =>
+    req<{ available: boolean; installing: boolean; error: string; venv: string }>("/api/web/status"),
   graphifyPrebuild: (path: string) =>
     req<{ scheduled: boolean }>("/api/graphify/prebuild", { method: "POST", body: JSON.stringify({ path }) }),
   wsOpenBrowser: (path: string) =>
@@ -127,8 +189,92 @@ export const api = {
       turns: number;
     }>(`/api/mission/projects/${encodeURIComponent(projectId)}/speed${allProjects ? "?all_projects=true" : ""}`),
   missionTodos: (projectId: string) =>
-    req<{ todos: { content: string; status: string; active_form: string }[]; ts?: string; done: number; total: number }>(
+    // `finished` = every phase ticked, so the panel can read as a record rather than a plan.
+    // `runs` = how many sets have been written, so it knows whether there is history to offer.
+    req<{ todos: { content: string; status: string; active_form: string; detail?: string }[]; ts?: string; done: number; total: number; source?: string; earlier?: number; finished?: boolean; runs?: number }>(
       `/api/mission/projects/${encodeURIComponent(projectId)}/todos`),
+  lastAgent: (path: string) =>
+    req<{ agent: string; at: number }>(`/api/mission/last-agent?path=${encodeURIComponent(path)}`),
+  reviewStatus: () =>
+    req<{ ok: boolean; error: string; running: boolean; idle_s: number;
+          gpu: boolean; quality: string }>("/api/review/status"),
+  // ---- the engine window -------------------------------------------------
+  // Read-only. The window is a viewer over what the agents are already doing; it never starts a
+  // browser or a dev server, because opening a panel must not cost a gigabyte.
+  engineState: () =>
+    req<{ ok: boolean; enabled: boolean; available: boolean; why: string; open_games: number;
+          recent_generations: number; busy: boolean;
+          tabs: { project: string; url: string; engine: string; device: string }[];
+          /** The resolution the game is judged at — shared with the agents via cc_engine_view. */
+          view: { w: number; h: number; label: string };
+          latest: { id: string; label: string; project_name: string; engine: string; ts: number;
+                    sheet: string; ok: boolean } | null;
+          /** Who is working right now. A generation says what was MADE; this says what is being
+           *  made — including by an agent that never calls the forge at all, which is why the
+           *  window looked idle while one was modelling in Blender. */
+          agents?: { agent_id: string; project: string; description: string; model: string;
+                     moving: boolean; idle_s: number; tools: number; tokens: number;
+                     phase: string; tool: string; detail: string }[] }>("/api/engine/state"),
+  engineProjects: () =>
+    req<{ ok: boolean; games: number; cached: boolean;
+          projects: EngineProject[] }>("/api/engine/projects"),
+  engineProject: (path: string) =>
+    req<EngineProject & { ok: boolean; dev_url: string; dev_script: string; tab?: unknown }>(
+      `/api/engine/project?path=${encodeURIComponent(path)}`),
+  engineHistory: (project = "", limit = 80, kind = "") =>
+    req<{ ok: boolean; total: number; items: EngineGen[];
+          by_project: Record<string, number>; by_day: Record<string, number>;
+          by_kind: Record<string, number> }>(
+      `/api/engine/history?project=${encodeURIComponent(project)}&limit=${limit}&kind=${kind}`),
+  engineGeneration: (id: string) =>
+    req<{ ok: boolean; error?: string; id: string; code: string; engine: string; project: string;
+          label: string; ts: number; sheet: string; views: string[]; stats: EngineStats }>(
+      `/api/engine/generation?id=${encodeURIComponent(id)}`),
+  // Plain URLs, not fetches: an <img src> and a dynamic import() want a string.
+  engineSheetUrl: (path: string) => `/api/engine/sheet?path=${encodeURIComponent(path)}`,
+  engineModuleUrl: (project: string, engineKind = "") =>
+    `/api/engine/module?project=${encodeURIComponent(project)}&engine_kind=${encodeURIComponent(engineKind)}`,
+  // NOT `liveStatus` — that name is already taken by the Claude-session live state below, and a
+  // duplicate key in this object silently shadows one of them.
+  liveGameStatus: () =>
+    req<{ ok: boolean; enabled: boolean; available: boolean; why: string;
+          tabs: { project: string; url: string; engine: string; device: string;
+                  served_by: string; age_s: number; idle_s: number }[] }>("/api/live/status"),
+  /** Put the game in the shared headless tab (starting its dev server if need be) and say what
+   *  engine was found and whether its scene is reachable. */
+  liveOpen: (project: string) =>
+    req<{ ok?: boolean; engine: string; reachable: boolean; at?: string; tag?: string; hint?: string; error?: string }>(
+      "/api/live/open", { method: "POST", body: JSON.stringify({ project }) }),
+  /** Run JavaScript in the live game and bring the value back, flattened. */
+  liveEval: (project: string, js: string, depth = 6) =>
+    req<{ ok: boolean; value?: any; error?: string; note?: string; form?: string }>(
+      "/api/live/eval", { method: "POST", body: JSON.stringify({ project, js, depth }) }),
+  subagents: (projectId: string, files = false) =>
+    req<{ agents: SubAgent[]; running: number; open: number; tokens: number }>(
+      `/api/mission/projects/${encodeURIComponent(projectId)}/subagents${files ? "?files=true" : ""}`),
+  subagent: (projectId: string, agentId: string) =>
+    req<SubAgentDetail>(
+      `/api/mission/projects/${encodeURIComponent(projectId)}/subagents/${encodeURIComponent(agentId)}`),
+  subagentClashes: (projectId: string, root: string) =>
+    req<{ collisions: SubAgentClash[] }>(
+      `/api/mission/projects/${encodeURIComponent(projectId)}/subagents/collisions?root=${encodeURIComponent(root)}`),
+  reviewBrowsers: () =>
+    req<{
+      ours: null | {
+        pid: number; port: number; profile: string; gpu: boolean;
+        age_s: number; idle_s: number; closes_in_s: number;
+        tabs: { session: string; url: string; idle_s: number }[];
+        who: null | { project: string; project_id: string; label: string; mode: string;
+                      subject: string; url: string; since: number; renders: number };
+      };
+      strays: { pid: number; name: string; age_s: number; profile: string;
+                mb: number; studio: boolean; kind: string }[];
+      idle_kill_s: number;
+    }>("/api/review/browsers"),
+  reviewKill: (pids: number[]) =>
+    req<{ ok: boolean; killed: number; profiles_removed: number }>(
+      "/api/review/browsers/kill", { method: "POST", body: JSON.stringify({ pids }) }),
+  reviewStop: () => req<{ ok: boolean }>("/api/review/stop", { method: "POST" }),
   outputStyles: () =>
     req<{ active: string; styles: { id: string; name: string; description: string; bundled: boolean; words: number }[] }>("/api/output-styles"),
   autolearnStatus: () =>
@@ -144,7 +290,8 @@ export const api = {
       "/api/auth/claude/limits"),
   // voice input (local Whisper) — status/enable are JSON; transcribe is multipart (raw fetch).
   voiceStatus: () =>
-    req<{ installed: boolean; installing: boolean; install_error: string; ready: boolean; loading: boolean; device: string; model: string; worker_error: string; task: string }>("/api/voice/status"),
+    req<{ installed: boolean; installing: boolean; install_error: string; ready: boolean; loading: boolean; device: string; model: string; worker_error: string; task: string;
+      engine?: string; groq_model?: string; groq_key?: boolean }>("/api/voice/status"),
   voiceEnable: () => req<any>("/api/voice/enable", { method: "POST" }),
   voiceTranscribe: async (blob: Blob, task: string) => {
     const fd = new FormData();
@@ -187,7 +334,8 @@ export const api = {
   serviceForProvider: (providerId: string) =>
     req<{ service: ServiceStatus | null }>(`/api/services/for-provider/${providerId}`),
   startService: (id: string, wait = true, timeout = 90) =>
-    req<ServiceStatus>(`/api/services/${id}/start?wait=${wait}&timeout=${timeout}`, { method: "POST" }),
+    req<ServiceStatus>(`/api/services/${id}/start?wait=${wait}&timeout=${timeout}`,
+      { method: "POST", timeoutMs: (timeout + 30) * 1000 }),
   stopService: (id: string) => req<ServiceStatus>(`/api/services/${id}/stop`, { method: "POST" }),
   startAllServices: (wait = true) =>
     req<ServiceStatus[]>(`/api/services/start-all?wait=${wait}`, { method: "POST" }),
@@ -196,7 +344,70 @@ export const api = {
     req<ServiceStatus>(`/api/services/${id}`, { method: "PUT", body: JSON.stringify(patch) }),
 
   // workspace (file explorer / editor)
+  // Earlier phase sets. The agent rewrites its phase file whole, so without this the steps of a
+  // finished build vanish the moment the next set is written.
+  missionPhaseHistory: (projectId: string) =>
+    req<{ runs: { started: number; ended: number; total: number; done: number;
+                  phases: { content: string; status: string; detail?: string }[] }[] }>(
+      `/api/mission/projects/${encodeURIComponent(projectId)}/phase-history`),
+
   wsRoots: () => req<import("../types").WorkspaceRoot[]>("/api/workspace/roots"),
+
+  // ---- source control ----------------------------------------------------------------------
+  // Status is a GET; everything that changes something is a POST you pressed. Push in particular
+  // never rides along with anything else — it leaves the machine.
+  gitStatus: (path: string) =>
+    req<import("../types").GitStatus>(`/api/git/status?path=${encodeURIComponent(path)}`),
+  gitGithub: () =>
+    req<{ ok: boolean; installed: boolean; authenticated?: boolean; login?: string; error?: string }>(
+      "/api/git/github"),
+  gitCommit: (body: { path: string; message: string }) =>
+    req<{ ok: boolean; error?: string; hash?: string; files?: number }>(
+      "/api/git/commit", { method: "POST", body: JSON.stringify(body) }),
+  gitPush: (path: string) =>
+    req<{ ok: boolean; error?: string; message?: string; no_remote?: boolean }>(
+      "/api/git/push", { method: "POST", body: JSON.stringify({ path }) }),
+  gitPull: (path: string) =>
+    req<{ ok: boolean; error?: string; message?: string }>(
+      "/api/git/pull", { method: "POST", body: JSON.stringify({ path }) }),
+  gitCreateRepo: (body: { path: string; name: string; private: boolean; push: boolean }) =>
+    req<{ ok: boolean; error?: string; remote?: string; pushed?: boolean }>(
+      "/api/git/github/create", { method: "POST", body: JSON.stringify(body) }),
+
+  // ---- worktrees: several branches of one repo, open side by side, one agent each ----------
+  // A worktree is a folder, and a folder is a workspace — so each one gets its own session,
+  // transcript and agent with no extra plumbing. `map` is what lets the rail nest them.
+  wtMap: () => req<{ roots: import("../types").WorkspaceRoot[] }>("/api/worktrees/map"),
+  wtList: (path: string) =>
+    req<{ ok: boolean; error?: string; worktrees: import("../types").Worktree[] }>(
+      `/api/worktrees/list?path=${encodeURIComponent(path)}`),
+  wtBranches: (path: string) =>
+    req<{ ok: boolean; branches: string[]; taken: string[]; current: string }>(
+      `/api/worktrees/branches?path=${encodeURIComponent(path)}`),
+  wtSuggest: (path: string, name: string) =>
+    req<{ dest: string }>(
+      `/api/worktrees/suggest?path=${encodeURIComponent(path)}&name=${encodeURIComponent(name)}`),
+  wtCreate: (body: { path: string; name: string; branch?: string; base?: string; dest?: string; existing_branch?: boolean }) =>
+    req<{ ok: boolean; error?: string; path?: string; branch?: string; name?: string; root_error?: string }>(
+      "/api/worktrees/create", { method: "POST", body: JSON.stringify(body) }),
+  wtRemove: (body: { path: string; force?: boolean; delete_branch?: boolean }) =>
+    req<{ ok: boolean; error?: string; dirty?: boolean }>(
+      "/api/worktrees/remove", { method: "POST", body: JSON.stringify(body) }),
+
+  // Terminals for the other coding agents. Separate from the chat on purpose: these CLIs draw
+  // their own full-screen interface, so they get a pty and render themselves.
+  terminalAgents: () => req<{ ok: boolean; error: string; agents: any[] }>("/api/terminal/agents"),
+  terminalLaunch: (body: { agent: string; cwd: string; cols: number; rows: number; install: boolean }) =>
+    req<{ ok: boolean; id: string; label: string; error?: string; install?: string }>(
+      "/api/terminal/launch", { method: "POST", body: JSON.stringify(body) }),
+  // Hand a project's CONVERSATION to a real Claude Code terminal. Not a new chat: the backend
+  // stops the streaming session and resumes the same session id, on the same transcript, so
+  // closing the terminal hands everything typed there back to the feed.
+  terminalClaude: (body: { project_id: string; cols: number; rows: number; model: string; permission_mode: string; effort: string; session: string; fresh: boolean; cwd: string }) =>
+    req<{ ok: boolean; id?: string; error?: string; session_id?: string; cwd?: string }>(
+      "/api/terminal/claude", { method: "POST", body: JSON.stringify(body) }),
+  terminalClose: (tid: string) =>
+    req<{ ok: boolean }>(`/api/terminal/${encodeURIComponent(tid)}`, { method: "DELETE" }),
   wsTree: (path: string) =>
     req<{ path: string; entries: import("../types").TreeEntry[] }>(`/api/workspace/tree?path=${encodeURIComponent(path)}`),
   wsFile: (path: string) => req<import("../types").FileResult>(`/api/workspace/file?path=${encodeURIComponent(path)}`),
@@ -218,6 +429,9 @@ export const api = {
   wsDelete: (path: string) => req<any>("/api/workspace/delete", { method: "POST", body: JSON.stringify({ path }) }),
   wsNewProject: (parent: string, name: string) =>
     req<import("../types").WorkspaceRoot & { ok: boolean }>("/api/workspace/new-project", { method: "POST", body: JSON.stringify({ parent, name }) }),
+  /** Folders on this machine that look like projects and are not open yet; `add` opens them all. */
+  wsDiscover: (add = false) =>
+    req<{ found: { path: string; name: string }[]; added: number }>("/api/workspace/discover", { method: "POST", body: JSON.stringify({ add }) }),
   wsAddRoot: (path: string) =>
     req<import("../types").WorkspaceRoot & { ok: boolean }>("/api/workspace/add-root", { method: "POST", body: JSON.stringify({ path }) }),
   wsRemoveRoot: (path: string) =>
@@ -269,29 +483,48 @@ export const api = {
     req<any>("/api/mission/open", { method: "POST", body: JSON.stringify({ path, target }) }),
   missionFeed: (projectId: string, limit = 50, session = "", kinds = "") =>
     req<import("../types").FeedResponse>(
-      `/api/mission/projects/${encodeURIComponent(projectId)}/feed?limit=${limit}${session ? `&session=${encodeURIComponent(session)}` : ""}${kinds ? `&kinds=${encodeURIComponent(kinds)}` : ""}`
+      `/api/mission/projects/${encodeURIComponent(projectId)}/feed?limit=${limit}${session ? `&session=${encodeURIComponent(session)}` : ""}${kinds ? `&kinds=${encodeURIComponent(kinds)}` : ""}`,
+      { timeoutMs: 30_000 },
     ),
   missionSessions: (projectId: string) =>
     req<{ id: string; sessions: import("../types").Session[] }>(`/api/mission/projects/${encodeURIComponent(projectId)}/sessions`),
   missionUsage: () => req<import("../types").UsageSummary>("/api/mission/usage"),
   missionContext: (projectId: string) =>
-    req<import("../types").ContextInfo>(`/api/mission/projects/${encodeURIComponent(projectId)}/context`),
-  claudeStatus: () => req<{ available: boolean; path: string; models: string[]; modes: string[]; efforts: string[]; agents: import("../types").AgentInfo[] }>("/api/mission/claude"),
+    req<import("../types").ContextInfo>(`/api/mission/projects/${encodeURIComponent(projectId)}/context`, { timeoutMs: 12_000 }),
+  claudeStatus: () => req<{ available: boolean; path: string; models: string[]; modes: string[]; efforts: string[]; agents: import("../types").AgentInfo[];
+    /** models the CLI offers that this account was refused on a real turn, keyed by model id */
+    model_access?: Record<string, { reason: string; at: number }> }>("/api/mission/claude"),
+  agentSpend: () => req<{ total: number; today: number; turns: number; projects: number;
+    by_model: Record<string, number>; top: { project: string; cost: number; turns: number }[];
+    days: Record<string, number> }>("/api/mission/spend"),
+  claudeVersion: () => req<{ path: string; version: string; latest: string; next: string; newest: string;
+    update_available: boolean; on_channel: string; checked_at: number; checking: boolean; busy: string[] }>("/api/mission/claude/version"),
+  claudeInstall: (target: string) => req<{ ok: boolean; target: string; version: string; output: string }>(
+    "/api/mission/claude/install", { method: "POST", body: JSON.stringify({ target }) }),
   missionAgents: () => req<{ agents: import("../types").AgentInfo[] }>("/api/mission/agents"),
   missionSlash: (projectId = "") => req<{ commands: import("../types").SlashCommand[] }>(`/api/mission/slash-commands${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`),
   sessionSend: (projectId: string, body: { message: string; model: string; permission_mode: string; fork: boolean; images?: string[]; effort?: string; thinking?: boolean; agent?: string; new_session?: boolean; session?: string; path?: string; companions?: { id: string; model?: string; effort?: string; permission_mode?: string }[] }) =>
     req<any>(`/api/mission/projects/${encodeURIComponent(projectId)}/send`, { method: "POST", body: JSON.stringify(body) }),
   sessionSending: (projectId: string) =>
     req<{ sending: boolean; pending?: number }>(`/api/mission/projects/${encodeURIComponent(projectId)}/sending`),
-  liveStatus: () => req<{ statuses: Record<string, boolean> }>("/api/mission/live-status"),
+  liveStatus: () => req<{ statuses: Record<string, boolean>;
+    agents?: Record<string, string>;
+    /** subagents in flight per project: writing right now PLUS dispatched and quiet */
+    running_agents?: Record<string, number>;
+    /** of those, the ones that have not written for 90s. A background agent sits quiet inside a
+     *  long tool call, so this is normal — it is only worth saying so the count can be explained
+     *  rather than making the user wonder why nothing is moving. */
+    quiet_agents?: Record<string, number>;
+    /** the honest total — the map above is keyed by both the prefixed and the bare id */
+    running_agents_total?: number }>("/api/mission/live-status", { timeoutMs: 12_000 }),
 
   // scheduled (delayed) messages
   scheduledList: () => req<{ jobs: import("../types").ScheduledJob[] }>("/api/mission/scheduled"),
-  scheduleCreate: (body: { project_id: string; path?: string; root_name?: string; message: string; send_at: number; model?: string; permission_mode?: string; effort?: string; fork?: boolean; thinking?: boolean; agent?: string; new_session?: boolean; session?: string; images?: string[] }) =>
+  scheduleCreate: (body: { project_id: string; path?: string; root_name?: string; message: string; send_at: number; model?: string; permission_mode?: string; effort?: string; fork?: boolean; thinking?: boolean; agent?: string; new_session?: boolean; session?: string; images?: string[]; repeat_weekdays?: number[]; repeat_time?: string }) =>
     req<import("../types").ScheduledJob>("/api/mission/scheduled", { method: "POST", body: JSON.stringify(body) }),
   scheduleCancel: (id: string) => req<{ ok: boolean }>(`/api/mission/scheduled/${encodeURIComponent(id)}`, { method: "DELETE" }),
   liveState: (projectId: string) =>
-    req<{ working: boolean; tokens: number; activity: string; elapsed: number; text: string; kind: string; compacting: boolean }>(`/api/mission/projects/${encodeURIComponent(projectId)}/live`),
+    req<{ working: boolean; tokens: number; activity: string; elapsed: number; text: string; kind: string; compacting: boolean }>(`/api/mission/projects/${encodeURIComponent(projectId)}/live`, { timeoutMs: 12_000 }),
 
   // --- Ask AI (OpenRouter multi-model chat) ---
   chatKey: () => req<{ has_key: boolean }>("/api/chat/key"),

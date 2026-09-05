@@ -1,8 +1,9 @@
 import { createContext, memo, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, Bot, Brain, Copy, CornerDownRight, FileText, FolderOpen, Globe, HelpCircle, Image as ImageIcon, ListChecks, Loader2, Pencil, Play, RotateCcw, Search, Terminal, Wrench, X } from "lucide-react";
+import { AlertTriangle, Bot, Brain, ChevronDown, ChevronUp, Copy, CornerDownRight, FileText, Network as NetworkIcon, FolderOpen, Globe, HelpCircle, Image as ImageIcon, ListChecks, Loader2, Pencil, Play, RotateCcw, Search, Terminal, Wrench, X } from "lucide-react";
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
+import { SubAgentCard } from "./SubAgentCard";
 import Prism from "prismjs";
 import "prismjs/components/prism-typescript";
 import "prismjs/components/prism-jsx";
@@ -59,11 +60,17 @@ function _answerLanded(eventText: string, live: string): boolean {
 
 // Live Claude Code conversation timeline (thinking, messages, edits w/ diffs,
 // commands, todos, results, questions). Shared by Mission Control + Workspace.
-export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, className, session = "", fresh = false, font: fontProp }: {
+export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, className, session = "", fresh = false, font: fontProp, cliLook, onOpenAgent }: {
   // `rootPath` is this project's folder on disk. It scopes every file link in the feed to its own
   // project, which is what stops a bare name resolving to a same-named file in another workspace.
   id: string; rootPath?: string; active?: boolean; fast?: boolean; onAnswer?: (t: string) => void; className?: string;
   session?: string; fresh?: boolean; font?: number;
+  /** The look of the pane this feed sits in. Pass it only where the pane also carries
+   *  data-skin, or the rows would be drawn CLI-style with studio colours. Left out, the feed
+   *  follows the studio-wide setting — which is right for Mission Control and the chat tab. */
+  cliLook?: boolean;
+  /** Show one subagent in a pane of its own. Absent, the card still opens in place. */
+  onOpenAgent?: (agentId: string) => void;
 }) {
   const [events, setEvents] = useState<FeedEvent[]>([]);
   const [working, setWorking] = useState(false);
@@ -75,7 +82,24 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
   const [agent, setAgent] = useState("");
   const [agentOut, setAgentOut] = useState("");
   const [companions, setCompanions] = useState<Record<string, { text: string; ts: number; running: boolean }>>({});
-  const [limit, setLimit] = useState(150);
+  // The live window. It only ever grew: "load earlier" adds 500, the prompt-history jump sets
+  // 2000, "full history" sets 8000 — and nothing ever brought it back down, not even switching to
+  // another conversation. Measured against this 100 MB transcript: 150 costs 82 KB and 0.04s,
+  // 8000 costs 3.5 MB and 0.74s — and that is what every poll paid, every few seconds, for the
+  // rest of the page's life. On a loaded machine it stops finishing between ticks, which is the
+  // blank feed. Reloading fixed it because `limit` is component state and a reload resets it.
+  const FEED_LIMIT = 150;
+  // Past this, a load in flight is presumed lost and a new one may take the latch. Kept just
+  // above the request's own 30s deadline so the deadline normally does the work, and this only
+  // catches a promise that somehow never settles at all.
+  const STALE_LOAD_MS = 35000;
+  const [limit, setLimit] = useState(FEED_LIMIT);
+  // You pressed "full history" or "load earlier". An explicit request is never undone for you.
+  const wideOnPurpose = useRef(false);
+  // Which way to draw these events. It changes only the DRAWING: the same array feeds both
+  // renderers, so switching mid-turn keeps every message and every streamed token where it was.
+  const studioCli = useStore((s) => s.skin) === "cli";
+  const cli = cliLook ?? studioCli;
   const missionFont = useStore((s) => s.missionFont);
   const font = fontProp ?? missionFont;
   const feedJump = useStore((s) => s.feedJump);
@@ -92,6 +116,18 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
   const [hlKey, setHlKey] = useState<string | null>(null);
   const handledJump = useRef<number>(-1);
   const rewinding = useRef(false);   // suppress feed reloads while a rewind truncates + restarts
+  // One transcript load at a time, and whatever it returns is applied. See the loader below.
+  const convKey = useRef("");
+  const inFlight = useRef(false);
+  const inFlightAt = useRef(0);      // when it started — a stalled load must be takeable over
+  const loadGen = useRef(0);         // which load owns the latch; a late one must not free it
+  const again = useRef(false);
+  const workingRef = useRef(false);
+  const liveWorkingRef = useRef(false);
+  const [feedErr, setFeedErr] = useState("");
+  // "Nothing here" and "nothing YET" are different answers, and printing the first while the
+  // second is true is what made a slow load read as a wiped conversation.
+  const [loaded, setLoaded] = useState(false);
   const loadRef = useRef<() => void>(() => {});   // lets the live-stream poll pull the transcript NOW
   const prevLiveWorking = useRef(false);          // detect the working→done edge of a turn
   const handoffTimer = useRef<number | null>(null);
@@ -119,6 +155,17 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
         // to it seamlessly — do NOT blank here (that was the disappear/reappear flicker)
         loadRef.current();
       }
+      // Back to the cheap window when a new turn starts and you are watching the bottom — but
+      // ONLY if the window grew on its own. The jump-to-an-old-prompt path widens it to 2000
+      // behind your back, and that is fair game to undo.
+      //
+      // "Full history" and "load earlier" are NOT. Pressing one and having the next turn quietly
+      // throw the history away is the app overruling a thing you asked for, which is worse than
+      // the cost it was avoiding — and the cost turned out not to be the real problem anyway.
+      // The blank feed was the rail poll saturating the connection pool, fixed at its source; a
+      // full-history load measures 0.49s here, not the seconds this was guarding against.
+      if (!prevLiveWorking.current && stick.current && !wideOnPurpose.current)
+        setLimit((l) => (l > FEED_LIMIT ? FEED_LIMIT : l));
       setLiveWorking(true);
     } else {
       // Turn ended: KEEP the streamed answer visible and pull the transcript NOW so the persisted
@@ -197,34 +244,137 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
   }, [id, session]);
 
   useEffect(() => {
+    convKey.current = `${id}|${session}`;
+    setLoaded(false);
+    setLimit(FEED_LIMIT);        // a new conversation must not inherit the last one's window
+    wideOnPurpose.current = false;   // ...nor inherit the request that widened it
     if (!id || fresh) { setEvents([]); setWorking(false); setAgents(0); setAgentOut(""); setCompanions({}); return; }
-    let alive = true;
-    const load = () => api.missionFeed(id, limit, session).then((r) => {
-      if (!alive || rewinding.current) return;   // don't overwrite the optimistic rewind state
-      setEvents(r.lines || []);
-      setWorking(!!r.working);
-      setAgents(r.agents_active || 0);
-      setAgent(r.agent || "");
-      // non-claude agents (Codex/Gemini/…) stream raw stdout — show it inline,
-      // correctly attributed to whichever agent actually last ran in this project.
-      setAgentOut((r.agent_log || "").trim());
-      setCompanions(r.companions || {});
-    }).catch(() => {});
+    // THE BLANK-FEED BUG.
+    //
+    // This used to close over an `alive` flag and drop any response that landed after the effect
+    // re-ran. The deps included `working` and `liveWorking`, which flip repeatedly DURING a turn —
+    // so every re-run invalidated whatever request was in flight. That was harmless while the
+    // fetch was quick. It stopped being harmless once this transcript reached 105 MB: a poll now
+    // takes up to 5s and returns 1.2 MB, so the turn state reliably flipped before the response
+    // arrived, every response was thrown away, and `events` — cleared by the effect above on the
+    // way in — stayed empty. A blank conversation, with a healthy backend, until a reload.
+    //
+    // Two changes. A response is now discarded only if a NEWER request has started or the
+    // conversation itself changed, never because an unrelated dependency moved. And the turn
+    // state is read from refs rather than deps, so a live turn no longer rebuilds this effect at
+    // all — the cadence still follows it, through the tick below.
+    inFlight.current = false;
+    inFlightAt.current = 0;
+    again.current = false;
+    const load = (): void => {
+      // ONE AT A TIME, and the answer always lands.
+      //
+      // `applyLive` pokes this every time a message completes mid-turn — which, in a turn with
+      // many tool calls, is constantly. Each poke used to start another request, and a guard that
+      // preferred the newest meant the previous one was thrown away. With a 105 MB transcript a
+      // poll takes up to 5s, so the next poke always arrived first and NOTHING was ever applied.
+      // Starving the feed like that is what emptied it.
+      //
+      // So a poke during a load does not start a second request; it asks for one more when this
+      // one finishes. The response is applied on arrival, however long it took, and is only
+      // discarded if the CONVERSATION itself changed underneath it.
+      // ...AND NEVER FOREVER. This latch is what turned a slow moment into a dead conversation.
+      //
+      // `fetch` had no timeout, so a request queued behind a saturated connection pool never
+      // settled — and `.finally()` is the only thing that reopens the latch. One such request
+      // left `inFlight` shut for the life of the page: every later poll returned here at the
+      // first line, the feed kept the empty array it was cleared to on the way in, and the only
+      // cure was Ctrl+R, which builds fresh refs. That is the bug the user hit, in every pane at
+      // once, on a machine doing nothing.
+      //
+      // Two guarantees now. A load older than the request's own deadline is abandoned rather
+      // than waited on. And only the load that currently OWNS the latch may release it, so one
+      // returning late cannot open the door on a newer one still inside.
+      if (inFlight.current && Date.now() - inFlightAt.current < STALE_LOAD_MS) {
+        again.current = true;
+        return;
+      }
+      const mine = ++loadGen.current;
+      inFlight.current = true;
+      inFlightAt.current = Date.now();
+      const key = `${id}|${session}`;
+      api.missionFeed(id, limit, session).then((r) => {
+        if (key !== convKey.current || rewinding.current) return;
+        setEvents(r.lines || []);
+        setWorking(!!r.working);
+        setAgents(r.agents_active || 0);
+        setAgent(r.agent || "");
+        // non-claude agents (Codex/Gemini/…) stream raw stdout — show it inline,
+        // correctly attributed to whichever agent actually last ran in this project.
+        setAgentOut((r.agent_log || "").trim());
+        setCompanions(r.companions || {});
+        setFeedErr("");
+        setLoaded(true);
+      }).catch((e: any) => {
+        // Never silent. A swallowed error left an empty feed that looked like an empty
+        // conversation, which is the one thing it must not be confused with.
+        if (key === convKey.current) setFeedErr(e?.message || "could not load the conversation");
+      }).finally(() => {
+        if (mine !== loadGen.current) return;   // superseded: a newer load holds the latch now
+        inFlight.current = false;
+        const wanted = again.current;
+        again.current = false;
+        // Only chase the queued reload if it is still THIS conversation being asked about.
+        if (wanted && key === convKey.current) load();
+      });
+    };
     loadRef.current = load;
     load();
-    // as close to instant as polling allows while generating; back off when idle/deep history
+    // One steady tick; the cadence is decided per tick from refs, so `working`/`liveWorking`
+    // changing no longer tears this effect down and kills the request it had in flight.
     // liveWorking counts too: the in-memory stream flags a turn ~seconds before the transcript's
     // own `working` flips, so without it the first tool events of a fresh turn poll at idle cadence.
-    // With WS push live (message completions force an instant transcript pull via applyLive) the
-    // hot cadence can relax 300→900ms — fewer transcript re-parses, and nothing feels slower.
-    const hotMs = useStore.getState().wsConnected ? 900 : 300;
-    const delay = limit > 800 ? 8000 : (working || liveWorking) ? hotMs : fast ? 900 : active ? 2500 : 12000;
-    // skip ticks while the window is hidden (minimized/tray); catch up the instant it's visible
-    const iv = window.setInterval(() => { if (!document.hidden) load(); }, delay);
-    const onVis = () => { if (!document.hidden) load(); };
+    let last = Date.now();
+    const iv = window.setInterval(() => {
+      if (document.hidden) return;
+      const hotMs = useStore.getState().wsConnected ? 900 : 300;
+      // A wide window costs more per poll, so it polls slower — but now that "full history"
+      // STAYS open across turns, 8s of it while a turn runs reads as a frozen feed. Measured:
+      // one full-history load is 0.49s here, so 3s while working is affordable, and the loader
+      // cannot stack requests anyway. Idle stays cheap.
+      const delay = limit > 800 ? ((workingRef.current || liveWorkingRef.current) ? 3000 : 8000)
+        : (workingRef.current || liveWorkingRef.current) ? hotMs
+        : fast ? 900 : active ? 2500 : 12000;
+      if (Date.now() - last < delay) return;
+      last = Date.now();
+      load();
+    }, 250);
+    const onVis = () => { if (!document.hidden) { last = 0; load(); } };
     document.addEventListener("visibilitychange", onVis);
-    return () => { alive = false; window.clearInterval(iv); document.removeEventListener("visibilitychange", onVis); };
-  }, [id, active, fast, limit, working, liveWorking, session, fresh]);
+    return () => { window.clearInterval(iv); document.removeEventListener("visibilitychange", onVis); };
+  }, [id, active, fast, limit, session, fresh]);
+
+  // The cadence reads these; they must never be effect dependencies (see above).
+  workingRef.current = working;
+  liveWorkingRef.current = liveWorking;
+
+  // Every run of finished look/run tool calls folds into ONE dim line, the way the console does
+  // it. Grouped here rather than inside the row so a fold keeps its open/closed state across
+  // re-renders — and singles fold too, because "Read 1 file" is exactly the line the console
+  // prints and the reason it stays readable through a long turn.
+  const cliRows = useMemo<{ e?: FeedEvent; run?: FeedEvent[]; i: number }[]>(() => {
+    const out: { e?: FeedEvent; run?: FeedEvent[]; i: number }[] = [];
+    if (!cli) return events.map((e, i) => ({ e, i }));
+    let run: FeedEvent[] = [];
+    let at = 0;
+    const flush = () => {
+      if (!run.length) return;
+      out.push({ run, i: at });
+      run = [];
+    };
+    events.forEach((e, i) => {
+      if (isFoldableTool(e)) { if (!run.length) at = i; run.push(e); return; }
+      flush();
+      out.push({ e, i });
+    });
+    flush();
+    return out;
+  }, [events, cli]);
 
   // Live stream poll: the visible answer being written THIS instant + whether a turn is live.
   // Reads the in-memory session (not the transcript) so the text appears as Claude types it,
@@ -285,11 +435,13 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
   function loadEarlier() {
     const el = ref.current;
     restore.current = el ? el.scrollHeight - el.scrollTop : 0;
+    wideOnPurpose.current = true;   // you asked for it; nothing may take it back
     setLimit((l) => Math.min(l + 500, 8000));
   }
   function loadAll() {
     const el = ref.current;
     restore.current = el ? el.scrollHeight - el.scrollTop : 0;
+    wideOnPurpose.current = true;
     setLimit(8000); // the studio keeps the whole transcript — pull the full conversation
   }
   const mightHaveMore = events.length >= limit && limit < 8000;
@@ -338,38 +490,56 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
       // monitor with a custom DPI scale); backfaceVisibility hardens it further.
       data-feed-scroll
       style={{ fontSize: font, lineHeight: 1.5, transform: "translateZ(0)", backfaceVisibility: "hidden" }}
-      className={cls("flex-1 min-h-0 overflow-y-auto bg-bg p-2", className)}
+      className={cls("flex-1 min-h-0 overflow-y-auto bg-bg", cli ? "px-3 py-2" : "p-2", className)}
     >
       {mightHaveMore && (
-        // break out of the container's p-2 so the strip sits flush under the header bar,
+        // break out of the container's padding so the strip sits flush under the header bar,
         // full-width, with the two controls merged into one seamless bar (no gaps)
-        <div className="sticky -top-2 z-10 -mx-2 -mt-2 mb-2 flex border-b border-line bg-panel">
+        <div className={cls("sticky -top-2 z-10 -mt-2 mb-2 flex border-b border-line bg-panel", cli ? "-mx-3" : "-mx-2")}>
           <button onClick={loadEarlier}
             className="flex-1 py-1 text-[10px] text-muted hover:text-text hover:bg-panel2/70 transition-colors">↑ load earlier</button>
           <button onClick={loadAll} title="Load the entire conversation (kept on disk — VS Code can't show this)"
             className="px-3 py-1 text-[10px] text-muted hover:text-text hover:bg-panel2/70 border-l border-line transition-colors">full history</button>
         </div>
       )}
-      {fresh && pending.length === 0 ? (
-        <div className="text-muted/60 flex items-center gap-2 text-sm py-2"><Terminal size={13} /> New conversation — send a message below to start.</div>
-      ) : nothing ? (
-        <div className="text-muted/50 flex items-center gap-1"><Terminal size={12} /> no recent activity</div>
+      {/* A load that failed must say so. An empty feed and a failed fetch look identical, and
+          confusing the two is what made this read as "the conversation vanished". */}
+      {feedErr && !fresh && (
+        <div className="my-1 flex items-center gap-2 text-[11px] text-warn">
+          <span className="truncate">Could not load the conversation — {feedErr}</span>
+          <button className="underline decoration-dotted hover:text-text shrink-0"
+            onClick={() => { setFeedErr(""); loadRef.current(); }}>retry</button>
+        </div>
+      )}
+      {(fresh && pending.length === 0) || nothing ? (
+        cli ? (
+          <CliWelcome path={rootPath} fresh={fresh && pending.length === 0} loading={!loaded && !feedErr} />
+        ) : fresh && pending.length === 0 ? (
+          <div className="text-muted/60 flex items-center gap-2 text-sm py-2"><Terminal size={13} /> New conversation — send a message below to start.</div>
+        ) : (
+          <div className="text-muted/50 flex items-center gap-1"><Terminal size={12} /> no recent activity</div>
+        )
       ) : (
         <div className="relative">
-          <div className="absolute left-[4px] top-1 bottom-1 w-px bg-line/70" />
-          {events.map((e, i) => {
-            const k = e.kind === "user" ? `u:${(e.text || "").slice(0, 120)}`
-              : e.kind === "text" ? `a:${(e.text || "").slice(0, 120)}` : "";
+          {!cli && <div className="absolute left-[4px] top-1 bottom-1 w-px bg-line/70" />}
+          {cliRows.map(({ e, run, i }) => {
+            if (run) return <div key={i}><CliToolRun run={run} /></div>;
+            const ev = e as FeedEvent;
+            const k = ev.kind === "user" ? `u:${(ev.text || "").slice(0, 120)}`
+              : ev.kind === "text" ? `a:${(ev.text || "").slice(0, 120)}` : "";
             return (
               <div key={i} ref={k ? (el) => { rowEls.current[k] = el; } : undefined}
                 className={cls(k && hlKey === k && "rounded-md ring-2 ring-brand/70 bg-brand/5 transition-all")}>
-                <EventRow e={e} onAnswer={onAnswer} onRewind={rewindFrom} />
+                {cli ? <CliRow e={ev} onAnswer={onAnswer} onRewind={rewindFrom} onOpenAgent={onOpenAgent} />
+                     : <EventRow e={ev} onAnswer={onAnswer} onRewind={rewindFrom} onOpenAgent={onOpenAgent} />}
               </div>
             );
           })}
           {/* your just-sent messages, confirmed in the chat before Claude echoes them */}
           {pending.map((q, i) => (
-            <PendingRow key={`p:${i}`} text={firstLine(stripSteer(q.full))} queued={i > 0 || working} />
+            cli
+              ? <CliPendingRow key={`p:${i}`} text={firstLine(stripSteer(q.full))} queued={i > 0 || working} />
+              : <PendingRow key={`p:${i}`} text={firstLine(stripSteer(q.full))} queued={i > 0 || working} />
           ))}
         </div>
       )}
@@ -399,7 +569,17 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
       ) : null))}
       {/* the answer being written THIS moment — streamed live, before it lands in the transcript.
           (Thinking stays hidden: the CLI redacts it; you still see its live token count below.) */}
-      {showLive && (
+      {showLive && (cli ? (
+        <div className="flex gap-[1ch] mt-1" title={liveWorking ? "Answer being written live" : "Answer"}>
+          <span className="shrink-0 select-none text-brand">{CLI_BULLET}</span>
+          {/* the same orange rail as a landed answer, so the handoff from streaming to persisted
+              changes nothing you can see */}
+          <div className="flex-1 min-w-0 text-text/90 border-l-2 border-brand/70 pl-2">
+            <StreamingMarkdown text={liveText} />
+            {liveWorking && <span className="inline-block w-[0.55em] h-[1.05em] bg-text/80 ml-0.5 align-text-bottom animate-pulse" />}
+          </div>
+        </div>
+      ) : (
         <div className="relative pl-5 py-[3px]">
           <span className={cls("absolute left-0 top-[7px] h-2.5 w-2.5 rounded-full ring-2 ring-bg bg-brand", liveWorking && "animate-pulse")} />
           <div className="border-l-2 border-brand/60 pl-2 text-text/90" title={liveWorking ? "Answer being written live" : "Answer"}>
@@ -407,9 +587,12 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
             {liveWorking && <span className="inline-block w-[3px] h-[1.05em] bg-brand/80 ml-0.5 align-text-bottom animate-pulse" />}
           </div>
         </div>
-      )}
+      ))}
       {(working || liveWorking || agents >= 1) && (
-        <div className="mt-1.5 pl-1 flex items-center gap-2 flex-wrap">
+        <div className={cls("mt-1.5 flex items-center gap-[1ch] flex-wrap", cli ? "" : "pl-1")}>
+          {/* the CLI prints this star while it works; WorkingPulse's own dot is hidden under
+              the skin (see index.css) so there is one spinner, not two */}
+          {cli && <span className="text-brand select-none animate-pulse">{CLI_STAR}</span>}
           {/* projectId → real-time activity + live tokens (ticks DURING thinking) + elapsed + agents */}
           <WorkingPulse working={working || liveWorking} projectId={id} />
         </div>
@@ -458,12 +641,14 @@ function peelUrl(u: string): [string, string] {
 }
 
 // A clickable URL that keeps trailing sentence punctuation OUT of the link (rendered as text after).
-function UrlAnchor({ url }: { url: string }) {
-  const [href, tail] = peelUrl(url);
+// `label` is set for a markdown [text](url), where the visible text is not the address.
+function UrlAnchor({ url, label }: { url: string; label?: string }) {
+  const [href, tail] = label ? [url, ""] : peelUrl(url);
   return (
     <>
       <a href={href} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}
-        className="text-brand underline decoration-brand/40 hover:decoration-brand break-all">{href}</a>
+        className="text-brand underline decoration-brand/40 hover:decoration-brand break-all"
+        title={label ? href : undefined}>{label || href}</a>
       {tail}
     </>
   );
@@ -638,7 +823,7 @@ function Linkify({ text }: { text: string }) {
 }
 
 function parseInline(text: string): React.ReactNode[] {
-  const re = /(`[^`]+`)|(\*\*[^*]+?\*\*)|(https?:\/\/[^\s<>")]+)|(\*[^*\n]+?\*|_[^_\n]+?_)/g;
+  const re = /(`[^`]+`)|(\[[^\]\n]+\]\((?:https?:\/\/|mailto:)[^\s)]+\))|(\*\*[^*]+?\*\*)|(https?:\/\/[^\s<>")]+)|(\*[^*\n]+?\*|_[^_\n]+?_)/g;
   const nodes: React.ReactNode[] = [];
   let last = 0;
   let m: RegExpExecArray | null;
@@ -658,9 +843,16 @@ function parseInline(text: string): React.ReactNode[] {
       else
         nodes.push(<code key={k++} className="px-1 py-0.5 rounded bg-panel2 text-accent font-mono text-[0.92em]">{inner}</code>);
     }
-    else if (m[2]) nodes.push(<strong key={k++} className="font-semibold text-text">{parseInline(tok.slice(2, -2))}</strong>);
-    else if (m[3]) nodes.push(<UrlAnchor key={k++} url={tok} />);
-    else if (m[4]) nodes.push(<em key={k++}>{tok.slice(1, -1)}</em>);
+    else if (m[2]) {
+      // [text](url) — the visible text is the label, not the address. This is what makes a
+      // link inside a TABLE cell clickable: cells go through parseInline, and until now the
+      // only thing it recognised was a bare URL, so a markdown link showed as its brackets.
+      const cut = tok.indexOf("](");
+      nodes.push(<UrlAnchor key={k++} url={tok.slice(cut + 2, -1)} label={tok.slice(1, cut)} />);
+    }
+    else if (m[3]) nodes.push(<strong key={k++} className="font-semibold text-text">{parseInline(tok.slice(2, -2))}</strong>);
+    else if (m[4]) nodes.push(<UrlAnchor key={k++} url={tok} />);
+    else if (m[5]) nodes.push(<em key={k++}>{tok.slice(1, -1)}</em>);
     last = re.lastIndex;
   }
   if (last < text.length) nodes.push(...fileLinkNodes(text.slice(last), `p${k++}`));
@@ -806,6 +998,7 @@ function Expandable({ text, max = 240, maxLines = 0, className }:
 function kindColor(e: FeedEvent): string {
   if (e.kind === "question") return "rgb(var(--c-warn))";
   if (e.kind === "thinking") return "rgb(var(--c-accent))";
+  if (e.kind === "graph") return "rgb(var(--c-ok))";
   if (e.kind === "user") return "rgb(var(--c-warn))";
   if (e.kind === "result") return e.ok === false ? "rgb(var(--c-danger))" : "rgb(var(--c-muted))";
   if (e.kind === "tool")
@@ -820,7 +1013,7 @@ function toolIcon(icon?: string) {
 
 // Your prompt — hover to reveal a ✎ that opens an inline editor. Submitting rewinds the
 // conversation to this message and restarts from the edited text (everything below is removed).
-function UserEvent({ e, onRewind }: { e: FeedEvent; onRewind?: (uuid: string, text: string, restoreFiles: boolean) => void }) {
+function UserEvent({ e, onRewind, cli }: { e: FeedEvent; onRewind?: (uuid: string, text: string, restoreFiles: boolean) => void; cli?: boolean }) {
   const steered = isSteer(e.text || "");
   const clean = stripSteer(e.text || "");   // hide the steering tag from the visible bubble
   const [editing, setEditing] = useState(false);
@@ -854,6 +1047,34 @@ function UserEvent({ e, onRewind }: { e: FeedEvent; onRewind?: (uuid: string, te
           </label>
         </div>
         <p className="text-[10px] text-muted/60 mt-1 leading-snug">Removes every message below this one and restarts from your edit. Ctrl/⌘+Enter to submit · Esc to cancel · the old transcript is backed up first.</p>
+      </div>
+    );
+
+  // The console prints your prompt on a bare "> " line, with a blank line above it. Editing
+  // still works — the ✎ opens the very same editor, so a rewind is a rewind in either look.
+  if (cli)
+    return (
+      <div className="group flex gap-[1ch] mt-3 mb-1" title={`your prompt · ${e.ts}`}>
+        <span className="text-warn/80 shrink-0 select-none">&gt;</span>
+        {/* Light yellow for what YOU said, terracotta for what came back. The Studio look leans on
+            the same pair of rails to separate the two at a glance, and a console loses nothing by
+            keeping them — it is one column of colour, not a card. */}
+        <div className="flex-1 min-w-0 text-text/75 border-l-2 border-warn/50 pl-2">
+          {steered && (
+            <div className="text-accent/80 text-[0.85em]"
+              title="You sent this while I was working — I picked it up as a correction/refinement">
+              [steering · folded into the work]
+            </div>
+          )}
+          <Markdown text={clean} />
+        </div>
+        {canEdit && (
+          <button onClick={() => { setDraft(clean); setEditing(true); }}
+            className="opacity-0 group-hover:opacity-100 shrink-0 self-start text-muted/70 hover:text-warn transition-opacity"
+            title="Edit & retry from here — removes everything below and restarts from your edit">
+            <Pencil size={12} />
+          </button>
+        )}
       </div>
     );
 
@@ -898,7 +1119,51 @@ function PendingRow({ text, queued }: { text: string; queued: boolean }) {
   );
 }
 
-const EventRow = memo(function EventRow({ e, onAnswer, onRewind }: { e: FeedEvent; onAnswer?: (t: string) => void; onRewind?: (uuid: string, text: string, restoreFiles: boolean) => void }) {
+// Skip re-rendering a row whose content is unchanged — the feed replaces the WHOLE events array
+// every ~300ms poll while Claude works, which was re-parsing every message's markdown each time.
+// diff/todos/options are fresh objects per poll so those rows still update; the heavy text/answer
+// rows (the bulk) are skipped. Callbacks are behaviourally stable within a session, so ignore them.
+function sameEvent(a: { e: FeedEvent }, b: { e: FeedEvent }) {
+  const x = a.e, y = b.e;
+  return x.kind === y.kind && x.ts === y.ts && x.text === y.text && x.tokens === y.tokens
+    && x.ok === y.ok && x.id === y.id && x.tool === y.tool && x.title === y.title
+    && x.subtitle === y.subtitle && x.command === y.command && x.icon === y.icon
+    && x.diff === y.diff && x.todos === y.todos && x.options === y.options
+    // A running subagent's card changes without any other field moving — its tokens tick up.
+    && x.agent === y.agent;
+}
+
+/** Render a list of feed lines with the SAME rows the live feed uses.
+ *
+ *  Exported so a subagent's own timeline is drawn by this code and not by a second, lesser copy
+ *  of it — its diffs, its commands and its thinking then look exactly like the parent's, because
+ *  they are the same component. */
+export function FeedLines({ lines, cli, className }: {
+  lines: FeedEvent[]; cli?: boolean; className?: string;
+}) {
+  return (
+    <div className={cls(cli ? "font-mono text-[13px] px-3 py-2" : "px-3 py-2 space-y-0.5", className)}>
+      {lines.map((e, i) => (cli
+        ? <CliRow key={i} e={e} />
+        : <EventRow key={i} e={e} />))}
+      {!lines.length && <div className="text-xs text-muted/60 py-6 text-center">nothing recorded yet</div>}
+    </div>
+  );
+}
+
+const EventRow = memo(function EventRow({ e, onAnswer, onRewind, onOpenAgent }: { e: FeedEvent; onAnswer?: (t: string) => void; onRewind?: (uuid: string, text: string, restoreFiles: boolean) => void; onOpenAgent?: (id: string) => void }) {
+  // A subagent gets the full width of the row. It is not one line of output; it is a whole
+  // second conversation, with a bill.
+  if (e.kind === "agent" && e.agent) {
+    return (
+      <div className="relative pl-5 py-1">
+        <span className="absolute left-0 top-[10px] h-2.5 w-2.5 rounded-full ring-2 ring-bg"
+          style={{ background: e.agent.running ? "rgb(var(--c-brand))" : "rgb(var(--c-accent))" }} />
+        <Ts ts={e.ts} />
+        <SubAgentCard agent={e.agent} onOpen={onOpenAgent} />
+      </div>
+    );
+  }
   return (
     <div className="relative pl-5 py-[3px]">
       <span className="absolute left-0 top-[7px] h-2.5 w-2.5 rounded-full ring-2 ring-bg" style={{ background: kindColor(e) }} />
@@ -906,17 +1171,258 @@ const EventRow = memo(function EventRow({ e, onAnswer, onRewind }: { e: FeedEven
       <EventBody e={e} onAnswer={onAnswer} onRewind={onRewind} />
     </div>
   );
-}, (a, b) => {
-  // Skip re-rendering a row whose content is unchanged — the feed replaces the WHOLE events array
-  // every ~300ms poll while Claude works, which was re-parsing every message's markdown each time.
-  // diff/todos/options are fresh objects per poll so those rows still update; the heavy text/answer
-  // rows (the bulk) are skipped. Callbacks are behaviourally stable within a session, so ignore them.
-  const x = a.e, y = b.e;
-  return x.kind === y.kind && x.ts === y.ts && x.text === y.text && x.tokens === y.tokens
-    && x.ok === y.ok && x.id === y.id && x.tool === y.tool && x.title === y.title
-    && x.subtitle === y.subtitle && x.command === y.command && x.icon === y.icon
-    && x.diff === y.diff && x.todos === y.todos && x.options === y.options;
-});
+}, sameEvent);
+
+/* ═══════════════════════════════════════════════════════════════════════════════
+   THE CLI LOOK
+
+   The console marks, in the console's own meaning:
+     ⏺  one action — a message Claude wrote, or a tool it called
+     ⎿  what that action produced, folded under it
+     ✻  Claude is thinking, or working
+     >  your prompt
+
+   These components read the SAME FeedEvent list the Studio rows read and share the
+   same Markdown, FileLink, DiffView, TodoView and ResultBlock underneath, so a code
+   block, a file link and a diff behave identically in both looks. Nothing here
+   fetches, sends or stores anything: the look is drawing, not plumbing.
+   ═════════════════════════════════════════════════════════════════════════════ */
+// U+25CF BLACK CIRCLE, and it must NOT be U+23FA.
+//
+// The console's own bullet is U+23FA, and copying it here was a mistake a terminal hides. This
+// skin's stack is "JetBrains Mono", Consolas, "Cascadia Mono", "Courier New" — and NONE of them
+// contains U+23FA. Chrome therefore fell out of the stack entirely and resolved it from Segoe UI
+// Emoji, which draws a colour bitmap. A colour bitmap ignores `color`, so every bullet came out
+// the same blue whatever kindColor() asked for — edit, shell, search and answer all identical —
+// and oversized, because an emoji glyph is not built to a monospace advance.
+//
+// U+25CF is in the mono fonts themselves, so there is no fallback: it takes the colour it is
+// given and the width it should. The corner and star below already resolve to text glyphs, which
+// is why only the bullet was wrong.
+const CLI_BULLET = "●";   // U+25CF — in the mono fonts, so no emoji fallback
+const CLI_CORNER = "⎿";   // U+23BF
+const CLI_STAR = "✻";     // U+273B
+
+/** A tool call: `⏺ Edit(src/App.tsx)`, with its diff / todos / command under a ⎿. */
+function CliTool({ e }: { e: FeedEvent }) {
+  const [showCmd, setShowCmd] = useState(false);
+  const sub = (e.subtitle || "").trim();
+  // The console puts the COMMAND in the parentheses for a shell call, which is the line you
+  // actually want to read; the Studio's plain-English description follows it, dimmed.
+  const cmdHead = (e.command || "").split("\n")[0].trim();
+  const paren = cmdHead || sub;
+  const tail = cmdHead && sub ? sub : "";
+  // A one-line command is already printed in full inside the parentheses, so there is nothing
+  // left to unfold — and a ⎿ with nothing under it reads as output that failed to arrive.
+  const moreCmd = !!e.command && e.command.trim() !== cmdHead;
+  const hasFold = moreCmd || !!e.diff?.hunks?.length || !!e.todos?.length;
+  return (
+    <div className="mt-1" title={e.ts}>
+      <div className="flex gap-[1ch]">
+        <span className="shrink-0 select-none" style={{ color: kindColor(e) }}>{CLI_BULLET}</span>
+        <span className="flex-1 min-w-0">
+          <span className="text-text">{e.title}</span>
+          {paren && (
+            <span className="text-muted break-all" title={paren}>
+              ({!cmdHead && FILE_ONE.test(paren) ? <FileLink path={paren} /> : paren})
+            </span>
+          )}
+          {tail && <span className="text-muted/60"> — {tail}</span>}
+          {/* nowrap: these tags broke mid-bracket at the end of a long command line */}
+          {e.bg && (
+            <span className="text-accent/80 ml-[1ch] whitespace-nowrap" title="Started in the background — it keeps running past this line">
+              [background]
+            </span>
+          )}
+          {!e.bg && e.slow ? (
+            <span className="text-muted/60 ml-[1ch] whitespace-nowrap" title={`Allowed up to ${e.slow} minutes — this one is expected to take a while`}>
+              [up to {e.slow}m]
+            </span>
+          ) : null}
+          {e.diff && (e.diff.added > 0 || e.diff.removed > 0) && (
+            <span className="ml-[1ch] text-[0.9em]">
+              {e.diff.added > 0 && <span className="text-ok">+{e.diff.added}</span>}
+              {e.diff.removed > 0 && <span className="text-danger ml-1">−{e.diff.removed}</span>}
+            </span>
+          )}
+        </span>
+      </div>
+      {hasFold && (
+        <div className="flex gap-[1ch] mt-0.5">
+          <span className="shrink-0 select-none text-muted/50 pl-[2ch]">{CLI_CORNER}</span>
+          <div className="flex-1 min-w-0">
+            {moreCmd && (showCmd ? (
+              <>
+                <pre className="whitespace-pre-wrap break-words text-text/80">
+                  <span className="text-ok select-none">$ </span><Linkify text={e.command || ""} />
+                </pre>
+                <button onClick={(ev) => { ev.stopPropagation(); setShowCmd(false); }}
+                  className="text-[0.85em] text-muted/70 hover:text-text">hide the full command</button>
+              </>
+            ) : (
+              <button onClick={(ev) => { ev.stopPropagation(); setShowCmd(true); }} title={e.command}
+                className="text-[0.85em] text-muted/70 hover:text-text">show the full command</button>
+            ))}
+            {e.diff && e.diff.hunks && e.diff.hunks.length > 0 && <DiffView hunks={e.diff.hunks} total={e.diff.added + e.diff.removed} />}
+            {e.todos && e.todos.length > 0 && <TodoView todos={e.todos} />}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// A tool call that only LOOKED or RAN, and carries nothing you would lose by folding it.
+//
+// The console's rule, read off a real transcript: everything between two answers that merely
+// read or ran collapses into one dim line — "Read 1 file, ran 1 shell command" — while anything
+// that CHANGED something keeps its own bullet, its ⎿ and its preview. So `edit` is excluded, and
+// so is anything carrying a diff, a todo list, a [background] tag or a long-runner allowance,
+// because each of those says something the summary line cannot.
+function isFoldableTool(e: FeedEvent): boolean {
+  if (e.kind !== "tool" || e.bg || e.slow) return false;
+  if (e.diff?.hunks?.length || e.todos?.length) return false;
+  return e.icon === "terminal" || e.icon === "search" || e.icon === "tool";
+}
+
+/** Which bucket a tool call is counted in, and how that bucket is said. */
+function foldKey(e: FeedEvent): string {
+  const t = e.tool || "";
+  if (t === "Bash" || t === "PowerShell") return "shell";
+  if (t === "Read" || t === "NotebookRead") return "read";
+  if (t === "Grep" || t === "Glob") return "search";
+  if (t === "WebFetch" || t === "WebSearch") return "web";
+  return "tool";
+}
+
+function foldPhrase(key: string, n: number): string {
+  const s = n === 1 ? "" : "s";
+  if (key === "shell") return `ran ${n} shell command${s}`;
+  if (key === "read") return `read ${n} file${s}`;
+  if (key === "search") return `searched ${n} time${s}`;
+  if (key === "web") return `fetched ${n} page${s}`;
+  return `ran ${n} tool call${s}`;
+}
+
+/** "Read 1 file, ran 2 shell commands" — counted per kind, in the order they happened. */
+function foldSummary(run: FeedEvent[]): string {
+  const order: string[] = [];
+  const n: Record<string, number> = {};
+  for (const e of run) {
+    const k = foldKey(e);
+    if (!(k in n)) { n[k] = 0; order.push(k); }
+    n[k] += 1;
+  }
+  const s = order.map((k) => foldPhrase(k, n[k])).join(", ");
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+/** Finished tool calls, folded the way the console folds them. */
+function CliToolRun({ run }: { run: FeedEvent[] }) {
+  const [open, setOpen] = useState(false);
+  if (open) return <>{run.map((e, i) => <CliTool key={i} e={e} />)}</>;
+  // Dim, at the text column, no bullet — a turn with fourteen greps in it was fourteen loud
+  // lines and is one quiet one. Nothing is lost: the line opens back into the real calls, and
+  // whatever is running RIGHT NOW is shown by the live overlay above the composer anyway.
+  return (
+    <div className="mt-1 pl-[2ch]">
+      <button onClick={(ev) => { ev.stopPropagation(); setOpen(true); }}
+        className="text-muted/70 hover:text-text text-left"
+        title="Show each call">
+        {foldSummary(run)}
+      </button>
+    </div>
+  );
+}
+
+/** A message you sent that the transcript has not echoed back yet. */
+function CliPendingRow({ text, queued }: { text: string; queued: boolean }) {
+  return (
+    <div className="flex gap-[1ch] mt-3 mb-1 text-muted/70">
+      <span className="shrink-0 select-none">&gt;</span>
+      <span className="flex-1 min-w-0 truncate">{text}</span>
+      <span className="shrink-0 text-[0.85em] text-muted/60">
+        {queued ? "queued · picked up next" : "sending…"}
+      </span>
+    </div>
+  );
+}
+
+/** What the console prints when a conversation has nothing in it yet. */
+function CliWelcome({ path, fresh, loading }: { path: string; fresh: boolean; loading?: boolean }) {
+  return (
+    <div className="py-1">
+      <div className="cli-prompt-box inline-block border border-brand/40 px-4 py-2 leading-relaxed">
+        <div><span className="text-brand">{CLI_STAR}</span> <span className="text-text">Welcome to Claude Code</span></div>
+        <div className="text-muted mt-2">type below to start · @ for files · / for commands</div>
+        {path && <div className="text-muted mt-1">cwd: <span className="text-text/80 break-all">{path}</span></div>}
+      </div>
+      <div className="mt-2 text-muted/60">
+        {fresh ? "New conversation — send a message below to start."
+          : loading ? "loading the conversation…" : "no recent activity"}
+      </div>
+    </div>
+  );
+}
+
+const CliRow = memo(function CliRow({ e, onAnswer, onRewind, onOpenAgent }: { e: FeedEvent; onAnswer?: (t: string) => void; onRewind?: (uuid: string, text: string, restoreFiles: boolean) => void; onOpenAgent?: (id: string) => void }) {
+  if (e.kind === "user") return <UserEvent e={e} onRewind={onRewind} cli />;
+  if (e.kind === "result") return <ResultBlock text={e.text || ""} ok={e.ok} cli />;
+  // A delegated task keeps its card in the console look too. Its numbers are the point, and a
+  // console line cannot hold a token breakdown and a list of files without becoming a wall.
+  if (e.kind === "agent" && e.agent)
+    return <div className="mt-1 pl-[2ch]"><SubAgentCard agent={e.agent} cli onOpen={onOpenAgent} /></div>;
+  if (e.kind === "tool") return <CliTool e={e} />;
+  // A question needs real buttons to answer it, so it keeps its card — squared and
+  // recoloured by the skin. Losing the buttons would cost you the answer, not a look.
+  if (e.kind === "question") return <div className="mt-1 pl-[2ch]"><QuestionEvent e={e} onAnswer={onAnswer} /></div>;
+  if (e.kind === "thinking")
+    return (
+      <div className="flex gap-[1ch] mt-1 text-muted" title={e.ts}>
+        <span className="shrink-0 select-none text-brand/70">{CLI_STAR}</span>
+        <span className="flex-1 min-w-0 italic">
+          {e.text ? <Expandable text={e.text} max={200} className="text-muted" /> : <>Thinking{!e.tokens && "…"}</>}
+          {e.tokens ? <span className="not-italic text-muted/60 ml-[1ch]">({fmtTokens(e.tokens)} tokens)</span> : null}
+        </span>
+      </div>
+    );
+  if (e.kind === "graph")
+    return (
+      <div className="mt-1" title={e.ts}>
+        <div className="flex gap-[1ch]">
+          <span className="shrink-0 select-none text-ok">{CLI_BULLET}</span>
+          <span className="flex-1 min-w-0">
+            <span className="text-text">code graph</span>
+            {e.symbol && <span className="text-muted">({e.symbol})</span>}
+          </span>
+        </div>
+        <div className="flex gap-[1ch] mt-0.5">
+          <span className="shrink-0 select-none text-muted/50 pl-[2ch]">{CLI_CORNER}</span>
+          <span className="flex-1 min-w-0 text-muted"><Linkify text={e.text || ""} /></span>
+        </div>
+      </div>
+    );
+  return (
+    <div className="flex gap-[1ch] mt-1" title={e.ts}>
+      <span className={cls("shrink-0 select-none", e.cut ? "text-warn" : "text-brand")}>{CLI_BULLET}</span>
+      {/* The bar STAYS. The real console has no rule down the left of an answer, and it was
+          removed once on that reasoning — wrongly. It is one of the Studio's own additions and
+          it earns its place: it marks where an answer starts and ends in a long scroll, and it
+          turns warn-coloured when the model stopped at its output limit, which is a thing the
+          console cannot tell you at all. Fidelity to the console is not the goal on its own. */}
+      <div className={cls("flex-1 min-w-0 text-text/90 border-l-2 pl-2",
+        e.cut ? "border-warn/70" : "border-brand/70")}>
+        <Markdown text={e.text || ""} />
+        {e.cut && (
+          <div className="text-warn text-[0.9em] mt-0.5"
+            title="The model reached its max output tokens for this turn. Ask it to continue — the Studio received everything it sent.">
+            answer hit the output limit — ask it to continue
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}, sameEvent);
 
 function Ts({ ts }: { ts: string }) {
   return <span className="text-muted/40 text-[0.82em] mr-1 select-none font-mono">{ts}</span>;
@@ -931,6 +1437,19 @@ function EventBody({ e, onAnswer, onRewind }: { e: FeedEvent; onAnswer?: (t: str
         <Brain size={12} className="inline mr-1 -mt-0.5 text-accent" />
         {e.text ? <Expandable text={e.text} max={200} className="text-muted" /> : <span className="text-muted/70">Thinking{!e.tokens && "…"}</span>}
         {e.tokens ? <span className="text-muted/60 not-italic ml-1 font-mono text-[0.85em]">· {fmtTokens(e.tokens)} tokens</span> : null}
+      </span>
+    );
+  if (e.kind === "graph")
+    // The code graph answered a search. It used to do this invisibly: the hook fed the answer
+    // straight into the model and the person watching had no way to know the graph had run at
+    // all, or whether it was worth keeping. Now it says so, with the location it gave.
+    return (
+      <span className="text-[0.92em]">
+        <NetworkIcon size={11} className="inline mr-1 -mt-0.5 text-ok" />
+        <span className="text-ok/90">code graph</span>
+        {e.symbol && <code className="mx-1 px-1 py-0.5 rounded bg-panel2 font-mono text-[0.92em]">{e.symbol}</code>}
+        <span className="text-muted">→ </span>
+        <span className="text-muted"><Linkify text={e.text || ""} /></span>
       </span>
     );
   if (e.kind === "user")
@@ -997,6 +1516,10 @@ function QuestionEvent({ e, onAnswer }: { e: FeedEvent; onAnswer?: (t: string) =
 
 function ToolEvent({ e }: { e: FeedEvent }) {
   const Icon = toolIcon(e.icon);
+  // The command is collapsed by default. The TITLE and the plain-English subtitle already say
+  // what is happening; the shell line underneath is the part you only want when you are
+  // checking or copying it, and a run of them turns the feed into a wall of quoting and pipes.
+  const [showCmd, setShowCmd] = useState(false);
   return (
     <div className="inline-block align-top w-full">
       <span className="inline-flex items-center gap-1.5 flex-wrap">
@@ -1005,6 +1528,16 @@ function ToolEvent({ e }: { e: FeedEvent }) {
         {e.subtitle && (FILE_ONE.test(e.subtitle.trim())
           ? <FileLink path={e.subtitle.trim()} />
           : <span className="text-muted font-mono break-all" title={e.subtitle}>{e.subtitle}</span>)}
+        {e.bg && (
+          <span className="chip text-[9px] text-accent shrink-0" title="Started in the background — it keeps running past this card">
+            background
+          </span>
+        )}
+        {!e.bg && e.slow ? (
+          <span className="chip text-[9px] text-muted shrink-0" title={`Allowed up to ${e.slow} minutes — this one is expected to take a while`}>
+            up to {e.slow}m
+          </span>
+        ) : null}
         {e.diff && (e.diff.added > 0 || e.diff.removed > 0) && (
           <span className="font-mono text-[0.82em]">
             {e.diff.added > 0 && <span className="text-ok">+{e.diff.added}</span>}
@@ -1012,11 +1545,23 @@ function ToolEvent({ e }: { e: FeedEvent }) {
           </span>
         )}
       </span>
-      {e.command && (
-        <pre className="mt-1 bg-panel2 border border-line rounded px-2 py-1 overflow-x-auto font-mono text-text/90 whitespace-pre-wrap break-words">
-          <span className="text-ok select-none">$ </span><Linkify text={e.command} />
-        </pre>
-      )}
+      {e.command && (showCmd ? (
+        <div className="mt-1">
+          <pre className="bg-panel2 border border-line rounded px-2 py-1 overflow-x-auto font-mono text-text/90 whitespace-pre-wrap break-words">
+            <span className="text-ok select-none">$ </span><Linkify text={e.command} />
+          </pre>
+          <button onClick={(ev) => { ev.stopPropagation(); setShowCmd(false); }}
+            className="mt-0.5 text-[10px] text-muted hover:text-text inline-flex items-center gap-0.5">
+            <ChevronUp size={10} /> hide command
+          </button>
+        </div>
+      ) : (
+        <button onClick={(ev) => { ev.stopPropagation(); setShowCmd(true); }}
+          title={e.command}
+          className="mt-0.5 text-[10px] text-muted hover:text-text inline-flex items-center gap-0.5">
+          <ChevronDown size={10} /> show command
+        </button>
+      ))}
       {e.diff && e.diff.hunks && e.diff.hunks.length > 0 && <DiffView hunks={e.diff.hunks} total={e.diff.added + e.diff.removed} />}
       {e.todos && e.todos.length > 0 && <TodoView todos={e.todos} />}
     </div>
@@ -1033,7 +1578,7 @@ const DIFF_PREVIEW = 14;
 const NUMBERED = /^\s*(\d+)([:\t ])(.*)$/;
 const RESULT_CLAMP = 10;
 
-function ResultBlock({ text, ok }: { text: string; ok?: boolean }) {
+function ResultBlock({ text, ok, cli }: { text: string; ok?: boolean; cli?: boolean }) {
   const [open, setOpen] = useState(false);
   const lines = (text || "").replace(/\s+$/, "").split("\n");
   const shown = open ? lines : lines.slice(0, RESULT_CLAMP);
@@ -1041,33 +1586,49 @@ function ResultBlock({ text, ok }: { text: string; ok?: boolean }) {
   const nums = shown.map((l) => l.match(NUMBERED));
   // only treat it as numbered when MOST rows agree — one stray "3 files" must not shift the rest
   const gutter = shown.length > 2 && nums.filter(Boolean).length >= Math.ceil(shown.length * 0.7);
-  const btn = "w-full text-left px-2 py-0.5 text-muted hover:text-text bg-panel2/70 border-t border-line/60";
+  const btn = cli
+    ? "text-left text-muted/70 hover:text-text"
+    : "w-full text-left px-2 py-0.5 text-muted hover:text-text bg-panel2/70 border-t border-line/60";
+  // Same clamp, same gutter, same expander in both looks — only the frame round it differs.
+  const body = (
+    <>
+      <div className={cls("overflow-x-auto", cli ? "" : "px-2 py-1")}>
+        {shown.map((l, i) => {
+          const m = gutter ? nums[i] : null;
+          return (
+            <div key={i} className="flex">
+              {gutter && <span className="select-none opacity-30 w-9 shrink-0 text-right pr-2 tabular-nums">{m ? m[1] : ""}</span>}
+              <span className={cls("flex-1 min-w-0 whitespace-pre-wrap break-words",
+                ok === false ? "text-danger/90" : cli ? "text-muted" : "text-text/70")}>
+                <Linkify text={m ? m[3] : l} />
+              </span>
+            </div>
+          );
+        })}
+      </div>
+      {hidden > 0 && !open && (
+        <button className={btn} onClick={(e) => { e.stopPropagation(); setOpen(true); }}>
+          … show {hidden} more line{hidden === 1 ? "" : "s"}
+        </button>
+      )}
+      {open && lines.length > RESULT_CLAMP && (
+        <button className={btn} onClick={(e) => { e.stopPropagation(); setOpen(false); }}>collapse</button>
+      )}
+    </>
+  );
+  if (cli)
+    return (
+      <div className="flex gap-[1ch] mt-0.5">
+        <span className={cls("shrink-0 select-none pl-[2ch]", ok === false ? "text-danger/70" : "text-muted/50")}>{CLI_CORNER}</span>
+        <div className="min-w-0 flex-1 text-[0.95em] leading-[1.5]">{body}</div>
+      </div>
+    );
   return (
     <div className="flex gap-1 mt-0.5">
       <CornerDownRight size={11} className="mt-1 shrink-0 opacity-40" />
       <div className={cls("min-w-0 flex-1 rounded border bg-panel2/40 overflow-hidden font-mono text-[0.86em] leading-[1.5]",
         ok === false ? "border-danger/40" : "border-line/60")}>
-        <div className="px-2 py-1 overflow-x-auto">
-          {shown.map((l, i) => {
-            const m = gutter ? nums[i] : null;
-            return (
-              <div key={i} className="flex">
-                {gutter && <span className="select-none opacity-30 w-9 shrink-0 text-right pr-2 tabular-nums">{m ? m[1] : ""}</span>}
-                <span className={cls("flex-1 min-w-0 whitespace-pre-wrap break-words", ok === false ? "text-danger/90" : "text-text/70")}>
-                  <Linkify text={m ? m[3] : l} />
-                </span>
-              </div>
-            );
-          })}
-        </div>
-        {hidden > 0 && !open && (
-          <button className={btn} onClick={(e) => { e.stopPropagation(); setOpen(true); }}>
-            … show {hidden} more line{hidden === 1 ? "" : "s"}
-          </button>
-        )}
-        {open && lines.length > RESULT_CLAMP && (
-          <button className={btn} onClick={(e) => { e.stopPropagation(); setOpen(false); }}>collapse</button>
-        )}
+        {body}
       </div>
     </div>
   );

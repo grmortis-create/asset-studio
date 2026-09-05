@@ -1,6 +1,9 @@
 import { create } from "zustand";
 import type { Asset, Job, SystemStats, WSEvent } from "../types";
-import { applyTheme, getStoredTheme, ThemeId } from "../theme";
+import {
+  applySkin, applyTheme, getStoredProjectCli, getStoredSkin, getStoredTheme,
+  SkinId, storeProjectCli, ThemeId,
+} from "../theme";
 
 export type TabId =
   | "dashboard"
@@ -27,6 +30,36 @@ export interface Toast {
   message: string;
 }
 
+/** Every item the bottom bar can show, in the order it is offered. The bar's own list is a
+ *  subset of these ids, so a build that adds an item does not disturb a saved arrangement — a
+ *  new id is simply not in the saved list, and stays off until it is turned on. */
+export const STATUS_ITEMS: { id: string; label: string }[] = [
+  { id: "link", label: "Connection" },
+  { id: "cpu", label: "CPU" },
+  { id: "ram", label: "RAM" },
+  { id: "gpuName", label: "GPU name" },
+  { id: "gpu", label: "GPU load" },
+  { id: "vram", label: "VRAM" },
+  { id: "temp", label: "GPU temperature" },
+  { id: "disk", label: "Disk" },
+  { id: "cli", label: "Claude Code version" },
+  { id: "engine", label: "Studio engine" },
+  { id: "browser", label: "Headless browser" },
+  { id: "subagents", label: "Subagents" },
+  { id: "jobs", label: "Running jobs" },
+];
+export const STATUS_DEFAULT = STATUS_ITEMS.map((i) => i.id);
+
+// A saved bar never gained a new reading. The list is stored verbatim, so an item added to the
+// Studio later was simply absent from every customised bar — invisible, with nothing to say it
+// existed. The saved list alone cannot tell "switched off" from "not invented yet", so what the
+// user has actually been OFFERED is recorded next to it, and only genuinely new ids are appended.
+const KNOWN_KEY = "status-items-known";
+// The ids that existed before that record was kept. A save from before then is compared against
+// this, so an item missing from it was switched off on purpose and stays off.
+const STATUS_LEGACY = ["link", "cpu", "ram", "gpuName", "gpu", "vram", "temp", "disk",
+  "browser", "subagents", "jobs"];
+
 interface AppState {
   tab: TabId;
   setTab: (t: TabId) => void;
@@ -47,6 +80,17 @@ interface AppState {
   theme: ThemeId;
   setTheme: (t: ThemeId) => void;
 
+  // How the studio is drawn: the Studio's own look, or the Claude Code console look.
+  // Presentation only — it never touches the session, the transcript or the send path.
+  skin: SkinId;
+  setSkin: (s: SkinId) => void;
+
+  // Workspaces that have switched themselves to the console look, whatever `skin` says.
+  // A project can turn the look ON for itself; it cannot turn it off for a studio that is
+  // already in it, because there is no sane way to draw a studio pane inside a console window.
+  projectCli: Record<string, boolean>;
+  setProjectCli: (projectId: string, on: boolean) => void;
+
   missionFont: number; // px size for the Mission Control feed text only
   setMissionFont: (n: number) => void;
 
@@ -55,6 +99,17 @@ interface AppState {
 
   showStatusBar: boolean; // bottom CPU/GPU/RAM bar visibility
   setShowStatusBar: (b: boolean) => void;
+
+  // What the bottom bar shows, in the order it shows it, and how big. The array is both the
+  // order AND the on/off set: an item that is not in it is not drawn. One list rather than a
+  // list plus a set of flags, because two of those can disagree and one cannot.
+  statusItems: string[];
+  statusSize: "compact" | "normal" | "large";
+  /** The project the workspace is showing, so window-wide chrome can ask about it. */
+  activeProject: string;
+  setActiveProject: (id: string) => void;
+  setStatusItems: (ids: string[]) => void;
+  setStatusSize: (s: "compact" | "normal" | "large") => void;
 
   wsConnected: boolean;
   setWsConnected: (b: boolean) => void;
@@ -160,6 +215,21 @@ export const useStore = create<AppState>((set, get) => ({
     set({ theme: t });
   },
 
+  skin: getStoredSkin(),
+  setSkin: (s) => {
+    applySkin(s);
+    set({ skin: s });
+  },
+
+  projectCli: getStoredProjectCli(),
+  setProjectCli: (projectId, on) => {
+    const next = { ...get().projectCli };
+    if (on) next[projectId] = true;
+    else delete next[projectId];        // absent = follow the studio-wide setting
+    storeProjectCli(next);
+    set({ projectCli: next });
+  },
+
   missionFont: Math.min(26, Math.max(9, Number(localStorage.getItem("mc-font")) || 12)),
   setMissionFont: (n) => {
     const v = Math.min(26, Math.max(9, Math.round(n)));
@@ -178,6 +248,47 @@ export const useStore = create<AppState>((set, get) => ({
   setShowStatusBar: (b) => {
     try { localStorage.setItem("show-statusbar", b ? "1" : "0"); } catch { /* ignore */ }
     set({ showStatusBar: b });
+  },
+
+  activeProject: "",
+  setActiveProject: (id) => set((s) => (s.activeProject === id ? s : { activeProject: id })),
+
+  statusItems: (() => {
+    try {
+      const v = JSON.parse(localStorage.getItem("status-items") || "null");
+      if (Array.isArray(v) && v.every((x) => typeof x === "string")) {
+        let known: string[] = STATUS_LEGACY;
+        try {
+          const k = JSON.parse(localStorage.getItem(KNOWN_KEY) || "null");
+          if (Array.isArray(k) && k.every((x) => typeof x === "string")) known = k;
+        } catch { /* an unreadable record means "assume the legacy set" */ }
+        const fresh = STATUS_DEFAULT.filter((id) => !known.includes(id) && !v.includes(id));
+        if (!fresh.length) return v;
+        // Record what has now been offered, or the same ids would be re-appended on every
+        // load and switching one off again would never stick.
+        try {
+          localStorage.setItem(KNOWN_KEY, JSON.stringify(STATUS_DEFAULT));
+          localStorage.setItem("status-items", JSON.stringify([...v, ...fresh]));
+        } catch { /* ignore */ }
+        return [...v, ...fresh];
+      }
+    } catch { /* fall through to the default set */ }
+    return STATUS_DEFAULT.slice();
+  })(),
+  statusSize: (["compact", "normal", "large"] as const)
+    .find((x) => x === localStorage.getItem("status-size")) || "normal",
+  setStatusItems: (ids) => {
+    try {
+      localStorage.setItem("status-items", JSON.stringify(ids));
+      // Everything currently on offer has now been seen, so anything left out was left out
+      // deliberately and must not be re-added by the merge above.
+      localStorage.setItem(KNOWN_KEY, JSON.stringify(STATUS_DEFAULT));
+    } catch { /* ignore */ }
+    set({ statusItems: ids });
+  },
+  setStatusSize: (v) => {
+    try { localStorage.setItem("status-size", v); } catch { /* ignore */ }
+    set({ statusSize: v });
   },
 
   wsConnected: false,
@@ -262,6 +373,12 @@ export const useStore = create<AppState>((set, get) => ({
     }
   },
 }));
+
+/** Is this workspace drawn in the Claude Code console look? The studio-wide setting wins when it
+ *  is on; otherwise the project decides for itself. Reactive, so the toggle in the chat box
+ *  redraws the feed beside it in the same frame. */
+export const useCliLook = (projectId?: string): boolean =>
+  useStore((s) => s.skin === "cli" || (!!projectId && !!s.projectCli[projectId]));
 
 // selector helpers
 export const activeJobs = (jobs: Record<string, Job>) =>

@@ -269,6 +269,56 @@ export interface WorkspaceRoot {
   name: string;
   path: string;
   opened?: boolean;
+  // git facts, filled in by /api/worktrees/map. Absent until that lands, so the rail can draw
+  // the flat list immediately and nest itself a moment later rather than waiting on git.
+  is_repo?: boolean;
+  /** the shared git dir — every worktree of one repository reports the same one, so this is
+   *  the grouping key that nests folders under their repo however they were created */
+  repo?: string;
+  branch?: string;
+  primary?: boolean;
+  detached?: boolean;
+  dirty?: boolean;
+  /** "primary" = the repo's own checkout · "worktree" = another branch, its own folder ·
+   *  "subfolder" = one corner of a checkout, opened on its own to keep an agent's reading small */
+  kind?: "primary" | "worktree" | "subfolder" | "plain";
+  /** for a subfolder: where it sits inside the checkout */
+  rel?: string;
+  top?: string;
+}
+
+export interface GitStatus {
+  ok: boolean;
+  error?: string;
+  is_repo?: boolean;
+  branch?: string;
+  detached?: boolean;
+  /** a repository with no commits yet — push, pull and "what changed" all mean something else */
+  unborn?: boolean;
+  upstream?: string;
+  ahead?: number;
+  behind?: number;
+  remote?: string;
+  host?: string;
+  files?: { path: string; state: string; staged: boolean }[];
+  truncated?: number;
+  staged?: number;
+  unstaged?: number;
+  untracked?: number;
+  conflicts?: number;
+  clean?: boolean;
+  last_commit?: { hash: string; subject: string; when: string; author: string } | null;
+  identity?: { name: string; email: string; ok: boolean };
+}
+
+export interface Worktree {
+  path: string;
+  name: string;
+  branch: string;
+  head?: string;
+  primary?: boolean;
+  locked?: boolean;
+  detached?: boolean;
 }
 export interface TreeEntry {
   name: string;
@@ -303,11 +353,17 @@ export interface FeedTodo {
   status: string;
 }
 export interface FeedEvent {
-  kind: "thinking" | "text" | "tool" | "result" | "user" | "question";
+  kind: "thinking" | "text" | "tool" | "result" | "user" | "question" | "graph" | "agent";
   ts: string;
   id?: string;   // transcript uuid (user messages) — used to rewind the conversation here
   /** a /btw side-note delivered mid-turn by the hook (recovered from the attachment entry) */
   btw?: boolean;
+  /** kind "graph": the symbol the code graph was asked about */
+  symbol?: string;
+  /** this shell command was NOT waited for — it runs on past this card */
+  bg?: boolean;
+  /** minutes this shell command was allowed to take, when that is a long time */
+  slow?: number;
   text?: string;
   tool?: string;
   title?: string;
@@ -321,7 +377,71 @@ export interface FeedEvent {
   diff?: { added: number; removed: number; hunks: FeedDiffLine[] };
   todos?: FeedTodo[];
   options?: { label: string; description?: string }[];
+  /** kind "agent": a subagent, with everything the CLI recorded about it */
+  agent?: SubAgent;
 }
+
+/** A subagent — the Task/Agent tool's own record, joined with its transcript.
+ *
+ *  The counts come from two places: a foreground agent reports its own `toolStats`, and a
+ *  background one reports nothing at all, so those are computed from its transcript instead.
+ *  Either way every field here is real; none of it is estimated. */
+export interface SubAgent {
+  agent_id: string;
+  description?: string;
+  agent_type?: string;
+  model?: string;
+  status?: string;
+  background?: boolean;
+  running?: boolean;
+  /** Dispatched and never reported an outcome. A background agent goes quiet for minutes inside
+   *  one long turn; `running` alone made it vanish from the UI and read as dead. */
+  open?: boolean;
+  /** Seconds since this agent last wrote anything — the figure that says whether to worry. */
+  idle_s?: number;
+  /** What it is doing right now, from the end of its own transcript. `phase` is the half that
+   *  was missing: "tool" means that tool is still running, "generating" means it finished and the
+   *  agent is writing. Showing a finished tool as current is what made a working agent read as
+   *  hung for thirteen minutes. */
+  activity?: { tool: string; detail: string; phase?: "tool" | "generating" };
+  prompt?: string;
+  result?: string;
+  output_file?: string;
+  session?: string;
+  /** wall clock, ms */
+  ms?: number;
+  /** everything that crossed the wire: input + output + cache read + cache write */
+  tokens?: number;
+  /** API round trips */
+  turns?: number;
+  tools?: number;
+  updated?: number;
+  /** the context its FIRST request carried — what the parent handed it, plus prompt and tools.
+   *  A Task agent lands near 13-17k; a /subtask, given the whole conversation, lands far higher. */
+  inherited?: number;
+  /** the biggest single request it made — how full its own window got */
+  peak?: number;
+  /** the window that model runs with, so `peak` can be read as a fraction */
+  ctx_max?: number;
+  /** API list price of this agent's own tokens. A Max plan is not charged this. */
+  cost?: number;
+  usage?: { input: number; output: number; cache_read: number; cache_write: number; cache_write_1h?: number };
+  stats?: {
+    read: number; search: number; bash: number; edits: number;
+    added: number; removed: number; other: number;
+  };
+  touched?: { edited: { path: string; times: number }[]; read: { path: string; times: number }[]; commands: number };
+}
+
+export interface SubAgentDetail {
+  ok: boolean;
+  error?: string;
+  agent?: SubAgent;
+  lines: FeedEvent[];
+  touched?: SubAgent["touched"];
+}
+
+export interface SubAgentClash { path: string; agents: string[]; symbols: string[]; }
 
 export interface FeedResponse {
   id: string;
@@ -343,10 +463,22 @@ export interface UsageWindow {
   reset_seconds: number;
   resets_at?: string | null;
 }
+/** One limit bucket exactly as the account reports it. `model` is set only on a per-model
+ *  bucket ("Fable"), which is what separates a scoped allowance from the shared ones. */
+export interface UsageLimit {
+  kind: string;          // session | weekly_all | weekly_scoped
+  label: string;
+  model: string;
+  percent: number;
+  resets_at?: string;
+}
+
 export interface UsageSummary {
   available: boolean;
   plan?: string;
   windows: UsageWindow[];
+  /** the canonical per-bucket list, including the per-model ones `windows` does not carry */
+  limits?: UsageLimit[];
   extra_usage?: { enabled: boolean; used_credits?: number | null; monthly_limit?: number | null; currency?: string | null } | null;
   error?: string;
   stale?: boolean;
@@ -362,10 +494,25 @@ export interface ContextInfo {
   ctx_remaining?: number;
   just_compacted?: boolean;
   compacting?: boolean;     // a /compact is running right now (can take minutes)
+  /** "auto" when the window filled up, "manual" when you asked. From the compaction hook, so it
+   *  also covers a session the Studio did not spawn — one running in the terminal pane. */
+  compact_trigger?: string;
   awaiting_input?: boolean;
   working?: boolean;
   agents_active?: number;
   tokens?: number;
+  // prompt-cache split of the last turn's billed input — the figures CLI 2.1.251 added to /cost
+  cache_read?: number;
+  cache_write?: number;
+  fresh_in?: number;
+  cache_pct?: number;
+  /** the CLAUDE.md / memory files this session loaded, from the InstructionsLoaded hook.
+   *  Billed on every request of the session and shown nowhere else. */
+  instructions?: {
+    count: number;
+    tokens: number;
+    files: { path: string; name: string; kind: string; reason: string; parent: string; tokens: number }[];
+  };
 }
 
 export interface AgentInfo {
@@ -408,6 +555,11 @@ export interface ChatProvider {
   note: string;
   key_url: string;
   preset?: string;
+  force_stream?: boolean;   // stream to the provider even when the caller wants one whole answer
+  session_with?: string;             // id of the provider whose chat history this one shares
+  fallback_models?: string[];        // tried, in order, when the first cannot serve the request
+  provider_routing?: Record<string, unknown>;   // the gateway's own `provider` object, verbatim
+  limits?: { limit?: number; remaining?: number; reset?: number; at?: number };
   has_key?: boolean;
   agent_id?: string;
 }
@@ -581,4 +733,41 @@ export interface ScheduledJob {
   send_at: number; created_at: number; model: string; permission_mode: string; effort: string;
   fork: boolean; thinking: boolean; agent: string; new_session: boolean; session: string;
   images: string[]; status: "pending" | "sending" | "sent" | "failed"; error: string; sent_at?: number | null;
+  /** Monday is 0. Empty = fires once — the shape every job had before recurrence existed. */
+  repeat_weekdays?: number[];
+  /** Local "HH:MM"; only meaningful alongside a non-empty repeat_weekdays. */
+  repeat_time?: string;
+  last_run_at?: number | null;
+  run_count?: number;
+}
+
+// --- The engine window ---
+// One project as the engine window sees it. `root` is where the game actually lives: it is often
+// a subfolder, because a repo commonly holds the game beside its tools (arena/, rot-haul/).
+export interface EngineProject {
+  path: string; root: string; sub: string; name: string;
+  /** What a live tab reports, else what is installed in node_modules. */
+  engine: string;
+  /** What is installed, whatever a tab says. */
+  module: string;
+  /** Only three.js and PlayCanvas can have an asset built in them. */
+  forgeable: boolean;
+  game: boolean; open: boolean; dev_script: string;
+  dev_url?: string;
+}
+
+export interface EngineStats {
+  engine?: string; flat?: boolean; framed?: string;
+  triangles?: number; meshes?: number; materials?: number; objects?: number;
+  material_names?: string[]; bbox_size?: number[]; bbox_center?: number[]; radius?: number;
+  image?: number[]; draw_calls?: number; log?: string[];
+}
+
+/** One past generation. `replayable` means the code was kept, so it can be re-run and orbited. */
+export interface EngineGen {
+  id: string; kind: "forge" | "review"; ts: number;
+  project: string; project_name: string; label: string; engine: string;
+  sheet: string; ok: boolean; views: string[]; replayable: boolean;
+  triangles?: number | null; materials?: number | null; meshes?: number | null;
+  flat?: boolean; framed?: string;
 }

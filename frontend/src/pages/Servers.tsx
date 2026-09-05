@@ -14,7 +14,7 @@ import {
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
 import type { ServiceStatus } from "../types";
-import { Section, cls } from "../components/ui";
+import { Section, cls, pollWhileVisible } from "../components/ui";
 
 export default function Servers() {
   const [services, setServices] = useState<ServiceStatus[]>([]);
@@ -32,12 +32,8 @@ export default function Servers() {
   }
 
   useEffect(() => {
-    load();
     api.settings().then((s) => setAutoStart(s.auto_start_services !== false)).catch(() => {});
-    timer.current = window.setInterval(() => { if (!document.hidden) load(); }, 3000);
-    return () => {
-      if (timer.current) window.clearInterval(timer.current);
-    };
+    return pollWhileVisible(load, 3000);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

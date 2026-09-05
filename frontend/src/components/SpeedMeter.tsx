@@ -19,7 +19,11 @@ const short = (m: string) =>
 const fmtTps = (n: number) => (n >= 100 ? Math.round(n) : n.toFixed(1));
 const fmtTok = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 
-export function SpeedMeter({ projectId, className }: { projectId: string; className?: string }) {
+export function SpeedMeter({ projectId, className, cli }: {
+  projectId: string; className?: string;
+  /** the console look: no button chrome, just the number — the panel still opens on click */
+  cli?: boolean;
+}) {
   const [tps, setTps] = useState(0);
   const [working, setWorking] = useState(false);
   const [model, setModel] = useState("");
@@ -60,9 +64,13 @@ export function SpeedMeter({ projectId, className }: { projectId: string; classN
   const shown = working ? tps : idleTps;
   if (!shown && !sum?.turns) return null;
 
-  const tone = working
-    ? "text-brand border-brand/40 bg-brand/10"
-    : "text-muted border-line bg-panel2/60";
+  // A terminal has no chips. In the CLI look the border and fill come off and it is text on the
+  // row like everything else — still a button, so the comparison panel is one click away.
+  const tone = cli
+    ? (working ? "text-brand border-transparent" : "text-muted border-transparent")
+    : working
+      ? "text-brand border-brand/40 bg-brand/10"
+      : "text-muted border-line bg-panel2/60";
 
   return (
     <div className={cls("relative shrink-0", className)}>

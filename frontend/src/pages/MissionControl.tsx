@@ -25,7 +25,7 @@ import { AppWindow, Brain, CornerDownRight, Gauge, HelpCircle, LayoutGrid, ListC
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
 import type { CCAgent, CCPort, CCProject, FeedDiffLine, FeedEvent, FeedTodo, MissionOverview, UsageSummary } from "../types";
-import { Empty, Section, Spinner, cls, timeAgo } from "../components/ui";
+import { Empty, Section, Spinner, cls, pollWhileVisible, timeAgo } from "../components/ui";
 import { SessionFeed } from "../components/SessionFeed";
 import { ContextMeter } from "../components/ContextMeter";
 import { ChatComposer } from "../components/ChatComposer";
@@ -879,9 +879,8 @@ function ProjectFeed({ id, active, fast, onAnswer }: { id: string; active: boole
   useEffect(() => {
     let alive = true;
     const load = () => api.missionFeed(id, limit).then((r) => alive && setEvents(r.lines)).catch(() => {});
-    load();
-    const iv = window.setInterval(() => { if (!document.hidden) load(); }, fast ? 1500 : active ? 4000 : 12000);
-    return () => { alive = false; window.clearInterval(iv); };
+    const stop = pollWhileVisible(load, fast ? 1500 : active ? 4000 : 12000);
+    return () => { alive = false; stop(); };
   }, [id, active, fast, limit]);
 
   useEffect(() => {

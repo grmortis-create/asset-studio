@@ -5,6 +5,7 @@ import Toasts from "./components/Toasts";
 import TopNav from "./components/TopNav";
 import UpdateBanner from "./components/UpdateBanner";
 import { cls } from "./components/ui";
+import { useTurnEndNotifier } from "./hooks/useTurnEndNotifier";
 import { tabFromPath, useStore } from "./store/useStore";
 import { Gauge, Loader2 } from "lucide-react";
 
@@ -40,7 +41,32 @@ function PageLoading() {
   );
 }
 
+// Its own window, not a tab: electron/main.cjs gives `/engine` its own geometry and its own name
+// in the taskbar. Read once at module scope, because the branch below decides which HOOKS run —
+// `useTurnEndNotifier` in a second window would fire every OS notification twice — and a value
+// that could change between renders would make that hook order illegal.
+const IS_ENGINE_WINDOW = typeof location !== "undefined"
+  && location.pathname.replace(/^\/+/, "").split("/")[0] === "engine";
+
+const EnginePage = lazy(() => import("./pages/Engine"));
+
+function EngineWindow() {
+  return (
+    <div className="h-screen w-screen overflow-hidden bg-bg text-text">
+      <Suspense fallback={<PageLoading />}>
+        <EnginePage />
+      </Suspense>
+      <Toasts />
+    </div>
+  );
+}
+
 export default function App() {
+  if (IS_ENGINE_WINDOW) return <EngineWindow />;
+  return <MainApp />;
+}
+
+function MainApp() {
   const tab = useStore((s) => s.tab);
   const enabledTabs = useStore((s) => s.enabledTabs);
   const loadPlugins = useStore((s) => s.loadPlugins);
@@ -50,6 +76,9 @@ export default function App() {
   const Page = (allowed && PAGES[tab]) || PAGES.workspace;
   const showStatusBar = useStore((s) => s.showStatusBar);
   const setShowStatusBar = useStore((s) => s.setShowStatusBar);
+  // Mounted here, not in Workspace: a turn usually finishes while you are looking at some
+  // other tab, and Workspace is unmounted then.
+  useTurnEndNotifier();
   useEffect(() => {
     loadPlugins();
     const onPop = () => useStore.setState({ tab: tabFromPath() });

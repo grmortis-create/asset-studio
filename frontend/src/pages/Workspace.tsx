@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   AppWindow,
   Box,
   Check,
   ChevronDown,
   ChevronRight,
+  GitBranch,
+  CornerDownRight,
   ClipboardPaste,
   Code2,
   Copy,
@@ -12,6 +14,7 @@ import {
   Eye,
   File as FileIcon,
   FilePlus,
+  Bot,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -22,12 +25,15 @@ import {
   Image as ImageIcon,
   ListChecks,
   Loader2,
+  Maximize2,
+  Minimize2,
   MessageSquare,
   Pencil,
   Pin,
   Play,
   Plus,
   RefreshCw,
+  Search,
   RotateCcw,
   Save,
   Scissors,
@@ -40,8 +46,40 @@ import { api } from "../api/client";
 import { useStore } from "../store/useStore";
 import type { Checkpoint, CheckpointChange, EntryInfo, FileResult, Session, Skill, TreeEntry, WorkspaceRoot } from "../types";
 import { ccClaudePref, cls, pollWhileVisible, timeAgo } from "../components/ui";
+import { WorktreeDialog } from "../components/WorktreeDialog";
+
+// Loaded on demand, not with the page.
+//
+// These three were static imports, which put Monaco (~3.2 MB), xterm and the 3D viewer inside the
+// Workspace chunk — 3.74 MB that had to download AND PARSE before the workspace list could paint,
+// on a page where most visits never open a file at all. Split out, the chat and the project list
+// arrive first and the editor loads the moment you actually open something.
+const CodeEditor = lazy(() => import("../components/CodeEditor").then((m) => ({ default: m.CodeEditor })));
+const ModelViewer = lazy(() => import("../components/ModelViewer"));
+const AgentTerminal = lazy(() => import("../components/AgentTerminal"));
+
+/** A quiet placeholder while one of those arrives — a spinner here would read as "something is
+ *  wrong", when it is simply a large editor being fetched once. */
+function PaneLoading({ label }: { label: string }) {
+  return <div className="flex-1 min-h-0 flex items-center justify-center text-xs text-muted/60">{label}</div>;
+}
+import { GitPanel } from "../components/GitPanel";
+import { SubAgentPanel } from "../components/SubAgentPanel";
+import { buildTree, WorkspaceTree } from "../components/WorkspaceTree";
+import { RunningAgents } from "../components/RunningAgents";
+import { PANE_DND, PaneGrid, PresetButton, useLayout } from "../components/PaneGrid";
+import { preset, type Pane, type PresetId } from "../components/paneLayout";
+
+/** What a tab sets while it is being dragged, so a pane can tell a file tab from a pane. */
+const TAB_DND = "application/x-studio-tab";
+/** ...and what a project row from the explorer sets. Drag one into a pane to open it there. */
+const ROOT_DND = "application/x-studio-root";
+/** The Enter keystroke, as the terminal receives it. Written this way rather than as an
+ *  escape because it IS a key press being replayed, not a line break in a string. */
+const ENTER = String.fromCharCode(13);
 
 type SessMode = { type: "live" } | { type: "session"; id: string } | { type: "new" };
+
 import { SessionFeed } from "../components/SessionFeed";
 import { UsageLimitsBar } from "../components/UsageBar";
 import { ContextMeter } from "../components/ContextMeter";
@@ -49,10 +87,21 @@ import { ChatComposer } from "../components/ChatComposer";
 import { WorkingPulse } from "../components/WorkingPulse";
 import { ModelBadge } from "../components/ModelBadge";
 import { SpeedMeter } from "../components/SpeedMeter";
-import { CodeEditor } from "../components/CodeEditor";
-import ModelViewer from "../components/ModelViewer";
+
+
 
 interface OpenTab { path: string; name: string; kind: FileResult["kind"] | "prompts" | "checkpoints" | "skills" | "todos"; text: string; dirty: boolean; mtime: number; diskChanged?: boolean; previewable?: boolean; convert?: boolean; }
+
+/** The next shape up. Used when a file needs somewhere to go and every pane on screen is an
+ *  agent: grow the room rather than close somebody's conversation to make space. */
+const GROW: Record<PresetId, PresetId> = {
+  single: "twoCols", twoCols: "threeCols", twoRows: "threeCols",
+  mainSide: "quad", threeCols: "quad", quad: "six", six: "six",
+};
+/** ...and the smallest shape that still holds N agents, indexed by N-1. Where closing the last
+ *  file goes back to. */
+const FIT: PresetId[] = ["single", "twoCols", "threeCols", "quad", "six", "six"];
+const paneCount = (id: PresetId) => preset(id).build([]).panes.length;
 
 const PROMPTS_TAB = "__prompts__";
 const CKPT_TAB = "__checkpoints__";
@@ -83,10 +132,66 @@ function altFeedPrefix(agentId: string, customIds: string[]): string {
 export default function Workspace() {
   const [roots, setRoots] = useState<WorkspaceRoot[]>([]);
   const [activeRoot, setActiveRoot] = useState<WorkspaceRoot | null>(null);
+  // The look belongs to the workspace you are reading, not to the window. This paints THIS pane
+  // and nothing above it, so switching project cannot repaint the nav, the status bar or the
+  // tab you were on. Toggled per project from the chat box's settings menu.
+  // The console look is chosen per project, so with two projects on screen it has to be applied
+  // per pane: one agent can wear the CLI skin while the agent beside it stays in the Studio look.
+  // Read from the store directly rather than through the hook, because a hook cannot be called
+  // once per pane inside a render function.
+  const cliAll = useStore((s) => s.skin === "cli");
+  const cliByProject = useStore((s) => s.projectCli);
+  const cliOf = (pid: string) => cliAll || !!(pid && cliByProject[pid]);
+  // Nesting is the trap here. A pane that is NOT in the console look, sitting inside a window
+  // that IS, would inherit the console palette — there is no rule that puts the theme back, and
+  // writing one would mean repeating every colour of every theme.
+  //
+  // So the window chrome only ever wears the console look when it cannot conflict: either the
+  // look is on globally (in which case every pane wears it too), or there is a single agent on
+  // screen and the chrome simply follows it, exactly as it did before panes existed.
+  const cliLook = cliOf(activeRoot?.id || "");
   const [rootEntries, setRootEntries] = useState<TreeEntry[]>([]);
   const [reloadKey, setReloadKey] = useState(0);
   const [wsDrag, setWsDrag] = useState(false);   // highlight the explorer while dragging files/folders over it
   const [tabs, setTabs] = useState<OpenTab[]>([]);
+  // Which pane each open file lives in, and which of a pane's files it is showing. Keyed by
+  // path and by pane id rather than held on the tab itself, so a pane that goes away (a
+  // smaller preset) simply stops matching and its files fall back to the first pane —
+  // no cleanup pass, and nothing can end up in a pane that is not on screen.
+  const [tabPane, setTabPane] = useState<Record<string, string>>({});
+  const [paneFocus, setPaneFocus] = useState<Record<string, string>>({});
+  const [focusPane, setFocusPane] = useState("");   // where the next opened file lands
+  // Which pane is choosing a project, and where its menu hangs. Window coordinates, because
+  // the header it opens from clips so that a pane can never paint over its neighbour.
+  const [projMenu, setProjMenu] = useState<{ left: number; top: number; pane: string } | null>(null);
+  // A project being dragged out of the explorer, and the pane under the cursor. The project is
+  // held in state rather than read from the drag payload because `getData` is unreadable during
+  // a dragover — and without the name there is nothing useful to write on the pane you are over.
+  const [rootDrag, setRootDrag] = useState<WorkspaceRoot | null>(null);
+  const [dropHint, setDropHint] = useState("");
+  // Which pane fills the window. Held here rather than inside the grid so that asking for a
+  // project which lives in a hidden pane can bring that pane to the front.
+  const [maxPane, setMaxPane] = useState<string | null>(null);
+  // A one-second ring on a pane, to answer "where did it go" when the click changed nothing
+  // visible because the project was already on screen.
+  const [flashPane, setFlashPane] = useState("");
+  const flashAt = useRef(0);
+  useEffect(() => () => window.clearTimeout(flashAt.current), []);
+  function flash(paneId: string) {
+    window.clearTimeout(flashAt.current);
+    setFlashPane(paneId);
+    flashAt.current = window.setTimeout(() => setFlashPane(""), 1100);
+  }
+  // A drag abandoned outside any drop target fires dragend and nothing else, so this is the only
+  // place that can clear the highlight when you let go over the desktop.
+  useEffect(() => {
+    const end = () => { setRootDrag(null); setDropHint(""); };
+    window.addEventListener("dragend", end);
+    return () => window.removeEventListener("dragend", end);
+  }, []);
+  // The shape of the main area. One arrangement for the window — a pane names its own project,
+  // so the arrangement can hold two of them and cannot belong to either.
+  const { layout, presetId, setLayout, pick, trade } = useLayout("workspace");
   // "3/9" for the Phases button — the counter was already parsed backend-side but had no home in
   // the Workspace, so a build plan was only visible for the one moment it scrolled past in the feed.
   const [todoCount, setTodoCount] = useState<{ done: number; total: number } | null>(null);
@@ -95,22 +200,34 @@ export default function Workspace() {
   const [previewOn, setPreviewOn] = useState<Record<string, boolean>>({});
   const [previewNonce, setPreviewNonce] = useState(0);
   // the http URL the workspace is being served on, once the browser button has been used
-  const [servedUrl, setServedUrl] = useState("");
+  // Keyed by project id, not one value for the window: two projects on screen have two
+  // addresses, two page lists and two dev servers, and sharing one showed the first
+  // project's address under the second project's agent.
+  const [servedUrls, setServedUrls] = useState<Record<string, string>>({});
   const [activePath, setActivePath] = useState<string | null>(null);
-  const [editorW, setEditorW] = useState(() => Number(localStorage.getItem("ws-editorW")) || 580);
   const [showExplorer, setShowExplorer] = useState(() => localStorage.getItem("ws-explorer") !== "0");
   const toggleExplorer = () => setShowExplorer((v) => { const n = !v; try { localStorage.setItem("ws-explorer", n ? "1" : "0"); } catch { /* ignore */ } return n; });
   const [pinned, setPinned] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem("ws-pinned") || "[]"); } catch { return []; } });
   const [pinDrag, setPinDrag] = useState<string | null>(null);   // quick-list drag-reorder source
-  // which chat agent the composer is set to (claude / kimi / …). Kimi is a full parallel
-  // Claude-Code universe — its feed/live/context use a "kimi--" prefixed project id.
-  const [chatAgent, setChatAgent] = useState(() => localStorage.getItem("cc-agent") || "claude");
+  // Which engine the chat is set to (claude / kimi / …). Kimi is a full parallel Claude-Code
+  // universe — its feed/live/context use a "kimi--" prefixed project id.
+  //
+  // Resolved PER PROJECT, in the same order the composer already uses: the folder's own pin
+  // first, the global key second. One value for the window was fine while the window held one
+  // project; with two agents side by side it would put the second pane's feed in the first
+  // pane's universe. The tick is what makes a change elsewhere reach this component — the
+  // value itself lives in localStorage, which React cannot subscribe to.
+  const [agentTick, setAgentTick] = useState(0);
   useEffect(() => {
-    const f = () => setChatAgent(localStorage.getItem("cc-agent") || "claude");
+    const f = () => setAgentTick((n) => n + 1);
     window.addEventListener("cc-agent", f);
     const iv = window.setInterval(() => { if (!document.hidden) f(); }, 2000);
     return () => { window.removeEventListener("cc-agent", f); window.clearInterval(iv); };
   }, []);
+  const agentOf = useMemo(() => (pid: string) => (
+    (pid && localStorage.getItem(`cc-agent:${pid}`)) || localStorage.getItem("cc-agent") || "claude"
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  ), [agentTick]);
   // Alternate engines live in their own Claude-Code session universe behind an "<engine>--" id
   // prefix, so the feed/context/live lookups must use the prefixed id — that's what makes their
   // messages render here exactly like Claude's.
@@ -118,8 +235,28 @@ export default function Workspace() {
   useEffect(() => {
     api.missionAgents().then((r) => setCustomAgents(r.agents.filter((a) => a.custom).map((a) => a.id)))
       .catch(() => {});
-  }, [chatAgent]);
-  const feedId = activeRoot ? (altFeedPrefix(chatAgent, customAgents) + activeRoot.id) : "";
+    // agentTick, not one agent name: the list has to be right for EVERY pane, and any pane
+    // changing its engine is a reason to have it.
+  }, [agentTick]);
+  // A CLI that draws its own full-screen interface is stored as "term:<id>". The prefix is
+  // deliberate: those ids are not in AGENTS, so without it every lookup keyed on the agent
+  // name would quietly return null and the chat would try to send to something that cannot
+  // receive. With it, the branch below is the only place that has to know.
+  const termOf = (pid: string) => { const a = agentOf(pid); return a.startsWith("term:") ? a.slice(5) : ""; };
+  const feedOf = (root: WorkspaceRoot | null) =>
+    root ? altFeedPrefix(agentOf(root.id), customAgents) + root.id : "";
+  const backToChat = (root: WorkspaceRoot | null) => {
+    if (root?.id) localStorage.setItem(`cc-agent:${root.id}`, "claude");
+    localStorage.setItem("cc-agent", "claude");
+    window.dispatchEvent(new Event("cc-agent"));
+    setAgentTick((n) => n + 1);
+  };
+  // What the activity bar, the phases badge and the file tree are looking at: the focused pane's
+  // project, which is what `activeRoot` now tracks.
+  const feedId = feedOf(activeRoot);
+  // The bottom bar is global and the subagents are not, so tell it which project is in front.
+  const setActiveProject = useStore((st) => st.setActiveProject);
+  useEffect(() => { setActiveProject(feedId); }, [feedId, setActiveProject]);
   // keep the Phases badge live while Claude works (same visibility-gated poll the context meter uses)
   useEffect(() => {
     if (!feedId) { setTodoCount(null); return; }
@@ -135,6 +272,39 @@ export default function Workspace() {
   const toggleTree = () => setShowTree((v) => { const n = !v; try { localStorage.setItem("ws-showtree", n ? "1" : "0"); } catch { /* ignore */ } return n; });
   // per-workspace status: working (spinner) / done-unseen (green tick) / idle (grey)
   const [busyMap, setBusyMap] = useState<Record<string, boolean>>({});
+  // Which agent is working in each folder, and the colour it was given in Settings → Models.
+  // Claude keeps the blue it has always had; every other engine shows its own, so a glance at
+  // the list says both THAT something is running and WHICH agent is running it.
+  const [busyAgent, setBusyAgent] = useState<Record<string, string>>({});
+  // Subagents in flight per workspace. It rides on the same 1.5s poll as the spinner, because
+  // "working" alone cannot tell one agent from a fan-out of nine, and those are the difference
+  // between waiting a minute and waiting an hour.
+  const [fanout, setFanout] = useState<Record<string, number>>({});
+  // Of that fan-out, how many are quiet rather than typing. The badge counts every agent
+  // still owed a result; this only feeds the tooltip that explains the number.
+  const [quiet, setQuiet] = useState<Record<string, number>>({});
+  // The panels the activity bar opens. Both are popovers rather than tabs: they are a glance,
+  // not a place you work, and a tab for either would push a pane off the grid.
+  const [agentsPanel, setAgentsPanel] = useState(false);
+  const [wsPanel, setWsPanel] = useState(false);
+  const [wsQuery, setWsQuery] = useState("");
+  const [agentColour, setAgentColour] = useState<Record<string, string>>({});
+  useEffect(() => {
+    api.missionAgents()
+      .then((r) => setAgentColour(Object.fromEntries(r.agents.map((a) => [a.id, a.color]))))
+      .catch(() => {});
+  }, []);
+  const workingColour = (wid: string) => {
+    const a = busyAgent[wid] || "claude";
+    return a === "claude" ? "" : (agentColour[a] || "#8b8b8b");
+  };
+  // Publish which workspace is on screen so the turn-end notifier (App -> useTurnEndNotifier)
+  // can stay quiet about the one you are already watching, while still telling you about the
+  // other 38. It lives in localStorage rather than the store because that hook runs on every
+  // tab, including the ones where this page is unmounted.
+  useEffect(() => {
+    try { localStorage.setItem("ws-active", activeRoot?.id || ""); } catch { /* ignore */ }
+  }, [activeRoot?.id]);
   const [unseen, setUnseen] = useState<Set<string>>(() => new Set());
   const prevBusy = useRef<Record<string, boolean>>({});
   const wsStatus = (wid: string): "working" | "done" | "idle" => (busyMap[wid] ? "working" : unseen.has(wid) ? "done" : "idle");
@@ -152,10 +322,16 @@ export default function Workspace() {
       });
       prevBusy.current = next;
       setBusyMap(next);
+      setBusyAgent(r.agents || {});
+      setFanout(r.running_agents || {});
+      setQuiet(r.quiet_agents || {});
     }).catch(() => {});
-    tick();
-    const iv = window.setInterval(() => { if (!document.hidden) tick(); }, 1500);
-    return () => { alive = false; window.clearInterval(iv); };
+    // THE POLL THAT EMPTIED THE CHAT. Every 1.5s, hand-rolled, with no idea whether the last
+    // one had come back. When live-status got slow this opened a new connection each tick until
+    // the browser's six-per-origin pool held nothing but copies of it, and the feed's own
+    // request could not get a socket. pollWhileVisible skips a tick while one is in flight.
+    const stop = pollWhileVisible(tick, 1500);
+    return () => { alive = false; stop(); };
   }, [activeRoot?.id]);
   // opening a workspace clears its "unseen" → back to idle
   useEffect(() => {
@@ -163,15 +339,16 @@ export default function Workspace() {
     if (!aid) return;
     setUnseen((u) => { if (!u.has(aid)) return u; const nu = new Set(u); nu.delete(aid); return nu; });
   }, [activeRoot?.id]);
-  const splitRef = useRef<HTMLDivElement>(null);
-  const editorPaneRef = useRef<HTMLDivElement>(null);   // width written directly while dragging
-  const [resizing, setResizing] = useState(false);      // drives the drag overlay (see below)
   const restored = useRef(false);
   const toast = useStore((s) => s.toast);
   const wsFont = useStore((s) => s.wsFont);
   const workspaceTarget = useStore((s) => s.workspaceTarget);
   const clearWorkspaceTarget = useStore((s) => s.clearWorkspaceTarget);
-  const [sessMode, setSessMode] = useState<SessMode>({ type: "live" });
+  // One conversation mode per pane: two agents on screen are two conversations, and sending
+  // one of them back to "live" must not drag the other with it.
+  const [sessModes, setSessModes] = useState<Record<string, SessMode>>({});
+  const sessOf = (paneId: string): SessMode => sessModes[paneId] || { type: "live" };
+  const setSess = (paneId: string, m: SessMode) => setSessModes((x) => ({ ...x, [paneId]: m }));
   // in-app prompt (window.prompt() is unsupported in Electron, so it did nothing)
   const [ask, setAsk] = useState<{ title: string; placeholder?: string; initial: string; resolve: (v: string | null) => void } | null>(null);
   const askInput = (title: string, opts?: { placeholder?: string; initial?: string }) =>
@@ -191,6 +368,129 @@ export default function Workspace() {
     }).catch((e) => toast(`Workspace: ${e.message}`, "danger"));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Git facts arrive SEPARATELY from the folder list. Forty-six roots is forty-six subprocesses,
+  // and the list must never wait on git to appear — so the rail paints flat immediately and
+  // nests itself a moment later. Merged at render time, so the drag order and the pinned list
+  // never have to know any of this happened.
+  const [gitInfo, setGitInfo] = useState<Record<string, Partial<WorkspaceRoot>>>({});
+  const loadGitMap = () => {
+    api.wtMap().then((m) => {
+      const by: Record<string, Partial<WorkspaceRoot>> = {};
+      for (const r of m.roots || []) {
+        const { id: _i, name: _n, path, opened: _o, ...git } = r as any;
+        by[wsNorm(path)] = git;
+      }
+      setGitInfo(by);
+    }).catch(() => { /* git missing or backend older — the rail simply stays flat */ });
+  };
+  const gitMapRef = useRef(loadGitMap);
+  gitMapRef.current = loadGitMap;
+  // Deliberately NOT on mount. This endpoint builds the same project overview the workspace list
+  // is built from, so firing both at once had two callers racing the one thing you are waiting
+  // for — and this one also spawns a git process per folder. It waits until the list is in hand;
+  // nesting is a decoration on a list that already exists.
+  useEffect(() => {
+    if (!roots.length) return;
+    return pollWhileVisible(() => gitMapRef.current(), 30000);
+  }, [roots.length]);
+  const gitRoots = useMemo(
+    () => roots.map((r) => ({ ...r, ...(gitInfo[wsNorm(r.path)] || {}) })),
+    [roots, gitInfo]);
+
+  // Agents in flight, and where. The map is keyed by BOTH the prefixed and the bare project id
+  // (an alternate engine files its session under `<engine>--`), so summing the values would
+  // count an alternate-engine fan-out twice — only ids the workspace list actually knows are
+  // counted, which is also what makes each row clickable.
+  const agentBusy = useMemo(() => {
+    const known = new Set(roots.map((r) => r.id));
+    return Object.entries(fanout)
+      .filter(([id, n]) => n > 0 && known.has(id))
+      .map(([id, count]) => ({ id, count }));
+  }, [fanout, roots]);
+  const agentCount = agentBusy.reduce((a, b) => a + b.count, 0);
+
+  // Every workspace, with the folders of its repository under it. A root is only a HEAD when no
+  // primary checkout of the same repository exists — otherwise it is one of that head's children
+  // and must not also be listed at the top level, which is the flat list this replaces.
+  const wsRows = useMemo(() => {
+    const led = new Set(gitRoots.filter((r) => r.kind === "primary" && r.repo).map((r) => r.repo));
+    const heads = gitRoots.filter((r) => !(r.repo && led.has(r.repo) && r.kind !== "primary"));
+    return buildTree(gitRoots, heads);
+  }, [gitRoots]);
+
+  // Filtering forty-five workspaces.
+  //
+  // The list was the full set in the order they were added, and finding one meant reading it.
+  // Name, branch and path all match, because those are the three things you would remember: the
+  // folder, the branch you left a worktree on, or where on disk it is.
+  //
+  // A match on a CHILD keeps its repository visible and drops the siblings that did not match —
+  // otherwise searching for a branch name would either hide the row that carries it or drag in
+  // every other folder of that repo alongside it.
+  const wsFiltered = useMemo(() => {
+    const q = wsQuery.trim().toLowerCase();
+    if (!q) return wsRows;
+    const hit = (r: WorkspaceRoot) =>
+      r.name.toLowerCase().includes(q) || (r.branch || "").toLowerCase().includes(q)
+      || r.path.toLowerCase().replace(/\\/g, "/").includes(q);
+    const out: typeof wsRows = [];
+    for (const row of wsRows) {
+      const kids = row.kids.filter(hit);
+      if (hit(row.r)) out.push({ r: row.r, kids: kids.length ? kids : row.kids });
+      else if (kids.length) out.push({ r: row.r, kids });
+    }
+    return out;
+  }, [wsRows, wsQuery]);
+
+  // Which pinned repositories are showing their other folders. Keyed by the git dir, not the
+  // path, so the twisty state follows the REPOSITORY — unpin the primary and pin it again and
+  // it opens the same way, because it is the same repo.
+  const [pinOpen, setPinOpen] = useState<Record<string, boolean>>(() => {
+    try { return JSON.parse(localStorage.getItem("ws-pin-open") || "{}"); } catch { return {}; }
+  });
+  const togglePinOpen = (key: string) => {
+    setPinOpen((o) => {
+      const n = { ...o, [key]: !o[key] };
+      try { localStorage.setItem("ws-pin-open", JSON.stringify(n)); } catch { /* ignore */ }
+      return n;
+    });
+    // Re-read git as it opens. A worktree made in the terminal pane, or by `claude --worktree`,
+    // is otherwise missing until something else happens to refresh the map. The CLI does have
+    // WorktreeCreate/WorktreeRemove hooks, and they are deliberately NOT used: the CLI reads the
+    // hook's stdout as the path of the worktree to use and refuses the whole operation without
+    // one, so registering a recorder on them would break every `claude --worktree`. One git call
+    // on a click cannot break anything.
+    gitMapRef.current();
+  };
+
+  // A pinned workspace and the folders belonging to the same repository, so the rail reads as
+  // one tree. Only a primary checkout heads a group: a worktree pinned on its own stays a plain
+  // row, because it IS a child and a twisty on it would imply a level that does not exist.
+  // While filtering, a repository whose CHILD matched is opened, or the match stays hidden
+  // behind a shut twisty and the search looks like it found nothing.
+  const wsOpen = useMemo(() => {
+    if (!wsQuery.trim()) return pinOpen;
+    const o = { ...pinOpen };
+    for (const row of wsFiltered) if (row.kids.length) o[row.r.repo || row.r.path] = true;
+    return o;
+  }, [pinOpen, wsFiltered, wsQuery]);
+
+  const pinnedRows = useMemo(() => {
+    const shown = gitRoots.filter((r) => pinned.includes(wsNorm(r.path)));
+    return shown.map((r) => ({
+      r,
+      kids: r.kind === "primary" && r.repo
+        ? gitRoots
+            .filter((x) => x.repo === r.repo && x.path !== r.path)
+            .sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name)
+              : a.kind === "worktree" ? -1 : 1))
+        : [],
+    }));
+  }, [gitRoots, pinned]);
+  const [wtFor, setWtFor] = useState<WorkspaceRoot | null>(null);
+  const [gitFor, setGitFor] = useState<WorkspaceRoot | null>(null);
+  const activeGit = activeRoot ? gitInfo[wsNorm(activeRoot.path)] : undefined;
   useEffect(() => {
     if (!activeRoot) return;
     localStorage.setItem("ws-root", activeRoot.path);
@@ -238,7 +538,7 @@ export default function Workspace() {
     if (!workspaceTarget || roots.length === 0) return;
     const norm = (s: string) => s.replace(/\\/g, "/").toLowerCase();
     const r = roots.find((x) => norm(x.path) === norm(workspaceTarget));
-    if (r) { setActiveRoot(r); toast(`Opened ${r.name} in Workspace`, "ok"); }
+    if (r) { openInPane(r); toast(`Opened ${r.name} in Workspace`, "ok"); }
     clearWorkspaceTarget();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [workspaceTarget, roots]);
@@ -249,6 +549,10 @@ export default function Workspace() {
     restored.current = true;
     let paths: string[] = [];
     try { paths = JSON.parse(localStorage.getItem("ws-tabs") || "[]"); } catch { /* ignore */ }
+    try {
+      const homes = JSON.parse(localStorage.getItem("ws-tab-panes") || "{}");
+      if (homes && typeof homes === "object") setTabPane(homes);
+    } catch { /* a pane id that no longer exists simply falls back to the first pane */ }
     if (!paths.length) return;
     const act = localStorage.getItem("ws-active");
     Promise.all(paths.map((p) =>
@@ -264,16 +568,32 @@ export default function Workspace() {
           .catch(() => null)))
       .then((loaded) => {
         const valid = loaded.filter(Boolean) as OpenTab[];
-        if (valid.length) { setTabs(valid); setActivePath(act && valid.some((t) => t.path === act) ? act : valid[valid.length - 1].path); }
+        if (!valid.length) return;
+        const want = act && valid.some((t) => t.path === act) ? act : valid[valid.length - 1].path;
+        setTabs(valid);
+        setActivePath(want);
+        // ...and show it in the pane it belongs to, rather than that pane's last tab
+        try {
+          const homes = JSON.parse(localStorage.getItem("ws-tab-panes") || "{}");
+          if (homes?.[want]) setPaneFocus((m) => ({ ...m, [homes[want]]: want }));
+        } catch { /* the pane simply opens on its last tab */ }
       });
   }, []);
   useEffect(() => {
     localStorage.setItem("ws-tabs", JSON.stringify(tabs.map((t) => t.path)));
+    // which pane each one was in, or a refresh piles every open file back into the first pane
+    localStorage.setItem("ws-tab-panes", JSON.stringify(tabPane));
     if (activePath) localStorage.setItem("ws-active", activePath); else localStorage.removeItem("ws-active");
-  }, [tabs, activePath]);
+  }, [tabs, activePath, tabPane]);
 
   async function openFile(entry: TreeEntry) {
+    // Six agents and no room left. Say so instead of adding a tab that nothing on screen shows.
+    if (!editorIds.length && layout.panes.length >= 6) {
+      toast("Every pane is an agent — close one to make room for files.", "warn");
+      return;
+    }
     setActivePath(entry.path);
+    landIn(entry.path);
     if (tabs.some((t) => t.path === entry.path)) return;
     try {
       const f = await api.wsFile(entry.path);
@@ -290,9 +610,30 @@ export default function Workspace() {
   function closeTab(path: string) {
     const remaining = tabs.filter((t) => t.path !== path);
     setTabs(remaining);
+    setTabPane((m) => { const n = { ...m }; delete n[path]; return n; });
     if (activePath === path) setActivePath(remaining.length ? remaining[remaining.length - 1].path : null);
+    if (!remaining.length) shrinkToAgents();
   }
-  function closeAll() { setTabs([]); setActivePath(null); }
+  /** Closing the last file gives the room back to the agents — and remembers the shape you were
+   *  in, so opening the next file puts you straight back into it. */
+  const lastShape = useRef<PresetId | null>(null);
+  function shrinkToAgents() {
+    const want = FIT[Math.min(Math.max(1, chatPanes.length), 6) - 1];
+    if (want === presetId) return;
+    lastShape.current = presetId;
+    pick(want);
+  }
+  /** Close every file in ONE pane. Emptying the whole window from a button in a corner of it was
+   *  never what "Close all" meant once there is more than one corner. */
+  function closeAllIn(paneId: string) {
+    const mine = new Set(tabsIn(paneId).map((t) => t.path));
+    if (!mine.size) return;
+    const remaining = tabs.filter((t) => !mine.has(t.path));
+    setTabs(remaining);
+    setTabPane((m) => { const n = { ...m }; mine.forEach((k) => delete n[k]); return n; });
+    if (activePath && mine.has(activePath)) setActivePath(null);
+    if (!remaining.length) shrinkToAgents();
+  }
 
   // ---- file-tree operations (right-click menu + drag-drop) ----------------
   function refreshTree() { setReloadKey((k) => k + 1); }
@@ -509,13 +850,13 @@ export default function Workspace() {
   }
   // "see it for real": serve over http (never file://, which breaks ES modules) and open Chrome.
   // Targets the open HTML file when there is one, else the whole workspace folder.
-  async function openInBrowser() {
+  async function openInBrowser(root: WorkspaceRoot | null) {
     const tab = tabs.find((t) => t.path === activePath);
-    const target = tab?.previewable ? tab.path : (activeRoot?.path || "");
+    const target = tab?.previewable ? tab.path : (root?.path || "");
     if (!target) { toast("Open a workspace first.", "warn"); return; }
     try {
       const r = await api.wsOpenBrowser(target);
-      setServedUrl(r.url);
+      if (root) setServedUrls((m) => ({ ...m, [root.id]: r.url }));
       // say WHICH page opened — the folder's entry is detected, so this is how you notice
       // if a project with several games picked a different one than you expected
       const how = r.live ? "live dev server" : r.entry || "";
@@ -535,41 +876,48 @@ export default function Workspace() {
   }
 
   // ── the localhost menu: every page in this project that could BE the app ──────────────
-  const [entries, setEntries] = useState<EntryInfo[]>([]);
-  const [entryMenu, setEntryMenu] = useState(false);
-  const [devBusy, setDevBusy] = useState(false);
-  // A served URL belongs to ONE project. It used to persist across a workspace switch, so every
-  // other project's pill showed the first project's address.
-  useEffect(() => { setServedUrl(""); setEntries([]); setEntryMenu(false); }, [activeRoot?.path]);
+  const [entriesFor, setEntriesFor] = useState<Record<string, EntryInfo[]>>({});
+  // The pages menu is anchored in WINDOW coordinates, not inside its header. The header clips —
+  // that is how a pane keeps its chrome inside its own cell — and an absolutely-positioned menu
+  // in a clipped box would be sliced off at the height of an h-8 bar.
+  const [entryMenu, setEntryMenu] = useState<{ left: number; top: number; pane: string } | null>(null);
+  const [devBusyFor, setDevBusyFor] = useState<Record<string, boolean>>({});
+  // A served URL belongs to ONE project, so it is stored against one — nothing to clear on a
+  // switch, and nothing that can leak from one pane into the next.
   useEffect(() => {
-    if (!entryMenu || !activeRoot?.path) return;
-    api.wsEntries(activeRoot.path).then((r) => setEntries(r.entries)).catch(() => setEntries([]));
-  }, [entryMenu, activeRoot?.path]);
+    const root = entryMenu ? rootOfId(entryMenu.pane) : null;
+    if (!root?.path) return;
+    api.wsEntries(root.path)
+      .then((r) => setEntriesFor((m) => ({ ...m, [root.id]: r.entries })))
+      .catch(() => setEntriesFor((m) => ({ ...m, [root.id]: [] })));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [entryMenu]);
 
-  async function openEntry(e: EntryInfo) {
-    setEntryMenu(false);
+  async function openEntry(root: WorkspaceRoot | null, e: EntryInfo) {
+    setEntryMenu(null);
     try {
       const r = e.dev?.url ? await api.wsOpenUrl(e.dev.url) : await api.wsOpenBrowser(e.path);
-      setServedUrl(r.url);
+      if (root) setServedUrls((m) => ({ ...m, [root.id]: r.url }));
       toast(`Opened ${e.dev?.url ? "live dev server" : e.rel} — ${r.url}`, "ok");
     } catch (err: any) { toast(err?.message || "could not open it", "danger"); }
   }
 
-  async function startDev(e: EntryInfo) {
-    setEntryMenu(false);
-    setDevBusy(true);
+  async function startDev(root: WorkspaceRoot | null, e: EntryInfo) {
+    setEntryMenu(null);
+    const rid = root?.id || "";
+    setDevBusyFor((m) => ({ ...m, [rid]: true }));
     toast(`Starting \`npm run ${e.dev?.script}\` in ${e.project_name}…`, "info");
     try {
       const r = await api.wsStartDev(e.project);
       if (r.ok && r.url) {
         const o = await api.wsOpenUrl(r.url).catch(() => null);
-        setServedUrl(o?.url || r.url);
+        setServedUrls((m) => ({ ...m, [rid]: o?.url || r.url || "" }));
         toast(`Dev server up — ${r.url}`, "ok");
       } else {
         toast(r.error || "the dev server did not start", "danger");
       }
     } catch (err: any) { toast(err?.message || "could not start the dev server", "danger"); }
-    finally { setDevBusy(false); }
+    finally { setDevBusyFor((m) => ({ ...m, [rid]: false })); }
   }
   function openTodos() {
     setActivePath(TODOS_TAB);
@@ -577,18 +925,21 @@ export default function Workspace() {
       : [...ts, { path: TODOS_TAB, name: "Phases", kind: "todos", text: "", dirty: false, mtime: 0 }]);
   }
 
-  // conversations: reset to live when switching projects
-  useEffect(() => { setSessMode({ type: "live" }); }, [activeRoot?.id]);
   // Pre-build this workspace's code graph the moment it's opened, so graphify is ready BEFORE your
   // first message (backend no-ops if the toggle is off; installs graphify if missing; rate-limited).
   useEffect(() => { if (activeRoot?.path) api.graphifyPrebuild(activeRoot.path).catch(() => {}); }, [activeRoot?.path]);
-  const ccDefaults = () => {
+  const ccDefaults = (pid: string) => {
+    const chatAgent = agentOf(pid);
     // agent-aware: when the composer is set to an alternate engine, sends (compact / answering a
     // question) go to THAT engine with ITS saved model/effort/mode — not Claude's. This used to
     // name Kimi only, so a Qwen or custom-provider chat quietly sent its follow-ups to Claude.
     const alt = !!altFeedPrefix(chatAgent, customAgents);
+    // Folder-bound first, then the agent's global default -- same order the composer uses, so a
+    // scheduled send goes out with the settings you see in the box.
+    const bound = (k: string, a: string) => pid ? localStorage.getItem(`cc-${k}:${pid}:${a}`) : null;
     const pref = (k: "model" | "mode" | "effort", fb: string) =>
-      alt ? (localStorage.getItem(`cc-${k}-${chatAgent}`) || fb) : ccClaudePref(k, fb);
+      alt ? (bound(k, chatAgent) || localStorage.getItem(`cc-${k}-${chatAgent}`) || fb)
+          : (bound(k, "claude") || ccClaudePref(k, fb));
     return {
       model: pref("model", "default"),
       permission_mode: pref("mode", "acceptEdits"),
@@ -598,25 +949,26 @@ export default function Workspace() {
     };
   };
   const [ctxNonce, setCtxNonce] = useState(0);
-  async function compactNow() {
-    if (!activeRoot?.id) return;
+  async function compactNow(root: WorkspaceRoot | null) {
+    if (!root?.id) return;
     try {
-      const r = await api.sessionSend(activeRoot.id, { message: "/compact", ...ccDefaults() });
+      const r = await api.sessionSend(root.id, { message: "/compact", ...ccDefaults(root.id) });
       if (r.ok) { toast("Sent /compact — compacting this session…", "ok"); setCtxNonce((n) => n + 1); }
       else toast(r.error || "compact failed", "danger");
     } catch (e: any) { toast(e.message, "danger"); }
   }
-  async function answerQuestion(text: string) {
-    if (!activeRoot?.id || !text.trim()) return;
+  async function answerQuestion(paneId: string, root: WorkspaceRoot | null, text: string) {
+    if (!root?.id || !text.trim()) return;
+    const mode = sessOf(paneId);
     try {
-      const r = await api.sessionSend(activeRoot.id, { message: text, ...ccDefaults(),
-        session: sessMode.type === "session" ? sessMode.id : "", new_session: sessMode.type === "new" });
-      if (r.ok) setSessMode({ type: "live" }); else toast(r.error || "send failed", "danger");
+      const r = await api.sessionSend(root.id, { message: text, ...ccDefaults(root.id),
+        session: mode.type === "session" ? mode.id : "", new_session: mode.type === "new" });
+      if (r.ok) setSess(paneId, { type: "live" }); else toast(r.error || "send failed", "danger");
     } catch (e: any) { toast(e.message, "danger"); }
   }
   function selectRoot(r: WorkspaceRoot) {
     setRoots((rs) => rs.some((x) => x.path === r.path) ? rs : [...rs, r]);
-    setActiveRoot(r);
+    openInPane(r);
   }
   async function newProject() {
     if (!activeRoot) { openFolder(); return; }
@@ -630,6 +982,21 @@ export default function Workspace() {
     if (!path) return;
     try { const r = await api.wsAddRoot(path.trim()); selectRoot(r); toast(`Opened ${r.name}`, "ok"); }
     catch (e: any) { toast(e.message, "danger"); }
+  }
+  // The folders on this PC that look like projects, opened in one go: Claude Code's own registry
+  // first, then the Desktop, Documents, Downloads and the usual dev folders. The first run on a
+  // new PC does this by itself when nothing is open; this is the same thing on demand.
+  async function findProjects() {
+    try {
+      const r = await api.wsDiscover(true);
+      if (r.added) {
+        const list = applyRootPrefs(await api.wsRoots());
+        setRoots(list);
+        toast(`Opened ${r.added} project folder${r.added === 1 ? "" : "s"}`, "ok");
+      } else {
+        toast(r.found.length ? "Every project folder found is already open" : "No project folders found in the usual places", "ok");
+      }
+    } catch (e: any) { toast(e.message, "danger"); }
   }
   async function removeRoot(r: WorkspaceRoot) {
     try {
@@ -687,58 +1054,695 @@ export default function Workspace() {
     });
   }
 
-  // Resizing used to setState on EVERY pointermove, so each mouse pixel re-rendered the whole
-  // workspace (chat feed + Monaco + 3D view) — that was the drag lag. Now the drag writes the
-  // width straight to the DOM once per animation frame and commits ONE React update at the end.
-  // Pointer capture keeps events coming while the cursor is over the preview iframe / 3D canvas
-  // (those swallow window-level pointer events, which made the divider feel stuck).
-  function startResize(e: React.PointerEvent) {
-    e.preventDefault();
-    const bar = e.currentTarget as HTMLElement;
-    const rect = splitRef.current!.getBoundingClientRect();
-    const pane = editorPaneRef.current;
-    try { bar.setPointerCapture(e.pointerId); } catch { /* older engines */ }
-    setResizing(true);
-    let w = editorW;
-    let raf = 0;
-    const paint = () => { raf = 0; if (pane) pane.style.width = `${w}px`; };
-    const move = (ev: PointerEvent) => {
-      const raw = rect.right - ev.clientX;
-      // drag past the edge to collapse it away; otherwise a small floor so it can get properly
-      // narrow (the old 320px floor is why it wouldn't go smaller)
-      w = raw < 120 ? 0 : Math.max(160, Math.min(raw, rect.width - 220));
-      if (!raf) raf = requestAnimationFrame(paint);
-    };
-    const up = (ev: PointerEvent) => {
-      try { bar.releasePointerCapture(ev.pointerId); } catch { /* ignore */ }
-      bar.removeEventListener("pointermove", move);
-      bar.removeEventListener("pointerup", up);
-      bar.removeEventListener("lostpointercapture", up);
-      if (raf) cancelAnimationFrame(raf);
-      setResizing(false);
-      setEditorW(w);
-      localStorage.setItem("ws-editorW", String(w));
-    };
-    bar.addEventListener("pointermove", move);
-    bar.addEventListener("pointerup", up);
-    bar.addEventListener("lostpointercapture", up);
-  }
-
-  // double-click the divider: collapse the editor away / bring it back at a sane width
-  function toggleEditorPane() {
-    setEditorW((w) => {
-      const next = w > 0 ? 0 : Math.min(580, Math.max(320, Math.round(window.innerWidth * 0.4)));
-      localStorage.setItem("ws-editorW", String(next));
-      return next;
-    });
-  }
-
   const activeTab = tabs.find((t) => t.path === activePath) || null;
   const fileOpen = tabs.length > 0;
 
+  // ---- panes ---------------------------------------------------------------
+  // A pane is either an agent or a set of files. A file remembers a pane id, and a pane id that
+  // is no longer on the grid simply does not match, so the file shows up in the first pane that
+  // is — no cleanup pass, and nothing can end up in a pane that is not on screen.
+  const editorIds = layout.panes.filter((p) => p.kind !== "chat").map((p) => p.id);
+  const chatPanes = layout.panes.filter((p) => p.kind === "chat");
+  const chromeCli = cliAll || (chatPanes.length <= 1 && cliLook);
+
+  // Which project an agent pane holds.
+  //
+  // A pane with no `ref` FOLLOWS the rail — that is the single-agent workspace, unchanged: pick a
+  // project on the left and the one agent goes there. Naming a project pins the pane. The moment
+  // a second agent appears every pane is pinned (see `pinAll`), because two panes both following
+  // the rail would move together and there would be no way to hold two projects at once.
+  const rootOf = (pane: Pane): WorkspaceRoot | null =>
+    pane.ref ? (roots.find((r) => r.id === pane.ref) || null) : activeRoot;
+  const rootOfId = (paneId: string): WorkspaceRoot | null => {
+    const pane = layout.panes.find((p) => p.id === paneId);
+    return pane ? rootOf(pane) : null;
+  };
+  /** Every agent pane says which project it holds, so none of them is following the rail. */
+  const pinAll = (panes: Pane[]) => panes.map((p) =>
+    p.kind === "chat" && !p.ref ? { ...p, ref: rootOf(p)?.id || "" } : p);
+
+  /** Point one agent pane at a project. */
+  function retarget(paneId: string, root: WorkspaceRoot) {
+    setLayout({ ...layout, panes: pinAll(layout.panes).map((p) =>
+      p.id === paneId ? { ...p, ref: root.id } : p) });
+    setSess(paneId, { type: "live" });
+    setFocusPane(paneId);
+    setActiveRoot(root);
+  }
+  /** Watch ONE subagent in a pane of its own.
+   *
+   *  It takes the first pane that is not busy: a file pane with nothing in it, else the pane you
+   *  were last in, else a new pane made by growing the shape. Never an agent's pane — that is
+   *  somebody's running conversation. */
+  const openAgents = () => setAgentsPanel((v) => !v);
+
+  function openAgentPane(agentId: string) {
+    const spare = layout.panes.find((p) => p.kind === "editor" && !tabsIn(p.id).length)
+      || layout.panes.find((p) => p.kind === "editor" && p.id === focusPane)
+      || layout.panes.find((p) => p.kind === "editor");
+    if (!spare) {
+      // Every pane is taken. Grow rather than evict, then land in the pane that appears.
+      pick(GROW[presetId]);
+      setPendingAgent(agentId);
+      return;
+    }
+    setLayout({ ...layout, panes: layout.panes.map((p) =>
+      p.id === spare.id ? { ...p, kind: "agent" as const, ref: agentId } : p) });
+    setFocusPane(spare.id);
+    flash(spare.id);
+  }
+  /** An agent asked for while the grid was still growing. */
+  const [pendingAgent, setPendingAgent] = useState("");
+  // A command handed over from the chat box, waiting for the terminal to come up and type it.
+  const [handOff, setHandOff] = useState<Record<string, string>>({});
+  useEffect(() => {
+    if (!pendingAgent) return;
+    const spare = layout.panes.find((p) => p.kind === "editor" && !tabsIn(p.id).length);
+    if (!spare) return;
+    setPendingAgent("");
+    setLayout({ ...layout, panes: layout.panes.map((p) =>
+      p.id === spare.id ? { ...p, kind: "agent" as const, ref: pendingAgent } : p) });
+    setFocusPane(spare.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingAgent, layout.panes.length]);
+
+  /** Send a subagent more work.
+   *
+   *  Through the parent, not to the agent: the id is only meaningful to SendMessage, and
+   *  SendMessage is a tool the conversation holds, not an endpoint the Studio can call. */
+  function continueAgent(root: WorkspaceRoot | null, aid: string, text: string) {
+    if (!root?.id || !text.trim()) return;
+    const msg = `Use SendMessage with to: '${aid}' to continue that agent. Message:
+
+${text.trim()}`;
+    api.sessionSend(root.id, { message: msg, ...ccDefaults(root.id) })
+      .then((r) => { if (!r.ok) toast(r.error || "send failed", "danger"); })
+      .catch((e: any) => toast(e.message, "danger"));
+  }
+
+  /** Turn a spare pane into a second agent. */
+  function makeAgent(paneId: string) {
+    const target = activeRoot;
+    setLayout({ ...layout, panes: pinAll(layout.panes).map((p) =>
+      p.id === paneId ? { ...p, kind: "chat" as const, ref: target?.id || "" } : p) });
+    setSess(paneId, { type: "live" });
+    setFocusPane(paneId);
+  }
+  /** ...and back into a place for files. Never the last one — a workspace with no agent in it
+   *  has no way to get one back. */
+  function closeAgent(paneId: string) {
+    if (chatPanes.length < 2) return;
+    setLayout({ ...layout, panes: layout.panes.map((p) =>
+      p.id === paneId ? { ...p, kind: "editor" as const, ref: undefined } : p) });
+  }
+  /** Picking a project in the rail.
+   *
+   *  If it is ALREADY in a pane, this is "show me that one" — go to it. Filling the focused pane
+   *  instead would put the same project on screen twice and quietly take away whatever that pane
+   *  was holding, which is not what clicking a thing you can already see should ever mean.
+   *
+   *  Otherwise it fills the pane you were last in — which, with one agent on screen, is the only
+   *  pane there is, so this is exactly what it always did.
+   *
+   *  Dragging is left alone: that gesture names a pane out loud, so it is obeyed even when it
+   *  means having one project open twice. */
+  function openInPane(r: WorkspaceRoot) {
+    const already = chatPanes.find((p) => rootOf(p)?.id === r.id);
+    if (already) {
+      setFocusPane(already.id);
+      setActiveRoot(r);
+      // Full screen on some other pane: stay full screen, on this one.
+      if (maxPane && maxPane !== already.id) setMaxPane(already.id);
+      flash(already.id);
+      return;
+    }
+    const target = chatPanes.find((p) => p.id === focusPane) || chatPanes[0];
+    if (target) retarget(target.id, r);
+    else setActiveRoot(r);
+  }
+  const homeOf = (path: string) => {
+    const want = tabPane[path];
+    return want && editorIds.includes(want) ? want : (editorIds[0] || "");
+  };
+  const tabsIn = (paneId: string) => tabs.filter((t) => homeOf(t.path) === paneId);
+  const activeIn = (paneId: string) => {
+    const mine = tabsIn(paneId);
+    return mine.find((t) => t.path === paneFocus[paneId]) || mine[mine.length - 1] || null;
+  };
+  /** Send a newly opened file to the pane you were last working in. */
+  function landIn(path: string) {
+    const target = focusPane && editorIds.includes(focusPane) ? focusPane : editorIds[0];
+    if (target) setTabPane((m) => ({ ...m, [path]: target }));
+  }
+  function focusTab(paneId: string, path: string) {
+    setPaneFocus((m) => ({ ...m, [paneId]: path }));
+    setActivePath(path);
+    setFocusPane(paneId);
+  }
+  /** Drag a tab into another pane — the whole point of the grid: an image or a rendered page,
+   *  in the middle, at a size you can actually judge, with the chat still beside it. */
+  function moveTab(path: string, paneId: string) {
+    if (!paneId || homeOf(path) === paneId) return;
+    setTabPane((m) => ({ ...m, [path]: paneId }));
+    focusTab(paneId, path);
+  }
+
+  // The shape on screen is the shape you picked. It used to be derived — an empty file pane was
+  // hidden and its room given to the agent — and that quietly made the second agent unreachable:
+  // choosing "Two" with no file open still drew one pane, so the "open a project here" button
+  // inside the empty one could never be clicked. Closing the last file is now an ACTION that
+  // shrinks the shape (below), not a rule that hides a pane you asked for.
+  //
+  // Opening a file with nowhere to put it grows the shape instead of taking a pane, because a
+  // pane that is an agent is somebody's running conversation. `lastShape` carries the room you
+  // had back across the round trip.
+  useEffect(() => {
+    if (!fileOpen || editorIds.length) return;
+    const back = lastShape.current;
+    lastShape.current = null;
+    pick(back && paneCount(back) > paneCount(presetId) ? back : GROW[presetId]);
+  }, [fileOpen, editorIds.length, presetId, pick]);
+
+  /** The grip and the full-screen button every pane carries, plus the drop that trades two
+   *  panes' places. Only their grid lines are exchanged, so both keep everything they hold. */
+  function paneChrome(pane: Pane, isMax: boolean, toggleMax: () => void) {
+    return (
+      <span className="flex items-center gap-0.5 shrink-0 pl-1 pr-1">
+        <span draggable
+          onDragStart={(e) => { e.dataTransfer.setData(PANE_DND, pane.id); e.dataTransfer.effectAllowed = "move"; }}
+          className="p-0.5 rounded text-muted/50 hover:text-brand cursor-grab active:cursor-grabbing"
+          title="Drag onto another pane to trade places">
+          <GripVertical size={12} />
+        </span>
+        <button onClick={toggleMax} className="p-0.5 rounded text-muted/50 hover:text-brand"
+          title={isMax ? "Back to the layout" : "Fill the window with this pane"}>
+          {isMax ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+        </button>
+      </span>
+    );
+  }
+  // `getData` is unreadable during a dragover, but `types` is — which is how a pane knows to
+  // light up for a project or a file tab without being told which one until the drop.
+  const paneOver = (paneId: string, takesTabs: boolean) => (e: React.DragEvent) => {
+    const t = e.dataTransfer.types;
+    if (!(t.includes(PANE_DND) || t.includes(ROOT_DND) || (takesTabs && t.includes(TAB_DND)))) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    // dragover fires many times a second; only ever set state when it actually changed.
+    setDropHint((h) => (h === paneId ? h : paneId));
+  };
+  const paneLeave = (e: React.DragEvent) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node)) setDropHint("");
+  };
+  const paneDrop = (paneId: string, takesTabs: boolean) => (e: React.DragEvent) => {
+    setDropHint("");
+    const path = e.dataTransfer.getData(ROOT_DND);
+    if (path) {
+      e.preventDefault(); e.stopPropagation();
+      const r = roots.find((x) => wsNorm(x.path) === wsNorm(path));
+      if (r) dropProjectInto(paneId, r);
+      setRootDrag(null);
+      return;
+    }
+    const tab = takesTabs ? e.dataTransfer.getData(TAB_DND) : "";
+    if (tab) { e.preventDefault(); e.stopPropagation(); moveTab(tab, paneId); return; }
+    const other = e.dataTransfer.getData(PANE_DND);
+    if (other) { e.preventDefault(); e.stopPropagation(); trade(other, paneId); }
+  };
+
+  /** Drop a project into a pane: that pane becomes its agent.
+   *
+   *  One write, not "make it an agent" followed by "point it at the project" — two calls in a row
+   *  would both read the same stale layout and the second would undo the first. A pane that was
+   *  holding files loses them here, and they reappear the moment the grow rule gives them a pane
+   *  of their own, so nothing is dropped on the floor. */
+  function dropProjectInto(paneId: string, root: WorkspaceRoot) {
+    setLayout({ ...layout, panes: pinAll(layout.panes).map((p) =>
+      p.id === paneId ? { ...p, kind: "chat" as const, ref: root.id } : p) });
+    setSess(paneId, { type: "live" });
+    setFocusPane(paneId);
+    setActiveRoot(root);
+  }
+
+  /** The wash over a pane: "drop it here" while dragging, and a fading ring when a click sent
+   *  you to a pane you already had. Both pane kinds wear it. */
+  function dropVeil(paneId: string) {
+    if (dropHint !== paneId) {
+      if (flashPane !== paneId) return null;
+      return <div className="pane-flash absolute inset-0 z-30 pointer-events-none ring-2 ring-inset ring-brand" />;
+    }
+    return (
+      <div className="absolute inset-0 z-30 pointer-events-none flex items-center justify-center
+        ring-2 ring-inset ring-brand/70 bg-brand/10">
+        {rootDrag && (
+          <span className="px-3 py-1.5 rounded-md bg-panel border border-brand/50 text-brand text-xs font-medium shadow-card flex items-center gap-1.5">
+            <Folder size={13} /> open {rootDrag.name} here
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  /** One project's agent: its conversation, or — when a CLI has been opened for that project —
+   *  that terminal. A pane like any other, which is what lets two projects sit side by side. */
+  function chatPane(pane: Pane, isMax: boolean, toggleMax: () => void) {
+    const root = rootOf(pane);
+    const rid = root?.id || "";
+    const feed = feedOf(root);
+    const term = termOf(rid);
+    const mode = sessOf(pane.id);
+    const git = root ? gitInfo[wsNorm(root.path)] : undefined;
+    const served = servedUrls[rid] || "";
+    const pages = entriesFor[rid] || [];
+    const focused = focusPane === pane.id && chatPanes.length > 1;
+    const cli = cliOf(rid);
+    return (
+      <div className="relative flex-1 min-h-0 flex flex-col bg-bg text-text"
+        data-skin={cli ? "cli" : undefined}
+        onMouseDownCapture={() => {
+          setFocusPane(pane.id);
+          if (root && root.id !== activeRoot?.id) setActiveRoot(root);
+        }}
+        // The whole pane is the target for a project, not only its header — you are aiming at
+        // the agent you want replaced, and that is the big rectangle, not the 32px bar on top.
+        onDragOver={paneOver(pane.id, false)} onDragLeave={paneLeave} onDrop={paneDrop(pane.id, false)}>
+        {dropVeil(pane.id)}
+        <div className="pane-head h-8 shrink-0 bg-panel border-b border-line flex items-center px-2 text-xs">
+          {/* Two groups, not one flat row. The left one is squeezed and clipped; the right one
+              never is. Flat, the row grew straight past the pane and painted the localhost chip
+              on top of the file beside it — a pane has to end where its cell ends.
+              `pane-head` is a CSS container: the [data-opt] items below drop out in order as the
+              pane gets narrow, so six panes across still leaves a readable header in each. */}
+          <div className="pane-head-left flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
+            {/* Which project this agent is in, and the way to change it. It replaces the words
+                "Claude Code", which said nothing the model badge beside it does not say better —
+                and with two agents on screen the project is the one thing you cannot work
+                without. It lights up when it is the pane the explorer is following. */}
+            <button
+              onClick={(ev) => {
+                const r = ev.currentTarget.getBoundingClientRect();
+                setProjMenu((v) => v && v.pane === pane.id ? null : {
+                  left: Math.max(8, Math.min(r.left, window.innerWidth - 272)),
+                  top: r.bottom + 4, pane: pane.id,
+                });
+              }}
+              title={root ? `${root.path}\nClick to hold a different project in this pane`
+                          : "Pick a project for this pane"}
+              className={cls("shrink-0 flex items-center gap-1 px-1.5 h-5 rounded border font-medium",
+                focused ? "border-brand/60 bg-brand/10 text-brand"
+                        : "border-line bg-panel2/60 text-text/80 hover:text-brand hover:border-brand/50")}>
+              <Folder size={11} className={cls("shrink-0", focused ? "text-brand" : "text-warn")} />
+              <span className="truncate max-w-[8rem]">{root?.name || "pick a project"}</span>
+              <ChevronDown size={10} className="shrink-0 opacity-60" />
+            </button>
+            {rid && <ModelBadge projectId={feed} cli={cli} />}
+            {/* Goes before the branch does. Which branch an agent is on is the thing you cannot
+                afford to be wrong about with two of them side by side; which saved conversation
+                it is on, you rarely change. */}
+            {root && (
+              <span data-opt="3" className="min-w-0">
+                <ConversationControl root={root} mode={mode} setMode={(m) => setSess(pane.id, m)} />
+              </span>
+            )}
+            {/* feed (not root.id) so the working indicator tracks the SAME session the feed
+                renders — in Kimi mode they are different universes. First to go when narrow:
+                the feed shows the same running row at its foot. */}
+            {rid && <span data-opt="1"><WorkingPulse projectId={feed} className="ml-0.5" /></span>}
+            {root && (
+              <div data-opt="2" className="relative shrink-0 flex items-center">
+                <button className="pl-1.5 pr-1 h-5 rounded-l border border-r-0 border-line bg-panel2/60 text-[10px] font-mono text-muted hover:text-brand hover:border-brand/50 flex items-center gap-1"
+                  title={`Open this project's app in Chrome. A running dev server is preferred, otherwise the newest built page.${served ? `\nLast: ${served}` : ""}`}
+                  onClick={() => openInBrowser(root)}>
+                  {devBusyFor[rid] ? <Loader2 size={11} className="animate-spin" /> : <Globe size={11} />}
+                  {served ? served.replace(/^https?:\/\//, "").replace(/\/$/, "") : "localhost"}
+                </button>
+                <button className="px-1 h-5 rounded-r border border-line bg-panel2/60 text-muted hover:text-brand hover:border-brand/50"
+                  title="Other pages in this project"
+                  onClick={(ev) => {
+                    const r = (ev.currentTarget.parentElement as HTMLElement).getBoundingClientRect();
+                    setEntryMenu((v) => v && v.pane === pane.id ? null : {
+                      left: Math.max(8, Math.min(r.left, window.innerWidth - 424)),
+                      top: r.bottom + 4, pane: pane.id,
+                    });
+                  }}>
+                  <ChevronDown size={10} />
+                </button>
+                {entryMenu?.pane === pane.id && (
+                  <>
+                    <div className="fixed inset-0 z-[60]" onClick={() => setEntryMenu(null)} />
+                    <div className="fixed z-[61] card p-1 w-[26rem] max-h-80 overflow-auto shadow-card"
+                      style={{ left: entryMenu.left, top: entryMenu.top }}>
+                      <div className="px-2 py-1 text-[10px] uppercase tracking-wide text-muted">
+                        Pages in {root.name}
+                      </div>
+                      {!pages.length && <div className="px-2 py-2 text-xs text-muted">No page found in this project.</div>}
+                      {pages.map((e, i) => (
+                        <button key={e.path} onClick={() => openEntry(root, e)}
+                          className="w-full text-left px-2 py-1.5 rounded hover:bg-panel2 flex items-center gap-2">
+                          <span className={cls("w-1.5 h-1.5 rounded-full shrink-0",
+                            e.dev?.url ? "bg-ok" : e.stale ? "bg-warn" : "bg-muted/40")} />
+                          <span className="min-w-0 flex-1">
+                            <span className="text-xs font-mono truncate block">{e.rel}</span>
+                            <span className="text-[10px] text-muted">
+                              {e.dev?.url ? `live dev server · ${e.dev.url.replace(/^https?:\/\//, "")}`
+                                : `${e.built ? "built" : "page"} · ${timeAgo(e.mtime)}${e.stale ? " · older than your code" : ""}`}
+                            </span>
+                          </span>
+                          {i === 0 && <span className="text-[9px] text-brand shrink-0">default</span>}
+                        </button>
+                      ))}
+                      {pages.some((e) => e.dev?.script && !e.dev?.url) && <div className="h-px bg-line my-1" />}
+                      {pages.filter((e) => e.dev?.script && !e.dev?.url).map((e) => (
+                        <button key={`dev-${e.project}`} onClick={() => startDev(root, e)}
+                          className="w-full text-left px-2 py-1.5 rounded hover:bg-panel2 flex items-center gap-2 text-xs">
+                          <Play size={11} className="text-ok shrink-0" />
+                          Start dev server — <span className="font-mono">npm run {e.dev.script}</span> in {e.project_name}
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+            {/* Source control for whatever this pane holds — a project, a worktree or a scoped
+                subfolder. It shows the branch because that is the thing you most need to be sure
+                of before you commit, and a dot when there is uncommitted work. */}
+            {root && git?.is_repo && (
+              <button data-opt="4" className={cls("shrink-0 flex items-center gap-1 px-1.5 h-5 rounded border text-[10px] font-mono",
+                cli ? "border-transparent text-muted hover:text-brand"
+                        : "border-line bg-panel2/60 text-muted hover:text-brand hover:border-brand/50")}
+                title={`Source control · on branch ${git.branch || "?"}${git.dirty ? " · uncommitted changes" : ""}`}
+                onClick={() => setGitFor(root)}>
+                <GitBranch size={11} />
+                <span className="truncate max-w-[7rem]">{git.branch || "git"}</span>
+                {git.dirty && <span className="h-1.5 w-1.5 rounded-full bg-warn shrink-0" />}
+              </button>
+            )}
+          </div>
+          <div className="flex items-center shrink-0 pl-1">
+            {rid && !term && <span data-opt="1"><SpeedMeter projectId={feed} cli={cli} /></span>}
+            {rid && !term && <ContextMeter projectId={feed} className="ml-1" onCompact={() => compactNow(root)} refreshSignal={ctxNonce} cli={cli} />}
+            <PresetButton current={presetId} onPick={pick} className="ml-1" />
+            {paneChrome(pane, isMax, toggleMax)}
+          </div>
+        </div>
+        {!root ? (
+          // A pane that names a project which is no longer open. Offer the list rather than an
+          // apology — the fix is one click and it is the same click the chip above would give.
+          <div className="flex-1 min-h-0 overflow-auto p-3">
+            <div className="text-xs text-muted mb-2">Pick a project for this pane:</div>
+            <div className="space-y-0.5">
+              {roots.map((r) => (
+                <button key={r.path} onClick={() => retarget(pane.id, r)}
+                  className="w-full text-left px-2 py-1.5 rounded hover:bg-panel2 flex items-center gap-2 text-xs">
+                  <Folder size={13} className="text-warn shrink-0" />
+                  <span className="truncate flex-1">{r.name}</span>
+                </button>
+              ))}
+              <button onClick={openFolder}
+                className="w-full text-left px-2 py-1.5 rounded hover:bg-panel2 flex items-center gap-2 text-xs text-brand">
+                <FolderOpen size={13} /> Open a folder…
+              </button>
+              <button onClick={findProjects} title="Open every folder on this PC that looks like a project"
+                className="w-full text-left px-2 py-1.5 rounded hover:bg-panel2 flex items-center gap-2 text-xs text-brand">
+                <Search size={13} /> Find my projects…
+              </button>
+            </div>
+          </div>
+        ) : term ? (
+          // The pane BECOMES the agent: its own terminal, its own interface, no composer.
+          // Nothing in there can reach the transcript or the send path, which is why a new
+          // CLI can be added without any risk at all to the Claude chat.
+          // Claude Code gets the project id as well: that turns "open a terminal" into
+          // "open THIS conversation in a terminal". Every other CLI has no session of ours
+          // to resume, so they keep starting fresh.
+          <Suspense fallback={<PaneLoading label="starting the terminal…" />}>
+          <AgentTerminal embedded agentId={term} cwd={root.path} onExit={() => backToChat(root)}
+            typeOnReady={handOff[rid] || ""}
+            onTyped={() => setHandOff((h) => { const n = { ...h }; delete n[rid]; return n; })}
+            resumeProjectId={term === "claude" ? root.id : undefined}
+            resumeSession={mode.type === "session" ? mode.id : ""}
+            resumeFresh={mode.type === "new"} />
+          </Suspense>
+        ) : (
+          <>
+            <SessionFeed id={feed} rootPath={root.path} active fast font={wsFont} cliLook={cli}
+              onAnswer={(t) => answerQuestion(pane.id, root, t)}
+              onOpenAgent={openAgentPane}
+              session={mode.type === "session" ? mode.id : ""} fresh={mode.type === "new"} />
+            <ChatComposer projectId={root.id} rootPath={root.path} rootName={root.name} variant="panel"
+              cliLook={cli}
+              session={mode.type === "session" ? mode.id : ""} newSession={mode.type === "new"}
+              onSent={() => setSess(pane.id, { type: "live" })}
+              onClear={() => setSess(pane.id, { type: "new" })}
+              onTerminalCommand={(cmd) => {
+                // Same conversation, real interface. The terminal handoff already moves the
+                // session across; all this adds is the command, typed on arrival.
+                setHandOff((h) => ({ ...h, [rid]: cmd + ENTER }));
+                localStorage.setItem(`cc-agent:${rid}`, "term:claude");
+                localStorage.setItem("cc-agent", "term:claude");
+                window.dispatchEvent(new Event("cc-agent"));
+                setAgentTick((n) => n + 1);
+                toast("Opening the real CLI — /subtask does not run in the chat stream.", "info");
+              }} />
+          </>
+        )}
+      </div>
+    );
+  }
+
+  /** One subagent, live. */
+  function agentPane(pane: Pane, isMax: boolean, toggleMax: () => void) {
+    const root = activeRoot;
+    return (
+      <div className="relative flex-1 min-h-0 flex flex-col"
+        onMouseDownCapture={() => setFocusPane(pane.id)}
+        onDragOver={paneOver(pane.id, false)} onDragLeave={paneLeave} onDrop={paneDrop(pane.id, false)}>
+        {dropVeil(pane.id)}
+        <div className="absolute top-1 right-1 z-20 flex items-center bg-panel/80 rounded">
+          {paneChrome(pane, isMax, toggleMax)}
+        </div>
+        <SubAgentPanel projectId={feedOf(root)} agentId={pane.ref || ""} cli={cliOf(root?.id || "")}
+          onClose={() => setLayout({ ...layout, panes: layout.panes.map((p) =>
+            p.id === pane.id ? { ...p, kind: "editor" as const, ref: undefined } : p) })}
+          onContinue={(aid, text) => continueAgent(root, aid, text)} />
+      </div>
+    );
+  }
+
+  /** One pane's worth of open files: its own tabs, its own toolbar, its own content. */
+  function filePane(pane: Pane, isMax: boolean, toggleMax: () => void) {
+    const mine = tabsIn(pane.id);
+    const tab = activeIn(pane.id);
+    return (
+      <div className="relative flex-1 min-h-0 flex flex-col"
+        onMouseDownCapture={() => setFocusPane(pane.id)}
+        onDragOver={paneOver(pane.id, true)} onDragLeave={paneLeave} onDrop={paneDrop(pane.id, true)}>
+        {dropVeil(pane.id)}
+        <div className="h-8 shrink-0 bg-panel border-b border-line flex items-stretch">
+          {/* only the TABS scroll — Save / Close all stay pinned on the right, so they
+              never scroll out of reach when many files are open */}
+          <div className="flex items-stretch overflow-x-auto no-scrollbar flex-1 min-w-0">
+            {mine.map((t) => (
+              <div key={t.path} draggable
+                onDragStart={(e) => { e.dataTransfer.setData(TAB_DND, t.path); e.dataTransfer.effectAllowed = "move"; }}
+                title={`${t.path}\ndrag onto another pane to open it there`}
+                /* The rail on the left says which file this pane is showing. Bright on the one
+                   you are reading, dim on the rest — the same two-tone rail the feed uses for a
+                   prompt against an answer, so "this is the live one" reads the same way twice. */
+                className={cls("group flex items-center gap-1.5 px-3 border-r border-line border-l-2 cursor-pointer text-xs whitespace-nowrap",
+                  tab?.path === t.path
+                    ? "bg-bg text-text border-l-brand"
+                    : "bg-panel text-muted hover:text-text border-l-brand/25")}
+                onClick={() => focusTab(pane.id, t.path)}>
+                {t.kind === "image" ? <ImageIcon size={12} /> : t.kind === "model" ? <Box size={12} /> : t.kind === "todos" ? <ListChecks size={12} /> : t.kind === "prompts" ? <History size={12} /> : t.kind === "checkpoints" ? <RotateCcw size={12} /> : t.kind === "skills" ? <Wand2 size={12} /> : <FileIcon size={12} />}
+                {t.name}{t.dirty && <span className="text-warn">●</span>}
+                {t.diskChanged && <span className="text-accent" title="changed on disk">↻</span>}
+                <button className="opacity-0 group-hover:opacity-100 hover:text-danger" onClick={(e) => { e.stopPropagation(); closeTab(t.path); }}><X size={12} /></button>
+              </div>
+            ))}
+            {!mine.length && (
+              <span className="self-center pl-2 flex items-center gap-2 text-[11px] text-muted/60 whitespace-nowrap">
+                empty
+                <button onClick={() => makeAgent(pane.id)}
+                  title="Run a second agent here, on a project of its own"
+                  className="px-1.5 py-0.5 rounded border border-line text-muted hover:text-brand hover:border-brand/50 flex items-center gap-1">
+                  <Sparkles size={10} /> open a project here
+                </button>
+              </span>
+            )}
+          </div>
+          <div className="flex items-center shrink-0 border-l border-line bg-panel">
+            {tab?.previewable && (
+              <>
+                <button className={cls("px-2.5 text-xs flex items-center gap-1", previewOn[tab.path] ? "text-brand" : "text-muted hover:text-text")}
+                  title={previewOn[tab.path] ? "Show the source" : "Render this page (served over http, so ES modules and relative files work)"}
+                  onClick={() => setPreviewOn((m) => ({ ...m, [tab.path]: !m[tab.path] }))}>
+                  {previewOn[tab.path] ? <><Code2 size={13} /> Code</> : <><Eye size={13} /> Preview</>}
+                </button>
+                {previewOn[tab.path] && (
+                  <button className="px-2 text-xs text-muted hover:text-text border-l border-line" title="Reload the preview"
+                    onClick={() => setPreviewNonce((n) => n + 1)}><RefreshCw size={13} /></button>
+                )}
+              </>
+            )}
+            {tab?.kind === "text" && (
+              <button className="px-3 text-xs text-muted hover:text-text flex items-center gap-1"
+                onClick={() => saveTab(tab.path)} title="Save (Ctrl+S)"><Save size={13} /> Save</button>
+            )}
+            {mine.length > 1 && (
+              <button className="px-2.5 text-xs text-muted hover:text-danger flex items-center gap-1 border-l border-line"
+                onClick={() => closeAllIn(pane.id)} title="Close every file in this pane"><X size={13} /> Close all</button>
+            )}
+            {paneChrome(pane, isMax, toggleMax)}
+          </div>
+        </div>
+        <div className="flex-1 min-h-0 bg-bg flex flex-col">
+          {tab?.diskChanged && (
+            <div className="shrink-0 bg-warn/15 border-b border-warn/40 text-xs px-3 py-1 flex items-center gap-2">
+              <span className="text-warn">Changed on disk (e.g. saved in VS Code).</span>
+              <button className="underline hover:text-text" onClick={() => reloadFromDisk(tab.path)}>Reload from disk</button>
+              <span className="text-muted/60">· or keep editing to overwrite on save</span>
+            </div>
+          )}
+          <div className="flex-1 min-h-0">{paneBody(tab, pane.id)}</div>
+        </div>
+      </div>
+    );
+  }
+
+  /** What one open file looks like. */
+  function paneBody(tab: OpenTab | null, paneId: string) {
+    if (!tab) {
+      return (
+        <div className="h-full flex flex-col items-center justify-center gap-2 text-center text-xs text-muted/50 px-4">
+          <span>Nothing open here.<br />Drag a file tab in, or open a file from the explorer.</span>
+          <button onClick={() => makeAgent(paneId)}
+            className="mt-1 px-2 py-1 rounded border border-line text-muted hover:text-brand hover:border-brand/50 flex items-center gap-1.5">
+            <Sparkles size={12} /> or run a second agent here
+          </button>
+        </div>
+      );
+    }
+    /* preview wins over every kind — a too-large HTML has no editor to fall back to, and
+       serving it over http never needed to read the file in the first place */
+    if (tab.previewable && previewOn[tab.path]) return <HtmlPreview path={tab.path} nonce={previewNonce} />;
+    if (tab.kind === "prompts") return activeRoot ? <PromptHistory root={activeRoot} /> : null;
+    if (tab.kind === "checkpoints") return activeRoot ? <CheckpointsPanel root={activeRoot} /> : null;
+    if (tab.kind === "skills") return activeRoot ? <SkillsPanel root={activeRoot} /> : null;
+    if (tab.kind === "todos") return <TodosPanel projectId={feedId} />;
+    if (tab.kind === "model") {
+      return (
+        <div className="h-full p-3">
+          {/* .obj/.stl/.ply aren't glTF — serve them through the converter endpoint */}
+          <Suspense fallback={<PaneLoading label="loading the 3D view…" />}>
+            <ModelViewer src={tab.convert ? api.wsModel(tab.path) : api.wsRaw(tab.path)} className="h-full w-full" />
+          </Suspense>
+        </div>
+      );
+    }
+    if (tab.kind === "image") {
+      return (
+        <div className="h-full overflow-auto flex items-center justify-center p-4"
+          style={{ backgroundImage: "repeating-conic-gradient(#1a1e2b 0% 25%, #13161f 0% 50%)", backgroundSize: "24px 24px" }}>
+          <img src={api.wsRaw(tab.path)} className="max-w-full max-h-full object-contain" />
+        </div>
+      );
+    }
+    if (tab.kind === "text") {
+      return (
+        <Suspense fallback={<PaneLoading label="loading the editor…" />}>
+          <CodeEditor value={tab.text}
+            ext={tab.name.includes(".") ? tab.name.split(".").pop() : ""}
+            onChange={(v) => setTabText(tab.path, v)}
+            onSave={() => saveTab(tab.path)} />
+        </Suspense>
+      );
+    }
+    return (
+      <div className="h-full flex items-center justify-center text-muted text-sm">
+        {tab.kind === "toobig" ? "File too large to open here." : "Binary file — not shown."}
+      </div>
+    );
+  }
+
   return (
-    <div className="h-full flex flex-col bg-bg text-text text-sm">
+    // data-skin here, not on <html>: the console palette and face cascade down this pane only.
+    <div data-skin={chromeCli ? "cli" : undefined} className="h-full flex flex-col bg-bg text-text text-sm">
+      {gitFor && (
+        <GitPanel path={gitFor.path} name={gitFor.name}
+          onClose={() => { setGitFor(null); loadGitMap(); }} />
+      )}
+      {wtFor && (
+        <WorktreeDialog project={wtFor} onClose={() => setWtFor(null)}
+          onCreated={async (path, name) => {
+            setWtFor(null);
+            try {
+              const list = applyRootPrefs(await api.wsRoots());
+              setRoots(list);
+              loadGitMap();
+              // Land in it. Making a worktree and being left in the old one is a step you would
+              // then have to take by hand every single time.
+              const made = list.find((x) => wsNorm(x.path) === wsNorm(path));
+              if (made) openInPane(made);
+              toast(`Worktree "${name}" created — it has its own session`, "ok");
+            } catch (e: any) {
+              toast(`Created at ${path}, but the list did not refresh: ${e.message}`, "warn");
+            }
+          }} />
+      )}
       {ask && <InputModal {...ask} onClose={() => setAsk(null)} />}
+      {/* Which project an agent pane holds. Rendered here rather than inside the pane so it can
+          hang below a header that clips, and so only one is ever open. */}
+      {projMenu && (() => {
+        const pane = layout.panes.find((p) => p.id === projMenu.pane);
+        const cur = pane ? rootOf(pane) : null;
+        return (
+          <>
+            <div className="fixed inset-0 z-[88]" onClick={() => setProjMenu(null)}
+              onContextMenu={(e) => { e.preventDefault(); setProjMenu(null); }} />
+            <div className="fixed z-[89] card p-1 w-64 max-h-[70vh] overflow-auto shadow-card text-xs"
+              style={{ left: projMenu.left, top: projMenu.top }}>
+              <div className="px-2 py-1 text-[10px] uppercase tracking-wide text-muted">
+                Project in this pane
+              </div>
+              {roots.map((r) => {
+                const st = wsStatus(r.id);
+                return (
+                  <button key={r.path} title={r.path}
+                    onClick={() => { retarget(projMenu.pane, r); setProjMenu(null); }}
+                    className={cls("w-full text-left px-2 py-1.5 rounded hover:bg-panel2 flex items-center gap-2",
+                      cur?.id === r.id && "bg-panel2 ring-1 ring-brand/40")}>
+                    <Folder size={12} className="text-warn shrink-0" />
+                    <span className="truncate flex-1">{r.name}</span>
+                    {st === "working"
+                      ? <Loader2 size={11} className="animate-spin text-brand shrink-0" />
+                      : st === "done" ? <Check size={11} className="text-ok shrink-0" /> : null}
+                  </button>
+                );
+              })}
+              <div className="h-px bg-line my-1" />
+              <button onClick={() => { setProjMenu(null); openFolder(); }}
+                className="w-full text-left px-2 py-1.5 rounded hover:bg-panel2 flex items-center gap-2 text-brand">
+                <FolderOpen size={12} /> Open a folder…
+              </button>
+              <button onClick={() => { setProjMenu(null); findProjects(); }} title="Open every folder on this PC that looks like a project"
+                className="w-full text-left px-2 py-1.5 rounded hover:bg-panel2 flex items-center gap-2 text-brand">
+                <Search size={12} /> Find my projects…
+              </button>
+              {chatPanes.length > 1 && (
+                <button onClick={() => { closeAgent(projMenu.pane); setProjMenu(null); }}
+                  className="w-full text-left px-2 py-1.5 rounded hover:bg-danger/10 flex items-center gap-2 text-danger">
+                  <X size={12} /> Close this agent
+                </button>
+              )}
+              <div className="px-2 pt-1 pb-0.5 text-[10px] text-muted/60">
+                Each pane runs its own agent, in its own project.
+              </div>
+            </div>
+          </>
+        );
+      })()}
       {menu && (() => {
         const e = menu.entry;
         const isRoot = !!menu.isRoot;
@@ -755,9 +1759,54 @@ export default function Workspace() {
           ]),
           ...(clip ? [{ label: `Paste "${clip.name}"`, icon: ClipboardPaste, on: () => ctxPaste(destDir) }] : []),
           { label: "Copy Path", icon: Copy, on: () => { navigator.clipboard?.writeText(e.path); toast("Path copied", "info"); } },
+          // A folder INSIDE a project, opened as its own workspace: same files, same branch, but
+          // an agent sent there reads that folder instead of the whole repo. That is the cheap
+          // half of isolation — no checkout, no branch, just a smaller world to read.
+          ...(e.is_dir && !isRoot ? [{
+            label: "Open as its own workspace", icon: FolderOpen,
+            on: async () => {
+              try {
+                const r = await api.wsAddRoot(e.path);
+                setRoots((rs) => rs.some((x) => wsNorm(x.path) === wsNorm(r.path)) ? rs : [...rs, r]);
+                loadGitMap();
+                openInPane(r);
+                toast(`"${r.name}" opened as a workspace — an agent here reads only this folder`, "ok");
+              } catch (err: any) { toast(`Could not open it: ${err.message}`, "danger"); }
+            },
+          }] : []),
           ...(isRoot ? (() => {
-            const root = roots.find((r) => wsNorm(r.path) === wsNorm(e.path));
+            const root = gitRoots.find((r) => wsNorm(r.path) === wsNorm(e.path));
             return [
+              ...(root?.is_repo ? [{
+                label: "New worktree…", icon: GitBranch, on: () => root && setWtFor(root),
+              }] : []),
+              ...(root?.kind === "worktree" ? [{
+                label: `Delete this worktree (${root.branch})`, icon: Trash2, danger: true,
+                on: async () => {
+                  const r = await api.wtRemove({ path: root.path }).catch((x) => ({ ok: false, error: String(x?.message || x) } as any));
+                  if (r.ok) {
+                    setRoots((rs) => rs.filter((x) => wsNorm(x.path) !== wsNorm(root.path)));
+                    if (activeRoot && wsNorm(activeRoot.path) === wsNorm(root.path)) setActiveRoot(null);
+                    loadGitMap();
+                    toast(`Worktree removed · branch "${root.branch}" kept`, "ok");
+                  } else if (r.dirty) {
+                    // Never delete uncommitted work on a single click.
+                    setAsk({
+                      title: `"${root.name}" has uncommitted changes`,
+                      placeholder: 'type DELETE to remove it anyway',
+                      initial: "",
+                      resolve: async (v: string | null) => {
+                        if ((v || "").trim().toUpperCase() !== "DELETE") { toast("Left alone.", "info"); return; }
+                        const f = await api.wtRemove({ path: root.path, force: true }).catch(() => ({ ok: false } as any));
+                        if (f.ok) {
+                          setRoots((rs) => rs.filter((x) => wsNorm(x.path) !== wsNorm(root.path)));
+                          loadGitMap(); toast("Worktree removed.", "ok");
+                        } else toast("Could not remove it.", "danger");
+                      },
+                    });
+                  } else toast(r.error || "Could not remove it.", "danger");
+                },
+              }] : []),
               { label: "Open in new window", icon: AppWindow, on: () => detachWorkspace(e.path) },
               ...(root ? [{ label: pinned.includes(wsNorm(root.path)) ? "Unpin from quick list" : "Pin to quick list", icon: Pin, on: () => togglePin(root) }] : []),
               ...(root ? [{ label: "Rename project…", icon: Pencil, on: () => renameRoot(root) }] : []),
@@ -788,10 +1837,10 @@ export default function Workspace() {
           </>
         );
       })()}
-      <UsageLimitsBar />
+      <UsageLimitsBar cli={chromeCli} />
       <div className="flex-1 flex min-h-0">
         {/* activity bar */}
-        <div className="w-11 shrink-0 bg-panel border-r border-line flex flex-col items-center py-2 gap-1 select-none">
+        <div className="w-11 shrink-0 bg-panel border-r border-line flex flex-col items-center py-2 gap-1 select-none relative">
           <button className={cls("p-2 rounded", showExplorer ? "text-brand bg-panel2" : "text-muted hover:text-text")} title="Toggle the file explorer" onClick={toggleExplorer}><FolderTree size={20} /></button>
           {/* Phases — the TodoWrite plan behind the "3/9" counter. The badge shows it without opening. */}
           <button className={cls("p-2 rounded relative", todoCount ? "text-brand hover:text-brand-600" : "text-muted hover:text-text")}
@@ -807,8 +1856,119 @@ export default function Workspace() {
           <button className="p-2 rounded text-muted hover:text-text" title="Prompt history — list of every prompt you sent (click to jump the feed)" onClick={openPrompts}><History size={20} /></button>
           <button className="p-2 rounded text-muted hover:text-text" title="Checkpoints — review & undo what Claude changed" onClick={openCheckpoints}><RotateCcw size={20} /></button>
           <button className="p-2 rounded text-muted hover:text-text" title="Skills — enable/disable Claude skills (game-dev, UI/UX…)" onClick={openSkills}><Wand2 size={20} /></button>
-          <button className="p-2 rounded text-muted hover:text-text" title="Open a folder in the workspace" onClick={openFolder}><FolderOpen size={20} /></button>
+          {/* Agents. The bottom bar has carried this count for a while, and the bottom bar is
+              the one strip people hide. It belongs here, beside the phases badge, in the same
+              shape: the ring turns while anything is running, and the number sits to its left. */}
+          <button className={cls("p-2 rounded relative", agentCount ? "text-brand hover:text-brand-600" : "text-muted hover:text-text")}
+            title={agentCount
+              ? `${agentCount} subagent${agentCount > 1 ? "s" : ""} running across every workspace. Click to read them.`
+              : "Subagents — what the Task tool delegated, what it cost, and what it touched"}
+            onClick={openAgents}>
+            {agentCount ? <Loader2 size={20} className="animate-spin" /> : <Bot size={20} />}
+            {agentCount > 0 && (
+              <span className="absolute -bottom-0.5 -right-0.5 px-1 rounded bg-brand-600 text-white text-[9px] leading-[13px] font-mono tabular-nums">
+                {agentCount}
+              </span>
+            )}
+          </button>
+          {/* Workspaces. This used to be an OS folder picker and nothing else, so the only way to
+              see a repository's worktrees was to open the dropdown inside the explorer — which is
+              hidden whenever the explorer is. Now it opens the list itself, worktrees nested under
+              the checkout they came from, and the folder picker is one of the actions at the foot
+              of it rather than the whole button. */}
+          <button className={cls("p-2 rounded", wsPanel ? "text-brand bg-panel2" : "text-muted hover:text-text")}
+            title="Workspaces — every project, with its worktrees under it"
+            onClick={() => { setWsPanel((v) => !v); setWsQuery(""); }}><FolderOpen size={20} /></button>
           <button className="p-2 rounded text-muted hover:text-text" title="New project (created & opened here)" onClick={newProject}><FolderPlus size={20} /></button>
+
+          {agentsPanel && (
+            <RunningAgents busy={agentBusy} onClose={() => setAgentsPanel(false)}
+              nameOf={(pid) => roots.find((r) => r.id === pid)?.name || pid}
+              onOpen={(pid, agentId) => {
+                // Switch to the workspace that owns it first, or the pane would open an agent
+                // whose transcript belongs to a project this window is not looking at.
+                const r = roots.find((x) => x.id === pid);
+                if (r && r.path !== activeRoot?.path) openInPane(r);
+                openAgentPane(agentId);
+              }} />
+          )}
+
+          {wsPanel && (
+            <>
+              <div className="fixed inset-0 z-[70]" onClick={() => setWsPanel(false)} />
+              <div className="absolute left-full top-0 ml-1 z-[71] card p-0 w-72 max-h-[70vh] overflow-auto shadow-card">
+                <div className="sticky top-0 bg-panel border-b border-line">
+                  <div className="flex items-center gap-2 px-3 py-2">
+                    <FolderOpen size={14} className="text-warn" />
+                    <span className="font-medium text-text text-xs">Workspaces</span>
+                    <span className="ml-auto text-[10px] font-mono text-muted/60 tabular-nums">
+                      {wsQuery.trim() ? `${wsFiltered.length}/${wsRows.length}` : wsRows.length}
+                    </span>
+                  </div>
+                  <div className="px-2 pb-2 relative">
+                    <Search size={12} className="absolute left-4 top-1/2 -translate-y-1/2 text-muted/50 pointer-events-none" />
+                    <input autoFocus value={wsQuery} onChange={(e) => setWsQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") { e.stopPropagation(); wsQuery ? setWsQuery("") : setWsPanel(false); }
+                        // Enter opens the only thing left, which is what a filter is for.
+                        if (e.key === "Enter" && wsFiltered.length === 1) {
+                          const only = wsFiltered[0].kids.length === 1 && !wsFiltered[0].r.name.toLowerCase().includes(wsQuery.trim().toLowerCase())
+                            ? wsFiltered[0].kids[0] : wsFiltered[0].r;
+                          openInPane(only); setWsPanel(false);
+                        }
+                      }}
+                      placeholder="Filter by name, branch or path…"
+                      className="input !py-1 !pl-6 !pr-6 text-xs w-full" />
+                    {wsQuery && (
+                      <button onClick={() => setWsQuery("")} title="Clear"
+                        className="absolute right-4 top-1/2 -translate-y-1/2 text-muted/60 hover:text-text"><X size={12} /></button>
+                    )}
+                  </div>
+                </div>
+                <div className="p-1">
+                  {wsRows.length === 0 && (
+                    <div className="px-2 py-3 text-muted/60 text-xs">no workspaces yet — open or create one below</div>
+                  )}
+                  {wsRows.length > 0 && wsFiltered.length === 0 && (
+                    <div className="px-2 py-3 text-muted/60 text-xs">nothing matches “{wsQuery}”</div>
+                  )}
+                  <WorkspaceTree
+                    rows={wsFiltered} activePath={activeRoot?.path} open={wsOpen} onToggle={togglePinOpen}
+                    onSelect={(r) => { openInPane(r); setWsPanel(false); }}
+                    onContext={(r, x, y) => { setWsPanel(false); openRootMenu(r, x, y); }}
+                    statusOf={wsStatus} fanoutOf={(id) => fanout[id] || 0}
+                    quietOf={(id) => quiet[id] || 0}
+                    agentOf={(id) => busyAgent[id] || ""} colourOf={workingColour}
+                    // Dragging a project into a pane worked from the old picker, so it has to work
+                    // from here. Reordering does not: that is the pinned strip's job, and the
+                    // panel is sorted by the workspace list's own order.
+                    drag={{
+                      path: null,
+                      onStart: (r, e) => {
+                        e.dataTransfer.setData(ROOT_DND, r.path);
+                        e.dataTransfer.effectAllowed = "move";
+                        setRootDrag(r);
+                        setWsPanel(false);
+                      },
+                      onDropRow: () => {},
+                      onEnd: () => { setRootDrag(null); setDropHint(""); },
+                    }} />
+                </div>
+                {/* The folder picker this button used to BE, kept as an action rather than as the
+                    whole of it. */}
+                <div className="border-t border-line p-1 flex items-center gap-1 sticky bottom-0 bg-panel">
+                  <button className="flex-1 flex items-center gap-1.5 px-2 py-1.5 rounded text-xs text-muted hover:bg-panel2 hover:text-text"
+                    onClick={() => { setWsPanel(false); openFolder(); }}>
+                    <FolderOpen size={13} className="text-warn shrink-0" /> Open a folder…
+                  </button>
+                  <button className="flex-1 flex items-center gap-1.5 px-2 py-1.5 rounded text-xs text-muted hover:bg-panel2 hover:text-text"
+                    onClick={() => { setWsPanel(false); newProject(); }}>
+                    <FolderPlus size={13} className="text-warn shrink-0" /> New project
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
         </div>
 
         {/* explorer */}
@@ -824,33 +1984,50 @@ export default function Workspace() {
                 onClick={() => activeRoot && detachWorkspace(activeRoot.path)} disabled={!activeRoot}><AppWindow size={14} /></button>
             </div>
           </div>
+          {/* One line, not a second tree: which workspace this explorer is showing, and the way
+              into every other one. The list itself lives in the Workspaces panel on the activity
+              bar — drawing it here as well put the same tree twice on the same screen, one above
+              the other, and pushed the file explorer down the column. Right-click still opens the
+              workspace menu, exactly as it did on the picker this replaces. */}
           <div className="px-2 mb-1">
-            <RootPicker roots={roots} active={activeRoot} onSelect={setActiveRoot} onRemove={removeRoot} onDetach={(r) => detachWorkspace(r.path)} onContext={(r, x, y) => openRootMenu(r, x, y)} onReorder={reorderRoots} pinned={pinned} onPin={togglePin} onNew={newProject} onOpen={openFolder} />
+            <button className="input !py-1 text-xs flex items-center gap-1.5 w-full text-left"
+              onClick={() => { setWsPanel(true); setWsQuery(""); }}
+              onContextMenu={(e) => { e.preventDefault(); if (activeRoot) openRootMenu(activeRoot, e.clientX, e.clientY); }}
+              title={activeRoot ? `${activeRoot.path}
+click to switch workspace` : "choose a workspace"}>
+              <Folder size={13} className="text-warn shrink-0" />
+              <span className="truncate flex-1 min-w-0">{activeRoot?.name || "pick a project"}</span>
+              {activeRoot?.branch && (
+                <span className="shrink-0 text-[10px] font-mono text-muted/60 truncate max-w-[6rem]">{activeRoot.branch}</span>
+              )}
+              <ChevronRight size={13} className="text-muted shrink-0" />
+            </button>
           </div>
-          {/* pinned workspaces — one click to switch, no dropdown (★ a workspace in the picker to add it).
-              Drag a row above/below another to reorder (persists in ws-order, same as the picker). */}
-          {roots.some((r) => pinned.includes(wsNorm(r.path))) && (
-            <div className="px-1 mb-1 space-y-0.5 shrink-0">
-              {roots.filter((r) => pinned.includes(wsNorm(r.path))).map((r) => {
-                const st = wsStatus(r.id);
-                return (
-                <button key={r.path} onClick={() => setActiveRoot(r)} title={r.path}
-                  draggable
-                  onDragStart={(e) => { setPinDrag(r.path); e.dataTransfer.effectAllowed = "move"; }}
-                  onDragOver={(e) => e.preventDefault()}
-                  onDrop={(e) => { e.preventDefault(); if (pinDrag && pinDrag !== r.path) reorderRoots(pinDrag, r.path); setPinDrag(null); }}
-                  onDragEnd={() => setPinDrag(null)}
-                  onContextMenu={(e) => { e.preventDefault(); openRootMenu(r, e.clientX, e.clientY); }}
-                  className={cls("w-full flex items-center gap-1.5 px-2 py-1 rounded text-xs text-left",
-                    activeRoot?.path === r.path ? "bg-brand/15 text-text" : "text-muted hover:bg-panel2 hover:text-text",
-                    pinDrag === r.path && "opacity-50")}>
-                  <Folder size={13} className="text-warn shrink-0" />
-                  <span className="truncate flex-1 min-w-0">{r.name}</span>
-                  {st === "working" ? <Loader2 size={12} className="animate-spin text-brand shrink-0" />
-                    : st === "done" ? <Check size={12} className="text-ok shrink-0" />
-                    : <span className="w-1.5 h-1.5 rounded-full bg-muted/30 shrink-0" title="idle" />}
-                </button>
-              ); })}
+          {/* Pinned workspaces — one click to switch, no dropdown (★ a workspace in the
+              picker to add it). Drag a row above/below another to reorder (ws-order). The tree
+              itself is WorkspaceTree, shared with the Workspaces panel on the activity bar. */}
+          {pinnedRows.length > 0 && (
+            <div className="px-1 mb-1 shrink-0">
+              <WorkspaceTree
+                rows={pinnedRows} activePath={activeRoot?.path} open={pinOpen} onToggle={togglePinOpen}
+                onSelect={openInPane} onContext={(r, x, y) => openRootMenu(r, x, y)}
+                statusOf={wsStatus} fanoutOf={(id) => fanout[id] || 0}
+                quietOf={(id) => quiet[id] || 0}
+                agentOf={(id) => busyAgent[id] || ""} colourOf={workingColour}
+                drag={{
+                  path: pinDrag,
+                  onStart: (r, e) => {
+                    setPinDrag(r.path);
+                    // Two meanings for one gesture: dropped on another row it reorders the list,
+                    // dropped on a pane it opens the project there. The row drop reads component
+                    // state, the pane drop reads this payload, so neither sees the other's.
+                    e.dataTransfer.setData(ROOT_DND, r.path);
+                    e.dataTransfer.effectAllowed = "move";
+                    setRootDrag(r);
+                  },
+                  onDropRow: (from, to) => { reorderRoots(from, to); setPinDrag(null); },
+                  onEnd: () => { setPinDrag(null); setRootDrag(null); setDropHint(""); },
+                }} />
             </div>
           )}
           <button onClick={toggleTree} title="Show / hide the file tree"
@@ -860,7 +2037,11 @@ export default function Workspace() {
           {showTree && (
           <div className={cls("flex-1 min-h-0 overflow-auto px-1 pb-2 relative", wsDrag && "ring-2 ring-inset ring-brand/60 bg-brand/5")}
             onContextMenu={(e) => { if (e.target === e.currentTarget && activeRoot) { e.preventDefault(); openRootMenu(activeRoot, e.clientX, e.clientY); } }}
-            onDragOver={activeRoot ? (e) => { e.preventDefault(); if (!wsDrag) setWsDrag(true); } : undefined}
+            onDragOver={activeRoot ? (e) => {
+              if (e.dataTransfer.types.includes(ROOT_DND)) return;   // that one is for a pane
+              e.preventDefault();
+              if (!wsDrag) setWsDrag(true);
+            } : undefined}
             onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setWsDrag(false); }}
             onDrop={activeRoot ? (e) => { e.preventDefault(); setWsDrag(false); importDrop(activeRoot.path, e.dataTransfer); } : undefined}>
             {wsDrag && <div className="pointer-events-none absolute inset-x-0 bottom-1 text-center text-[10px] text-brand font-medium z-10">drop to import into {activeRoot?.name}</div>}
@@ -872,191 +2053,35 @@ export default function Workspace() {
         </div>
         )}
 
-        {/* claude (middle) + file (right) split */}
-        <div ref={splitRef} className="flex-1 flex min-w-0">
-          {/* Claude conversation + chat */}
-          <div className="flex-1 min-w-0 flex flex-col border-r border-line">
-            <div className="h-8 shrink-0 bg-panel border-b border-line flex items-center gap-2 px-3 text-xs">
-              <Sparkles size={13} className="text-brand" /> Claude Code
-              {activeRoot && <ConversationControl root={activeRoot} mode={sessMode} setMode={setSessMode} />}
-              {activeRoot?.id && <ModelBadge projectId={feedId} className="ml-1" />}
-              {/* feedId (not activeRoot.id) so the working indicator tracks the SAME session the
-                  feed renders — in Kimi mode they are different universes */}
-              {activeRoot?.id && <WorkingPulse projectId={feedId} className="ml-2" />}
-              {activeRoot && (
-                <div className="ml-2 relative shrink-0 flex items-center">
-                  <button className="pl-1.5 pr-1 h-5 rounded-l border border-r-0 border-line bg-panel2/60 text-[10px] font-mono text-muted hover:text-brand hover:border-brand/50 flex items-center gap-1"
-                    title={`Open this project's app in Chrome. A running dev server is preferred, otherwise the newest built page.${servedUrl ? `\nLast: ${servedUrl}` : ""}`}
-                    onClick={openInBrowser}>
-                    {devBusy ? <Loader2 size={11} className="animate-spin" /> : <Globe size={11} />}
-                    {servedUrl ? servedUrl.replace(/^https?:\/\//, "").replace(/\/$/, "") : "localhost"}
-                  </button>
-                  <button className="px-1 h-5 rounded-r border border-line bg-panel2/60 text-muted hover:text-brand hover:border-brand/50"
-                    title="Other pages in this project" onClick={() => setEntryMenu((v) => !v)}>
-                    <ChevronDown size={10} />
-                  </button>
-                  {entryMenu && (
-                    <>
-                      <div className="fixed inset-0 z-[60]" onClick={() => setEntryMenu(false)} />
-                      <div className="absolute top-full left-0 mt-1 z-[61] card p-1 w-[26rem] max-h-80 overflow-auto shadow-card">
-                        <div className="px-2 py-1 text-[10px] uppercase tracking-wide text-muted">
-                          Pages in {activeRoot.name}
-                        </div>
-                        {!entries.length && <div className="px-2 py-2 text-xs text-muted">No page found in this project.</div>}
-                        {entries.map((e, i) => (
-                          <button key={e.path} onClick={() => openEntry(e)}
-                            className="w-full text-left px-2 py-1.5 rounded hover:bg-panel2 flex items-center gap-2">
-                            <span className={cls("w-1.5 h-1.5 rounded-full shrink-0",
-                              e.dev?.url ? "bg-ok" : e.stale ? "bg-warn" : "bg-muted/40")} />
-                            <span className="min-w-0 flex-1">
-                              <span className="text-xs font-mono truncate block">{e.rel}</span>
-                              <span className="text-[10px] text-muted">
-                                {e.dev?.url ? `live dev server · ${e.dev.url.replace(/^https?:\/\//, "")}`
-                                  : `${e.built ? "built" : "page"} · ${timeAgo(e.mtime)}${e.stale ? " · older than your code" : ""}`}
-                              </span>
-                            </span>
-                            {i === 0 && <span className="text-[9px] text-brand shrink-0">default</span>}
-                          </button>
-                        ))}
-                        {entries.some((e) => e.dev?.script && !e.dev?.url) && <div className="h-px bg-line my-1" />}
-                        {entries.filter((e) => e.dev?.script && !e.dev?.url).map((e) => (
-                          <button key={`dev-${e.project}`} onClick={() => startDev(e)}
-                            className="w-full text-left px-2 py-1.5 rounded hover:bg-panel2 flex items-center gap-2 text-xs">
-                            <Play size={11} className="text-ok shrink-0" />
-                            Start dev server — <span className="font-mono">npm run {e.dev.script}</span> in {e.project_name}
-                          </button>
-                        ))}
-                      </div>
-                    </>
-                  )}
-                </div>
-              )}
-              {activeRoot?.id && <SpeedMeter projectId={feedId} className="ml-auto" />}
-              {activeRoot?.id && <ContextMeter projectId={feedId} className="ml-1" onCompact={compactNow} refreshSignal={ctxNonce} />}
-            </div>
-            {activeRoot
-              ? <SessionFeed id={feedId} rootPath={activeRoot?.path || ""} active fast onAnswer={answerQuestion} font={wsFont}
-                  session={sessMode.type === "session" ? sessMode.id : ""} fresh={sessMode.type === "new"} />
-              : <div className="flex-1 flex items-center justify-center text-muted">pick a project</div>}
-            {activeRoot && <ChatComposer projectId={activeRoot.id} rootPath={activeRoot.path} rootName={activeRoot.name} variant="panel"
-              session={sessMode.type === "session" ? sessMode.id : ""} newSession={sessMode.type === "new"}
-              onSent={() => setSessMode({ type: "live" })} onClear={() => setSessMode({ type: "new" })} />}
-          </div>
-
-          {/* resizer + file editor */}
-          {fileOpen && (
-            <>
-              {/* wider grab strip (the 4px one was fiddly to catch) — the visible line stays thin */}
-              <div className="w-2 -mx-0.5 shrink-0 cursor-col-resize flex justify-center group z-10 touch-none"
-                onPointerDown={startResize} onDoubleClick={toggleEditorPane}
-                title="Drag to resize · drag past the edge to hide · double-click to collapse/restore">
-                <div className={cls("w-1 h-full transition-colors", resizing ? "bg-brand" : "bg-line group-hover:bg-brand")} />
-              </div>
-              {/* while dragging, this overlay stops the preview iframe / 3D canvas from eating the
-                  pointer and kills text selection, so the divider tracks the cursor smoothly */}
-              {resizing && <div className="fixed inset-0 z-[999] cursor-col-resize select-none" />}
-              {/* width 0 collapses it (NOT display:none — the pane must stay laid out so dragging
-                  the divider back out reveals it live instead of only on release) */}
-              <div ref={editorPaneRef} className="shrink-0 flex flex-col min-w-0 overflow-hidden"
-                style={{ width: editorW }}>
-                <div className="h-8 shrink-0 bg-panel border-b border-line flex items-stretch">
-                  {/* only the TABS scroll — Save / Close all stay pinned on the right, so they
-                      never scroll out of reach when many files are open */}
-                  <div className="flex items-stretch overflow-x-auto no-scrollbar flex-1 min-w-0">
-                    {tabs.map((t) => (
-                      <div key={t.path}
-                        className={cls("group flex items-center gap-1.5 px-3 border-r border-line cursor-pointer text-xs whitespace-nowrap",
-                          activePath === t.path ? "bg-bg text-text" : "bg-panel text-muted hover:text-text")}
-                        onClick={() => setActivePath(t.path)}>
-                        {t.kind === "image" ? <ImageIcon size={12} /> : t.kind === "model" ? <Box size={12} /> : t.kind === "todos" ? <ListChecks size={12} /> : t.kind === "prompts" ? <History size={12} /> : t.kind === "checkpoints" ? <RotateCcw size={12} /> : t.kind === "skills" ? <Wand2 size={12} /> : <FileIcon size={12} />}
-                        {t.name}{t.dirty && <span className="text-warn">●</span>}
-                        {t.diskChanged && <span className="text-accent" title="changed on disk">↻</span>}
-                        <button className="opacity-0 group-hover:opacity-100 hover:text-danger" onClick={(e) => { e.stopPropagation(); closeTab(t.path); }}><X size={12} /></button>
-                      </div>
-                    ))}
-                  </div>
-                  <div className="flex items-center shrink-0 border-l border-line bg-panel">
-                    {activeTab?.previewable && (
-                      <>
-                        <button className={cls("px-2.5 text-xs flex items-center gap-1", previewOn[activeTab.path] ? "text-brand" : "text-muted hover:text-text")}
-                          title={previewOn[activeTab.path] ? "Show the source" : "Render this page (served over http, so ES modules and relative files work)"}
-                          onClick={() => setPreviewOn((m) => ({ ...m, [activeTab.path]: !m[activeTab.path] }))}>
-                          {previewOn[activeTab.path] ? <><Code2 size={13} /> Code</> : <><Eye size={13} /> Preview</>}
-                        </button>
-                        {previewOn[activeTab.path] && (
-                          <button className="px-2 text-xs text-muted hover:text-text border-l border-line" title="Reload the preview"
-                            onClick={() => setPreviewNonce((n) => n + 1)}><RefreshCw size={13} /></button>
-                        )}
-                      </>
-                    )}
-                    {activeTab?.kind === "text" && (
-                      <button className="px-3 text-xs text-muted hover:text-text flex items-center gap-1"
-                        onClick={() => saveTab(activeTab.path)} title="Save (Ctrl+S)"><Save size={13} /> Save</button>
-                    )}
-                    {tabs.length > 1 && (
-                      <button className="px-2.5 text-xs text-muted hover:text-danger flex items-center gap-1 border-l border-line"
-                        onClick={closeAll} title="Close all open files"><X size={13} /> Close all</button>
-                    )}
-                  </div>
-                </div>
-                <div className="flex-1 min-h-0 bg-bg flex flex-col">
-                  {activeTab?.diskChanged && (
-                    <div className="shrink-0 bg-warn/15 border-b border-warn/40 text-xs px-3 py-1 flex items-center gap-2">
-                      <span className="text-warn">Changed on disk (e.g. saved in VS Code).</span>
-                      <button className="underline hover:text-text" onClick={() => reloadFromDisk(activeTab.path)}>Reload from disk</button>
-                      <span className="text-muted/60">· or keep editing to overwrite on save</span>
-                    </div>
-                  )}
-                  <div className="flex-1 min-h-0">
-                  {!activeTab ? null
-                    /* preview wins over every kind — a too-large HTML has no editor to fall back
-                       to, and serving it over http never needed to read the file in the first place */
-                    : activeTab.previewable && previewOn[activeTab.path] ? (
-                      <HtmlPreview path={activeTab.path} nonce={previewNonce} />
-                    ) : activeTab.kind === "prompts" ? (
-                      activeRoot ? <PromptHistory root={activeRoot} /> : null
-                    ) : activeTab.kind === "checkpoints" ? (
-                      activeRoot ? <CheckpointsPanel root={activeRoot} /> : null
-                    ) : activeTab.kind === "skills" ? (
-                      activeRoot ? <SkillsPanel root={activeRoot} /> : null
-                    ) : activeTab.kind === "todos" ? (
-                      <TodosPanel projectId={feedId} />
-                    ) : activeTab.kind === "model" ? (
-                      <div className="h-full p-3">
-                        {/* .obj/.stl/.ply aren't glTF — serve them through the converter endpoint */}
-                        <ModelViewer src={activeTab.convert ? api.wsModel(activeTab.path) : api.wsRaw(activeTab.path)} className="h-full w-full" />
-                      </div>
-                    ) : activeTab.kind === "image" ? (
-                      <div className="h-full overflow-auto flex items-center justify-center p-4"
-                        style={{ backgroundImage: "repeating-conic-gradient(#1a1e2b 0% 25%, #13161f 0% 50%)", backgroundSize: "24px 24px" }}>
-                        <img src={api.wsRaw(activeTab.path)} className="max-w-full max-h-full object-contain" />
-                      </div>
-                    ) : activeTab.kind === "text" ? (
-                      <CodeEditor value={activeTab.text}
-                        ext={activeTab.name.includes(".") ? activeTab.name.split(".").pop() : ""}
-                        onChange={(v) => setTabText(activeTab.path, v)}
-                        onSave={() => saveTab(activeTab.path)} />
-                    ) : (
-                      <div className="h-full flex items-center justify-center text-muted text-sm">
-                        {activeTab.kind === "toobig" ? "File too large to open here." : "Binary file — not shown."}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-            </>
-          )}
-        </div>
+        {/* The main area. Every pane is a cell on one grid, so nothing can fall out of line —
+            the seams ARE the grid tracks, not bars laid over them. The chat is a pane like any
+            other: drag it across, blow it up to the whole window, put it back, and it still has
+            its scroll, its running turn and whatever you had half typed. */}
+        <PaneGrid layout={layout} onLayout={setLayout} maxed={maxPane} onMaxed={setMaxPane}
+          render={(pane, isMax, toggleMax) => pane.kind === "chat"
+            ? chatPane(pane, isMax, toggleMax)
+            : pane.kind === "agent"
+            ? agentPane(pane, isMax, toggleMax)
+            : filePane(pane, isMax, toggleMax)} />
       </div>
     </div>
   );
 }
 
-// The standing build plan (Claude Code's TodoWrite). The feed renders it once as it happens and
-// then it scrolls away, so a long job's "3/9" had nothing behind it. This is the copy you can
-// come back to. Polls only while the tab is visible.
+// The standing build plan. The feed renders each phase as it happens and then it scrolls away, so
+// a long job's "3/9" had nothing behind it. This is the copy you can come back to.
+//
+// The backend reads three sources, because Claude Code moved this feature twice and then withdrew
+// it from most models: the Task tools' on-disk store, TaskCreate/TaskUpdate (or the older
+// TodoWrite) in the transcript, and the file the session writes when it is given no phase tool at
+// all. Polls only while the tab is visible.
 function TodosPanel({ projectId }: { projectId: string }) {
   const [data, setData] = useState<Awaited<ReturnType<typeof api.missionTodos>> | null>(null);
+  // Earlier sets are fetched only when asked for — most of the time nobody looks, and the panel
+  // polls every 5s.
+  const [showPast, setShowPast] = useState(false);
+  const [past, setPast] = useState<Awaited<ReturnType<typeof api.missionPhaseHistory>>["runs"] | null>(null);
+  useEffect(() => { setShowPast(false); setPast(null); }, [projectId]);
   useEffect(() => {
     if (!projectId) return;
     let alive = true;
@@ -1069,8 +2094,11 @@ function TodosPanel({ projectId }: { projectId: string }) {
   if (!data.todos.length) return (
     <div className="p-6 text-sm text-muted max-w-lg">
       <div className="font-medium text-text mb-1">No build phases yet</div>
-      Claude writes a phase list when it plans a job with several steps. It appears here the moment
-      it does, and updates as each phase completes.
+      Claude writes a phase list when a job needs more than a few steps. It appears here the moment
+      it does, and each phase ticks off as it finishes. Short jobs get none — that is normal.
+      <div className="mt-2 text-xs text-muted/70">
+        Ask for one at any time: “list the phases first, then build”.
+      </div>
     </div>
   );
   const pct = data.total ? Math.round((100 * data.done) / data.total) : 0;
@@ -1081,10 +2109,18 @@ function TodosPanel({ projectId }: { projectId: string }) {
     <div className="h-full overflow-auto p-4">
       <div className="flex items-center gap-2 mb-3">
         <span className="text-sm font-semibold">Build phases</span>
-        <span className="font-mono text-xs text-muted tabular-nums">{data.done}/{data.total}</span>
+        <span className={cls("font-mono text-xs tabular-nums", data.finished ? "text-ok" : "text-muted")}>
+          {data.done}/{data.total}
+        </span>
         <div className="h-1.5 w-40 rounded bg-panel2 overflow-hidden shrink-0">
-          <div className="h-full bg-brand-600 transition-all" style={{ width: `${pct}%` }} />
+          <div className={cls("h-full transition-all", data.finished ? "bg-ok" : "bg-brand-600")}
+            style={{ width: `${pct}%` }} />
         </div>
+        {/* A set that is entirely ticked is a RECORD, not a plan — say so, or it sits there
+            reading as work still in hand until the next set happens to replace it. */}
+        {data.finished && (
+          <span className="text-[11px] text-ok font-medium">all done — this set is finished</span>
+        )}
         {Number.isFinite(secs) && <span className="text-[10px] text-muted/70 ml-auto">updated {timeAgo(secs)}</span>}
       </div>
       <ol className="space-y-1.5">
@@ -1093,12 +2129,67 @@ function TodosPanel({ projectId }: { projectId: string }) {
             t.status === "in_progress" ? "bg-brand/10 border border-brand/30" : "border border-transparent")}>
             <span className={cls("select-none shrink-0 font-mono", col(t.status))}>{ic(t.status)}</span>
             <span className="text-[10px] text-muted/60 font-mono shrink-0 pt-0.5 tabular-nums">{i + 1}</span>
-            <span className={cls("min-w-0", col(t.status), t.status === "completed" && "line-through opacity-70")}>
-              {t.status === "in_progress" && t.active_form ? t.active_form : t.content}
+            <span className="min-w-0">
+              <span className={cls(col(t.status), t.status === "completed" && "line-through opacity-70")}>
+                {t.status === "in_progress" && t.active_form ? t.active_form : t.content}
+              </span>
+              {!!t.detail && (
+                <span className="block text-[11px] text-muted/70 mt-0.5 leading-snug">{t.detail}</span>
+              )}
             </span>
           </li>
         ))}
       </ol>
+      {/* Only when there is nothing better to offer. Once the earlier SETS are listed below, a
+          raw count of hidden phases says less than the groups do and reads like a warning. */}
+      {!!data.earlier && (data.runs || 0) <= 1 && (
+        <div className="mt-3 text-[10px] text-muted/60">
+          {data.earlier} earlier {data.earlier === 1 ? "phase" : "phases"} from this session are not
+          shown — this is the current build.
+        </div>
+      )}
+      {(data.runs || 0) > 1 && (
+        <div className="mt-4 pt-3 border-t border-line">
+          <button className="text-xs text-muted hover:text-text flex items-center gap-1.5"
+            onClick={() => {
+              const next = !showPast;
+              setShowPast(next);
+              if (next && !past) api.missionPhaseHistory(projectId).then((h) => setPast(h.runs || [])).catch(() => setPast([]));
+            }}>
+            {showPast ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+            {(data.runs || 1) - 1} earlier {(data.runs || 1) - 1 === 1 ? "set" : "sets"} of phases
+          </button>
+          {showPast && (
+            <div className="mt-2 space-y-3">
+              {past === null && <div className="text-xs text-muted">reading…</div>}
+              {/* index 0 is the set on screen above — the earlier ones are what this is for */}
+              {(past || []).slice(1).map((run, ri) => (
+                <div key={ri} className="rounded border border-line/70 p-2">
+                  <div className="flex items-center gap-2 text-[11px] mb-1.5">
+                    <span className={cls("font-mono tabular-nums", run.done === run.total ? "text-ok" : "text-muted")}>
+                      {run.done}/{run.total}
+                    </span>
+                    <span className="text-muted/70">
+                      {run.ended ? timeAgo(run.ended) : ""}
+                    </span>
+                  </div>
+                  <ol className="space-y-0.5">
+                    {run.phases.map((t, i) => (
+                      <li key={i} className="flex gap-2 text-xs">
+                        <span className={cls("select-none shrink-0 font-mono", col(t.status))}>{ic(t.status)}</span>
+                        <span className={cls("min-w-0 text-muted", t.status === "completed" && "line-through opacity-60")}>
+                          {t.content}
+                        </span>
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+              ))}
+              {past && past.length <= 1 && <div className="text-xs text-muted">nothing earlier yet.</div>}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -1304,80 +2395,14 @@ function PromptHistory({ root }: { root: WorkspaceRoot }) {
     </div>
   );
 }
+// RootPicker used to live here: a dropdown at the top of the explorer listing every workspace
+// with its worktrees nested underneath. The Workspaces panel on the activity bar now draws that
+// same tree — from the same WorkspaceTree component — with a filter on top of it, so keeping
+// both meant two lists that could disagree and a second copy of the whole tree sitting above the
+// file explorer. Everything it could do is still reachable: the tree and the footer actions are
+// in the panel, and pin / detach / rename / remove / new-worktree are on the right-click menu.
 
-// Project / folder picker with a per-folder remove button (for folders you opened).
-function RootPicker({ roots, active, onSelect, onRemove, onDetach, onContext, onReorder, pinned, onPin, onNew, onOpen }: {
-  roots: WorkspaceRoot[]; active: WorkspaceRoot | null;
-  onSelect: (r: WorkspaceRoot) => void; onRemove: (r: WorkspaceRoot) => void;
-  onDetach: (r: WorkspaceRoot) => void;
-  onContext: (r: WorkspaceRoot, x: number, y: number) => void;
-  onReorder: (fromPath: string, toPath: string) => void;
-  pinned: string[]; onPin: (r: WorkspaceRoot) => void;
-  onNew: () => void; onOpen: () => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const [dragPath, setDragPath] = useState<string | null>(null);
-  return (
-    <div className="relative">
-      <button className="input !py-1 text-xs flex items-center gap-1.5 w-full text-left" onClick={() => setOpen((v) => !v)}
-        onContextMenu={(e) => { e.preventDefault(); if (active) onContext(active, e.clientX, e.clientY); }}>
-        <Folder size={13} className="text-warn shrink-0" />
-        <span className="truncate flex-1 min-w-0" title={active?.name || ""}>{active?.name || "pick a project"}</span>
-        <ChevronDown size={13} className="text-muted shrink-0" />
-      </button>
-      {open && (
-        <>
-          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
-          <div className="absolute top-full left-0 w-72 max-w-[80vw] mt-1 z-50 card p-1 shadow-card">
-            <div className="max-h-64 overflow-auto">
-            {roots.length === 0 && <div className="px-2 py-2 text-muted/60 text-xs">no workspaces yet — open or create one below ↓</div>}
-            {roots.map((r) => (
-              <div key={r.path} draggable
-                onDragStart={(e) => { setDragPath(r.path); e.dataTransfer.effectAllowed = "move"; }}
-                onDragOver={(e) => e.preventDefault()}
-                onDrop={(e) => { e.preventDefault(); if (dragPath && dragPath !== r.path) onReorder(dragPath, r.path); setDragPath(null); }}
-                onDragEnd={() => setDragPath(null)}
-                className={cls("group flex items-center gap-1 px-1.5 py-1.5 rounded text-xs cursor-pointer hover:bg-panel2",
-                  active?.path === r.path && "bg-panel2 text-text", dragPath === r.path && "opacity-50")}
-                onClick={() => { onSelect(r); setOpen(false); }} title={r.path}
-                onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); onContext(r, e.clientX, e.clientY); setOpen(false); }}>
-                <GripVertical size={12} className="text-muted/50 shrink-0 cursor-grab" />
-                {r.opened ? <FolderOpen size={13} className="text-warn shrink-0" /> : <Folder size={13} className="text-warn shrink-0" />}
-                <span className="truncate flex-1 min-w-0" title={r.name}>{r.name}</span>
-                <button className={cls("p-0.5 rounded shrink-0 hover:bg-brand/10",
-                    pinned.includes(wsNorm(r.path)) ? "text-brand" : "opacity-0 group-hover:opacity-100 text-muted hover:text-brand")}
-                  title={pinned.includes(wsNorm(r.path)) ? "Unpin from the quick list" : "Pin to the quick-switch list"}
-                  onClick={(e) => { e.stopPropagation(); onPin(r); }}><Pin size={12} /></button>
-                <button className="p-0.5 rounded text-muted hover:text-brand hover:bg-brand/10 shrink-0"
-                  title={`Open "${r.name}" in a new window`}
-                  onClick={(e) => { e.stopPropagation(); onDetach(r); setOpen(false); }}><AppWindow size={13} /></button>
-                <button className="opacity-0 group-hover:opacity-100 p-0.5 rounded text-muted hover:text-danger hover:bg-danger/10 shrink-0"
-                  title="Remove from the workspace list"
-                  onClick={(e) => { e.stopPropagation(); onRemove(r); setOpen(false); }}><X size={12} /></button>
-              </div>
-            ))}
-            </div>
-            {/* always-visible actions to add a workspace (folder switcher = the natural place to look) */}
-            <div className="mt-1 pt-1 border-t border-line flex flex-col gap-0.5">
-              <button className="w-full text-left px-1.5 py-1.5 rounded hover:bg-panel2 flex items-center gap-2 text-xs text-brand font-medium"
-                onClick={() => { setOpen(false); onOpen(); }}>
-                <FolderOpen size={13} className="shrink-0" /> Open folder…
-                <span className="text-muted/60 font-normal ml-auto">add existing</span>
-              </button>
-              <button className="w-full text-left px-1.5 py-1.5 rounded hover:bg-panel2 flex items-center gap-2 text-xs text-brand font-medium"
-                onClick={() => { setOpen(false); onNew(); }}>
-                <FolderPlus size={13} className="shrink-0" /> New workspace…
-                <span className="text-muted/60 font-normal ml-auto">create new</span>
-              </button>
-            </div>
-          </div>
-        </>
-      )}
-    </div>
-  );
-}
 
-// In-app text prompt (replaces window.prompt, which Electron doesn't support).
 function InputModal({ title, placeholder, initial, resolve, onClose }: {
   title: string; placeholder?: string; initial: string; resolve: (v: string | null) => void; onClose: () => void;
 }) {
@@ -1406,37 +2431,68 @@ function InputModal({ title, placeholder, initial, resolve, onClose }: {
 
 // Switch conversations: start a fresh one (Clear) or reopen a previous one. Past
 // conversations stay saved on disk — selecting one shows it and continues it.
+//
+// The list used to load only once you opened the menu, and the chip read "Latest", so a project
+// holding two dozen saved conversations looked exactly like one holding none. That cost a real
+// session: the back mountains of PowderPeaks were upgraded in one conversation, the chat was
+// cleared to start on the front slope, and the earlier conversation sat on disk unread the whole
+// time — reopening it was one click away and nothing on screen said so. The chip now carries the
+// name of the conversation you are in and how many there are, so the choice is visible before
+// you need it instead of after.
 function ConversationControl({ root, mode, setMode }: {
   root: WorkspaceRoot; mode: SessMode; setMode: (m: SessMode) => void;
 }) {
-  const [open, setOpen] = useState(false);
+  // Window coordinates, not the header's: the pane header clips so that it can never paint over
+  // the pane beside it, and an absolutely-positioned menu inside a clipped box is a menu cut off
+  // at the height of the bar it hangs from.
+  const [open, setOpen] = useState<{ left: number; top: number } | null>(null);
   const [sessions, setSessions] = useState<Session[]>([]);
+  // on mount as well as on open — the LABEL needs the list, not only the menu. ~35ms for 24
+  // transcripts, so there is nothing to save by waiting for a click.
   useEffect(() => {
-    if (!open || !root.id) return;
-    api.missionSessions(root.id).then((r) => setSessions(r.sessions)).catch(() => {});
+    if (!root.id) return;
+    let gone = false;
+    api.missionSessions(root.id).then((r) => { if (!gone) setSessions(r.sessions); }).catch(() => {});
+    return () => { gone = true; };
   }, [open, root.id]);
-  const label = mode.type === "new" ? "New conversation" : mode.type === "session" ? "Past conversation" : root.name || "Latest";
+  const isCurrent = (s: Session) => mode.type === "session" ? s.id === mode.id : s.active;
+  const current = sessions.find(isCurrent);
+  const label = mode.type === "new" ? "New conversation"
+    : current?.title || (mode.type === "session" ? "Past conversation" : root.name || "Latest");
   return (
-    <div className="relative">
-      <button className="chip hover:text-text inline-flex items-center gap-1 max-w-[200px]" onClick={() => setOpen((v) => !v)} title="Conversations — clear to start fresh, or reopen a previous one">
-        <MessageSquare size={11} className="shrink-0" /> <span className="truncate">{label}</span> <ChevronDown size={10} className="shrink-0" />
+    <div className="relative min-w-0">
+      {/* Narrow on purpose. A conversation title runs to a full sentence, and at 240px it ate
+          the room the model badge, the branch and the context figure needed — in a pane that
+          is now half a window wide. The full title is in the menu, one click away. */}
+      <button className="chip hover:text-text inline-flex items-center gap-1 max-w-[7.5rem]"
+        onClick={(ev) => {
+          const r = ev.currentTarget.getBoundingClientRect();
+          setOpen((v) => v ? null : { left: Math.max(8, Math.min(r.left, window.innerWidth - 328)), top: r.bottom + 4 });
+        }}
+        title={sessions.length
+          ? `${sessions.length} saved conversation${sessions.length === 1 ? "" : "s"} in this project — reopen one, or clear to start fresh`
+          : "Conversations — clear to start fresh, or reopen a previous one"}>
+        <MessageSquare size={11} className="shrink-0" /> <span className="truncate">{label}</span>
+        {sessions.length > 1 && <span className="shrink-0 text-muted/70 tabular-nums">{sessions.length}</span>}
+        <ChevronDown size={10} className="shrink-0" />
       </button>
       {open && (
         <>
-          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
-          <div className="absolute top-full left-0 mt-1 z-50 card p-1 w-80 max-h-80 overflow-auto shadow-card text-xs">
+          <div className="fixed inset-0 z-40" onClick={() => setOpen(null)} />
+          <div className="fixed z-50 card p-1 w-80 max-h-80 overflow-auto shadow-card text-xs"
+            style={{ left: open.left, top: open.top }}>
             <button className="w-full text-left px-2 py-1.5 rounded hover:bg-panel2 flex items-center gap-2 text-brand font-medium"
-              onClick={() => { setMode({ type: "new" }); setOpen(false); }}>
+              onClick={() => { setMode({ type: "new" }); setOpen(null); }}>
               <Plus size={13} /> New conversation <span className="text-muted/60 font-normal">(clear &amp; start fresh)</span>
             </button>
             <button className="w-full text-left px-2 py-1.5 rounded hover:bg-panel2 flex items-center gap-2"
-              onClick={() => { setMode({ type: "live" }); setOpen(false); }}>
+              onClick={() => { setMode({ type: "live" }); setOpen(null); }}>
               <Sparkles size={12} className="text-brand" /> Latest (live)
             </button>
             <div className="px-2 py-1 mt-0.5 text-[10px] text-muted uppercase tracking-wide border-t border-line">Saved conversations</div>
             {sessions.map((s) => (
-              <button key={s.id} className={cls("w-full text-left px-2 py-1.5 rounded hover:bg-panel2", mode.type === "session" && mode.id === s.id && "bg-panel2 ring-1 ring-brand/40")}
-                onClick={() => { setMode({ type: "session", id: s.id }); setOpen(false); }}>
+              <button key={s.id} className={cls("w-full text-left px-2 py-1.5 rounded hover:bg-panel2", mode.type !== "new" && isCurrent(s) && "bg-panel2 ring-1 ring-brand/40")}
+                onClick={() => { setMode({ type: "session", id: s.id }); setOpen(null); }}>
                 <div className="truncate text-text/90">{s.title}</div>
                 <div className="text-[10px] text-muted">{timeAgo(s.ts)}{s.active ? " · current" : ""}</div>
               </button>

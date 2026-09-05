@@ -4,6 +4,21 @@ export function cls(...xs: (string | false | null | undefined)[]) {
   return xs.filter(Boolean).join(" ");
 }
 
+/** A panel someone folded away stays folded next time. Nobody wants to close the same bar twice. */
+export function useSticky(key: string, initial: boolean): [boolean, (v: boolean) => void] {
+  const [v, setV] = React.useState(() => {
+    try {
+      const raw = localStorage.getItem(key);
+      return raw === null ? initial : raw === "1";
+    } catch { return initial; }
+  });
+  const set = React.useCallback((next: boolean) => {
+    setV(next);
+    try { localStorage.setItem(key, next ? "1" : "0"); } catch { /* private mode */ }
+  }, [key]);
+  return [v, set];
+}
+
 // The composer's Claude send settings are saved per-agent (`cc-model-claude`, `cc-effort-claude`,
 // `cc-mode-claude`). Every reader OUTSIDE the composer must use this — the un-suffixed legacy keys
 // (`cc-effort` …) stopped being written when settings went per-agent, so they hold stale values
@@ -13,15 +28,78 @@ export function ccClaudePref(kind: "model" | "effort" | "mode", fallback: string
   return localStorage.getItem(`cc-${kind}-claude`) ?? localStorage.getItem(`cc-${kind}`) ?? fallback;
 }
 
+/** A meter drawn in characters, for the CLI look.
+ *
+ *  A console has no <div> to shade, so a gauge there is block characters — they inherit the
+ *  monospace face and the palette for free, and line up with everything else on the row.
+ *
+ *  The FILLED and EMPTY halves must be coloured separately. Painting the whole string one colour
+ *  put a bright dither pattern where the empty track should be, and `░` at full strength reads as
+ *  noise — or worse, as a rendering fault. The empty track is a faint grey rule; only the filled
+ *  part carries the status colour.
+ */
+export function Meter({ pct, tone = "text-brand", width = 8, className }: {
+  pct: number; tone?: string; width?: number; className?: string;
+}) {
+  const p = Math.max(0, Math.min(100, Number(pct) || 0));
+  const on = Math.round((p / 100) * width);
+  return (
+    <span className={cls("select-none tracking-tighter", className)} aria-hidden="true">
+      <span className={tone}>{"█".repeat(on)}</span>
+      <span className="text-muted/40">{"░".repeat(Math.max(0, width - on))}</span>
+    </span>
+  );
+}
+
+/** Green with room, then the theme's blue, then orange, then red.
+ *
+ *  It used to be GREY below 60%, which is where a healthy meter spends nearly all of its life —
+ *  so the bars read as colourless furniture and a change of state was easy to miss. Four bands
+ *  instead of three also puts a step at 75%, the point where "fine" turns into "keep an eye on
+ *  it", and that step is worth seeing before the bar is nearly full.
+ *
+ *  Deliberately NOT the console's bright yellow: #F9F1A5 is near-white, and as a solid fill it
+ *  glares and fights every other thing on the row. It is a fine colour for a word, not for a bar. */
+export function meterTone(pct: number): string {
+  return pct > 90 ? "text-danger" : pct > 75 ? "text-warn" : pct > 50 ? "text-brand" : "text-ok";
+}
+
+/** The same four bands as a background, for the panel look's shaded bars. */
+export function meterFill(pct: number): string {
+  return pct > 90 ? "bg-danger" : pct > 75 ? "bg-warn" : pct > 50 ? "bg-brand-600" : "bg-ok";
+}
+
 // Poll only while the window is actually visible. Every UI poll must go through this (or guard
 // itself with document.hidden): when the app is minimized / in the tray, a dozen interval loops
 // otherwise keep hammering the backend forever — pure waste, felt as CPU while gaming. Skipped
 // ticks don't queue; on refocus it fires once immediately so the UI catches up instantly.
 // Returns a cleanup fn, so it drops into useEffect as `return pollWhileVisible(load, 5000)`.
-export function pollWhileVisible(fn: () => void, ms: number, opts?: { immediate?: boolean }): () => void {
-  if (opts?.immediate !== false) fn();
-  const iv = window.setInterval(() => { if (!document.hidden) fn(); }, ms);
-  const onVis = () => { if (!document.hidden) fn(); };
+// A TICK NEVER OVERLAPS ITS OWN PREVIOUS RUN.
+//
+// A poll on a fixed interval quietly assumes the request comes back inside that interval. When
+// one endpoint got slower than its poll — a rail poll every 1.5s against a request taking eight
+// seconds — each tick opened another connection, and a browser only allows six per origin. The
+// pool filled with copies of the same request and every OTHER request in the app queued behind
+// them, so the conversation feed never loaded and the meters froze on their last value. The
+// machine looked idle throughout, because nothing was computing: everything was waiting.
+//
+// If `fn` returns a promise, the next tick is skipped until it settles. Requests carry deadlines
+// (see the api client), so `busy` cannot stick.
+export function pollWhileVisible(fn: () => void | Promise<unknown>, ms: number, opts?: { immediate?: boolean }): () => void {
+  let busy = false;
+  const run = () => {
+    if (busy) return;
+    let r: any;
+    try { r = fn(); } catch { return; }
+    if (r && typeof r.then === "function") {
+      busy = true;
+      const done = () => { busy = false; };
+      r.then(done, done);
+    }
+  };
+  if (opts?.immediate !== false) run();
+  const iv = window.setInterval(() => { if (!document.hidden) run(); }, ms);
+  const onVis = () => { if (!document.hidden) run(); };
   document.addEventListener("visibilitychange", onVis);
   return () => { window.clearInterval(iv); document.removeEventListener("visibilitychange", onVis); };
 }

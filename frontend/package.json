@@ -6,16 +6,23 @@
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit && vite build && npm run build:ops",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "electron": "electron .",
     "electron:dev": "cross-env ELECTRON_START_URL=http://localhost:5173 electron .",
-    "app": "concurrently -k \"npm:dev\" \"wait-on tcp:5173 && npm:electron:dev\""
+    "app": "concurrently -k \"npm:dev\" \"wait-on tcp:5173 && npm:electron:dev\"",
+    "test:edit": "esbuild tests/kit.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/kit.test.mjs --log-level=warning && node ../data/tmp/kit.test.mjs",
+    "build:ops": "esbuild src/components/engine/edit/ops.ts --bundle --format=esm --platform=browser --outfile=dist/forge-ops.js --log-level=warning",
+    "test:model": "esbuild tests/model.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/model.test.mjs --log-level=warning && node ../data/tmp/model.test.mjs",
+    "test:ops": "esbuild tests/ops.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/ops.test.mjs --log-level=warning && node ../data/tmp/ops.test.mjs",
+    "test": "npm run test:edit && npm run test:ops && npm run test:model"
   },
   "dependencies": {
     "@google/model-viewer": "^4.0.0",
     "@monaco-editor/react": "^4.7.0",
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/xterm": "^5.5.0",
     "lucide-react": "^0.469.0",
     "monaco-editor": "^0.55.1",
     "prismjs": "^1.30.0",

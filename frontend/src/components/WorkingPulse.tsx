@@ -103,7 +103,9 @@ export function WorkingPulse({ working, projectId, className }: {
       title="Live — what Claude is doing right now">
       {live && (
         <span className="inline-flex items-center gap-1.5 text-brand">
-          <span className="relative flex h-2 w-2 shrink-0">
+          {/* the CLI skin prints its own ✻ in front of this line, so the dot is hidden there
+              (index.css) — two spinners for one turn read as two things happening */}
+          <span data-pulse-dot className="relative flex h-2 w-2 shrink-0">
             <span className="absolute inline-flex h-full w-full rounded-full bg-brand opacity-60 animate-ping" />
             <span className="relative inline-flex h-2 w-2 rounded-full bg-brand" />
           </span>

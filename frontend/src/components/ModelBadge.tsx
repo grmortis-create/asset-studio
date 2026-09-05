@@ -12,6 +12,9 @@ function friendlyModel(id: string): string {
   if (m.includes("sonnet-4-6") || m.includes("sonnet-4.6")) return "Sonnet 4.6";
   if (m.includes("sonnet")) return "Sonnet";
   if (m.includes("haiku")) return "Haiku";
+  if (m.includes("fable-5-1") || m.includes("fable-5.1")) return "Fable 5.1";
+  if (m.includes("mythos-5-1")) return "Mythos 5.1";
+  if (m.includes("mythos")) return "Mythos 5";
   if (m.includes("fable")) return "Fable 5";
   if (m.includes("kimi-k3")) return "Kimi K3";
   if (m.includes("kimi-k2")) return "Kimi K2";
@@ -28,8 +31,10 @@ const EFFORT_LABEL: Record<string, string> = {
 // e.g. "Opus 4.8 · ultracode". Model comes from the transcript (what actually ran);
 // effort comes from the composer's current selection. Pass `model` (mission card)
 // or `projectId` to self-poll (Workspace header).
-export function ModelBadge({ model: modelProp, projectId, className }: {
+export function ModelBadge({ model: modelProp, projectId, className, cli }: {
   model?: string; projectId?: string; className?: string;
+  /** the console look: monospace, a ✻ instead of a chip icon, the id rather than a title */
+  cli?: boolean;
 }) {
   const [model, setModel] = useState(modelProp || "");
   const [tick, setTick] = useState(0);
@@ -60,11 +65,16 @@ export function ModelBadge({ model: modelProp, projectId, className }: {
   void tick; // forces re-read of localStorage every few seconds
 
   return (
-    <span className={cls("inline-flex items-center gap-1 text-[11px] whitespace-nowrap", className)}
+    <span className={cls("inline-flex items-center gap-1 text-[11px] whitespace-nowrap",
+      cli && "font-mono", className)}
       title={`Model: ${name}${effLabel ? ` · effort: ${effLabel}` : ""}`}>
-      <Cpu size={11} className="text-brand shrink-0" />
-      <span className="text-text/85 font-medium">{name}</span>
-      {effLabel && <span className="text-muted/70">· {effLabel}</span>}
+      {/* the console prints the star, not a chip icon */}
+      {cli ? <span className="text-brand shrink-0 select-none">✻</span>
+           : <Cpu size={11} className="text-brand shrink-0" />}
+      <span className={cls(cli ? "text-text/85" : "text-text/85 font-medium")}>
+        {cli ? name.toLowerCase().replace(/\s+/g, "-") : name}
+      </span>
+      {effLabel && <span className="text-muted/70">· {cli ? effLabel.toLowerCase() : effLabel}</span>}
     </span>
   );
 }

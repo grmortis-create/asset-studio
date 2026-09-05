@@ -1,0 +1,215 @@
+// Opening a real asset FILE, as opposed to a recorded forge run.
+//
+// The two are not the same shape and cannot be run the same way. A recorded run is the body of a
+// function — it calls `add(...)` and has a context handed to it. A file in the project is a
+// module: it has imports and exports, and `export function build()` inside an async IIFE is a
+// syntax error, not an asset.
+//
+// So a file is imported as a module. Two things have to be fixed first, and both are the kind of
+// failure that looks like a broken asset rather than a broken loader:
+//
+//   1. `import * as THREE from 'three'` is a BARE specifier. Inside a blob module there is no
+//      package resolution at all, so it is repointed at the same engine URL the editor already
+//      resolved — which also guarantees the file gets the exact three the rest of the window uses,
+//      rather than a second copy whose instanceof checks would all quietly fail.
+//   2. `./parts.js` next to the file means the folder of the file, not the origin of the Studio.
+//
+// What the file has to offer in return is one function that builds something. Rather than impose
+// a signature on every asset in the library, three are tried in the order a person would guess.
+
+import type { ParamSpec, ParamValue } from "./kit";
+import { labelOf, rangeFor } from "./kit";
+
+export interface FileAsset {
+  build(THREE: any, params: Record<string, ParamValue>): Promise<any>;
+  /** The export that was found, so the panel can say which one it is calling. */
+  entry: string;
+  /** Declared parameters, if the file exports a manifest. */
+  specs: ParamSpec[];
+  dispose(): void;
+}
+
+const BARE_THREE = /(\bfrom\s*|\bimport\s*\(?\s*)(['"])three\2/g;
+const BARE_PC = /(\bfrom\s*|\bimport\s*\(?\s*)(['"])playcanvas\2/g;
+const RELATIVE = /(\bfrom\s*|\bimport\s*\(?\s*)(['"])(\.{1,2}\/[^'"]+)\2/g;
+
+/** The other engine, when the asset is PlayCanvas: its module, the hidden app to build in, and
+ *  the URL a bare `import 'playcanvas'` is pointed at. */
+export interface PcEngine { pc: any; app: any; pcUrl: string }
+
+/** The folder part of a path, with separators normalised. Windows paths arrive here too. */
+export function dirOf(path: string): string {
+  const p = path.replace(/\\/g, "/");
+  const cut = p.lastIndexOf("/");
+  return cut > 0 ? p.slice(0, cut) : "";
+}
+
+/** Join a relative import onto a folder, resolving `..` — no URL class, because a Windows path
+ *  is not a URL and `new URL('../a', 'C:/b/c')` does not mean what it looks like it means. */
+export function joinPath(dir: string, rel: string): string {
+  const parts = dir.replace(/\\/g, "/").split("/").filter(Boolean);
+  for (const seg of rel.replace(/\\/g, "/").split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") parts.pop();
+    else parts.push(seg);
+  }
+  const abs = /^[A-Za-z]:/.test(dir) || dir.startsWith("/");
+  return (dir.startsWith("/") ? "/" : "") + parts.join("/") + (abs ? "" : "");
+}
+
+/** A blob: module has no hierarchical base, so `/api/…` inside one is "invalid relative URL",
+ *  not a path on this origin. Every specifier written into the file has to be absolute. */
+function absolute(u: string): string {
+  try { return new URL(u, window.location.href).href; } catch { return u; }
+}
+
+function rewrite(code: string, threeUrl: string, resolveRel: (rel: string) => string, pcUrl = ""): string {
+  const three = absolute(threeUrl);
+  let out = code.replace(BARE_THREE, (_m, pre: string, q: string) => `${pre}${q}${three}${q}`);
+  if (pcUrl) { const pcu = absolute(pcUrl); out = out.replace(BARE_PC, (_m, pre: string, q: string) => `${pre}${q}${pcu}${q}`); }
+  out = out.replace(RELATIVE, (_m, pre: string, q: string, path: string) => `${pre}${q}${absolute(resolveRel(path))}${q}`);
+  return out;
+}
+
+const BUILDER = /^(build|make|create|generate)/i;
+
+/**
+ * Import the file and find the one function that builds the asset.
+ *
+ * Nothing here guesses at what a returned value MEANS — the caller checks whether it is an
+ * Object3D. Guessing at the call signature is bad enough; guessing at the result as well would
+ * turn a wrong answer into a silently empty viewport.
+ */
+export async function loadFileAsset(code: string, threeUrl: string, resolveRel: (rel: string) => string, pcEngine?: PcEngine): Promise<FileAsset> {
+  const src = rewrite(code, threeUrl, resolveRel, pcEngine?.pcUrl || "");
+  const url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
+  let mod: any;
+  try {
+    mod = await import(/* @vite-ignore */ url);
+  } catch (e: any) {
+    URL.revokeObjectURL(url);
+    throw new Error("the file did not import: " + String(e?.message || e).slice(0, 400));
+  }
+
+  let entry = "";
+  let fn: any = null;
+  if (typeof mod.default === "function") { fn = mod.default; entry = "default"; }
+  else if (typeof mod.build === "function") { fn = mod.build; entry = "build"; }
+  else {
+    for (const [k, v] of Object.entries(mod)) {
+      if (typeof v === "function" && BUILDER.test(k)) { fn = v; entry = k; break; }
+    }
+  }
+  if (!fn) {
+    for (const [k, v] of Object.entries(mod)) {
+      if (typeof v === "function") { fn = v; entry = k; break; }
+    }
+  }
+  if (!fn) {
+    URL.revokeObjectURL(url);
+    throw new Error(
+      "the file imported, but exports no function to build with. The editor calls the default "
+      + "export, or one named build / make / create / generate. Exports found: "
+      + (Object.keys(mod).join(", ") || "none"));
+  }
+
+  const specs = specsFromManifest(mod.manifest);
+  const tried: string[] = [];
+  const build = async (THREE: any, params: Record<string, ParamValue>) => {
+    // The three signatures an asset in this library actually uses, in the order a person would
+    // guess. The first that returns an object wins; a thrown TypeError is a wrong guess, not a
+    // broken asset, so it moves on rather than being reported.
+    // A PlayCanvas asset needs the app as well as the module: a mesh cannot exist without a
+    // graphics device. So its shapes lead with (pc, app, params), the mirror of (THREE, params).
+    const calls: Array<[string, () => any]> = pcEngine
+      ? [
+        ["(pc, app, params)", () => fn(pcEngine.pc, pcEngine.app, params)],
+        ["(pc, params)", () => fn(pcEngine.pc, params)],
+        ["(params)", () => fn(params)],
+        ["()", () => fn()],
+      ]
+      : [
+        ["(THREE, params)", () => fn(THREE, params)],
+        ["(params)", () => fn(params)],
+        ["()", () => fn()],
+      ];
+    let lastErr: any = null;
+    for (const [shape, call] of calls) {
+      try {
+        const out = await call();
+        if (out && (out.isObject3D || Array.isArray(out) || typeof out.addChild === "function")) return out;
+        tried.push(shape + " returned " + describe(out));
+      } catch (e: any) {
+        lastErr = e;
+        tried.push(shape + " threw " + String(e?.message || e).slice(0, 120));
+      }
+    }
+    throw new Error(
+      "`" + entry + "` ran but never returned anything to show.\n" + tried.join("\n")
+      + (lastErr ? "\n\n" + String(lastErr.stack || lastErr).slice(0, 800) : ""));
+  };
+
+  return { build, entry, specs, dispose: () => URL.revokeObjectURL(url) };
+}
+
+function describe(v: any): string {
+  if (v === undefined) return "undefined";
+  if (v === null) return "null";
+  if (typeof v === "object") return (v.type || v.constructor?.name || "an object") + " (not an Object3D)";
+  return typeof v;
+}
+
+/**
+ * Parameters an asset DECLARES, as opposed to the ones read out of its source.
+ *
+ * A declared parameter is the better contract of the two: it carries a range and a label, and it
+ * is stored in the sidecar and handed to the build function, so nothing has to be rewritten in
+ * the file at all. Both shapes below are accepted, because both are what people actually write.
+ *
+ *   export const manifest = { params: { sailHeight: { value: 0.9, min: 0, max: 2, label: '…' } } }
+ *   export const manifest = { params: { sailHeight: 0.9 } }
+ */
+export function specsFromManifest(manifest: any): ParamSpec[] {
+  const out: ParamSpec[] = [];
+  const params = manifest?.params;
+  if (!params || typeof params !== "object") return out;
+  const entries = Array.isArray(params)
+    ? params.map((p: any) => [p?.key, p])
+    : Object.entries(params);
+  for (const [key, raw] of entries) {
+    if (typeof key !== "string" || !key) continue;
+    if (raw === null || raw === undefined) continue;
+    if (typeof raw === "number" || typeof raw === "boolean" || typeof raw === "string") {
+      out.push({
+        key, label: labelOf(key), from: "declared", value: raw,
+        kind: typeof raw === "number" ? "number" : typeof raw === "boolean" ? "bool"
+          : /^#[0-9a-fA-F]{3,8}$/.test(raw) ? "color" : "text",
+        ...(typeof raw === "number" ? rangeFor(raw) : {}),
+      });
+      continue;
+    }
+    if (typeof raw !== "object") continue;
+    const v = raw.value ?? raw.default ?? 0;
+    const kind: ParamSpec["kind"] = raw.kind || (typeof v === "boolean" ? "bool"
+      : typeof v === "string" ? (/^#[0-9a-fA-F]{3,8}$/.test(v) ? "color" : "text") : "number");
+    out.push({
+      key, from: "declared", value: v, kind,
+      label: raw.label || labelOf(key),
+      group: typeof raw.group === "string" ? raw.group : undefined,
+      ...(kind === "number"
+        ? {
+          min: typeof raw.min === "number" ? raw.min : rangeFor(Number(v)).min,
+          max: typeof raw.max === "number" ? raw.max : rangeFor(Number(v)).max,
+          step: typeof raw.step === "number" ? raw.step : rangeFor(Number(v)).step,
+        }
+        : {}),
+    });
+  }
+  return out;
+}
+
+/** Declared first, then anything detected in the source that a manifest did not already name. */
+export function mergeSpecs(declared: ParamSpec[], detected: ParamSpec[]): ParamSpec[] {
+  const seen = new Set(declared.map((s) => s.key));
+  return [...declared, ...detected.filter((s) => !seen.has(s.key))];
+}

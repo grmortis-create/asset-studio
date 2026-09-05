@@ -121,17 +121,38 @@ export function PluginsSection() {
 const EMPTY: ChatProvider & { api_key: string } = {
   id: "", name: "", vendor: "", protocol: "anthropic", base_url: "", models: [],
   default_model: "", context_window: 0, color: "#8b8b8b", note: "", key_url: "",
-  preset: "", api_key: "",
+  preset: "", force_stream: false, session_with: "", fallback_models: [], provider_routing: {},
+  api_key: "",
 };
+
+// What the gateway last told us about this key's quota. A daily cap is invisible until it bites,
+// and the agent's error arrives hours into a build; showing the count here makes it something the
+// user can see coming.
+function Quota({ l }: { l: NonNullable<ChatProvider["limits"]> }) {
+  if (typeof l.remaining !== "number" || typeof l.limit !== "number" || l.limit <= 0) return null;
+  const left = l.remaining;
+  const frac = left / l.limit;
+  const when = l.reset ? new Date(l.reset > 1e11 ? l.reset : l.reset * 1000) : null;
+  const hrs = when ? (when.getTime() - Date.now()) / 3.6e6 : 0;
+  return (
+    <span className={cls("text-[11px] font-mono shrink-0 hidden lg:inline",
+      left === 0 ? "text-danger" : frac < 0.15 ? "text-warn" : "text-muted")}
+      title={when ? `Resets ${when.toLocaleString()}` : undefined}>
+      {left}/{l.limit} left
+      {when && hrs > 0 && ` · resets ${when.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`}
+    </span>
+  );
+}
 
 const PROTOCOL_LABEL: Record<string, string> = {
   anthropic: "anthropic-messages",
   openai: "openai-completions",
 };
 
-function ProviderForm({ preset, editing, onDone, onCancel }: {
+function ProviderForm({ preset, editing, others = [], onDone, onCancel }: {
   preset?: ChatProvider | null;
   editing?: ChatProvider | null;
+  others?: ChatProvider[];
   onDone: () => void;
   onCancel: () => void;
 }) {
@@ -215,9 +236,14 @@ function ProviderForm({ preset, editing, onDone, onCancel }: {
         </div>
         <div>
           <label className="label">API key</label>
-          <input className="input" type="password" autoComplete="off"
-            placeholder={isEdit ? "Leave blank to keep the stored key" : local ? "Not needed for a local server" : "Enter your API key"}
+          <textarea className="input font-mono text-xs" autoComplete="off" rows={2}
+            placeholder={isEdit ? "Leave blank to keep the stored key(s)" : local ? "Not needed for a local server" : "Enter your API key — one per line for several"}
             value={f.api_key} onChange={(e) => set({ api_key: e.target.value })} />
+          <p className="text-[11px] text-muted mt-1">
+            One key per line. With more than one, the Studio uses them in turn — worth it only
+            where the provider limits you per key. Measured on OpenRouter and OpenCode Zen: it
+            makes no difference on either, so one key is enough for both.
+          </p>
           {f.key_url && (
             <a className="text-[11px] text-brand hover:underline mt-1 inline-block" href={f.key_url}
               target="_blank" rel="noreferrer">Get a key →</a>
@@ -273,6 +299,58 @@ function ProviderForm({ preset, editing, onDone, onCancel }: {
           compacts there. Enter the real number to use the whole window. Leave 0 if you are unsure.
         </p>
       </div>
+
+      <div className="max-w-xs">
+        <label className="label">Chat history</label>
+        <select className="input" value={f.session_with || ""}
+          onChange={(e) => set({ session_with: e.target.value })}>
+          <option value="">Its own</option>
+          {others.map((o) => (
+            <option key={o.id} value={o.id}>Shared with {o.name}</option>
+          ))}
+        </select>
+        <p className="text-[11px] text-muted mt-1">
+          Two routes to the same model can keep one conversation. Share the history and switching
+          between them carries the work over instead of opening an empty chat beside it. Only one
+          of them runs at a time, so switching mid-answer ends that answer.
+        </p>
+      </div>
+
+      <div className="max-w-xl">
+        <label className="label">Fallback models</label>
+        <textarea className="input font-mono text-xs h-[64px]"
+          placeholder={"one model id per line\nnvidia/nemotron-3-ultra-550b-a55b:free"}
+          value={(f.fallback_models || []).join("\n")}
+          onChange={(e) => set({
+            fallback_models: e.target.value.split("\n").map((x) => x.trim()).filter(Boolean),
+          })} />
+        <p className="text-[11px] text-muted mt-1">
+          If the chosen model cannot serve a request — it is rate limited, down, or filtered — the
+          gateway tries these instead, inside the same call, and the agent never sees the failure.
+          The reply says which model answered.
+          <b className="text-text"> Leave this empty and the model you picked is the only one that
+          may answer</b> — a refusal reaches you as a refusal, and a reply from any other model is
+          discarded rather than shown.
+        </p>
+      </div>
+
+      {f.protocol === "anthropic" && (
+        <label className="flex items-start gap-2 cursor-pointer select-none">
+          <input type="checkbox" className="mt-0.5" checked={!!f.force_stream}
+            onChange={(e) => set({ force_stream: e.target.checked })} />
+          <span>
+            <span className="text-sm">Stream and retry through the Studio</span>
+            <p className="text-[11px] text-muted mt-0.5">
+              Some gateways drop a request that has not produced a token yet — OpenRouter calls it
+              "Upstream idle timeout exceeded" — and the agent's turn dies with it. Turn this on
+              and the Studio carries the request instead: it streams to the provider, and if a try
+              fails before anything reached the agent, it sends the request again. Once real text
+              is on its way, an error is passed straight through. Turn it on if agents on this
+              provider stop mid-turn.
+            </p>
+          </span>
+        </label>
+      )}
 
       <div className="flex items-center justify-end gap-2 pt-1">
         <button className="btn" onClick={onCancel}>Cancel</button>
@@ -356,6 +434,7 @@ export function ChatModelsSection() {
               <Dot on={!!p.has_key || /127\.0\.0\.1|localhost/.test(p.base_url)}
                 title={p.has_key ? "Key stored" : "No key"} />
               <span className="text-[11px] text-muted font-mono truncate hidden md:inline">{p.default_model}</span>
+              {p.limits && <Quota l={p.limits} />}
               <div className="ml-auto flex items-center gap-1 shrink-0">
                 <button className="btn !px-2 !py-1 text-xs" onClick={() => test(p)} disabled={testing === p.id}>
                   {testing === p.id ? <Loader2 size={12} className="animate-spin" /> : <Zap size={12} />} Test
@@ -371,7 +450,8 @@ export function ChatModelsSection() {
             </div>
             {editing?.id === p.id && (
               <div className="mt-2">
-                <ProviderForm editing={p} onCancel={() => setEditing(null)}
+                <ProviderForm editing={p} others={providers.filter((x) => x.id !== p.id)}
+                  onCancel={() => setEditing(null)}
                   onDone={() => { setEditing(null); load(); }} />
               </div>
             )}

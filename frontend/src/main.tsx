@@ -4,9 +4,10 @@ import "@google/model-viewer";
 import App from "./App";
 import "./index.css";
 import { connectWS } from "./api/ws";
-import { initTheme } from "./theme";
+import { initSkin, initTheme } from "./theme";
 
 initTheme();
+initSkin();
 connectWS();
 
 ReactDOM.createRoot(document.getElementById("root")!).render(

@@ -7,7 +7,9 @@ import {
   Cpu,
   DollarSign,
   Download,
+  Gamepad2,
   KeyRound,
+  ListChecks,
   Palette,
   Plus,
   Puzzle,
@@ -18,10 +20,15 @@ import {
   Settings as SettingsIcon,
   SlidersHorizontal,
   Sparkles,
+  SquareTerminal,
   Trash2,
   Wrench,
 } from "lucide-react";
 import { api } from "../api/client";
+import { EnginePane } from "./SettingsEngine";
+import AgentTerminal from "../components/AgentTerminal";
+import { LookSwitcher } from "../components/LookSwitcher";
+import { BarEditorBody } from "../components/StatusBar";
 import { useStore } from "../store/useStore";
 import { STAGES } from "../types";
 import type { Generator, KeyInfo, ProviderInfo, SetupTask, StageType } from "../types";
@@ -1134,23 +1141,522 @@ function GeneratorsCatalogSection() {
   );
 }
 
+// Voice input — which engine turns your speech into text.
+//
+// Local is the default and stays that way: private, offline, no key. Groq exists for the case
+// that actually bites, which is dictating while the GPU is busy generating assets — local Whisper
+// wants ~3GB of VRAM on an 8GB card and stutters exactly then.
+function VoiceEngineSection() {
+  const [engine, setEngine] = useState("local");
+  const [hasKey, setHasKey] = useState(false);
+  const [keyInput, setKeyInput] = useState("");
+  const [task, setTask] = useState("translate");
+  const [saved, setSaved] = useState("");
+  const note = (m: string) => { setSaved(m); window.setTimeout(() => setSaved(""), 3000); };
+  function refresh() {
+    api.voiceStatus().then((s) => {
+      setEngine((s.engine || "local").toLowerCase());
+      setHasKey(!!s.groq_key);
+      setTask(s.task || "translate");
+    }).catch(() => {});
+  }
+  useEffect(refresh, []);
+  return (
+    <Section title="Voice input"
+      desc="Speech to text for the chat box. Local runs on this PC; Groq runs in the cloud and costs the GPU nothing.">
+      <div className="max-w-xs">
+        <label className="label">Engine</label>
+        <select className="input" value={engine}
+          onChange={(e) => {
+            const v = e.target.value;
+            setEngine(v);
+            api.updateSettings({ voice_engine: v }).then(() => {
+              note(v === "groq"
+                ? "Groq — dictation no longer touches your GPU."
+                : "Local — private and offline, uses ~3 GB of VRAM while it listens.");
+              refresh();
+            }).catch(() => {});
+          }}>
+          <option value="local">Local — faster-whisper large-v3 (private, offline)</option>
+            <option value="groq">Groq — whisper-large-v3 (free tier, no GPU cost)</option>
+        </select>
+      </div>
+      {engine === "groq" && (
+        <div className="mt-3 max-w-md">
+          <label className="label">Groq API key {hasKey && <span className="text-ok">· saved</span>}</label>
+          <div className="flex gap-1.5">
+            <input className="input flex-1" type="password" placeholder={hasKey ? "•••••••• (stored)" : "gsk_…"}
+              value={keyInput} onChange={(e) => setKeyInput(e.target.value)} />
+            <button className="btn-primary !px-3 !py-1 text-xs" disabled={!keyInput.trim()}
+              onClick={() => {
+                api.setKey("voice:groq", keyInput.trim()).then(() => {
+                  setKeyInput(""); note("Key saved."); refresh();
+                }).catch(() => note("Could not save the key."));
+              }}>Save</button>
+          </div>
+          <p className="text-[11px] text-muted mt-1.5">
+            Free at <b className="text-text">console.groq.com</b> — no credit card. The free tier is
+            8 hours of audio a day, which you will not reach. Stored in the OS keychain, never in a file.
+          </p>
+          {task === "translate" && (
+            <p className="text-[11px] text-muted mt-1.5">
+              Your task is <b className="text-text">translate</b> — you speak any language and get
+              English. That needs <code>whisper-large-v3</code>; the faster <code>turbo</code> model
+              cannot translate at all, so the Studio substitutes the right one automatically.
+            </p>
+          )}
+          {!hasKey && <p className="text-[11px] text-danger mt-1.5">No key yet — dictation will fail until one is saved.</p>}
+        </div>
+      )}
+      {saved && <p className="text-[11px] text-ok mt-1">{saved}</p>}
+    </Section>
+  );
+}
+
+// blender-kiln — a 3D asset pipeline skill that pilots Blender over MCP. Off by default, and the
+// copy below says why: without the addon running, Claude would plan around tools that never
+// resolve. Telling it about a skill it cannot drive is worse than saying nothing.
+function BlenderKilnSection() {
+  const [on, setOn] = useState(false);
+  const [saved, setSaved] = useState("");
+  useEffect(() => {
+    api.settings().then((st) => setOn(!!st?.cc_blender_kiln)).catch(() => {});
+  }, []);
+  return (
+    <Section title="Blender-Kiln (3D asset pipeline)"
+      desc="A Claude skill that drives Blender over MCP: brief → source → import → cleanup → texture → optimize → export GLB.">
+      <label className="flex items-start gap-2 cursor-pointer select-none">
+        <input type="checkbox" className="mt-0.5" checked={on}
+          onChange={(e) => {
+            const v = e.target.checked;
+            setOn(v);
+            api.updateSettings({ cc_blender_kiln: v }).then(() => {
+              setSaved(v ? "On — Claude is now told the kiln skill exists and what is installed locally."
+                         : "Off — Claude is not told about it at all.");
+              window.setTimeout(() => setSaved(""), 3200);
+            }).catch(() => {});
+          }} />
+        <span>
+          <span className="text-sm">Let Claude use Blender-Kiln</span>
+          <span className="block text-[11px] text-muted">
+            When on, every chat is told the skill is installed and — importantly — that Hunyuan3D
+            and gltf-transform are already on this PC, so it stops reaching for a HuggingFace Space
+            and re-downloading weights you have. When off, it is never mentioned.
+          </span>
+        </span>
+      </label>
+      {saved && <p className="text-[11px] text-ok mt-1">{saved}</p>}
+      <p className="text-[11px] text-muted mt-2">
+        <b className="text-text">Before this can actually run:</b> the Blender half needs
+        Blender open with the MCP addon listening on port 9876, <i>and</i> a <code>blender</code> MCP
+        server registered with the CLI. Neither is set up yet — you have Blender 5.2 and
+        gltf-transform, but no MCP server. Until then the skill can still plan, and optimize GLBs
+        through gltf-transform, but it cannot drive Blender.
+      </p>
+    </Section>
+  );
+}
+
 function AppearanceSection() {
   const theme = useStore((s) => s.theme);
   const setTheme = useStore((s) => s.setTheme);
+  const skin = useStore((s) => s.skin);
   const showStatusBar = useStore((s) => s.showStatusBar);
   const setShowStatusBar = useStore((s) => s.setShowStatusBar);
+  const [notifyDone, setNotifyDone] = useState(true);
+  const [notifySaved, setNotifySaved] = useState("");
+  useEffect(() => {
+    api.settings().then((st) => setNotifyDone(st?.notify_turn_end !== false)).catch(() => {});
+  }, []);
   return (
     <Section title="Appearance" desc="Theme and chrome for the whole studio.">
+      <LookSwitcher />
+      <p className="text-[11px] text-muted mt-1.5 mb-3 leading-snug max-w-md">
+        The CLI look draws your chat the way Claude Code draws it in a console window — the
+        same conversation, the same project, the same keys. Switching is safe in the middle
+        of a turn. This sets the <b className="text-text/80">whole studio</b>; a single workspace
+        can switch itself on from the chat box's settings menu (the ⚙ next to the model). The
+        switcher is also at the bottom of the list on the left.
+      </p>
       <div className="max-w-xs">
         <label className="label flex items-center gap-1.5"><Palette size={12} /> Theme</label>
         <select className="input" value={theme} onChange={(e) => setTheme(e.target.value as any)}>
           {THEMES.map((t) => (<option key={t.id} value={t.id}>{t.label}</option>))}
         </select>
+        {/* Say so rather than let the picker look broken: the console look brings its own palette. */}
+        {skin === "cli" && (
+          <p className="text-[11px] text-muted mt-1 leading-snug">
+            The CLI look uses the console palette, so this is on hold. It applies again when you
+            go back to the Studio look.
+          </p>
+        )}
       </div>
       <label className="flex items-center gap-2 cursor-pointer select-none mt-3">
         <input type="checkbox" checked={showStatusBar} onChange={(e) => setShowStatusBar(e.target.checked)} />
         <span className="text-sm">Show the bottom status bar (CPU / GPU / RAM / disk)</span>
       </label>
+      {showStatusBar && (
+        <div className="mt-2 ml-6 max-w-xs rounded border border-line bg-panel/60 p-2">
+          <BarEditorBody />
+          <p className="text-[11px] text-muted/70 mt-2 px-1">
+            The same controls sit behind the ⚙ on the bar itself.
+          </p>
+        </div>
+      )}
+      <label className="flex items-start gap-2 cursor-pointer select-none mt-3">
+        <input type="checkbox" className="mt-0.5" checked={notifyDone}
+          onChange={(e) => {
+            const v = e.target.checked;
+            setNotifyDone(v);
+            api.updateSettings({ notify_turn_end: v }).then(() => {
+              setNotifySaved(v ? "On — you'll be told when a workspace finishes."
+                               : "Off — no desktop notifications.");
+              window.setTimeout(() => setNotifySaved(""), 2600);
+            }).catch(() => {});
+          }} />
+        <span>
+          <span className="text-sm">Tell me when a turn finishes</span>
+          <span className="block text-[11px] text-muted">
+            A desktop notification and a taskbar flash when any workspace finishes — not just the
+            one on screen. Stays quiet while you're watching that workspace. Takes effect within
+            about fifteen seconds; no restart needed.
+          </span>
+        </span>
+      </label>
+      {notifySaved && <p className="text-[11px] text-ok mt-1">{notifySaved}</p>}
+    </Section>
+  );
+}
+
+// Planning — how a job gets broken up before it is built.
+//
+// Neither switch is a house rule. Plan mode costs a turn and is the wrong answer to a one-line
+// edit, so it is off until you ask for it. The phase tools are worth switching off if you never
+// open the panel. Both live here rather than in the composer because you set them once.
+// ---------------------------------------------------------------- what agents are told
+//
+// Every capability the Studio gives an agent arrives as a paragraph in its system prompt, and a
+// paragraph is paid for on every turn whether the turn uses it or not. This is the one place that
+// lists all of them, each with its own switch and the tokens it costs, so the prompt is a budget
+// the person sets rather than a pile that grows with every feature.
+
+interface NoteRow { key: string; label: string; why: string; default: boolean; tokens: number; needs?: string; on?: boolean; group: "studio" | "forge" }
+
+/** Two groups, so it is plain what was always sent and what the forge added — and what to switch off. */
+const NOTE_GROUPS: { id: "studio" | "forge"; title: string; hint: string }[] = [
+  { id: "studio", title: "The Studio's own notes", hint: "What agents were told before the forge existed." },
+  { id: "forge", title: "The forge, new", hint: "Off means an agent is never told these exist. The forge endpoint refuses too." },
+];
+
+const NOTE_CATALOG: NoteRow[] = [
+  { key: "studio_tools_prompt", label: "Studio generators", group: "studio", default: false, tokens: 606, needs: "a generator tab switched on",
+    why: "The 2D and 3D generators behind the tabs, callable by curl." },
+  { key: "cc_web_tools", label: "Blocked web pages and search", group: "studio", default: true, tokens: 138,
+    why: "A stealth fetch for pages that refuse robots, and a keyless search." },
+  { key: "cc_graphify", label: "Code graph", group: "studio", default: true, tokens: 544,
+    why: "Where a symbol is and what calls it, from the live graph instead of grep." },
+  { key: "cc_phases", label: "Build phases panel", group: "studio", default: true, tokens: 213,
+    why: "The phase list beside the chat, kept current by the agent." },
+  { key: "cc_review", label: "Visual review", group: "studio", default: false, tokens: 687, needs: "a page a browser can open",
+    why: "Contact sheets of the running game at the size the player sees." },
+  { key: "cc_live", label: "Live game link", group: "studio", default: false, tokens: 438, needs: "a page a browser can open",
+    why: "Question and change the running game: the scene tree, console, perf, input." },
+  { key: "cc_autolearn", label: "Auto-learn skills", group: "studio", default: false, tokens: 1926,
+    why: "Bank reusable build patterns as skills while the agent works." },
+  { key: "cc_blender_kiln", label: "Blender kiln", group: "studio", default: false, tokens: 215,
+    why: "The Blender MCP pipeline: source, generate, clean, texture, export." },
+  { key: "cc_1m", label: "1M context", group: "studio", default: true, tokens: 97,
+    why: "Tells the agent its window is a million tokens, so it does not compact early." },
+  { key: "cc_fable_efficient", label: "Fable token efficiency", group: "studio", default: true, tokens: 163,
+    why: "Act on what is known, do not re-derive, lead with the outcome. Fable models only." },
+  { key: "cc_force_plan", label: "Force plan mode", group: "studio", default: false, tokens: 174,
+    why: "Starts every conversation in plan mode. The plan note is sent while a session is in plan mode." },
+  { key: "cc_memory", label: "Memory", group: "studio", default: true, tokens: 43,
+    why: "Off adds a short note that memory is not available; on costs nothing here." },
+  { key: "cc_forge", label: "Forge", group: "forge", default: true, tokens: 290, needs: "a browser, and a page to build for",
+    why: "Render asset code in a lit studio with numbers and a reference. Its own note: off, and the agent is never told it exists; the endpoint refuses too." },
+  { key: "cc_ops", label: "Mesh ops and modelling tools", group: "forge", default: true, tokens: 109,
+    why: "The library: skin, subsurf, bevel, unwrap, bakes, heat weights, remesh, booleans, check()." },
+];
+
+function AgentNotesSection({ sync, refresh }: { sync: Record<string, (v: boolean) => void>; refresh: string }) {
+  const [rows, setRows] = useState<NoteRow[]>(NOTE_CATALOG);
+  const [measured, setMeasured] = useState(false);
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState("");
+  useEffect(() => {
+    let dead = false;
+    api.settings().then((st) => {
+      if (dead) return;
+      setRows((rs) => rs.map((r) => ({ ...r, on: st?.[r.key] === undefined ? r.default : !!st[r.key] })));
+    }).catch(() => {});
+    // The backend measures the real sizes; an older backend has no such route and the list above stands.
+    api.agentNotes().then((d) => {
+      if (dead || !d?.notes?.length) return;
+      setRows((rs) => rs.map((r) => { const m = d.notes.find((n) => n.key === r.key); return m ? { ...r, tokens: m.tokens, on: m.on } : r; }));
+      setMeasured(true);
+    }).catch(() => {});
+    return () => { dead = true; };
+  }, [refresh]);
+  const flip = (r: NoteRow, v: boolean) => {
+    setBusy(r.key);
+    setRows((rs) => rs.map((x) => (x.key === r.key ? { ...x, on: v } : x)));
+    api.updateSettings({ [r.key]: v })
+      .then(() => { setNote((v ? "On: " : "Off: ") + r.label + ". Takes effect on the next message."); sync[r.key]?.(v); })
+      .catch((e) => setNote("could not save: " + String(e?.message || e)))
+      .finally(() => setBusy(""));
+  };
+  // Memory is the one inverted row: its note is sent when the switch is OFF.
+  const total = rows.reduce((s, r) => s + ((r.key === "cc_memory" ? !r.on : r.on) ? r.tokens : 0), 0) + 207;
+  return (
+    <div className="mt-6 pt-4 border-t border-line">
+      <div className="flex items-baseline justify-between gap-3">
+        <div>
+          <div className="text-sm">What every agent is told</div>
+          <div className="text-xs text-muted mt-0.5 max-w-xl">
+            Each capability is one paragraph in the agent's system prompt, paid on every turn. Switch
+            off what a project does not need; the agent simply will not know that tool exists.
+            {measured ? " Sizes are measured from the notes as they are today." : " Sizes are the last measured values."}
+          </div>
+        </div>
+        <div className="text-right shrink-0">
+          <div className="text-xs text-muted">per turn, about</div>
+          <div className="text-sm tabular-nums">{total.toLocaleString()} tokens</div>
+        </div>
+      </div>
+      {NOTE_GROUPS.map((g) => (
+        <div key={g.id} className="mt-3">
+          <div className="text-[11px] uppercase tracking-wide text-muted">{g.title}</div>
+          <div className="text-[11px] text-muted/80 mb-1.5">{g.hint}</div>
+          <div className="space-y-1.5">
+            {rows.filter((r) => r.group === g.id).map((r) => (
+              <label key={r.key} className="flex items-start gap-2 cursor-pointer select-none">
+                <input type="checkbox" className="mt-0.5" checked={!!r.on} disabled={busy === r.key}
+                  onChange={(e) => flip(r, e.target.checked)} />
+                <span className="flex-1 min-w-0">
+                  <span className="text-xs">
+                    {r.label}
+                    <span className="text-muted/70 tabular-nums"> · ~{r.tokens} tokens</span>
+                    {r.needs && <span className="text-muted/60"> · also needs {r.needs}</span>}
+                  </span>
+                  <span className="block text-[11px] text-muted max-w-xl">{r.why}</span>
+                </span>
+              </label>
+            ))}
+          </div>
+        </div>
+      ))}
+      <div className="mt-3 flex items-start gap-2 select-none opacity-70">
+        <input type="checkbox" className="mt-0.5" checked disabled />
+        <span className="flex-1 min-w-0">
+          <span className="text-xs">Browser rule<span className="text-muted/70 tabular-nums"> · ~207 tokens · always</span></span>
+          <span className="block text-[11px] text-muted max-w-xl">Never kill every browser on the machine. A safety rule, so it has no switch.</span>
+        </span>
+      </div>
+      {!!note && <div className="text-xs text-ok mt-2">{note}</div>}
+    </div>
+  );
+}
+
+function PlanningPane() {
+  const [phases, setPhases] = useState(true);
+  const [forcePlan, setForcePlan] = useState(false);
+  const [reviewOn, setReviewOn] = useState(true);
+  const [reviewWhy, setReviewWhy] = useState("");
+  const [reviewQuality, setReviewQuality] = useState("normal");
+  const [reviewGpu, setReviewGpu] = useState(true);
+  const [reviewSubs, setReviewSubs] = useState(false);
+  const [liveOn, setLiveOn] = useState(true);
+  const [liveWhy, setLiveWhy] = useState("");
+  const [liveTabs, setLiveTabs] = useState<{ project: string; engine: string; url: string }[]>([]);
+  const [saved, setSaved] = useState("");
+  useEffect(() => {
+    api.settings().then((st) => {
+      setPhases(st?.cc_phases !== false);
+      setForcePlan(!!st?.cc_force_plan);
+      setLiveOn(st?.cc_live !== false);
+      // `!== false` would read a MISSING key as on. Visual review is off by default now, so
+      // it has to be read as "explicitly true" or a fresh install shows a switch that lies.
+      setReviewOn(!!st?.cc_review);
+      setReviewSubs(!!st?.cc_review_subagents);
+      setReviewQuality(st?.cc_review_quality || "normal");
+      setReviewGpu(st?.cc_review_gpu !== false);
+    }).catch(() => {});
+    // The switch is honest about the machine: with no Chrome there is nothing to turn on.
+    api.reviewStatus().then((r) => setReviewWhy(r?.ok ? "" : r?.error || "")).catch(() => {});
+    // Same browser, so the same answer — plus which games are open right now, which is the one
+    // thing about this feature you cannot see anywhere else in the app.
+    const readLive = () => api.liveGameStatus().then((r) => {
+      setLiveWhy(r?.available ? "" : r?.why || "");
+      setLiveTabs(r?.tabs || []);
+    }).catch(() => {});
+    readLive();
+    const t = window.setInterval(readLive, 8000);
+    return () => window.clearInterval(t);
+  }, []);
+  function save(patch: any, note: string) {
+    api.updateSettings(patch).then(() => {
+      setSaved(note);
+      window.setTimeout(() => setSaved(""), 2600);
+    }).catch(() => {});
+  }
+  return (
+    <Section title="Planning & review"
+      desc="Whether Claude plans before it builds, writes the phases down, and how it looks at what it made.">
+      <label className="flex items-start gap-2 cursor-pointer select-none">
+        <input type="checkbox" className="mt-0.5" checked={forcePlan}
+          onChange={(e) => { setForcePlan(e.target.checked); save({ cc_force_plan: e.target.checked },
+            e.target.checked ? "Plan mode forced — every chat now researches and proposes first."
+                             : "Plan mode released — the composer's mode is back in charge."); }} />
+        <span>
+          <span className="text-sm">Force plan mode</span>
+          <span className="block text-xs text-muted mt-0.5 max-w-xl">
+            Every message starts Claude in plan mode, on any model, whatever the composer's
+            permission-mode selector says. Claude researches and proposes, and changes no file
+            until you approve. Off = the composer decides, message by message.
+          </span>
+        </span>
+      </label>
+
+      <label className="flex items-start gap-2 cursor-pointer select-none mt-4">
+        <input type="checkbox" className="mt-0.5" checked={phases}
+          onChange={(e) => { setPhases(e.target.checked); save({ cc_phases: e.target.checked },
+            e.target.checked ? "Build phases on — the Phases panel fills on any model."
+                             : "Build phases off — only a model that ships the phase tools will fill the panel."); }} />
+        <span>
+          <span className="text-sm">Build phases</span>
+          <span className="block text-xs text-muted mt-0.5 max-w-xl">
+            Claude Code ships its phase tools to Haiku only — Opus and Sonnet sessions get none, so
+            the Phases panel stays empty on them. This hands the tools to every model and asks the
+            session to keep the list current. Off = no phase tools and no note; the panel then only
+            shows phases a model happened to write by itself.
+          </span>
+        </span>
+      </label>
+
+      <label className="flex items-start gap-2 cursor-pointer select-none mt-4">
+        <input type="checkbox" className="mt-0.5" checked={reviewOn} disabled={!!reviewWhy}
+          onChange={(e) => { setReviewOn(e.target.checked); save({ cc_review: e.target.checked },
+            e.target.checked ? "Visual review on — agents judge art from contact sheets."
+                             : "Visual review off — agents fall back to ad-hoc screenshots."); }} />
+        <span>
+          <span className="text-sm">Visual review</span>
+          <span className="block text-xs text-muted mt-0.5 max-w-xl">
+            A screenshot of a running game is the wrong frame nearly every time — an effect peaks
+            for about 200ms, and two runs never match. This renders a deterministic contact sheet
+            instead: the exact frames asked for, identical every run, the same row again at
+            gameplay size, and numbers. Claude is told to use it rather than take its own
+            screenshots. Off by default: it costs about 700 tokens a session, and it is only
+            sent to a workspace that actually has a page a browser could open — a backend or a
+            research folder never pays for it.
+          </span>
+          {!!reviewWhy && <span className="block text-xs text-warn mt-1">{reviewWhy}</span>}
+        </span>
+      </label>
+
+      {reviewOn && !reviewWhy && (
+        <label className="flex items-start gap-2 cursor-pointer select-none ml-6 mt-2">
+          <input type="checkbox" className="mt-0.5" checked={reviewSubs}
+            onChange={(e) => { setReviewSubs(e.target.checked); save({ cc_review_subagents: e.target.checked },
+              e.target.checked ? "Subagents are told about visual review too."
+                               : "Subagents no longer carry the visual-review note."); }} />
+          <span>
+            <span className="text-sm">…and tell subagents as well</span>
+            <span className="block text-xs text-muted mt-0.5 max-w-xl">
+              A subagent's prompt is not shared with the main session's cache, so this note costs
+              about <b className="text-text/80">700 tokens for every agent</b> you fan out — a run
+              of ten pays roughly 7,000. Worth it when the agents you send out judge art; pure
+              waste when they are grepping for a symbol. Off by default.
+            </span>
+          </span>
+        </label>
+      )}
+
+      {reviewOn && !reviewWhy && (
+        <div className="ml-6 mt-3 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs">
+          <label className="flex items-center gap-1.5">
+            <span className="text-muted">Sheet detail</span>
+            <select className="input !py-1 text-xs" value={reviewQuality}
+              onChange={(e) => { setReviewQuality(e.target.value);
+                save({ cc_review_quality: e.target.value }, `Sheet detail set to ${e.target.value}.`); }}>
+              <option value="draft">draft — small, ~800 image tokens</option>
+              <option value="normal">normal — ~2,200</option>
+              <option value="high">high — judge craft, ~4,300</option>
+            </select>
+          </label>
+          <label className="flex items-center gap-1.5 cursor-pointer select-none">
+            <input type="checkbox" checked={reviewGpu}
+              onChange={(e) => { setReviewGpu(e.target.checked);
+                save({ cc_review_gpu: e.target.checked }, e.target.checked
+                  ? "Review renders on the GPU."
+                  : "Review renders in software — slower, but the GPU stays free."); }} />
+            <span>Render on the GPU</span>
+          </label>
+          <span className="text-muted/70 max-w-md">
+            Measured here: reading a frame back takes 9ms on the GPU and 98ms in software. Turn it
+            off only to leave the GPU free while a local model is loaded.
+          </span>
+        </div>
+      )}
+
+      <label className="flex items-start gap-2 cursor-pointer select-none mt-4">
+        <input type="checkbox" className="mt-0.5" checked={liveOn} disabled={!!liveWhy}
+          onChange={(e) => { setLiveOn(e.target.checked); save({ cc_live: e.target.checked },
+            e.target.checked ? "Live game link on — agents can question and change the running game."
+                             : "Live game link off — agents are back to editing and re-screenshotting."); }} />
+        <span>
+          <span className="text-sm">Live game link</span>
+          <span className="block text-xs text-muted mt-0.5 max-w-xl">
+            A contact sheet shows what the game looks like. It cannot say <i>why</i> — a picture
+            has no way to report that a material is black or that a model never loaded. This keeps
+            one tab of the game running on the real clock and lets Claude ask it questions and
+            change it on the spot: read the scene tree and its materials, read the console and the
+            failed asset loads, measure the frame rate and the draw calls, send keys, mouse, taps
+            and swipes, and set a value live to see the result before writing it to a file.
+          </span>
+          <span className="block text-xs text-muted mt-1 max-w-xl">
+            It also carries the <b className="text-text/80">forge</b>. For a project whose assets
+            are written rather than modelled, Claude can run asset code in a lit studio — three
+            lights, a world so that metals do not render black, and a camera framed on the
+            subject's bounding box and then checked against the rendered pixels, so an asset is
+            never cropped — and get the picture back with triangle and material counts. It builds
+            with your engine and <code>import()</code> works inside it, so it previews your real{" "}
+            <code>buildSword()</code> instead of a copy. three.js and PlayCanvas.
+          </span>
+          <span className="block text-xs text-muted mt-1 max-w-xl">
+            Everything an agent forges is kept with its code, so the{" "}
+            <b className="text-text/80">Engine</b> window — the pill at the left of this bar —
+            can re-run any past generation and let you turn it around, list your game projects,
+            and run the game itself. Switch this off and the pill goes with it.
+          </span>
+          <span className="block text-xs text-muted mt-1 max-w-xl">
+            Reads the scene of PlayCanvas, three.js, Babylon, Phaser, PixiJS and Cocos, and
+            measures any HTML5 game including plain canvas 2D — without changing your project,
+            even when the engine is bundled and nothing is on <code>window</code>. Unity, Godot
+            and Defold keep their scene inside WebAssembly, which nothing can read from
+            JavaScript; those are named honestly, and everything except the scene tree still
+            works on them.
+          </span>
+          <span className="block text-xs text-muted/70 mt-1 max-w-xl">
+            It rides the same headless Chrome the visual review uses — one browser, one more tab —
+            and opens nothing until an agent asks. On by default: the note costs about 440 tokens — the
+            visual review note is 700 — and only a workspace with a page a browser could open is
+            told about it.
+          </span>
+          {!!liveWhy && <span className="block text-xs text-warn mt-1">{liveWhy}</span>}
+          {liveOn && !liveWhy && liveTabs.length > 0 && (
+            <span className="block text-xs text-ok mt-1">
+              {liveTabs.length === 1 ? "1 game open" : `${liveTabs.length} games open`}:{" "}
+              {liveTabs.map((t) => `${t.project.split(/[\\/]/).pop()}${t.engine ? ` (${t.engine})` : ""}`).join(", ")}
+            </span>
+          )}
+        </span>
+      </label>
+
+      {!!saved && <div className="text-xs text-ok mt-3">{saved} Takes effect on your next message.</div>}
+
+      <AgentNotesSection refresh={saved}
+        sync={{ cc_live: setLiveOn, cc_review: setReviewOn, cc_phases: setPhases, cc_force_plan: setForcePlan }} />
     </Section>
   );
 }
@@ -1160,7 +1666,7 @@ function AppearanceSection() {
 const PANES: { id: string; label: string; icon: React.ReactNode; render: () => React.ReactNode }[] = [
   {
     id: "general", label: "General", icon: <SlidersHorizontal size={14} />,
-    render: () => (<><AppearanceSection /><ToolsSection /></>),
+    render: () => (<><AppearanceSection /><VoiceEngineSection /><ToolsSection /></>),
   },
   {
     id: "models", label: "Models", icon: <Boxes size={14} />,
@@ -1172,7 +1678,7 @@ const PANES: { id: string; label: string; icon: React.ReactNode; render: () => R
   },
   {
     id: "generation", label: "Asset engines", icon: <Sparkles size={14} />,
-    render: () => (<><DefaultProvidersSection /><SetupInstallSection /><GeneratorsCatalogSection /></>),
+    render: () => (<><DefaultProvidersSection /><BlenderKilnSection /><SetupInstallSection /><GeneratorsCatalogSection /></>),
   },
   {
     id: "providers", label: "Custom engines", icon: <Server size={14} />,
@@ -1181,6 +1687,20 @@ const PANES: { id: string; label: string; icon: React.ReactNode; render: () => R
   {
     id: "cost", label: "Cost", icon: <DollarSign size={14} />,
     render: () => <CostSection />,
+  },
+  {
+    id: "planning", label: "Planning & review", icon: <ListChecks size={14} />,
+    render: () => <PlanningPane />,
+  },
+  {
+    id: "engine", label: "Studio engine", icon: <Gamepad2 size={14} />,
+    render: () => <EnginePane />,
+  },
+  // Last on purpose: the bottom of the left rail. Everything above configures the Studio;
+  // this one launches somebody else's program, in their interface, in a box of its own.
+  {
+    id: "agents", label: "Coding agents", icon: <SquareTerminal size={14} />,
+    render: () => <AgentTerminal />,
   },
 ];
 
@@ -1211,6 +1731,10 @@ export default function Settings() {
               {p.label}
             </button>
           ))}
+          {/* Bottom of the rail, under everything that configures the studio: how the studio
+              is DRAWN. It sits here rather than inside a pane because it is one click and it
+              changes the whole window — you want it reachable from any pane. */}
+          <LookSwitcher rail />
         </nav>
         <div className="flex-1 min-w-0 space-y-5">{cur.render()}</div>
       </div>

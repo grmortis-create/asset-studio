@@ -4,6 +4,7 @@ import {
   Boxes,
   ChevronDown,
   ChevronRight,
+  Bot,
   Coins,
   Cpu,
   GitCompareArrows,
@@ -26,7 +27,7 @@ import type { TabId } from "../store/useStore";
 import type { Asset, ProviderInfo, StageType } from "../types";
 import { STAGES } from "../types";
 import AssetCard from "../components/AssetCard";
-import { Bar, Empty, Section, Spinner, cls, fmtCost } from "../components/ui";
+import { Bar, Empty, Section, Spinner, cls, fmtCost, pollWhileVisible } from "../components/ui";
 
 interface Summary {
   total_assets: number;
@@ -115,6 +116,24 @@ export default function Dashboard() {
   const toast = useStore((s) => s.toast);
 
   const [summary, setSummary] = useState<Summary | null>(null);
+  // Agent spend and live fan-out. Polled beside the catalog summary rather than in it: the two
+  // live in different stores and one must never wait on the other.
+  const [spend, setSpend] = useState<Awaited<ReturnType<typeof api.agentSpend>> | null>(null);
+  const [agentsRunning, setAgentsRunning] = useState(0);
+  // A spinner that never stops reads as broken, not as pending. The endpoint is newer than a
+  // backend that has not been restarted yet, so that case gets a dash and the reason.
+  const [spendErr, setSpendErr] = useState("");
+  useEffect(() => {
+    // Both requests are awaited together so the next tick waits for the slower of the two —
+    // a poll must never leave more connections open than it has ticks.
+    const tick = () => Promise.all([
+      api.agentSpend().then((d) => { setSpend(d); setSpendErr(""); })
+        .catch((e) => setSpendErr(/404/.test(e?.message || "") ? "restart the backend to record it"
+                                                              : "not available")),
+      api.liveStatus().then((r) => setAgentsRunning(r.running_agents_total || 0)).catch(() => {}),
+    ]);
+    return pollWhileVisible(tick, 10000);
+  }, []);
   const [info, setInfo] = useState<SysInfo | null>(null);
   const [providers, setProviders] = useState<ProviderInfo[] | null>(null);
   const [recent, setRecent] = useState<Asset[]>([]);
@@ -204,8 +223,15 @@ export default function Dashboard() {
         </div>
       </div>
 
-      {/* Headline stats */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      {/* Headline stats.
+
+          "Total cost" used to be the only money on this screen, and it reads the asset catalog:
+          image and mesh generations. On this machine that is under two dollars, while the agent
+          work beside it runs to two orders of magnitude more — one project's fifteen subagents
+          came to $46. The landing screen was leading with the smallest number it had. The two are
+          kept apart rather than added: they are different scales, and a sum hides the larger one
+          inside the smaller one's label. */}
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
         <StatCard
           icon={Package}
           label="Total assets"
@@ -213,16 +239,27 @@ export default function Dashboard() {
         />
         <StatCard
           icon={Coins}
-          label="Total cost"
+          label="Generation cost"
           value={loading && !summary ? <Spinner size={20} /> : fmtCost(summary?.total_cost)}
           tone="text-accent"
-          sub="across all generations"
+          sub="images & meshes"
+        />
+        <StatCard
+          icon={Bot}
+          label="Agent spend"
+          value={spend ? fmtCost(spend.total) : spendErr ? <span className="text-muted/50">—</span> : <Spinner size={20} />}
+          tone={spend ? "text-brand" : "text-muted"}
+          sub={spend
+            ? (spend.today ? `${fmtCost(spend.today)} today · ${spend.turns} turns`
+                           : `${spend.turns} turns · list price`)
+            : spendErr || "list price of every turn"}
         />
         <StatCard
           icon={Loader2}
-          label="Jobs running"
-          value={summary?.jobs_running ?? 0}
-          tone={(summary?.jobs_running ?? 0) > 0 ? "text-brand" : undefined}
+          label={agentsRunning ? "Agents running" : "Jobs running"}
+          value={agentsRunning || (summary?.jobs_running ?? 0)}
+          tone={(agentsRunning || (summary?.jobs_running ?? 0)) > 0 ? "text-brand" : undefined}
+          sub={agentsRunning ? "delegated right now" : undefined}
         />
         <StatCard
           icon={AlertTriangle}
