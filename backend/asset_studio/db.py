@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 import threading
 import time
 from typing import Any, Optional
@@ -25,14 +26,42 @@ def _connect() -> sqlite3.Connection:
         _conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
         _conn.row_factory = sqlite3.Row
         _conn.execute("PRAGMA journal_mode=WAL;")
-        _init(_conn)
+        _migrate(_conn)
     return _conn
 
 
-def _init(conn: sqlite3.Connection) -> None:
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS assets (
+# ---------------------------------------------------------------------------
+# Schema versioning
+#
+# ``PRAGMA user_version`` is the schema's version number, and it is 0 on a database that has
+# never been migrated — including the catalog.db already sitting in data/. Migration 1 is
+# therefore a *baseline*: it recreates today's tables with IF NOT EXISTS, which is a no-op on
+# an existing catalog and the correct first step on a fresh one.
+#
+# Adding a migration:
+#   * append to _MIGRATIONS; never renumber or edit an entry that has shipped, because
+#     databases in the wild have already recorded that number as done;
+#   * make it idempotent. The version is bumped only after the migration returns, so a crash
+#     halfway through means it runs again from the top next launch;
+#   * give any NEW table STRICT and CHECK constraints — see quarantine.py for the pattern.
+#     The tables below predate that rule and cannot take STRICT without a full rebuild,
+#     which is not worth risking on live rows.
+# ---------------------------------------------------------------------------
+SCHEMA_VERSION = 1
+
+#: Set when the file was written by a build newer than this one. Start-up continues — refusing
+#: to boot would strand the user with no way back — but writes may fail against columns this
+#: build does not know about, and this flag is why.
+schema_is_from_the_future = False
+
+
+def _migration_1_baseline(conn: sqlite3.Connection) -> None:
+    # One statement per execute(), deliberately. Connection.executescript() COMMITs any open
+    # transaction before it runs (Python 3.10 behaviour), which would silently end the
+    # transaction _migrate() opened around this call and make the following COMMIT raise
+    # "cannot commit - no transaction is active". Migrations must not commit; see _migrate().
+    for statement in (
+        """CREATE TABLE IF NOT EXISTS assets (
             id TEXT PRIMARY KEY,
             name TEXT,
             stage TEXT,
@@ -44,12 +73,11 @@ def _init(conn: sqlite3.Connection) -> None:
             created_at REAL,
             tags TEXT,
             json TEXT
-        );
-        CREATE INDEX IF NOT EXISTS idx_assets_stage ON assets(stage);
-        CREATE INDEX IF NOT EXISTS idx_assets_game ON assets(target_game);
-        CREATE INDEX IF NOT EXISTS idx_assets_created ON assets(created_at);
-
-        CREATE TABLE IF NOT EXISTS jobs (
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_assets_stage ON assets(stage)",
+        "CREATE INDEX IF NOT EXISTS idx_assets_game ON assets(target_game)",
+        "CREATE INDEX IF NOT EXISTS idx_assets_created ON assets(created_at)",
+        """CREATE TABLE IF NOT EXISTS jobs (
             id TEXT PRIMARY KEY,
             stage TEXT,
             provider_id TEXT,
@@ -57,12 +85,49 @@ def _init(conn: sqlite3.Connection) -> None:
             cost REAL,
             created_at REAL,
             json TEXT
-        );
-        CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at);
-        CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
-        """
-    )
-    conn.commit()
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status)",
+    ):
+        conn.execute(statement)
+
+
+_MIGRATIONS = {
+    1: _migration_1_baseline,
+}
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    global schema_is_from_the_future
+    have = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if have > SCHEMA_VERSION:
+        # Downgrade, or a half-finished update. Don't touch the schema and don't crash: the
+        # rows are JSON blobs behind named columns, so reads keep working and a write that
+        # genuinely conflicts will fail loudly at the point it happens, not at import time.
+        schema_is_from_the_future = True
+        print(f"[db] catalog.db is at schema v{have}, this build knows v{SCHEMA_VERSION}. "
+              f"Leaving it alone; update the Studio if something looks wrong.", file=sys.stderr)
+        return
+    # Each migration runs inside an explicit transaction together with its version bump, so the
+    # two can never disagree: either both land or neither does. SQLite makes DDL transactional,
+    # which means a migration that throws half-way leaves no partial table behind and the retry
+    # starts from clean ground. Idempotence is still the rule for anything shipped, but it is no
+    # longer the only thing standing between a crash and a wedged database.
+    prior_isolation = conn.isolation_level
+    conn.isolation_level = None          # take manual control of BEGIN/COMMIT
+    try:
+        for version in range(have + 1, SCHEMA_VERSION + 1):
+            conn.execute("BEGIN")
+            try:
+                _MIGRATIONS[version](conn)
+                # PRAGMA cannot take a bound parameter; int() is what makes this safe.
+                conn.execute(f"PRAGMA user_version = {int(version)}")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+    finally:
+        conn.isolation_level = prior_isolation
 
 
 # ---------------------------------------------------------------------------

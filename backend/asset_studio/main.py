@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
+import time
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -25,6 +27,7 @@ from .routers import autolearn as autolearn_router
 from .routers import chat as chat_router
 from .routers import chat_models as models_router
 from .routers import plans as plans_router
+from .routers import review as review_router
 from .routers import services as services_router
 from .routers import settings as settings_router
 from .routers import setup as setup_router
@@ -33,6 +36,12 @@ from .routers import uploads as uploads_router
 from .routers import voice as voice_router
 from .routers import workspace as workspace_router
 from .routers import workflows as workflows_router
+from .routers import git as git_router
+from .routers import live as live_router
+from .routers import engine as engine_router
+from .routers import terminal as terminal_router
+from .routers import web as web_router
+from .routers import worktrees as worktrees_router
 from .routers import ws
 from .system_stats import collect
 
@@ -51,13 +60,61 @@ for r in (system.router, providers.router, jobs.router, catalog.router,
           uploads_router.router, workspace_router.router, chat_router.router,
           workflows_router.router, auth_router.router, voice_router.router,
           autolearn_router.router, models_router.router, models_router.bridge,
-          plans_router.router, ws.router):
+          plans_router.router, terminal_router.router,
+          review_router.router, worktrees_router.router, git_router.router,
+          web_router.router, live_router.router, engine_router.router,
+          ws.router):
     app.include_router(r)
+
+
+# Did this process ever actually serve? A backend that loses the race for the port never does.
+#
+# THIS IS A GUARD ON THE SHUTDOWN PATH, not a statistic. uvicorn runs the start-up handlers, then
+# binds, and on a bind failure runs the SHUTDOWN handlers — so a doomed duplicate adopted the live
+# sessions and then, on its way out, closed the idle ones. A real conversation was lost that way:
+# a message was queued to it, the process that owned it was closed by a backend that had never
+# served a single request, and the reply never came. A process that never served owns nothing.
+_SERVED = False
+
+
+def _may_close_sessions() -> bool:
+    """May this process close the live sessions on its way out?
+
+    Only if it ever served a request. A backend that lost the race for the port adopted them and
+    never served anybody, so they were never its to close.
+    """
+    return _SERVED
+
+
+@app.middleware("http")
+async def _log_slow(request, call_next):
+    """Name any request that takes more than a second.
+
+    Written because a workspace list that appeared a minute late could not be attributed from the
+    outside: every endpoint measured fast once warm, and the cold case is the one nobody can
+    reproduce on demand. Now the backend says which request was slow, and when.
+    """
+    global _SERVED
+    _SERVED = True
+    t0 = time.perf_counter()
+    response = await call_next(request)
+    dt = time.perf_counter() - t0
+    if dt > 1.0:
+        print(f"[slow] {dt:6.2f}s  {request.method} {request.url.path}"
+              f"{('?' + request.url.query) if request.url.query else ''}")
+    return response
 
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "version": __version__, "active_jobs": len(queue.active())}
+    # `pid` IS LOad-BEARING, not diagnostics. On Windows `.venv/Scripts/python.exe` is a
+    # virtualenv REDIRECTOR: it launches the real interpreter as a child and stays alive as a
+    # parent. The desktop launcher spawns the redirector, so the pid it holds is the stub's —
+    # and killing that leaves the real backend running, still holding port 8777. A restart then
+    # looked successful (health answered, because the survivor answered it) while changing
+    # nothing at all. The supervisor reads this to kill the process that is really serving.
+    return {"ok": True, "version": __version__, "active_jobs": len(queue.active()),
+            "pid": os.getpid()}
 
 
 async def _stats_broadcaster():
@@ -95,56 +152,99 @@ async def _availability_warmer():
         await asyncio.sleep(25.0 if bus.subscriber_count() > 0 else 120.0)
 
 
-@app.on_event("startup")
-async def _startup():
-    # Reap live claude streams orphaned by a previous backend (crash / hard restart) BEFORE serving:
-    # a leftover duplicate on a project doubles its API calls and burns the rate limit (429), which
-    # is what broke a workspace after a restart. Off the loop — it scans processes.
+async def _warm_up() -> None:
+    """Everything that does NOT have to finish before the first request is served.
+
+    This all used to be awaited inside the startup event, and a startup event blocks uvicorn from
+    answering ANYTHING — not even /api/health. So the window sat on its splash while the backend
+    reaped voice workers and scanned for stale distillers: measured here at ~2.7s of it, before
+    the process scan, on a warm machine. Cold, with the OS file cache empty, it is worse, and the
+    app looks dead rather than slow.
+
+    Each step is timed and printed, so the next restart says where the time actually went instead
+    of leaving anyone to guess.
+    """
+    loop = asyncio.get_running_loop()
+
+    async def step(label: str, fn) -> None:
+        t0 = time.perf_counter()
+        try:
+            await loop.run_in_executor(None, fn)
+        except Exception as e:                       # noqa: BLE001 — warm-up never breaks boot
+            print(f"[warmup] {label}: {type(e).__name__}: {e}")
+        print(f"[warmup] {label}: {time.perf_counter() - t0:.2f}s")
+
+    # FIRST, because it is the one the window actually waits on. Building the workspace list
+    # walks every project directory and reads a transcript head from each — measured at 2.37s
+    # cold here with 45 of them, and 0.01s once cached. Doing it now means the list is already
+    # in hand by the time the UI asks, instead of the UI paying for it while you watch.
     try:
-        from . import cc_session
-        await asyncio.get_running_loop().run_in_executor(None, cc_session.cleanup_orphans)
+        from . import workspace as _ws
+        await step("workspace list", _ws.roots)
     except Exception:
         pass
-    # If Graphify is on, make sure it's actually installed (self-contained, off the loop) so the
-    # graph is ready to build — covers the fresh-PC case where setup's pipx install silently failed.
+    # Reclaim what a previous backend left behind: a headless review browser nobody will ever
+    # close again, and its profile directory. Measured here at 4 browsers holding 2.3 GB and 4
+    # profile directories, from restarts across one afternoon. Early, and in any case before
+    # anything in the UI has had time to ask for a review — the sweep skips a live browser.
     try:
-        from .config import settings as _s
-        if _s.get("cc_graphify"):
+        from . import review as _review
+        await step("review browser sweep", _review.sweep_leftovers)
+    except Exception:
+        pass
+    # If Graphify is on, make sure it's actually installed so the graph is ready to build —
+    # covers the fresh-PC case where setup's pipx install silently failed.
+    try:
+        if settings.get("cc_graphify"):
             from . import graphify_index
-            await asyncio.get_running_loop().run_in_executor(None, graphify_index.ensure_installed)
+            await step("graphify install check", graphify_index.ensure_installed)
     except Exception:
         pass
-    # Deliver any /btw side-note stranded by a previous backend (written, never consumed by the
-    # hook because this process replaced the one that was running the turn).
+    # The web tools' own venv and browsers, if the toggle is on — the fresh-PC case again.
+    # The SETTING, not web_tools.enabled(): that one also asks whether the tool is installed, which
+    # on a fresh PC is exactly what is not yet true.
     try:
-        from . import cc_session as _cc
-        _cc.start_btw_sweeper()
+        if settings.get("cc_web_tools", True):
+            from . import web_tools
+            await step("web tools install check", web_tools.ensure_installed)
     except Exception:
         pass
-    # Install the bundled output styles (ASD-STE100) into ~/.claude/output-styles/ if absent, so the
-    # chat toggle has something to pick and `/output-style` finds it in a plain terminal too. One
-    # small write, and it never overwrites a style the user has edited. Off the loop.
+    # A headless browser for the forge, the review and the live link. Nothing happens on a PC that
+    # has Chrome or Edge; on one with neither, a Chrome for Testing is fetched in the background.
+    try:
+        if settings.get("cc_forge", True) or settings.get("cc_live") or settings.get("cc_review"):
+            from . import browser_install
+            await step("browser install check", browser_install.ensure_installed)
+    except Exception:
+        pass
+    # The first run on a new PC: no Claude Code project yet and no folder opened — open theirs.
+    try:
+        from . import workspace as _ws_disc
+        await step("workspace discovery", _ws_disc.autodiscover_roots)
+    except Exception:
+        pass
+    # Install the bundled output styles (ASD-STE100) if absent, so the chat toggle has something
+    # to pick and `/output-style` finds it in a plain terminal too. Never overwrites an edit.
     try:
         from . import output_styles
-        await asyncio.get_running_loop().run_in_executor(None, output_styles.ensure_installed)
+        await step("output styles", output_styles.ensure_installed)
     except Exception:
         pass
-    # Reap any leftover Whisper voice worker orphaned by a previous backend — it holds GPU VRAM.
+    # Reap a leftover Whisper voice worker orphaned by a previous backend — it holds GPU VRAM.
     try:
         from . import voice
-        await asyncio.get_running_loop().run_in_executor(None, voice.reap_orphans)
+        await step("voice worker reap", voice.reap_orphans)
     except Exception:
         pass
-    # Zero-token auto-learn: reap leftover distiller workers, then start the loop. The loop
-    # gates itself on the cc_autolearn toggle every tick — OFF costs one settings read per 20s.
+    # Zero-token auto-learn: reap leftover distiller workers, then start the loop. The loop gates
+    # itself on the cc_autolearn toggle every tick — OFF costs one settings read per 20s.
     try:
         from . import autolearn
-        await asyncio.get_running_loop().run_in_executor(None, autolearn.reap_orphans)
+        await step("autolearn reap", autolearn.reap_orphans)
         autolearn.start_loop()
     except Exception:
         pass
     # Sweep stray automation-browser windows (headless:false test scripts) off the main screen.
-    # Settings → Plugins can turn this off; the threads also re-read the setting every tick.
     try:
         if settings.get("sweep_browser_windows", True):
             from . import window_sweeper
@@ -152,30 +252,61 @@ async def _startup():
     except Exception:
         pass
     # Keep the code graph current for every project being worked in — not only the one the
-    # Workspace tab happens to be showing. Without this, an agent running live in one project
-    # while the user reads another leaves the BUSIEST project's graph stale.
+    # Workspace tab happens to be showing.
     try:
         from . import graph_watch
         graph_watch.start()
     except Exception:
         pass
-    await queue.start()
-    # mark jobs left 'running'/'queued' by a previous process as failed
+    # Mark jobs left 'running'/'queued' by a previous process as failed.
     try:
         from . import db
-
         fixed = db.reconcile_orphans({j.id for j in queue.active()})
         if fixed:
-            print(f"[startup] reconciled {fixed} orphaned job(s) from a previous run")
+            print(f"[warmup] reconciled {fixed} orphaned job(s) from a previous run")
     except Exception:
         pass
+
+
+@app.on_event("startup")
+async def _startup():
+    """Only what MUST happen before the first request. Everything else is warmed in the
+    background, because a startup event that takes ten seconds is ten seconds of an app that
+    answers nothing and therefore looks broken."""
+    boot = time.perf_counter()
+    # Reap live claude streams orphaned by a previous backend (crash / hard restart) BEFORE
+    # serving: a leftover duplicate on a project doubles its API calls and burns the rate limit
+    # (429), which is what broke a workspace after a restart. This one genuinely cannot wait —
+    # a send that arrives first would spawn the duplicate this prevents.
+    try:
+        from . import cc_session
+        t0 = time.perf_counter()
+        # First, before anything: tell the session keepers a backend is running again. They hold
+        # the sessions' stdin open, and the missing beat is the only thing that would eventually
+        # let them go — so this has to land before adoption, not after it.
+        cc_session._beat()
+        await asyncio.get_running_loop().run_in_executor(None, cc_session.adopt_orphans)
+        cc_session.sweep_keeper_mail()      # mailboxes belonging to sessions that are gone
+        cc_session._start_reaper()          # ...and keep beating, even with nothing adopted
+        print(f"[startup] adopt orphaned sessions: {time.perf_counter() - t0:.2f}s")
+    except Exception:
+        pass
+    # Deliver any /btw side-note stranded by a previous backend. Starts a thread; returns at once.
+    try:
+        from . import cc_session as _cc
+        _cc.start_btw_sweeper()
+    except Exception:
+        pass
+    await queue.start()
     app.state._stats_task = asyncio.create_task(_stats_broadcaster())
     app.state._avail_task = asyncio.create_task(_availability_warmer())
+    app.state._warm_task = asyncio.create_task(_warm_up())
+    print(f"[startup] serving after {time.perf_counter() - boot:.2f}s")
 
 
 @app.on_event("shutdown")
 async def _shutdown():
-    for attr in ("_stats_task", "_avail_task"):
+    for attr in ("_stats_task", "_avail_task", "_warm_task"):
         task = getattr(app.state, attr, None)
         if task:
             task.cancel()
@@ -188,7 +319,13 @@ async def _shutdown():
         pass
     try:
         from . import cc_session
-        cc_session.shutdown_all()  # close live claude stdin pipes so children exit
+        if _may_close_sessions():
+            cc_session.shutdown_all()  # close live claude stdin pipes so children exit
+        else:
+            # Never served a request, so it never owned these sessions — it lost the port and is
+            # unwinding. Closing another backend's live sessions here is how a conversation was
+            # silently ended mid-message.
+            print("[shutdown] this process never served — leaving the live sessions alone")
     except Exception:
         pass
     try:
@@ -220,13 +357,62 @@ if FRONTEND_DIST.exists():
         return FileResponse(FRONTEND_DIST / "index.html", headers=_NO_CACHE)
 
 
+def _wait_for_port(host: str, port: int, timeout: float = 8.0) -> None:
+    """Wait until nobody is listening on the port, or give up and let uvicorn report it.
+
+    A restart overlaps by nature: the process being replaced can still own the socket for a
+    moment. Without this, the replacement died on bind and the app came back only because the
+    launcher tried again — or not at all, when the launcher was not there. A few seconds of
+    patience turns "crashed at start-up" into "started a moment later".
+
+    CONNECT, do not bind, to test it. On Windows SO_REUSEADDR lets a second socket bind a port
+    that is already in use, so a bind test would answer "free" while the old server was serving.
+    """
+    import socket
+    import time as _t
+    target = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    end = _t.time() + timeout
+    while _t.time() < end:
+        with socket.socket() as s:
+            s.settimeout(0.4)
+            if s.connect_ex((target, port)) != 0:
+                return                       # nothing is listening — the port is ours
+        _t.sleep(0.3)
+
+
+def _already_serving(host: str, port: int) -> bool:
+    """Is a healthy Asset Studio backend already on this port?"""
+    import json as _json
+    import urllib.request
+    target = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    try:
+        with urllib.request.urlopen("http://%s:%d/api/health" % (target, port), timeout=1.5) as r:
+            return bool(_json.load(r).get("ok"))
+    except Exception:
+        return False
+
+
 def main():
-    import os
     import uvicorn
 
     # env overrides let the desktop launcher flip LAN access on/off without editing settings
     host = os.environ.get("ASSET_STUDIO_HOST") or settings.get("host", "127.0.0.1")
     port = int(os.environ.get("ASSET_STUDIO_PORT") or settings.get("port", 8777))
+    _wait_for_port(host, port)
+
+    # A SECOND BACKEND MUST NOT TRY, AND MUST NOT DO ANYTHING ON ITS WAY OUT.
+    #
+    # Two spawners can start one at the same moment — the launcher's respawn-on-exit and a
+    # deliberate restart. One wins the port and the other used to get as far as `Errno 10048`,
+    # which happens AFTER uvicorn has run the start-up handlers: so the doomed process adopted
+    # live sessions, started a reaper, and only then died. Its exit brought the launcher straight
+    # back to respawn it. That loop ran twenty-six times here.
+    #
+    # Deciding it HERE, before uvicorn, means a duplicate touches nothing and leaves quietly.
+    if _already_serving(host, port):
+        print("[startup] an Asset Studio backend already serves %s:%d — leaving it alone" % (host, port))
+        return
+
     uvicorn.run("asset_studio.main:app", host=host, port=port, reload=False)
 
 

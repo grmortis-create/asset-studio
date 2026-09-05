@@ -36,6 +36,9 @@ import httpx
 # should fail fast.
 TIMEOUT = httpx.Timeout(connect=20.0, read=900.0, write=120.0, pool=20.0)
 
+# Room for a reasoning model to think and still answer; see to_openai.
+_REASONING_FLOOR = 8192
+
 _STOP_REASON = {
     "stop": "end_turn",
     "length": "max_tokens",
@@ -67,6 +70,7 @@ def _text_of(blocks: Any) -> str:
 
 
 def _image_part(block: dict) -> Optional[dict]:
+    """An Anthropic image block as an OpenAI content part, or None if it carries no picture."""
     src = block.get("source") or {}
     if src.get("type") == "base64" and src.get("data"):
         media = src.get("media_type") or "image/png"
@@ -85,6 +89,7 @@ def _user_message(content: Any) -> list[dict]:
         return []
     tool_msgs: list[dict] = []
     parts: list[dict] = []
+    tool_images: list[dict] = []      # pictures a tool handed back; see the tool_result branch
     for b in content:
         if not isinstance(b, dict):
             if isinstance(b, str) and b:
@@ -103,8 +108,21 @@ def _user_message(content: Any) -> list[dict]:
             text = _text_of(body) if not isinstance(body, str) else body
             if b.get("is_error"):
                 text = f"[error] {text}"
+            # A tool result can carry pictures: reading a .png hands back an image block, and
+            # that is how an agent looks at a screenshot or a piece of art. OpenAI's `tool` role
+            # accepts text and nothing else, so the pixels cannot ride along with it. Flattening
+            # to text silently dropped them, and the agent then said it could not see an image
+            # it had just read. They are carried over to the user turn below instead.
+            shots = [p for p in (_image_part(x) for x in body
+                                 if isinstance(x, dict) and x.get("type") == "image") if p]
+            if isinstance(body, list) and shots:
+                tool_images.extend(shots)
             tool_msgs.append({"role": "tool", "tool_call_id": str(b.get("tool_use_id", "")),
-                              "content": text or "(no output)"})
+                              "content": text or (f"[{len(shots)} image(s) follow]" if shots
+                                                  else "(no output)")})
+    if tool_images:
+        parts = [{"type": "text",
+                  "text": "Images returned by the tool call(s) above:"}, *tool_images, *parts]
     msgs = list(tool_msgs)
     if parts:
         # a single text part is sent as a plain string — some local servers reject the
@@ -163,7 +181,14 @@ def to_openai(body: dict, model: str) -> dict:
 
     out: dict[str, Any] = {"model": model, "messages": msgs, "stream": bool(body.get("stream"))}
     if body.get("max_tokens"):
-        out["max_tokens"] = int(body["max_tokens"])
+        # A reasoning model spends this budget on thinking BEFORE it writes anything, and it
+        # thinks harder as a conversation grows. Measured on a real 241-message chat: at
+        # max_tokens=256 one reply in three came back with 871 characters of reasoning and zero
+        # content, which the agent sees as the turn ending for no reason. The same request at
+        # 1024 and above always produced content, and one attempt used 3,086 tokens of reasoning
+        # on its own. This is a CAP, not a target — a model still stops when it is done, so
+        # raising the floor cannot make replies longer, only stop them being cut off mid-thought.
+        out["max_tokens"] = max(int(body["max_tokens"]), _REASONING_FLOOR)
     for src, dst in (("temperature", "temperature"), ("top_p", "top_p")):
         if body.get(src) is not None:
             out[dst] = body[src]
@@ -271,8 +296,18 @@ class _StreamState:
         return [_sse("content_block_stop", {"type": "content_block_stop", "index": self.index})]
 
 
-async def stream_anthropic(resp: httpx.Response, model: str) -> AsyncIterator[bytes]:
-    """Re-emit an OpenAI SSE stream as Anthropic Messages events."""
+async def stream_anthropic(resp: httpx.Response, model: str,
+                           input_estimate: int = 0) -> AsyncIterator[bytes]:
+    """Re-emit an OpenAI SSE stream as Anthropic Messages events.
+
+    `input_estimate` is how big the request was, counted locally before it was sent. It matters
+    more than it looks: an Anthropic client reads the size of its context from `message_start`,
+    and this stream cannot know the real figure yet because the provider only reports usage at
+    the END. Sending 0 told the agent its context was empty on every single turn, so it never
+    reached the threshold that triggers compaction — a conversation grew to 28 MB unchecked
+    until the requests started drawing 503s. The estimate goes out first, and the provider's
+    real number replaces it in `message_delta` as soon as it arrives.
+    """
     st = _StreamState()
     mid = _msg_id()
     usage = {"input_tokens": 0, "output_tokens": 0}
@@ -283,7 +318,7 @@ async def stream_anthropic(resp: httpx.Response, model: str) -> AsyncIterator[by
     yield _sse("message_start", {"type": "message_start", "message": {
         "id": mid, "type": "message", "role": "assistant", "model": model,
         "content": [], "stop_reason": None, "stop_sequence": None,
-        "usage": {"input_tokens": 0, "output_tokens": 0}}})
+        "usage": {"input_tokens": int(input_estimate or 0), "output_tokens": 0}}})
     started = True
 
     async for raw in resp.aiter_lines():
@@ -351,9 +386,12 @@ async def stream_anthropic(resp: httpx.Response, model: str) -> AsyncIterator[by
         yield b
     if not usage["output_tokens"]:
         usage["output_tokens"] = _estimate_tokens("x" * text_seen)
+    # The provider's own count, captured above, in place of the estimate.
     yield _sse("message_delta", {"type": "message_delta",
                                  "delta": {"stop_reason": stop_reason, "stop_sequence": None},
-                                 "usage": {"output_tokens": usage["output_tokens"]}})
+                                 "usage": {"output_tokens": usage["output_tokens"],
+                                           "input_tokens": int(usage["input_tokens"]
+                                                               or input_estimate or 0)}})
     yield _sse("message_stop", {"type": "message_stop"})
     _ = started
 

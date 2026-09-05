@@ -64,7 +64,7 @@ def _graph_touch(paths: list[str]) -> None:
         if not settings.get("cc_graphify", True):
             return
         from . import graphify_index
-        roots = set()
+        roots: dict[str, list[str]] = {}
         with _lock:
             watched = list(_watched)
         for p in paths:
@@ -73,9 +73,12 @@ def _graph_touch(paths: list[str]) -> None:
             low = p.replace("\\", "/").lower()
             for r in watched:
                 if low.startswith(r.replace("\\", "/").lower().rstrip("/") + "/"):
-                    roots.add(r)
+                    roots.setdefault(r, []).append(p)
                     break
-        for r in roots:
+        for r, changed in roots.items():
+            # Record what moved BEFORE asking for a rebuild. Until that build lands, every answer
+            # about this project carries the list of files it does not know about yet.
+            graphify_index.note_change(r, changed)
             graphify_index.refresh(r)
     except Exception:
         pass

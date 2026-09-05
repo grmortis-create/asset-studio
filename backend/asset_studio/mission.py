@@ -21,6 +21,7 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -40,6 +41,7 @@ _CACHE_TTL = 3.0
 # and the data catches up within one scan. Only the very first call after boot blocks.
 _CACHE_HARD_TTL = 90.0            # older than this and we would rather wait than mislead
 _refresh_lock = threading.Lock()
+_build_lock = threading.Lock()   # one cold overview at a time, however many ask
 _refreshing = False
 
 
@@ -90,6 +92,11 @@ class CCProject(BaseModel):
     ctx_pct: float = 0.0             # % of context window used
     ctx_remaining: float = 0.0       # % of headroom left until auto-compact
     just_compacted: bool = False     # ctx is an estimate right after /compact (no real turn yet)
+    # prompt-cache split of the last turn's billed input (CLI 2.1.251 shows the same in /cost)
+    cache_read: int = 0              # input served from the cache — the cheap part
+    cache_write: int = 0             # input written INTO the cache this turn
+    fresh_in: int = 0                # input neither read nor cached
+    cache_pct: float = 0.0           # cache_read as a % of the billed input
     todos_total: int = 0
     todo_done: int = 0
     todo_in_progress: str = ""
@@ -181,6 +188,47 @@ def alt_prefix(project_id: str) -> str:
     return best
 
 
+def last_agent_for(path: str) -> dict:
+    """Which engine most recently ran in this folder.
+
+    The workspace already carries the answer and nobody was reading it: Claude Code files its
+    transcripts under <engine home>/projects/<slug>, one home per engine, so the newest transcript
+    names the engine last used there. That is what lets per-workspace agent memory work on the
+    very first switch, instead of only after the user has re-picked in every workspace they own."""
+    try:
+        from .workspace import _claude_id
+        slug = _claude_id(path)
+    except Exception:
+        return {"agent": "", "at": 0.0}
+    if not slug:
+        return {"agent": "", "at": 0.0}
+
+    cands = [("claude", claude_projects_dir() / slug)]
+    for pfx, dirname in alt_homes().items():
+        cands.append((pfx[:-2], _alt_home(dirname) / "projects" / slug))
+
+    # Two engines can share one session universe on purpose, and the folder cannot say which of
+    # them wrote it. Let the engine that OWNS the home answer for it; picking the other would
+    # switch the workspace to an agent that was never used there.
+    picked: dict = {}
+    for name, d in cands:
+        if str(d) not in picked or d.parent.parent.name == f"{name}-home":
+            picked[str(d)] = (name, d)
+    cands = list(picked.values())
+
+    best, best_at = "", 0.0
+    for name, d in cands:
+        try:
+            if not d.is_dir():
+                continue
+            at = max((f.stat().st_mtime for f in d.glob("*.jsonl")), default=0.0)
+        except OSError:
+            continue
+        if at > best_at:
+            best, best_at = name, at
+    return {"agent": best, "at": best_at}
+
+
 def project_dir(project_id: str) -> tuple[Path, Path, str]:
     """(projects_root, this_project_dir, bare_id) — prefix-aware. The bare id is the dir
     name inside whichever engine universe (claude / kimi / qwen / a custom one) the
@@ -235,7 +283,12 @@ def _is_ballast(raw: bytes) -> bool:
     return any(m in raw for m in _IMG_MARKS)
 
 _LINE_IDX: dict[str, dict] = {}      # path -> {"at": bytes indexed, "lines": [(offset, length)]}
-_LINE_IDX_MAX = 8
+# Evict ONE, oldest first — never wipe the lot. With 45 workspaces on this machine the old cap of
+# 8 plus a full `.clear()` meant that touching a ninth transcript threw away the index for every
+# other one, including the 100 MB session being polled twice a second, which then had to be
+# rebuilt from nothing. An index is small (101 MB of transcript indexes to 15,225 useful lines),
+# so holding more of them costs almost nothing and holding fewer costs a rescan.
+_LINE_IDX_MAX = 64
 
 
 def _useful_lines(p: Path, size: int) -> list[tuple[int, int]]:
@@ -263,7 +316,8 @@ def _useful_lines(p: Path, size: int) -> list[tuple[int, int]]:
         except OSError:
             return st["lines"]
     if key not in _LINE_IDX and len(_LINE_IDX) >= _LINE_IDX_MAX:
-        _LINE_IDX.clear()
+        _LINE_IDX.pop(next(iter(_LINE_IDX)), None)     # oldest out, the rest keep their index
+    _LINE_IDX.pop(key, None)                           # re-insert so this one is now the newest
     _LINE_IDX[key] = st
     return st["lines"]
 
@@ -330,27 +384,22 @@ def _meta_from_head(jsonl: Path) -> dict:
     return out
 
 
-def _summary_and_todos(entries: list[dict]) -> dict:
+def _summary_and_todos(entries: list[dict], project_id: str = "",
+                       session_ids: Optional[set] = None) -> dict:
+    """Card summary + the phase counter. The counter goes through the same resolver the Phases
+    panel uses, so a card and the panel it opens can never disagree."""
     res = {"summary": "", "todos_total": 0, "todo_done": 0, "todo_in_progress": ""}
     for o in reversed(entries):
         t = _text_of(o)
         if t and o.get("type") in ("assistant", "user"):
             res["summary"] = " ".join(t.split())[:160]
             break
-    for o in reversed(entries):
-        m = o.get("message") or {}
-        c = m.get("content")
-        if not isinstance(c, list):
-            continue
-        for b in c:
-            if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "TodoWrite":
-                todos = (b.get("input") or {}).get("todos", []) or []
-                res["todos_total"] = len(todos)
-                res["todo_done"] = sum(1 for x in todos if x.get("status") == "completed")
-                ip = [x for x in todos if x.get("status") == "in_progress"]
-                if ip:
-                    res["todo_in_progress"] = ip[0].get("content", "")[:120]
-                return res
+    ph = resolve_phases(project_id, entries, session_ids or set())
+    res["todos_total"] = ph["total"]
+    res["todo_done"] = ph["done"]
+    ip = [x for x in ph["todos"] if x["status"] == "in_progress"]
+    if ip:
+        res["todo_in_progress"] = (ip[0]["active_form"] or ip[0]["content"])[:120]
     return res
 
 
@@ -511,7 +560,7 @@ def _scan_one_project(pdir: Path) -> Optional[CCProject]:
 
     if newest:
         tail = _tail_entries(newest)
-        st = _summary_and_todos(tail)
+        st = _summary_and_todos(tail, proj.id, {f.stem for f in jsonls})
         proj.last_summary = st["summary"]
         proj.todos_total = st["todos_total"]
         proj.todo_done = st["todo_done"]
@@ -532,6 +581,14 @@ def _scan_agents(pdirs: list[Path], proj_by_id: dict[str, CCProject]) -> list[CC
     now = time.time()
     agents: list[CCAgent] = []
     for pdir in pdirs:
+        # The shared definition, so Mission Control agrees with the rail, the bar and the chat.
+        # One call per project, and it costs a scandir when nothing is running - which is the
+        # answer almost every time.
+        try:
+            from . import subagents
+            live_ids = {a.get("agent_id") for a in subagents.working(pdir.name)}
+        except Exception:
+            live_ids = None
         for sd in pdir.iterdir():
             if not sd.is_dir() or sd.name == "memory":
                 continue
@@ -540,7 +597,10 @@ def _scan_agents(pdirs: list[Path], proj_by_id: dict[str, CCProject]) -> list[CC
                     mt = ag.stat().st_mtime
                 except OSError:
                     continue
-                if now - mt > AGENT_ACTIVE_WINDOW:
+                if live_ids is not None:
+                    if ag.stem[len("agent-"):] not in live_ids:
+                        continue
+                elif now - mt > AGENT_ACTIVE_WINDOW:
                     continue
                 label = ""
                 for o in _iter_head(ag, 30):
@@ -659,6 +719,23 @@ def overview(force: bool = False) -> dict:
             _refresh_overview_async()      # serve what we have NOW, catch up in the background
             return _CACHE["data"]
 
+    # Single-flight the COLD build as well.
+    #
+    # The warm path has been single-flight for a while (_refresh_overview_async), but with an
+    # EMPTY cache every caller fell straight through and ran the whole scan itself. On a freshly
+    # started backend three of them arrive within a breath of each other — the startup warm-up,
+    # the workspace list the window is waiting on, and the worktree map — so the same scan of
+    # fifty project directories ran three times at once, 16 threads each, on a machine already
+    # busy with agents. That is the minute of "pick a project".
+    #
+    # One computes; the rest wait on this lock and are handed the same result.
+    with _build_lock:
+        if not force and _CACHE["data"] and time.time() - _CACHE["ts"] < _CACHE_TTL:
+            return _CACHE["data"]
+        return _overview_build()
+
+
+def _overview_build() -> dict:
     root = claude_projects_dir()
     if not root.exists():
         data = {"projects": [], "agents": [], "ports": [], "counts": {
@@ -866,15 +943,34 @@ def _tool_event(b: dict, ts: str) -> dict:
         ev["icon"] = "terminal"
         ev["command"] = _clean(inp.get("command", ""), 4000)
         ev["subtitle"] = _clean(inp.get("description", ""), 160)
+        # A ten-minute sweep looked exactly like `ls`, and a backgrounded job never visibly
+        # ended. Both are one field in the tool input that nothing was reading.
+        if inp.get("run_in_background"):
+            ev["bg"] = True
+        try:
+            ms = int(inp.get("timeout") or 0)
+        except (TypeError, ValueError):
+            ms = 0
+        if ms >= 120000:
+            ev["slow"] = max(1, ms // 60000)
     elif name in ("Read", "Grep", "Glob"):
         ev["title"] = name
         ev["icon"] = "search"
         ev["subtitle"] = inp.get("file_path") or inp.get("path") or inp.get("pattern") or ""
     elif name == "TodoWrite":
-        ev["title"] = "Todos"
+        ev["title"] = "Phases"
         ev["icon"] = "check"
         ev["todos"] = [{"content": t.get("content", ""), "status": t.get("status", "")}
                        for t in (inp.get("todos") or [])][:14]
+    elif name in ("TaskCreate", "TaskUpdate"):
+        # One phase per call, so this is a line rather than the whole checklist TodoWrite drew.
+        ev["title"] = "Phase" if name == "TaskCreate" else "Phase update"
+        ev["icon"] = "check"
+        status = str(inp.get("status") or "")
+        subject = str(inp.get("subject") or inp.get("activeForm") or "")
+        if not subject and inp.get("taskId"):
+            subject = "#" + str(inp["taskId"])
+        ev["subtitle"] = _clean((subject + (" - " + status if status else "")).strip(), 200)
     elif name in ("Task", "Agent"):
         ev["title"] = "Task"
         ev["icon"] = "bot"
@@ -883,6 +979,16 @@ def _tool_event(b: dict, ts: str) -> dict:
         ev["title"] = name
         ev["icon"] = "globe"
         ev["subtitle"] = inp.get("url") or inp.get("query") or ""
+    elif name in ("TaskStop", "TaskOutput", "KillShell", "BashOutput"):
+        ev["title"] = {"TaskStop": "Stop task", "TaskOutput": "Task output",
+                       "KillShell": "Kill shell", "BashOutput": "Shell output"}[name]
+        ev["icon"] = "terminal"
+        ev["subtitle"] = _clean(str(inp.get("task_id") or inp.get("shell_id")
+                                    or inp.get("bash_id") or ""), 80)
+    elif name == "ToolSearch":
+        ev["title"] = "Tool search"
+        ev["icon"] = "search"
+        ev["subtitle"] = _clean(str(inp.get("query") or ""), 120)
     else:
         ev["subtitle"] = _tool_brief(b)
     return ev
@@ -995,6 +1101,65 @@ def _turn_tokens(entries: list[dict]) -> int:
     return total
 
 
+_PROV_WIN: tuple[float, dict[str, int]] = (0.0, {})
+
+
+def _provider_window(model: str) -> int:
+    """The context window a user-added provider declares for this model id, or 0.
+
+    A third-party model name matches none of the built-in patterns below, so without this the
+    meter falls back to 200k and reads as nearly full while the agent still has room. The provider
+    already carries the real number — the same one the CLI is started with."""
+    global _PROV_WIN
+    if not model:
+        return 0
+    age, table = _PROV_WIN
+    if time.time() - age > 5.0:      # cheap: the file is read once per scan, not once per project
+        table = {}
+        try:
+            from . import chat_providers
+            for p in chat_providers.list_for_ui():
+                w = int(p.get("context_window") or 0)
+                if w <= 0:
+                    continue
+                for m in {str(p.get("default_model") or ""), *(str(x) for x in p.get("models") or [])}:
+                    if m:
+                        table[m] = w
+        except Exception:
+            table = {}
+        _PROV_WIN = (time.time(), table)
+    return int(table.get(model, 0))
+
+
+def model_window(model: str, used: int = 0) -> int:
+    """The context window this model is running with, in tokens.
+
+    Pulled out of ``_context_info`` so that everything which shows a fill — the session meter, a
+    subagent card, the note the model is told about its own window — asks ONE function. The
+    number the user reads and the number the model believes cannot then disagree, which is the
+    invariant ``cc_session._context_window_note`` was written to protect.
+
+    `used` is optional and only widens the answer: a turn that already billed more than 200k
+    input proves the big window regardless of what the id looks like.
+    """
+    ml = (model or "").lower()
+    cw = int(settings.get("context_window", 0) or 0)
+    if cw <= 0:
+        cw = _provider_window(model)   # a custom provider knows its own window
+    if cw > 0:
+        return cw
+    # auto-detect: Fable/Mythos are 1M-native (the max IS the default, no suffix); Opus reaches
+    # 1M via the [1m] suffix when cc_1m is on; a [1m] suffix or >200k usage also imply it.
+    on_1m = (
+        ("1m" in ml)
+        or ("fable" in ml) or ("mythos" in ml)     # 1M-native — always the big window
+        or ("kimi-k3" in ml)                       # Kimi K3 is 1M-context too
+        or (used > 200_000)
+        or (bool(settings.get("cc_1m", True)) and "opus" in ml)
+    )
+    return 1_000_000 if on_1m else 200_000
+
+
 def _context_info(entries: list[dict]) -> dict:
     """Context-window fill from the latest assistant turn's token usage.
 
@@ -1014,6 +1179,7 @@ def _context_info(entries: list[dict]) -> dict:
             break
     model = ""
     used = 0
+    cache: dict[str, int] = {}
     # newest assistant usage that lands *after* the boundary (boundary=-1 ⇒ all)
     for i in range(len(entries) - 1, boundary, -1):
         o = entries[i]
@@ -1022,9 +1188,16 @@ def _context_info(entries: list[dict]) -> dict:
         m = o.get("message") or {}
         u = m.get("usage") or {}
         if u:
-            used = (int(u.get("input_tokens", 0) or 0)
-                    + int(u.get("cache_read_input_tokens", 0) or 0)
-                    + int(u.get("cache_creation_input_tokens", 0) or 0))
+            fresh = int(u.get("input_tokens", 0) or 0)
+            read = int(u.get("cache_read_input_tokens", 0) or 0)
+            write = int(u.get("cache_creation_input_tokens", 0) or 0)
+            used = fresh + read + write
+            # How much of this turn's input came from the prompt cache. CLI 2.1.251 added the
+            # same figure to `/cost`; it is computed here from usage the transcript already
+            # carries, so the meter costs nothing to show. A cold turn reads 0 and writes the
+            # lot; a warm one is the reverse, and a run of cold turns means something in the
+            # prompt prefix is moving between requests.
+            cache = {"cache_read": read, "cache_write": write, "fresh_in": fresh}
             model = m.get("model", "") or ""
             break
     just_compacted = False
@@ -1049,48 +1222,262 @@ def _context_info(entries: list[dict]) -> dict:
                 break
     if used <= 0:
         return {}
-    ml = model.lower()
-    cw = int(settings.get("context_window", 0) or 0)
-    if cw > 0:
-        mx = cw
-    else:  # auto-detect the window: Fable/Mythos 5 are 1M-native (the max IS the default, no suffix);
-           # Opus reaches 1M via the [1m] suffix when cc_1m is on; a [1m] suffix or >200k usage also imply it.
-        on_1m = (
-            ("1m" in ml)
-            or ("fable" in ml) or ("mythos" in ml)     # 1M-native — always the big window
-            or ("kimi-k3" in ml)                       # Kimi K3 is 1M-context too
-            or (used > 200_000)
-            or (bool(settings.get("cc_1m", True)) and "opus" in ml)
-        )
-        mx = 1_000_000 if on_1m else 200_000
+    mx = model_window(model, used)
     compact_at = float(settings.get("auto_compact_at", 0.92) or 0.92)
     frac = used / mx
-    return {
+    out = {
         "model": model, "ctx_used": used, "ctx_max": mx,
         "ctx_pct": round(100 * frac, 1),
         "ctx_remaining": round(max(0.0, 100 * (compact_at - frac) / compact_at), 1),
         "just_compacted": just_compacted,
     }
+    if cache:
+        billed = cache["cache_read"] + cache["cache_write"] + cache["fresh_in"]
+        out.update(cache)
+        out["cache_pct"] = round(100 * cache["cache_read"] / billed, 1) if billed else 0.0
+    return out
 
 
-def project_todos(project_id: str) -> dict:
-    """The CURRENT phase list (Claude Code's TodoWrite) for a project, complete.
+# ---------------------------------------------------------------------------
+# Build phases
+# ---------------------------------------------------------------------------
+# Claude Code renamed this feature, so reading one tool name shows an empty panel. `TodoWrite`
+# (one call carrying the whole list) became `TaskCreate`/`TaskUpdate` (one call per phase,
+# mirrored to <home>/tasks/<session id>/N.json).
+#
+# This used to say the CLI hands the Task tools to Haiku only, and that Opus 5 and Sonnet 5 get no
+# phase tool at all. That is no longer true, and was checked on 2.1.257: an Opus 5 session in this
+# Studio holds TaskCreate/TaskGet/TaskList/TaskOutput/TaskStop/TaskUpdate, and its own folder held
+# 105 phase files. Every source is still read, because the sources genuinely differ — a folder can
+# be cleaned, a transcript predates the rename, and a user-added engine has no phase tool at all —
+# and the Studio's own file is what fills the panel in that last case.
+_PHASE_STATUSES = ("pending", "in_progress", "completed")
 
-    The feed already renders a TodoWrite event as it happens, but it scrolls away, so "3/9" in the
-    header has nothing behind it. This is the standing list. It reads a bigger tail than the context
-    meter does, because the newest TodoWrite is often many tool calls back."""
-    root, pdir, _ = project_dir(project_id)
+
+def claude_home(project_id: str = "") -> Path:
+    """The config home of whichever engine this project belongs to (claude / kimi / qwen / ...)."""
+    p = alt_prefix(project_id)
+    if p:
+        return _alt_home(alt_homes()[p])
+    base = os.environ.get("CLAUDE_CONFIG_DIR")
+    return Path(base) if base else (Path.home() / ".claude")
+
+
+def studio_phases_file(project_id: str) -> Path:
+    """Where the agent writes its phase list when the CLI gives it no phase tool.
+
+    Kept in the Studio's data dir rather than the project, so a workspace the user version-controls
+    never gains a file it did not ask for."""
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", project_id or "unknown")
+    return DATA_DIR / "phases" / (safe + ".json")
+
+
+def _norm_phase(subject, status, active_form="", detail="") -> dict:
+    st = str(status or "pending").strip().lower()
+    if st in ("done", "complete", "finished"):
+        st = "completed"
+    elif st in ("active", "running", "in-progress", "inprogress"):
+        st = "in_progress"
+    if st not in _PHASE_STATUSES:
+        st = "pending"
+    return {"content": str(subject or "").strip()[:300],
+            "status": st,
+            "active_form": str(active_form or "").strip()[:200],
+            "detail": str(detail or "").strip()[:400]}
+
+
+def _created_at(st) -> float:
+    """When the file was made, where the platform records that.
+
+    Windows and the BSDs keep a birth time. Linux's ``st_ctime`` is the inode change time, which
+    a later status update overwrites, so it cannot tell one run of phases from the next. Returning
+    0 there means "unknown", and the caller then keeps every phase rather than cutting the list on
+    a number that does not mean what it looks like."""
+    bt = getattr(st, "st_birthtime", None)
+    if bt:
+        return float(bt)
+    return float(st.st_ctime) if os.name == "nt" else 0.0
+
+
+# A phase written this long after the one before it belongs to a new run. Measured against real
+# sessions: phases created in one batch land within seconds of each other, and the pause between
+# one piece of work and the next is tens of minutes at least.
+_RUN_GAP = 20 * 60
+
+
+def _run_starts(rows: list) -> list:
+    """The index each run begins at, oldest first. Always starts with 0.
+
+    A session runs for days, and the task folder keeps every phase list written in it, so without
+    this the panel stacks Monday's finished build on top of tonight's. Two things end a run:
+
+      * everything in THAT RUN is finished — the next phase created opens the next one, and
+      * a long gap since the previous phase was created.
+
+    The gap rule is what makes this survive a forgotten phase. The finished test used to look at
+    every row from the start of the session rather than from the start of the current run, so a
+    single item left pending in August welded eight days of work into one list of 76 — which is
+    exactly what it did.
+
+    `rows` is (created, updated, phase) in id order."""
+    starts = [0]
+    for i, (created, _updated, _phase) in enumerate(rows):
+        if not i or not created:
+            continue
+        prev = rows[i - 1][0]
+        gap = (created - prev) if prev else 0.0
+        run = rows[starts[-1]:i]
+        done = bool(run) and all(p["status"] == "completed" and u <= created for _c, u, p in run)
+        if (gap > _RUN_GAP or done) and i != starts[-1]:
+            starts.append(i)
+    return starts
+
+
+def _run_start(rows: list) -> int:
+    """Index of the first phase of the LATEST run."""
+    return _run_starts(rows)[-1]
+
+
+def _runs_from_rows(rows: list, starts: list) -> list:
+    """Every run as its own set, oldest first — what the panel groups the history by."""
+    out = []
+    for a, b in zip(starts, starts[1:] + [len(rows)]):
+        chunk = rows[a:b]
+        if not chunk:
+            continue
+        phases = [p for _c, _u, p in chunk]
+        out.append({
+            "started": chunk[0][0],
+            "ended": max((u for _c, u, _p in chunk), default=0.0),
+            "total": len(phases),
+            "done": sum(1 for p in phases if p["status"] == "completed"),
+            "phases": phases,
+        })
+    return out
+
+
+def _phase_dirs(project_id: str, session_ids: set) -> list:
+    """Task folders belonging to this project, newest first. The folder is keyed by session id,
+    and --fork-session starts a fresh one, so the active session's folder can be empty while the
+    phases the user is watching live under the id it was forked from."""
+    base = claude_home(project_id) / "tasks"
     try:
-        pdir = pdir.resolve()
-        if root.resolve() not in pdir.parents:
-            return {"todos": []}
-    except Exception:
-        return {"todos": []}
-    jsonls = list(pdir.glob("*.jsonl")) if pdir.exists() else []
-    if not jsonls:
-        return {"todos": []}
-    newest = active_transcript(project_id, jsonls)   # todos come from the pinned chat
-    for o in reversed(_tail_entries(newest, kb=512)):
+        dirs = [d for d in base.iterdir() if d.is_dir() and d.name in session_ids]
+    except OSError:
+        return []
+    return sorted(dirs, key=lambda d: d.stat().st_mtime, reverse=True)
+
+
+def _phases_from_store(d: Path, hook_ids: Optional[set] = None) -> tuple:
+    """<home>/tasks/<session>/N.json -- the live state the Task tools keep on disk.
+
+    Only the latest run is returned; see :func:`_run_start`. The count of everything older is
+    returned too, so the panel can say that it is hiding something instead of quietly dropping it.
+    """
+    try:
+        files = [f for f in d.iterdir() if f.suffix == ".json"]
+        ts = d.stat().st_mtime
+    except OSError:
+        return [], 0.0, 0, []
+
+    def order(f: Path):
+        try:
+            return (0, int(f.stem))
+        except ValueError:
+            return (1, 0)
+
+    rows = []
+    ids = []            # the task id each row came from, in the same order
+    for f in sorted(files, key=order):
+        try:
+            o = json.loads(f.read_text(encoding="utf-8"))
+            st = f.stat()
+        except (OSError, ValueError):
+            continue
+        if isinstance(o, dict) and o.get("subject"):
+            rows.append((_created_at(st), st.st_mtime,
+                         _norm_phase(o.get("subject"), o.get("status"),
+                                     o.get("activeForm"), o.get("description"))))
+            ids.append(f.stem)
+    starts = _run_starts(rows)
+    cut = starts[-1]
+    # Where the hook recorded this run, its ids win over the file timestamps.
+    #
+    # Not because the timestamps are wrong here — on Windows `_created_at` reads a real birth
+    # time and the grouping above is correct, measured against a 105-phase folder. They are wrong
+    # on Linux, where `st_ctime` is the inode change time and a status update overwrites it, so
+    # `_created_at` returns 0 and the panel falls back to showing every phase ever written. The
+    # TaskCreated record is immutable and platform-independent, so it fixes that case properly.
+    #
+    # It is only used when it covers every id it claims: a session older than the hook, or one
+    # whose ledger has been trimmed, keeps the heuristic rather than getting a half-applied cut.
+    if hook_ids:
+        idx = [i for i, t in enumerate(ids) if t in hook_ids]
+        if idx and len(idx) == len(hook_ids):
+            cut = idx[0]
+            starts = [s for s in starts if s < cut] + [cut]
+    # The runs go back with it, so the panel can offer the earlier sets instead of only saying
+    # how many phases it is hiding.
+    return [p for _c, _u, p in rows[cut:]], ts, cut, _runs_from_rows(rows, starts)
+
+
+def _phases_from_entries(entries: list) -> tuple:
+    """Replay TaskCreate/TaskUpdate from the transcript, else the last TodoWrite.
+
+    This covers a session whose task folder was cleaned, and every transcript written before the
+    rename. TaskCreate carries no id -- the id is in the tool RESULT ("Task #3 created") -- so the
+    creation order is the id, which is exactly how the CLI assigns them."""
+    tasks: dict = {}
+    order: list = []
+    made = 0
+    start = 0            # first index of the latest run; see _run_start for the same rule
+    ts = ""
+    for o in entries:
+        m = o.get("message") or {}
+        c = m.get("content")
+        if not isinstance(c, list):
+            continue
+        for b in c:
+            if not isinstance(b, dict) or b.get("type") != "tool_use":
+                continue
+            name = b.get("name")
+            inp = b.get("input") or {}
+            if name == "TaskCreate":
+                made += 1
+                tid = str(inp.get("taskId") or inp.get("id") or made)
+                # A run is over once everything in it is finished. Replaying gives the status as
+                # it stood at this moment, which is exactly the test _run_start approximates from
+                # file times. The next phase created after that point opens a new run.
+                if order and all(tasks[t]["status"] == "completed" for t in order):
+                    start = len(order)
+                if tid not in tasks:
+                    order.append(tid)
+                tasks[tid] = {"subject": inp.get("subject", ""), "status": "pending",
+                              "activeForm": inp.get("activeForm", ""),
+                              "description": inp.get("description", "")}
+                ts = o.get("timestamp", "") or ts
+            elif name == "TaskUpdate":
+                key = str(inp.get("taskId") or inp.get("id") or "")
+                t = tasks.get(key)
+                if t is not None:
+                    ts = o.get("timestamp", "") or ts
+                    if str(inp.get("status") or "").strip().lower() == "deleted":
+                        # A deleted phase leaves the panel. Left in, it reads as "pending" —
+                        # a step that will never happen, shown as one still to come.
+                        i = order.index(key)
+                        order.pop(i)
+                        tasks.pop(key, None)
+                        if i < start:
+                            start -= 1
+                        continue
+                    for k in ("status", "subject", "activeForm", "description"):
+                        if inp.get(k):
+                            t[k] = inp[k]
+    if tasks:
+        return [_norm_phase(tasks[t]["subject"], tasks[t]["status"],
+                            tasks[t]["activeForm"], tasks[t]["description"])
+                for t in order[start:]], ts, start
+    for o in reversed(entries):                     # legacy: one call held the whole list
         m = o.get("message") or {}
         c = m.get("content")
         if not isinstance(c, list):
@@ -1098,15 +1485,201 @@ def project_todos(project_id: str) -> dict:
         for b in c:
             if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "TodoWrite":
                 items = (b.get("input") or {}).get("todos") or []
-                todos = [{"content": str(t.get("content", "")),
-                          "status": str(t.get("status", "")),
-                          "active_form": str(t.get("activeForm", "") or "")}
-                         for t in items if isinstance(t, dict)]
-                return {"todos": todos, "ts": o.get("timestamp", ""),
-                        "done": sum(1 for t in todos if t["status"] == "completed"),
-                        "total": len(todos)}
-    return {"todos": [], "done": 0, "total": 0}
+                return ([_norm_phase(t.get("content"), t.get("status"), t.get("activeForm"))
+                         for t in items if isinstance(t, dict)], o.get("timestamp", ""), 0)
+    return [], "", 0
 
+
+def _phases_from_studio(project_id: str) -> tuple:
+    """The file the agent writes when it has no phase tool. Deliberately forgiving about shape --
+    a list of strings, or of objects under any of the names the three generations of this feature
+    have used, all read the same."""
+    f = studio_phases_file(project_id)
+    try:
+        raw = json.loads(f.read_text(encoding="utf-8"))
+        ts = f.stat().st_mtime
+    except (OSError, ValueError):
+        return [], 0.0
+    items = raw.get("phases") if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        return [], 0.0
+    out = []
+    for t in items[:60]:
+        if isinstance(t, str):
+            out.append(_norm_phase(t, "pending"))
+        elif isinstance(t, dict):
+            out.append(_norm_phase(t.get("subject") or t.get("content") or t.get("title"),
+                                   t.get("status"),
+                                   t.get("activeForm") or t.get("active_form"),
+                                   t.get("description") or t.get("detail")))
+    phases = [p for p in out if p["content"]]
+    if phases:
+        _record_studio_run(project_id, phases, ts)
+    return phases, ts
+
+
+# --- phase history ---------------------------------------------------------
+# The agent rewrites its phase file WHOLE, so the previous set is gone the instant a new one is
+# written — a finished build's steps disappear at the exact moment you might want to look back at
+# what it actually did. This keeps them.
+#
+# A "run" is one set of phases. The subjects are its identity: same subjects means the same run
+# with statuses moving, different subjects means a new run has started and the old one is closed.
+# Recorded on READ, because the agent writes that file directly and the Studio never sees the
+# write — but only when something actually changed, so a poll that finds nothing new writes
+# nothing.
+_RUN_LIMIT = 40
+
+
+def phase_runs_file(project_id: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", project_id or "unknown")
+    return DATA_DIR / "phases" / (safe + ".runs.json")
+
+
+def _sig(phases: list) -> list:
+    return [p["content"] for p in phases]
+
+
+def _record_studio_run(project_id: str, phases: list, ts: float) -> None:
+    f = phase_runs_file(project_id)
+    try:
+        doc = json.loads(f.read_text(encoding="utf-8"))
+        runs = doc.get("runs") if isinstance(doc, dict) else None
+        runs = runs if isinstance(runs, list) else []
+    except (OSError, ValueError):
+        runs = []
+    sig = _sig(phases)
+    last = runs[-1] if runs else None
+    if last and last.get("sig") == sig:
+        if last.get("phases") == phases:
+            return                                   # nothing moved — do not touch the disk
+        last["phases"] = phases
+        last["ended"] = ts
+    else:
+        runs.append({"started": ts, "ended": ts, "sig": sig, "phases": phases})
+        runs[:] = runs[-_RUN_LIMIT:]
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"runs": runs}), encoding="utf-8")
+        tmp.replace(f)
+    except OSError:
+        pass                                          # history is a convenience, never a blocker
+
+
+def phase_history(project_id: str) -> dict:
+    """Every phase set, newest first. Index 0 is the one on screen now.
+
+    The task store is asked first, because that is where the phases actually live when the CLI
+    has the phase tools; the file below is the fallback for a CLI that does not.
+    """
+    out = []
+    try:
+        root, pdir, _ = project_dir(project_id)
+        pdir = pdir.resolve()
+        if root.resolve() in pdir.parents:
+            ids = {f.stem for f in pdir.glob("*.jsonl")}
+            for d in _phase_dirs(project_id, ids)[:6]:
+                _cur, _ts, _earlier, runs = _phases_from_store(d)
+                if runs:
+                    out.extend(reversed(runs))       # newest first
+                    break
+    except Exception:                                # history is a convenience, never a blocker
+        pass
+    if out:
+        return {"runs": out}
+    try:
+        doc = json.loads(phase_runs_file(project_id).read_text(encoding="utf-8"))
+        runs = doc.get("runs") or []
+    except (OSError, ValueError):
+        return {"runs": []}
+    out = []
+    for r in reversed(runs):
+        ph = r.get("phases") or []
+        out.append({
+            "started": r.get("started", 0), "ended": r.get("ended", 0),
+            "total": len(ph), "done": sum(1 for p in ph if p.get("status") == "completed"),
+            "phases": ph,
+        })
+    return {"runs": out}
+
+
+def _iso(ts: float) -> str:
+    try:
+        return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
+def resolve_phases(project_id: str, entries: list, session_ids: set) -> dict:
+    """The phase list for a project, from whichever source wrote most recently."""
+    cands = []
+    store_runs = 0
+    for d in _phase_dirs(project_id, session_ids)[:6]:
+        try:
+            from . import hook_events
+            hook_ids = hook_events.latest_run_ids(project_id, d.name)
+        except Exception:
+            hook_ids = set()
+        rows, ts, earlier, runs = _phases_from_store(d, hook_ids)
+        if rows:
+            store_runs = len(runs)
+            cands.append((ts, "tasks", rows, _iso(ts), earlier))
+            break                                   # newest folder wins; older ones are history
+    rows, iso, earlier = _phases_from_entries(entries or [])
+    if rows:
+        cands.append((_epoch(iso), "transcript", rows, iso, earlier))
+    rows, ts = _phases_from_studio(project_id)
+    if rows:
+        # The agent rewrites this file whole, so it is already just the run in hand.
+        cands.append((ts, "studio", rows, _iso(ts), 0))
+    if not cands:
+        return {"todos": [], "done": 0, "total": 0, "source": "", "ts": "", "earlier": 0,
+                "finished": False, "runs": 0}
+    _ts, source, todos, iso, earlier = max(cands, key=lambda c: c[0])
+    done = sum(1 for t in todos if t["status"] == "completed")
+    if source == "tasks" and store_runs:
+        runs = store_runs
+    else:
+        try:
+            runs = len(json.loads(phase_runs_file(project_id).read_text(encoding="utf-8")).get("runs") or [])
+        except (OSError, ValueError):
+            runs = 0
+    return {"todos": todos, "ts": iso, "source": source, "earlier": earlier,
+            # `finished` is what lets the panel stop looking like work in progress. A set that is
+            # entirely ticked is a record of something done, not a plan — it should read that way,
+            # and step aside for the next set instead of sitting there as if it were still live.
+            "finished": bool(todos) and done == len(todos),
+            "runs": runs, "done": done, "total": len(todos)}
+
+
+def _epoch(iso: str) -> float:
+    if not iso:
+        return 0.0
+    try:
+        return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def project_todos(project_id: str) -> dict:
+    """The CURRENT phase list for a project, complete.
+
+    The feed renders a phase event as it happens, but it scrolls away, so "3/9" in the header had
+    nothing behind it. This is the standing list."""
+    root, pdir, _ = project_dir(project_id)
+    empty = {"todos": [], "done": 0, "total": 0, "source": "", "ts": "", "earlier": 0}
+    try:
+        pdir = pdir.resolve()
+        if root.resolve() not in pdir.parents:
+            return empty
+    except Exception:
+        return empty
+    jsonls = list(pdir.glob("*.jsonl")) if pdir.exists() else []
+    newest = active_transcript(project_id, jsonls)
+    # A bigger tail than the context meter reads: the phase calls are often many tools back.
+    entries = _tail_entries_cached(newest, kb=512) if newest else []
+    return resolve_phases(project_id, entries, {f.stem for f in jsonls})
 
 def project_context(project_id: str) -> dict:
     root, pdir, _ = project_dir(project_id)
@@ -1125,7 +1698,7 @@ def project_context(project_id: str) -> dict:
     awaiting = _awaiting_input(tail)
     info["awaiting_input"] = awaiting
     info["working"] = _is_working(tail, newest.stat().st_mtime, awaiting, project_id)
-    info["agents_active"] = _active_agent_count(pdir)
+    info["agents_active"] = _active_agent_count(pdir, project_id)
     info["agents_top"], info["agents_nested"] = _spawn_origin(pdir)
     info["tokens"] = _turn_tokens(tail)
     try:   # lazy (cc_session imports mission) — flag a /compact in progress for the meter
@@ -1133,7 +1706,74 @@ def project_context(project_id: str) -> dict:
         info["compacting"] = bool(cc_session.live_state(project_id).get("compacting"))
     except Exception:
         info["compacting"] = False
+    _apply_compact_hook(info, project_id)
+    # The standing instructions this session took on. Billed on every request and visible
+    # nowhere else — a CLAUDE.md that imports two more is three files nobody chose to load.
+    try:
+        from . import hook_events
+        ins = hook_events.instructions(project_id)
+        if ins.get("count"):
+            info["instructions"] = ins
+    except Exception:
+        pass
     return info
+
+
+# How long after a compaction ends the hook's own figure is trusted over the transcript. The
+# summary entry is normally written within a second or two; this only has to cover that.
+_COMPACT_GAP = 180.0
+
+
+def _apply_compact_hook(info: dict, project_id: str) -> None:
+    """Correct the meter from the PreCompact/PostCompact record, where there is one.
+
+    Three things the transcript alone gets wrong, and one it does not:
+
+    * ``compacting`` was read from the Studio's own streaming process, so a /compact run in the
+      terminal pane — a real CLI session the Studio did not spawn — showed nothing at all.
+      The hook fires for any session started with these settings, so both are covered now.
+    * PostCompact fires the moment compaction ends; the transcript's summary entry is written
+      after it. In that gap the newest assistant usage is still the PRE-compact turn, so the
+      meter kept showing the old high-water mark. The hook carries the summary itself, which is
+      the only copy that exists during the gap.
+    * ``trigger`` says whether the user asked for it or the window filled up.
+
+    What it does NOT improve is the arithmetic once the transcript has caught up: that entry
+    holds the same summary text, so the existing estimate already measures it. This only closes
+    the gap before it lands.
+    """
+    try:
+        from . import hook_events
+        cs = hook_events.compact_state(project_id)
+    except Exception:
+        return
+    if not cs:
+        return
+    if cs.get("trigger"):
+        info["compact_trigger"] = cs["trigger"]
+    if cs.get("running"):
+        info["compacting"] = True
+        return
+    ended = float(cs.get("ended") or 0)
+    summary = int(cs.get("summary_tokens") or 0)
+    if not ended or not summary or info.get("just_compacted"):
+        return
+    if time.time() - ended > _COMPACT_GAP:
+        return
+    # The summary IS the new context, plus the fixed system/tools overhead that every session
+    # carries. Anything read since lands on the next real turn, which supersedes this.
+    used = int(settings.get("compact_base_tokens", 25000) or 25000) + summary
+    if used >= int(info.get("ctx_used") or 0):
+        return                     # nothing stale to correct — leave the real figure alone
+    mx = int(info.get("ctx_max") or 0) or model_window(str(info.get("model") or ""))
+    compact_at = float(settings.get("auto_compact_at", 0.92) or 0.92)
+    frac = used / mx if mx else 0.0
+    info.update({
+        "ctx_used": used, "ctx_max": mx,
+        "ctx_pct": round(100 * frac, 1),
+        "ctx_remaining": round(max(0.0, 100 * (compact_at - frac) / compact_at), 1),
+        "just_compacted": True,
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -1242,6 +1882,32 @@ def list_sessions(project_id: str) -> list[dict]:
     return out
 
 
+_GRAPH_MARK = "[code graph]"
+_GRAPH_RE = re.compile(r"\[code graph\] '([^']+)' is declared at: (.*?)\. That came from", re.S)
+
+
+def _graph_from_hook(entry: dict) -> dict:
+    """The graph's answer out of a PreToolUse hook attachment, or {}.
+
+    The hook injects this into the model's context and the transcript records it, but nothing
+    ever showed it to the person watching — so the graph could answer a hundred times and look
+    exactly like it had never run. The marker is a contract with graph_hook.py."""
+    att = entry.get("attachment") or {}
+    if att.get("hookEvent") != "PreToolUse":
+        return {}
+    c = att.get("content")
+    parts = c if isinstance(c, list) else [c]
+    for part in parts:
+        t = part if isinstance(part, str) else (part.get("text") if isinstance(part, dict) else "")
+        if not isinstance(t, str) or _GRAPH_MARK not in t:
+            continue
+        m = _GRAPH_RE.search(t)
+        if m:
+            return {"symbol": m.group(1), "where": " ".join(m.group(2).split())[:300]}
+        return {"symbol": "", "where": " ".join(t.split())[:300]}
+    return {}
+
+
 def _result_text(block: dict):
     c = block.get("content")
     ok = not block.get("is_error", False)
@@ -1252,8 +1918,26 @@ def _result_text(block: dict):
     return "", ok
 
 
-def _active_agent_count(pdir: Path) -> int:
-    """How many subagents (Task tool) are writing transcripts right now."""
+def _active_agent_count(pdir: Path, project_id: str = "") -> int:
+    """How many subagents are working for this project right now.
+
+    ONE DEFINITION, SHARED. There used to be three, and the user saw all three at once: this one
+    counted any agent file touched in the last 180 seconds (so a finished agent still counted, and
+    a quiet one stopped counting), the left rail counted 90 seconds with an outcome check, and the
+    bottom-bar pill counted 90 seconds plus a 30-minute "dispatched and never reported" window.
+    The same fan-out therefore showed as 2 under the chat, 0 in the rail and 1 in the bar, and no
+    reading of the screen could tell you which was true.
+
+    So the question is asked once, in `subagents`, and everything reads that answer: an agent
+    counts while it is writing, and it goes on counting while it is quiet if it was dispatched in
+    the background and has never reported an outcome. The mtime scan below is kept only for the
+    caller that has no project id."""
+    if project_id:
+        try:
+            from . import subagents
+            return len(subagents.working(project_id))
+        except Exception:
+            pass
     now = time.time()
     n = 0
     try:
@@ -1330,7 +2014,7 @@ _EMPTY_FEED = {"lines": [], "working": False, "tokens": 0, "agents_active": 0, "
 
 
 _TAIL_CACHE: dict = {}          # (path, mtime_ns, size, kb) -> parsed entries
-_TAIL_CACHE_MAX = 6
+_TAIL_CACHE_MAX = 32
 
 
 def _tail_entries_cached(p: Path, kb: int) -> list:
@@ -1348,7 +2032,7 @@ def _tail_entries_cached(p: Path, kb: int) -> list:
         return hit
     val = _tail_entries(p, kb=kb)
     if len(_TAIL_CACHE) >= _TAIL_CACHE_MAX:
-        _TAIL_CACHE.clear()         # tiny, whole-file keyed — simplest correct eviction
+        _TAIL_CACHE.pop(next(iter(_TAIL_CACHE)), None)   # oldest out, not everything
     _TAIL_CACHE[key] = val
     return val
 
@@ -1383,6 +2067,42 @@ def _btw_from_hook(entry: dict) -> str:
     if cut >= 0:
         body = body[:cut]
     return body.strip()
+
+
+def _agent_event(b: dict, ts: str) -> dict:
+    """A subagent, from the call that started it — upgraded in place when its result lands.
+
+    ONE event, not two. A Task tool_use followed later by its tool_result is the same subagent
+    seen twice, and drawing it twice makes a feed in which every delegation appears to happen
+    again for no reason.
+    """
+    inp = b.get("input") or {}
+    return {
+        "kind": "agent", "ts": ts, "icon": "bot",
+        "agent": {
+            "agent_id": "",
+            "description": _clean(str(inp.get("description") or ""), 200),
+            "agent_type": str(inp.get("subagent_type") or ""),
+            "prompt": _clean(str(inp.get("prompt") or ""), 6000),
+            "background": bool(inp.get("run_in_background")),
+            "running": True,
+        },
+    }
+
+
+def _subagent_record(o: dict):
+    """The parent's record of a subagent, if this entry carries one.
+
+    Imported here rather than at the top: `subagents` reads this module for its event builders,
+    so importing it up there would be a cycle. By the time a feed is built both are loaded.
+    """
+    if not isinstance(o.get("toolUseResult"), dict):
+        return None
+    try:
+        from . import subagents
+        return subagents._record(o)
+    except Exception:
+        return None
 
 
 def _filter_kinds(events: list[dict], kinds: str) -> list[dict]:
@@ -1424,6 +2144,8 @@ def project_feed(project_id: str, limit: int = 150, session: str = "", kinds: st
     kb = min(24576, 200 + limit * 8)  # up to ~24MB tail so "full history" gets the whole convo
     entries = _tail_entries_cached(newest, kb)
     events: list[dict] = []
+    # tool_use id -> the agent card it created, so the result can be folded into the card
+    pending_agents: dict[str, dict] = {}
     for o in entries:
         typ = o.get("type")
         ts = (o.get("timestamp") or "")[11:19]
@@ -1436,6 +2158,11 @@ def project_feed(project_id: str, limit: int = 150, session: str = "", kinds: st
             if note:
                 events.append({"kind": "user", "ts": ts, "text": note, "btw": True,
                                "id": o.get("uuid") or ""})
+                continue
+            g = _graph_from_hook(o)
+            if g:
+                events.append({"kind": "graph", "ts": ts,
+                               "symbol": g["symbol"], "text": g["where"]})
             continue
         m = o.get("message") or {}
         c = m.get("content")
@@ -1452,6 +2179,24 @@ def project_feed(project_id: str, limit: int = 150, session: str = "", kinds: st
                     if b.get("type") == "text" and (b.get("text") or "").strip():
                         events.append({"kind": "user", "ts": ts, "text": _clean_md(b["text"]), "id": uid})
                     elif b.get("type") == "tool_result":
+                        # A subagent's result belongs on the card that announced it, not in a
+                        # wall of text under it — the raw result is the same paragraph again.
+                        rec = _subagent_record(o)
+                        if rec:
+                            card = pending_agents.pop(str(b.get("tool_use_id") or ""), None)
+                            if card is None:
+                                for k, ev in list(pending_agents.items()):
+                                    if not ev["agent"].get("agent_id"):
+                                        card = pending_agents.pop(k)
+                                        break
+                            if card is not None:
+                                card["agent"].update(rec)
+                                # A background agent is recorded the moment it is LAUNCHED, so a
+                                # record alone does not mean it finished.
+                                card["agent"]["running"] = (
+                                    rec.get("background") and str(rec.get("status") or "") != "completed"
+                                )
+                            continue
                         txt, ok = _result_text(b)
                         if txt.strip():
                             events.append({"kind": "result", "ts": ts, "ok": ok, "text": _clean_out(txt)})
@@ -1483,10 +2228,37 @@ def project_feed(project_id: str, limit: int = 150, session: str = "", kinds: st
                 elif bt == "tool_use":
                     if b.get("name") in ("AskUserQuestion", "ExitPlanMode"):
                         events.append(_question_event(b, ts))
+                    elif b.get("name") in ("Task", "Agent"):
+                        ev = _agent_event(b, ts)
+                        events.append(ev)
+                        pending_agents[str(b.get("id") or "")] = ev
                     else:
                         events.append(_tool_event(b, ts))
         elif typ == "assistant" and isinstance(c, str) and c.strip():
             events.append({"kind": "text", "ts": ts, "text": _clean_md(c)})
+
+    # Give every card its bill and its true state.
+    #
+    # A background agent is written down the instant it is LAUNCHED, so its record has a prompt
+    # and a model and nothing else — no tokens, no tools, and a status that still says "started"
+    # weeks later. Its own transcript is the only thing that knows what it did and when it
+    # stopped, so the card is finished off from there.
+    if any(e.get("kind") == "agent" for e in events):
+        try:
+            from . import subagents
+            rows = {r["agent_id"]: r for r in subagents.list_for(project_id)["agents"]}
+            for e in events:
+                if e.get("kind") != "agent":
+                    continue
+                r = rows.get(e["agent"].get("agent_id"))
+                if not r:
+                    e["agent"]["running"] = False      # no transcript of its own = long gone
+                    continue
+                e["agent"] = {**e["agent"],
+                              **{k: v for k, v in r.items() if v not in (None, "", 0, {}, [])},
+                              "running": bool(r.get("running"))}
+        except Exception:
+            pass
 
     awaiting = _awaiting_input(entries)
     try:
@@ -1512,7 +2284,7 @@ def project_feed(project_id: str, limit: int = 150, session: str = "", kinds: st
         "lines": _filter_kinds(events, kinds)[-limit:],
         "working": _is_working(entries, newest.stat().st_mtime, awaiting, project_id),
         "tokens": _turn_tokens(entries),
-        "agents_active": _active_agent_count(pdir),
+        "agents_active": _active_agent_count(pdir, project_id),
         "agent": last_ag,
         "agent_log": agent_log,
         "companions": companions,

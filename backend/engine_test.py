@@ -1,0 +1,211 @@
+"""Does the engine window get the truth, and can it be talked into reading the wrong file?
+
+Two halves.
+
+The FACTS: a generation is recorded beside its sheet with the code intact, the history groups it
+the way the window shelves it, and the project list finds the games — including the ones that live
+in a subfolder, which is most of them here.
+
+The GUARDS: three of these endpoints take a path or an id from the caller and turn it into a file
+read. Those are worth more test than the rest of the module put together, because a mistake there
+is not a wrong answer on screen — it is the contents of an unrelated file.
+"""
+import io
+import json
+import shutil
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, ".")
+sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+
+from asset_studio import engine                    # noqa: E402
+from asset_studio.config import DATA_DIR           # noqa: E402
+
+ok = fail = skip = 0
+
+
+def check(name, cond, extra=""):
+    global ok, fail
+    if cond:
+        ok += 1
+        print("  PASS  %s" % name)
+    else:
+        fail += 1
+        print("  FAIL  %s  %s" % (name, extra))
+
+
+def skipped(name, why):
+    global skip
+    skip += 1
+    print("  SKIP  %s — %s" % (name, why))
+
+
+SLUG = "enginetest-%d" % int(time.time())
+SHEET_DIR = DATA_DIR / "live" / SLUG
+SHEET_DIR.mkdir(parents=True, exist_ok=True)
+SHEET = SHEET_DIR / "forge-1.png"
+SHEET.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\0" * 64)      # enough to be a file with a .png suffix
+
+CODE = "const g = new THREE.Group(); add(g); return 1;"
+
+try:
+    print("A generation is recorded beside its picture")
+    gid = engine.record(str(Path.cwd()), "test asset", CODE, "three",
+                        {"triangles": 36, "materials": 1, "framed": "fit"},
+                        ["3q", "front"], str(SHEET), True)
+    check("record returns an id", gid == "%s/forge-1" % SLUG, gid)
+    check("and writes the record beside the sheet", SHEET.with_suffix(".json").exists())
+
+    got = engine.generation(gid)
+    check("the generation comes back", got.get("ok") is True, got.get("error"))
+    # The code is the whole point. Without it a sheet is a photograph and cannot be re-run.
+    check("with the code intact", got.get("code") == CODE, got.get("code"))
+    check("and its stats", (got.get("stats") or {}).get("triangles") == 36, got.get("stats"))
+
+    print("\nA path from the caller never becomes an arbitrary file read")
+    for bad in ("../../../../windows/win.ini", "..%2f..%2fsecrets", "C:/Windows/win.ini",
+                "slug/../../escape", "slug\\..\\escape", "", "onlyoneparta",
+                "a/b/c", "sl ug/forge-1", "slug/forge-1;rm"):
+        r = engine.generation(bad)
+        if r.get("ok"):
+            check("generation refuses %r" % bad, False, r)
+            break
+    else:
+        check("generation refuses every traversal shape tried", True)
+    check("…and still accepts the real one", engine.generation(gid).get("ok") is True)
+
+    check("a sheet inside the data directory is served",
+          engine.sheet_path(str(SHEET)) is not None)
+    outside = Path("C:/Windows/win.ini")
+    check("a file outside it is not",
+          engine.sheet_path(str(outside)) is None)
+    check("nor is a non-image inside it",
+          engine.sheet_path(str(SHEET.with_suffix(".json"))) is None)
+
+    print("\nThe history shelves what was made")
+    h = engine.history(limit=500)
+    ours = [r for r in h["items"] if r.get("id") == gid]
+    check("the new generation is in the history", len(ours) == 1, len(ours))
+    check("marked replayable, because the code was kept",
+          bool(ours and ours[0].get("replayable")), ours[:1])
+    check("grouped by kind", "forge" in h["by_kind"], h["by_kind"])
+    check("grouped by day", len(h["by_day"]) >= 1, list(h["by_day"])[:3])
+    check("grouped by project", len(h["by_project"]) >= 1, list(h["by_project"])[:3])
+    check("a kind filter really filters",
+          all(r["kind"] == "forge" for r in engine.history(limit=50, kind="forge")["items"]))
+    check("the limit is honoured", len(engine.history(limit=3)["items"]) <= 3)
+
+    print("\nThe games")
+    pr = engine.projects(fresh=True)
+    check("the project list comes back", pr.get("ok") is True, pr.get("error"))
+    games = [p for p in pr["projects"] if p["game"]]
+    check("some of them are games", len(games) >= 1, len(games))
+    # The commonest layout here: the repo holds the game in a subfolder beside its tools.
+    subs = [p for p in games if p["sub"]]
+    check("a game in a subfolder is found where it actually lives",
+          all(p["root"].endswith(p["sub"]) for p in subs), [(p["name"], p["sub"]) for p in subs[:3]])
+    check("an engine is named for the forgeable ones",
+          all(p["engine"] in ("three", "playcanvas") for p in games if p["forgeable"]),
+          [(p["name"], p["engine"]) for p in games if p["forgeable"]][:4])
+    # A home directory with a stray node_modules is not a game. It was reported as one.
+    home = str(Path.home()).lower()
+    check("the home directory is never a game",
+          not any(p["path"].lower() == home and p["game"] for p in pr["projects"]))
+    # The window polls this; the first call may probe the disk, the rest must not.
+    engine.projects(fresh=True)
+    t0 = time.time()
+    engine.projects(fresh=True)
+    warm = (time.time() - t0) * 1000
+    check("a warm list is fast enough to poll", warm < 400, "%.0f ms" % warm)
+
+    print("\nThe engine module is served from the project, and only from it")
+    real = [p for p in games if p["forgeable"]]
+    if not real:
+        skipped("the project's own engine build is found", "no three.js or PlayCanvas project here")
+    else:
+        mp = engine.module_path(real[0]["root"])
+        check("the build is found", mp is not None and mp.exists(), str(mp))
+        check("and it is inside that project",
+              mp is not None and str(mp).lower().startswith(real[0]["root"].lower()), str(mp))
+    # An EMPTY folder, not the data directory. The data directory used to answer None only because
+    # the look was `node_modules` and nothing else; it holds `enginetest/`, whose pages keep
+    # three.module.js and phaser.min.js beside them, and that folder genuinely IS a three project
+    # under the rule the window needs. Asserting on a folder that happens to contain no engine
+    # tested the accident; this tests the intent.
+    _empty = DATA_DIR / "tmp" / "engine_test_empty"
+    _empty.mkdir(parents=True, exist_ok=True)
+    check("a folder with no engine gets nothing", engine.module_path(str(_empty)) is None)
+    check("a folder that does not exist gets nothing",
+          engine.module_path("C:/definitely/not/here") is None)
+
+    # AN ENGINE KEPT BESIDE THE PAGE COUNTS. The A/B harness is one file and one page, no
+    # package.json anywhere, and the window told the user "no three.js build found for this
+    # project" - true of node_modules, false of the project. That is the shape a hand-written
+    # page, a vendored build and every scratch harness have.
+    _loose = DATA_DIR / "tmp" / "engine_test_loose"
+    _loose.mkdir(parents=True, exist_ok=True)
+    (_loose / "three.module.js").write_text("export const REVISION = '169';" + chr(10),
+                                            encoding="utf-8")
+    check("a build beside the page is found",
+          str(engine.module_path(str(_loose)) or "").endswith("three.module.js"),
+          engine.module_path(str(_loose)))
+    check("and the project reads as that engine",
+          engine._engine_in(_loose).get("engine") == "three", engine._engine_in(_loose))
+    check("a sibling of that build is served too, and only from its own folder",
+          engine.module_path(str(_loose), "three", "three.core.js") is None
+          and engine.module_path(str(_loose), "three", "../../settings.json") is None)
+    # A generation records whatever project the forge was called with. For an arena-style repo
+    # that is the workspace ROOT while node_modules sits a level down, and a straight
+    # <project>/node_modules look failed on exactly the games this feature is for.
+    subs = [p for p in games if p["sub"] and p["forgeable"]]
+    if not subs:
+        skipped("a game in a subfolder resolves from its workspace root", "none here")
+    else:
+        check("a game in a subfolder resolves from its workspace root",
+              engine.module_path(subs[0]["path"]) is not None, subs[0]["name"])
+    check("a sibling cannot walk out of the package",
+          engine.module_path(str(Path.cwd()), "three", "../../../../windows/win.ini") is None)
+
+    print("\nA split engine build still imports")
+    # three.js became a split build at r163: three.module.js opens with
+    # `import … from './three.core.js'`. Served as one file, the browser resolved that against
+    # /api/engine/ and got a 404 — every three project from r163 on failed to load.
+    three = [p for p in games if p["module"] == "three"]
+    if not three:
+        skipped("relative imports are pointed back at the endpoint", "no three project here")
+    else:
+        hit = None
+        for p in three:
+            got = engine.module_source(p["path"], "three")
+            if got and "/api/engine/module?project=" in got[0]:
+                hit = (p, got[0])
+                break
+        if hit is None:
+            # Every three here is pre-r163. That is a fine outcome, not a failure.
+            src = engine.module_source(three[0]["path"], "three")
+            check("a single-file build is served unchanged",
+                  bool(src) and "/api/engine/module?project=" not in src[0], three[0]["name"])
+        else:
+            p, text = hit
+            import re as _re
+            left = _re.findall(r"""\bfrom\s*['"]\.{1,2}/""", text)
+            check("the sibling import is rewritten to this endpoint", True, p["name"])
+            check("and no relative import is left to 404 on", not left, left[:3])
+            check("the sibling itself is served",
+                  engine.module_source(p["path"], "three", "build/three.core.js") is not None)
+
+    print("\nWhat is happening now")
+    st = engine.state()
+    check("state answers", st.get("ok") is True, st)
+    check("it reports the switch", isinstance(st.get("enabled"), bool))
+    check("it counts recent generations", st.get("recent_generations", 0) >= 1,
+          st.get("recent_generations"))
+    check("and names the latest", (st.get("latest") or {}).get("label") == "test asset",
+          st.get("latest"))
+finally:
+    shutil.rmtree(SHEET_DIR, ignore_errors=True)
+
+print("\n  %d passed, %d failed, %d skipped" % (ok, fail, skip))
+sys.exit(1 if fail else 0)

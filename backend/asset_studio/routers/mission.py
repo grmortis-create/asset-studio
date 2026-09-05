@@ -48,6 +48,37 @@ def project_todos(project_id: str):
     return mission.project_todos(project_id)
 
 
+@router.get("/projects/{project_id}/subagents")
+def project_subagents(project_id: str, session: str = "", files: bool = False):
+    """Every subagent this project has run: its bill, its footprint and whether it is still going."""
+    from .. import subagents
+    return subagents.list_for(project_id, session=session, with_files=files)
+
+
+@router.get("/projects/{project_id}/subagents/collisions")
+def project_subagent_collisions(project_id: str, root: str = ""):
+    """Files that more than one RUNNING subagent has edited — parallel work about to go wrong."""
+    from .. import subagents
+    return {"collisions": subagents.collisions(project_id, root)}
+
+
+@router.get("/projects/{project_id}/subagents/{agent_id}")
+def project_subagent(project_id: str, agent_id: str, limit: int = 400):
+    """One subagent in full: its own timeline, drawn by the same builder as the main feed."""
+    from .. import subagents
+    return subagents.detail(project_id, agent_id, limit=limit)
+
+
+@router.get("/projects/{project_id}/phase-history")
+def project_phase_history(project_id: str):
+    """Earlier phase sets, newest first.
+
+    The agent rewrites its phase file whole, so without this the steps of a finished build vanish
+    the moment the next set is written — exactly when you would want to look at what it did.
+    """
+    return mission.phase_history(project_id)
+
+
 class OpenBody(BaseModel):
     path: str
     target: str = "vscode"  # "vscode" | "folder"
@@ -62,6 +93,38 @@ def open_project(body: OpenBody):
 @router.get("/claude")
 def claude_status():
     return cc_session.status()
+
+
+@router.get("/spend")
+def agent_spend():
+    """What the agent work has cost, banked from each turn's own `total_cost_usd`.
+
+    Separate from the catalog's generation cost on purpose: they are different orders of
+    magnitude and adding them would hide the larger one inside the smaller one's card."""
+    from .. import spend
+    return spend.totals()
+
+
+@router.get("/claude/version")
+def claude_version():
+    """The version of the binary the Studio resolved, and what is published. Cached and
+    refreshed on a worker thread — see cli_version for why PATH's answer is not the answer."""
+    from .. import cli_version
+    d = cli_version.info()
+    d["busy"] = cli_version.busy_sessions()
+    return d
+
+
+class InstallBody(BaseModel):
+    target: str = ""          # a dist-tag or an exact version; empty = the newest published
+
+
+@router.post("/claude/install")
+def claude_install(body: InstallBody):
+    """Run the CLI's own installer. User-initiated only: it replaces the binary that every NEW
+    session will start from. Processes already running keep the image they loaded."""
+    from .. import cli_version
+    return cli_version.install(body.target)
 
 
 @router.get("/projects/{project_id}/speed")
@@ -81,6 +144,12 @@ def agents_list():
     """Installed/available AI coding agents (Claude, Codex, Gemini, Cursor…)."""
     from .. import agents
     return {"agents": agents.list_agents()}
+
+
+@router.get("/last-agent")
+def last_agent(path: str = ""):
+    """The engine last used in this folder, so switching workspace can restore it."""
+    return mission.last_agent_for(path)
 
 
 @router.get("/slash-commands")
@@ -114,7 +183,7 @@ def send_message(project_id: str, body: SendBody):
 @router.get("/live-status")
 def live_status():
     """Busy state for every live streaming session — drives per-project working indicators."""
-    return {"statuses": cc_session.live_status()}
+    return cc_session.live_status()
 
 
 @router.get("/projects/{project_id}/live")
@@ -193,6 +262,11 @@ class ScheduleBody(BaseModel):
     new_session: bool = False
     session: str = ""
     images: list[str] = []
+    # Recurrence. Empty weekdays = fire once, which is what every job created before this
+    # existed looks like, so old callers and old rows keep their old behaviour untouched.
+    # Monday is 0, matching datetime.weekday(). repeat_time is local "HH:MM".
+    repeat_weekdays: list[int] = []
+    repeat_time: str = ""
 
 
 @router.get("/scheduled")

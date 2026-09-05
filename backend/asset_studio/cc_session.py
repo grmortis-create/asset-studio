@@ -11,6 +11,7 @@ typing in the integrated terminal would do); nothing leaves the machine.
 """
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -25,10 +26,23 @@ from typing import Optional
 
 from .config import DATA_DIR, settings
 from . import mission
+from . import plugins
 from . import claude_auth
+from . import model_access
+from . import hook_events
+from . import web_tools
 
 SESS_DIR = DATA_DIR / "sessions"
 SESS_DIR.mkdir(parents=True, exist_ok=True)
+# One small json per live session: enough for a NEW backend to recognise a process the OLD one
+# started, and to know where in its log the last completed turn ended. Written at spawn, updated
+# at each turn boundary, deleted on a clean stop.
+LIVE_DIR = DATA_DIR / "live"
+LIVE_DIR.mkdir(parents=True, exist_ok=True)
+# Windows kills a child with its parent only when a job object says so; breaking away makes the
+# session genuinely independent. Harmless when there is no job, ACCESS_DENIED when a job forbids
+# it, which is why the spawn retries without it.
+_BREAKAWAY = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0) if os.name == "nt" else 0
 
 _procs: dict[str, subprocess.Popen] = {}
 _logfiles: dict[str, object] = {}      # keep the stdout handle so we can close it on reap
@@ -53,6 +67,12 @@ class _Live:
     activity of a turn zeroes ``outstanding``. Busy = turn_active or outstanding > 0 —
     no timeouts, so it survives both message-coalescing and slow turns."""
     __slots__ = ("project_id", "proc", "logf", "sig", "session_id",
+                 # the log is the stream now, not a pipe: where it lives, how far we have read,
+                 # and whether this session was inherited rather than started by us
+                 "log_path", "read_from", "adopted",
+                 # its stdin is held by a KEEPER process, not by us: the folder a message is
+                 # dropped into and the pid holding the pipe open (see session_keeper.py)
+                 "inbox", "keeper_pid",
                  "outstanding", "turn_active", "lock", "alive", "last_write", "last_result",
                  # live progress (from --include-partial-messages): real-time tokens + activity
                  "turn_committed", "cur_tokens", "cur_chars", "activity", "turn_started",
@@ -73,6 +93,11 @@ class _Live:
         self.project_id = project_id
         self.proc = proc
         self.logf = logf
+        self.log_path = SESS_DIR / f"{project_id}.log"
+        self.read_from = 0
+        self.adopted = False
+        self.inbox = ""              # set when a keeper holds stdin; "" = legacy direct pipe
+        self.keeper_pid = 0
         self.sig = sig
         self.session_id = session_id
         self.outstanding = 0
@@ -98,7 +123,11 @@ class _Live:
         self.msg_done = False        # a message completed since the last publish → push NOW
         self.btw_pending = False     # a /btw note awaits the mid-turn hook (or turn-end fallback)
 
-MODELS = ["default", "claude-opus-5", "claude-opus-4-8", "opus", "claude-fable-5", "sonnet", "haiku"]
+# Pinned ids first, then the aliases. `claude-fable-5-1` arrived with CLI 2.1.257 and is rolling
+# out per account, so it can be listed here and still be refused — model_access learns that from
+# the turn and the picker greys it, rather than the pick silently costing a turn.
+MODELS = ["default", "claude-opus-5", "claude-opus-4-8", "opus",
+          "claude-fable-5-1", "claude-fable-5", "sonnet", "haiku"]
 PERMISSION_MODES = ["default", "plan", "acceptEdits", "bypassPermissions"]
 
 
@@ -108,10 +137,24 @@ def _ext_root() -> Path:
 
 
 def find_claude() -> Optional[str]:
-    """Locate the claude executable: explicit setting → newest VSCode extension → PATH."""
+    """Locate the claude executable: explicit setting → PATH install → newest VSCode extension.
+
+    The extension used to win, and that quietly pinned every session to whatever binary VSCode
+    last shipped. Measured here: the extension held 2.1.233 while the installed CLI was already
+    2.1.250 — seventeen versions behind, for weeks, with nothing anywhere saying so. Worse, it
+    is invisible: `claude --version` in a terminal reports the NEW one, so the machine looks up
+    to date while every Studio session runs the old one.
+
+    The PATH install is the copy `claude update` maintains and the one that updates itself, so
+    it goes first. The extension stays as the fallback for a machine with the editor but no CLI
+    on PATH. `tools.claude_path` still overrides both, for pinning a version on purpose.
+    """
     override = settings.get("tools", {}).get("claude_path")
     if override and Path(override).exists():
         return override
+    on_path = shutil.which("claude")
+    if on_path:
+        return on_path
     best: tuple[tuple[int, int, int], str] | None = None
     root = _ext_root()
     if root.exists():
@@ -133,6 +176,8 @@ def status() -> dict:
     exe = find_claude()
     return {"available": bool(exe), "path": exe or "", "models": MODELS,
             "modes": PERMISSION_MODES, "efforts": ["default", *EFFORT_LEVELS, "ultracode"],
+            # models this account was refused on a real turn — the picker greys these
+            "model_access": model_access.blocked(),
             "agents": agents.list_agents()}
 
 
@@ -159,6 +204,39 @@ def _resolve(project_id: str) -> tuple[Optional[str], Optional[str]]:
                 break
     # renamed project → the head cwd points at the old (gone) folder; recover the real one
     return mission.repair_cwd(project_id, meta.get("cwd") or "") or None, session_id
+
+
+def _transcripts_key(project_id: str) -> tuple:
+    """(session home, bare project id). Two ids with the same pair write the same files."""
+    pfx = mission.alt_prefix(project_id)
+    home = mission.alt_homes().get(pfx, pfx) if pfx else ""
+    return (home, project_id[len(pfx):] if pfx else project_id)
+
+
+def _stop_shared(project_id: str) -> str:
+    """Stop another engine's live session on the SAME transcripts, and say which.
+
+    Providers can be pointed at one session universe so a chat survives switching between them.
+    Only one CLI may hold it: two processes appending to a single transcript interleave their
+    writes. Switching agent mid-answer therefore ends that answer, which is what switching
+    means -- the alternative is a corrupted history."""
+    mine = _transcripts_key(project_id)
+    stopped = ""
+    for other in [k for k in list(_live) if k != project_id]:
+        if _transcripts_key(other) != mine:
+            continue
+        live = _live.get(other)
+        if live is None:
+            continue
+        # Never silently kill a peer session that still has a background agent working. Two
+        # engines on one transcript is the thing this function prevents, but a fan-out mid-flight
+        # outranks that: the caller can wait, an interrupted agent cannot be recovered.
+        if _open_background(other):
+            continue
+        _kill_live(live)
+        _live.pop(other, None)
+        stopped = other
+    return stopped
 
 
 def _reap(project_id: str) -> None:
@@ -195,14 +273,87 @@ def pending(project_id: str) -> int:
 
 
 def live_status() -> dict:
-    """Busy state for every live streaming session — for per-project working indicators."""
+    """Busy state per project, and which engine is doing the work.
+
+    Reported under the BARE folder id as well as the prefixed one. An alternate engine files its
+    session under an `<engine>--` prefix, so a workspace list looking up the plain folder id
+    matched nothing and the working indicator stayed dark for every agent except Claude.
+
+    A folder can hold a session for more than one engine. The busy one owns the indicator, so
+    the colour shown is the colour of the agent actually working.
+    """
     out: dict[str, bool] = {}
+    who: dict[str, str] = {}
+    # How many subagents are in flight per project. The rail already polls this endpoint every
+    # 1.5s for the working spinner, so the count rides along rather than opening a second poller.
+    #
+    # It once counted only for a project the stream already called busy, because the answer meant
+    # reading every parent transcript the project owned — 523 MB on one real workspace here, six
+    # to ten seconds inside the backend, on a poll that fires every 1.5 seconds. That is what
+    # filled the browser's connection pool and left the chat blank. `subagents.running` is now
+    # mtimes first and opens nothing unless something is genuinely running, so the count is honest
+    # for every live session and costs about a millisecond.
+    fanout: dict[str, int] = {}
+    waiting: dict[str, int] = {}      # of those, the ones dispatched and quiet rather than typing
+    total_agents = 0
     for pid in list(_live.keys()):
         try:
-            out[pid] = is_sending(pid)
+            stream = is_sending(pid)
         except Exception:
-            out[pid] = False
-    return out
+            stream = False
+        # A PARENT WAITING ON ITS SUBAGENTS IS STILL WORKING.
+        #
+        # It hands the task out and then goes quiet — no tokens, no stream writes — until they
+        # come back. The reaper has always known this and refuses to reap a session whose agents
+        # are still writing; the indicator did not, so the busiest workspace on the machine went
+        # dark. The count vanished with it, because the count was only computed for a project the
+        # stream already called busy, which is the one case where it adds nothing.
+        #
+        # This is asked for EVERY live session now, not only busy ones. It used to mean reading
+        # every transcript the project owns; it is now mtimes, about a millisecond.
+        #
+        # AND A BACKGROUND AGENT THAT HAS GONE QUIET HAS NOT STOPPED.
+        #
+        # `subagents.running` defaults to a 90-second window, which is the right question for "is
+        # it moving". It is the wrong question for "is it there": a background agent sits inside
+        # one long tool call for five minutes at a time, and at ninety seconds it vanished from
+        # the rail and the dashboard while the card under the chat still showed it. Two places
+        # said dead, one said working, and the user had no way to tell which was lying.
+        #
+        # So ask once with the WIDE window and split the answer: moving (wrote in the last 90s)
+        # and quiet-but-owed (dispatched in the background, no outcome recorded). Both are on
+        # screen; only their wording differs. One pass, because the wide question costs the same
+        # as the narrow one - mtimes, and a cursor-cached parent scan.
+        moving = quiet = 0
+        try:
+            from . import subagents
+            for a in subagents.working(pid):
+                if a.get("moving"):
+                    moving += 1
+                else:
+                    quiet += 1
+        except Exception:
+            pass
+        n = moving + quiet
+        busy = stream or n > 0
+        out[pid] = busy
+        pfx = mission.alt_prefix(pid)
+        bare = pid[len(pfx):] if pfx else pid
+        if bare != pid:
+            out[bare] = out.get(bare, False) or busy
+        if busy or bare not in who:
+            who[bare] = pfx[:-2] if pfx else "claude"
+        if n:
+            fanout[pid] = n
+            fanout[bare] = n
+            total_agents += n
+        if quiet:
+            waiting[pid] = quiet
+            waiting[bare] = quiet
+    # The map is keyed by BOTH ids so either lookup works, which makes summing its values wrong
+    # for an alternate engine. The honest total is counted here, where the prefix is known.
+    return {"statuses": out, "agents": who, "running_agents": fanout,
+            "quiet_agents": waiting, "running_agents_total": total_agents}
 
 
 def last_agent(project_id: str) -> str:
@@ -260,8 +411,20 @@ def _studio_note() -> str:
         f'POST {base}/api/jobs with JSON {{"stage":"image2d","provider_id":"<id>","params":{{"prompt":"..."}},'
         f'"inputs":["<absolute input file path>"]}} starts a generation; '
         f"GET {base}/api/jobs/<id> until \"status\":\"succeeded\" — the result file is outputs[0].path. "
-        f"Prefer providers with available=true (e.g. the ComfyUI presets for local 2D/3D). Use this whenever "
-        f"the user asks you to create images, sprites, textures, 3D models or game assets. "
+        f"Prefer providers with available=true (e.g. the ComfyUI presets for local 2D/3D). "
+        # OPT-IN, and firmly. The old wording ended "...or game assets", which in a game project
+        # matches almost every task: "make the mountains look better" reads as an asset request,
+        # and generation got reached for roughly nine times in ten when the user wanted code. It
+        # also silently overrode a preference the user had already recorded — procedural Three.js
+        # assets over generated files — because a system-prompt line is present in every session
+        # and a memory note only surfaces when it is relevant.
+        f"USE IT ONLY WHEN EXPLICITLY ASKED for a generated picture or 3D model — \"generate a "
+        f"sprite\", \"make me a texture\", \"an image of X\", \"a 3D model of Y\". A task that "
+        f"merely TOUCHES art or a game is NOT such a request: \"make the mountains look better\", "
+        f"\"add a penguin\", \"the slope needs snow\" are CODE tasks, and this user's standing "
+        f"preference is procedural code assets (Three.js) over generated files. If you think "
+        f"generation is the right answer but were not asked for it, say so in ONE line and let "
+        f"them decide — do not start a job. "
         f"When you need the user to decide between options, ASK IN PLAIN TEXT and list the options "
         f"clearly so they can answer by typing — do NOT call the AskUserQuestion tool, which cannot "
         f"be answered from this chat. "
@@ -354,6 +517,405 @@ def _autolearn_note() -> str:
     return note
 
 
+def _phases_note(project_id: str) -> str:
+    """System-prompt note injected when cc_phases is on.
+
+    The workspace has a Phases panel, and it can only show what the session writes down. Claude
+    Code has moved this feature twice: `TodoWrite` became `TaskCreate`/`TaskUpdate`, and as of
+    2.1.235 the CLI gives the Task tools to Haiku ONLY — an Opus or Sonnet session is handed no
+    phase tool whatsoever. So the note covers both cases: use the tools when they exist, and
+    otherwise write a file the Studio reads. The path is baked in per project, so the instruction
+    is runnable exactly as written and never depends on the agent guessing a location."""
+    f = mission.studio_phases_file(project_id)
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return (
+        "BUILD PHASES: this workspace shows a Phases panel beside the chat. It is empty unless you "
+        "fill it, and the user reads it to follow a long job.\n"
+        "When a task needs more than about three steps, write the phase list BEFORE you start the "
+        "first step, then keep it current as you work.\n"
+        "If you have the TaskCreate and TaskUpdate tools, use those and ignore the rest of this note.\n"
+        "If you do NOT have them, write this file instead:\n"
+        f"  {f}\n"
+        '  {"phases": [{"subject": "short phase title", "status": "pending", '
+        '"description": "one line"}]}\n'
+        "Rewrite the whole file when a phase starts (status \"in_progress\") and when a phase "
+        "finishes (status \"completed\"). Use only these statuses: pending, in_progress, completed. "
+        "Keep at most one phase in_progress.\n"
+        "Do not describe this file to the user. The panel is what they read."
+    )
+
+
+def _live_note(cwd: str = "") -> str:
+    """The one thing a contact sheet can never say: why.
+
+    A sheet reports that the mountain is black. It cannot report that `material.diffuse` is
+    `#000000`, or that the GLB 404'd, or that the scene runs at 22fps — so an agent handed only
+    pixels edits a file, rebuilds, re-screenshots and guesses again. This note exists because the
+    alternative is undiscoverable: nothing in the project mentions the endpoint, and a model that
+    does not know it can question the running game will not invent the idea.
+
+    Measured at ~440 tokens against the review note's ~680. Every line here is one a model cannot
+    derive: that `eval` returns the VALUE, that it also WRITES, and that `open` comes first."""
+    host = str(settings.get("host") or "127.0.0.1")
+    if host in ("0.0.0.0", "::"):
+        host = "127.0.0.1"
+    base = f"http://{host}:{settings.get('port') or 8777}/api/live"
+    # Forward slashes: the path goes inside JSON, where a Windows backslash is an escape.
+    proj = (cwd or "<the workspace folder>").replace("\\", "/")
+    return (
+        "LIVE GAME LINK — ask the running game a question, and change it while it runs. A contact "
+        "sheet shows what the game LOOKS like; this says WHY. Open once; after that every path "
+        "below is on the same host and \"project\" is always this same folder.\n"
+        f"  curl -s -X POST {base}/open -H 'content-type: application/json' "
+        f"-d '{{\"project\":\"{proj}\"}}'\n"
+        "It answers with `engine`, `engine_version` and `found_at` — the path the engine's app "
+        "object sits at. USE `found_at`. A bundled game has no `window.pc` and no `window.THREE`, "
+        "so this hunts the object down and lands on paths like `__game.renderer.app`; if "
+        "`reachable` is false the answer names the one line that would fix it.\n"
+        f"  curl -s -X POST {base}/eval -H 'content-type: application/json' "
+        "-d '{\"project\":\"…\",\"js\":\"<found_at>.scene.ambientLight\"}'\n"
+        "`eval` returns the VALUE, flattened. It also WRITES: set it, look, and only then put it "
+        "in the file. Seconds, against minutes of edit-rebuild-screenshot.\n"
+        "  /api/live/scene?project=…            the tree, with materials, lights and cameras\n"
+        "  /api/live/find?project=…&q=player    where a thing is, by name\n"
+        "  /api/live/console?project=…          errors, warnings, failed asset loads\n"
+        "  /api/live/perf?project=…             frame cost, draw calls, triangles, GPU objects\n"
+        "  POST /api/live/input  {\"project\":\"…\",\"events\":[{\"type\":\"tap\",\"x\":200,"
+        "\"y\":600},{\"type\":\"key\",\"key\":\" \",\"code\":\"Space\",\"keyCode\":32}]} — keys, "
+        "mouse, wheel, taps, swipes; \"device\":\"phone\" on /open tests a touch layout.\n"
+        "PlayCanvas, three.js, Babylon, Phaser, PixiJS, Cocos and plain canvas 2D, with no change "
+        "to the project. It uses your dev server, so your edits show in the tab. Same headless "
+        "Chrome as the review — never start your own."
+    )
+
+
+def _forge_note() -> str:
+    """The forge, as a note of its own with its own switch (cc_forge).
+
+    It used to ride inside the live note. Two reasons it stands alone now: a person may want the
+    forge with the live link off (it is how an asset gets MADE; the live link is how a running game
+    gets questioned), and "off" has to mean off — the switch removes this whole note, so an agent is
+    never told the forge exists, and the endpoint refuses as well."""
+    host = str(settings.get("host") or "127.0.0.1")
+    if host in ("0.0.0.0", "::"):
+        host = "127.0.0.1"
+    base = f"http://{host}:{settings.get('port') or 8777}"
+    return (
+        "FORGE — code that MAKES an asset, rendered in a lit studio, so you see what you built"
+        " before it ships. Numbers come back with the picture.\n"
+        f"  curl -s -X POST {base}/api/live/forge -H 'content-type: application/json'"
+        " -d '{\"project\":\"<absolute project path>\",\"js\":\"…add(thing)…\",\"views\":[\"3q\",\"front\"]}'"
+        " — auto-framed so it is never cropped, with triangle and material counts. `import()` works"
+        " inside it, so preview the game's real buildX() rather than a copy. three.js and PlayCanvas.\n"
+        "  READ `findings` FIRST — it says what the picture cannot. `ref` (set once, then remembered)"
+        " puts the TARGET in the sheet, so you compare instead of remembering. NOT CHECKED names parts"
+        " under 24px: a view frames the WHOLE subject, so a claw lands on twelve pixels and no look"
+        " can judge it — feed those names back as `focus` to frame that part alone. STANCE says what"
+        " touches the ground. \"variants\":[{…params}] renders versions side by side, \"turntable\":8"
+        " judges form, \"passes\":[\"silhouette\",\"wireframe\",\"faces\"] are Blender's overlays.\n"
+        "  It shares the one headless Chrome with the review and the live link — never start your own."
+    )
+
+
+def _forge_on(cwd: str = "") -> bool:
+    """Wanted, a browser to render in, and a project with something to build for.
+
+    Independent of the live link on purpose (see _forge_note). The browser check is the same one
+    the review and the live link make, so all three agree on what this machine can do."""
+    if not settings.get("cc_forge", True):
+        return False
+    try:
+        from . import live
+        if not live.available()[0]:
+            return False
+    except Exception:
+        return False
+    return _has_renderable(cwd)
+
+
+def _ops_note() -> str:
+    """The modelling toolbox, as its own note with its own switch (cc_ops).
+
+    It used to ride inside the live note, which made it vanish whenever the live link was off —
+    but the library needs no browser and no running game: an agent writing asset code imports it
+    straight into that code. So it stands alone, and it stays short on purpose: the catalogue of
+    which tool to use when is one curl away, paid for only by a turn that wants it."""
+    host = str(settings.get("host") or "127.0.0.1")
+    if host in ("0.0.0.0", "::"):
+        host = "127.0.0.1"
+    base = f"http://{host}:{settings.get('port') or 8777}"
+    return (
+        f"MESH OPS — `import('{base}/forge-ops.js')` → makeOps(THREE) or makeOpsPc(pc, device):"
+        " `skin(object)` (merge+weld+smooth: a pile of primitives becomes ONE surface), subsurf"
+        " (Catmull-Clark, crease angle), bevel, unwrap, bakeAO/bakeNormalMap, heatWeights, remesh,"
+        " relax, boolean, hull, blobs, weld, mirror, solidify. `check(object)` returns the defects"
+        f" as NUMBERS. Which to use when: `curl {base}/forge-ops.md`."
+    )
+
+
+def _ops_on(cwd: str = "") -> bool:
+    """Wanted, and this project has something to model. No browser needed, so no machine check."""
+    return bool(settings.get("cc_ops", True)) and _has_renderable(cwd)
+
+
+def agent_notes_catalog(cwd: str = "") -> dict:
+    """Every note a session can be told, with its switch, its default, and what it costs per turn.
+
+    Measured live rather than remembered, so the Settings page shows the number a turn actually
+    pays today. `on` is the switch alone; `needs` says what else has to be true for the note to be
+    sent at all (a browser, a page to render, a generator installed). `default` is read from the
+    real defaults, so a fresh PC and this page can never disagree. `group` separates what the Studio
+    always sent from the forge things, which arrived later and have switches of their own."""
+    from .config import DEFAULT_SETTINGS as _D
+
+    def size(fn) -> int:
+        try:
+            return len(fn() or "") // 4
+        except Exception:
+            return 0
+
+    def dflt(key: str, fb: bool) -> bool:
+        return bool(_D.get(key, fb))
+
+    rows = [
+        {"key": "studio_tools_prompt", "label": "Studio generators", "group": "studio", "default": dflt("studio_tools_prompt", False),
+         "tokens": size(_studio_note), "why": "The 2D and 3D generators behind the tabs, callable by curl.", "needs": "a generator tab switched on"},
+        {"key": "cc_web_tools", "label": "Blocked web pages and search", "group": "studio", "default": dflt("cc_web_tools", True),
+         "tokens": size(_web_note), "why": "A stealth fetch for pages that refuse robots, and a keyless search."},
+        {"key": "cc_graphify", "label": "Code graph", "group": "studio", "default": dflt("cc_graphify", True),
+         "tokens": size(_graphify_note), "why": "Where a symbol is and what calls it, from the live graph instead of grep."},
+        {"key": "cc_phases", "label": "Build phases panel", "group": "studio", "default": dflt("cc_phases", True),
+         "tokens": size(lambda: _phases_note("x")), "why": "The phase list beside the chat, kept current by the agent."},
+        {"key": "cc_review", "label": "Visual review", "group": "studio", "default": dflt("cc_review", False),
+         "tokens": size(lambda: _review_note(cwd)), "why": "Contact sheets of the running game at the size the player sees.", "needs": "a page a browser can open"},
+        {"key": "cc_live", "label": "Live game link", "group": "studio", "default": dflt("cc_live", False),
+         "tokens": size(lambda: _live_note(cwd)), "why": "Question and change the running game: the scene tree, console, perf, input.", "needs": "a page a browser can open"},
+        {"key": "cc_autolearn", "label": "Auto-learn skills", "group": "studio", "default": dflt("cc_autolearn", False),
+         "tokens": size(_autolearn_note), "why": "Bank reusable build patterns as skills while the agent works."},
+        {"key": "cc_blender_kiln", "label": "Blender kiln", "group": "studio", "default": dflt("cc_blender_kiln", False),
+         "tokens": size(_blender_kiln_note), "why": "The Blender MCP pipeline: source, generate, clean, texture, export."},
+        {"key": "cc_1m", "label": "1M context", "group": "studio", "default": dflt("cc_1m", True),
+         "tokens": size(lambda: _context_window_note("claude-fable-5-1[1m]")), "why": "Tells the agent its window is a million tokens, so it does not compact early."},
+        {"key": "cc_fable_efficient", "label": "Fable token efficiency", "group": "studio", "default": dflt("cc_fable_efficient", True),
+         "tokens": size(_fable_efficiency_note), "why": "Act on what is known, do not re-derive, lead with the outcome. Fable models only."},
+        {"key": "cc_force_plan", "label": "Force plan mode", "group": "studio", "default": dflt("cc_force_plan", False),
+         "tokens": size(_plan_note), "why": "Starts every conversation in plan mode. The plan note is sent while a session is in plan mode."},
+        {"key": "cc_memory", "label": "Memory", "group": "studio", "default": dflt("cc_memory", True),
+         "tokens": size(_memory_off_note), "why": "Off adds a short note that memory is not available; on costs nothing here."},
+        {"key": "cc_forge", "label": "Forge", "group": "forge", "default": dflt("cc_forge", True),
+         "tokens": size(_forge_note), "why": "Render asset code in a lit studio with numbers and a reference. Its own note: off, and the agent is never told it exists; the endpoint refuses too.",
+         "needs": "a browser, and a page to build for"},
+        {"key": "cc_ops", "label": "Mesh ops and modelling tools", "group": "forge", "default": dflt("cc_ops", True),
+         "tokens": size(_ops_note), "why": "The library: skin, subsurf, bevel, unwrap, bakes, heat weights, remesh, booleans, check()."},
+    ]
+    total = 0
+    for r in rows:
+        r["on"] = bool(settings.get(r["key"], r["default"]))
+        # Memory is the one inverted row: the note is sent when the switch is OFF.
+        sent = (not r["on"]) if r["key"] == "cc_memory" else r["on"]
+        if sent:
+            total += int(r["tokens"])
+    always = [{"key": "browser_rule", "label": "Browser rule", "tokens": size(_browser_rule_note),
+               "why": "Never kill every browser on the machine. Always sent; it is a safety rule."}]
+    total += always[0]["tokens"]
+    style = size(_output_style_note)
+    return {"notes": rows, "always": always, "style_tokens": style, "total": total + style}
+
+
+def _live_on(cwd: str = "") -> bool:
+    """On, possible, and worth sending — the same three questions the review harness asks."""
+    if not settings.get("cc_live", True):
+        return False
+    try:
+        from . import live
+        if not live.available()[0]:
+            return False
+    except Exception:
+        return False
+    return _has_renderable(cwd)
+
+
+def _review_note(cwd: str = "") -> str:
+    """System-prompt note injected when cc_review is on AND a browser is actually available.
+
+    An agent asked to judge a spell reaches for a headless browser and takes one screenshot. That
+    frame is wrong nearly every time — the effect peaks for ~200ms, the page load shows the menu,
+    the asset is 40px inside a 720p shot — and two runs never match, so nothing can be compared.
+    The note exists because the agent cannot discover the alternative on its own, and because
+    every agent that does not know about it silently spawns its own Chrome.
+
+    Gated on the browser being present for the same reason the generator note is gated on a
+    generator being switched on: describing a tool that cannot run wastes tokens and invites the
+    agent to try anyway."""
+    host = str(settings.get("host") or "127.0.0.1")
+    if host in ("0.0.0.0", "::"):
+        host = "127.0.0.1"
+    base = f"http://{host}:{settings.get('port') or 8777}/api/review"
+    # Forward slashes: the path is going inside JSON, where a Windows backslash is an escape.
+    proj = (cwd or "<the workspace folder>").replace("\\", "/")
+    return (
+        "VISUAL REVIEW: judge art, effects, characters and UI from a contact sheet — never from a "
+        "single screenshot.\n"
+        "One screenshot of a running game is the wrong frame nearly every time: an effect peaks "
+        "for about 200ms, a page load shows the menu, a 40px asset is invisible in a 720p shot, "
+        "and two runs never match so nothing can be compared. The Studio drives the page clock by "
+        "hand instead, so you get exactly the frames you ask for, identical every run, plus the "
+        "same row again at the size the player sees it, plus numbers.\n"
+        f"  curl -s -X POST {base}/render -H 'content-type: application/json' \\\n"
+        f"    -d '{{\"project\":\"{proj}\",\"mode\":\"scene\",\"label\":\"boss fight\","
+        "\"warmup_ms\":2500,\"times\":[0,200,500,900,1400]}'\n"
+        "Read `findings` and `metrics` FIRST — they catch a dead or static effect for no image "
+        "tokens at all. Then Read the `sheet` path as an image. `peak` is the busiest frame at "
+        "full resolution; open it only when the sheet raises a question about craft.\n"
+        "Two coverage numbers, and picking the wrong one is the usual mistake. `fill` is how much "
+        "of the frame is DRAWN, measured against the page's own backdrop \u2014 read it to judge a "
+        "scene, a character or a layout. `ink` is how much CHANGED against a plate \u2014 read it "
+        "to judge an effect. On a still camera `ink` is near zero however good the picture "
+        "is, because the plate absorbs the whole world; a `STILL SCENE` finding says exactly "
+        "that, and it is not a bug in the game.\n"
+        "mode \"scene\" loads the real game and needs no setup — use it for \"does this read in "
+        "play\". To get past a title screen add "
+        "\"input\":[{\"at\":-400,\"type\":\"key\",\"key\":\" \",\"code\":\"Space\","
+        "\"keyCode\":32}] — a negative \"at\" fires during warm-up.\n"
+        f"mode \"isolate\" judges ONE asset on a clean backdrop. It reads {proj}/review/targets.js:\n"
+        "  export const targets = [{ name: 'frostbolt', mount(root, ctx) { /* draw into root at "
+        "ctx.width x ctx.height, honour ctx.pixelRatio */ } }]\n"
+        "Write that file once; every later review reuses it. GET /api/review/targets lists them.\n"
+        "An effect that only plays when something triggers it needs firing FIRST, or you review an "
+        "empty scene: \"js\":\"pc.app.fire('vfx:cast')\" runs any expression and needs nothing from "
+        "the game, or \"action\":\"fireball\" calls a name the game registered on "
+        "window.__review.actions (GET /api/review/actions lists them). Add \"auto_times\":true to "
+        "find the peak instead of guessing it, \"auto_plate\":true for honest coverage numbers, "
+        "\"clip\":true for a video the USER can watch, and \"session\":\"<name>\" to keep the tab "
+        "warm while you iterate (0.4s a run instead of 1.4s).\n"
+        "\"quality\" is \"draft\" | \"normal\" | \"high\".\n"
+        "Do not launch your own browser and do not take ad-hoc screenshots to judge art — one "
+        "headless Chrome is already running and shared."
+    )
+
+
+# "Does this project have anything a browser could open?" — cached, because a session
+# respawns often and this must never be felt as a pause before a turn.
+_PAGE_TTL = 120.0
+_page_cache: dict[str, tuple[float, bool]] = {}
+
+
+def _has_renderable(cwd: str) -> bool:
+    """Is there a page in here at all?
+
+    A backend, a research folder or a notes repo can never use the review harness, and the note
+    is ~700 tokens — measured. It used to be sent to every project on the machine because the
+    only gate was "is Chrome installed", which says nothing about the project.
+
+    Deliberately bounded and early-exiting: the FIRST .html wins, directories are read at most
+    two deep, and the scan gives up long before a big tree could be felt at spawn time.
+    """
+    if not cwd:
+        return True                     # nothing to judge on — do not silently withhold it
+    now = time.time()
+    hit = _page_cache.get(cwd)
+    if hit and now - hit[0] < _PAGE_TTL:
+        return hit[1]
+    found = False
+    try:
+        root = Path(cwd)
+        from . import dev_server
+        from .workspace import _ENTRY_SKIP
+        if dev_server.script_for(root):          # an npm dev script serves SOMETHING
+            found = True
+        else:
+            reads = 0
+            stack = [(root, 0)]
+            while stack and reads < 60 and not found:
+                d, depth = stack.pop()
+                reads += 1
+                try:
+                    for e in d.iterdir():
+                        if e.is_dir():
+                            if depth < 2 and not e.name.startswith(".") and e.name.lower() not in _ENTRY_SKIP:
+                                stack.append((e, depth + 1))
+                        elif e.suffix.lower() in (".html", ".htm"):
+                            found = True
+                            break
+                except OSError:
+                    continue
+    except Exception:
+        found = True                    # never let a probe failure remove a working feature
+    _page_cache[cwd] = (now, found)
+    return found
+
+
+def _review_on(cwd: str = "") -> bool:
+    """Three halves now: the user wants it, this machine can render it, and this PROJECT has
+    something to render. The third is what stops a backend repo paying for a games tool."""
+    if not settings.get("cc_review", False):
+        return False
+    try:
+        from . import review
+        if not review.available()[0]:
+            return False
+    except Exception:
+        return False
+    return _has_renderable(cwd)
+
+
+def _blender_kiln_note() -> str:
+    """System-prompt note injected only when cc_blender_kiln is on.
+
+    The skill lives at ~/.claude/skills/blender-kiln and Claude Code loads it on its own; what
+    this note adds is the local truth the skill cannot know — which of its backends actually
+    exist on THIS machine. Without that it assumes a HuggingFace Space and re-downloads models
+    that are already here.
+
+    Off by default on purpose. The Blender half of the skill is driven through mcp__blender__*
+    tools, which do not exist unless Blender is open with the MCP addon listening on :9876 and a
+    `blender` MCP server is registered with the CLI. Announcing a skill Claude cannot drive is
+    worse than silence: it plans around tools that will not resolve and fails mid-task.
+    """
+    return (
+        "BLENDER-KILN is installed (skill name: `kiln`) — a 3D asset pipeline: brief, source, "
+        "import, cleanup, texture, optimize, export GLB. Reach for it for 3D asset production, "
+        "not for ordinary code work.\n"
+        "What is already on THIS machine — prefer these over the skill's cloud defaults:\n"
+        "  - Hunyuan3D locally through ComfyUI (shape: hunyuan3d-dit-v2-1-fp16.ckpt via "
+        "Hy3D_2_1SimpleMeshGen; texture: hunyuan3d-paint-v2-0-turbo). Do NOT fall back to a "
+        "HuggingFace Space and do NOT re-download weights.\n"
+        "  - gltf-transform CLI for decimation and web-shrinking. gltfpack is NOT installed.\n"
+        "  - Blender 5.2 under 'C:/Program Files/Blender Foundation'.\n"
+        "The mcp__blender__* tools only exist while Blender is open with the MCP addon on :9876. "
+        "Check before you plan around them; if they are missing, say so and use the Bash/"
+        "gltf-transform path instead of pretending the pipeline ran."
+    )
+
+
+def _web_note() -> str:
+    """One short note, the same for a session and for a subagent.
+
+    It began as two — a long form for the session and a short one for agents — and the long form
+    was 1,618 characters of prose about a curl the model either uses or does not. A system prompt
+    already carries the browser rule, the graph, the phases panel, the review harness and the
+    output style; every paragraph added here is one the model reads past on every turn. The short
+    form says the same thing in a quarter of the space, and having ONE means the two cannot drift.
+
+    What the model actually needs: the symptom, the endpoint, and not to give up. Everything else
+    (which tier won, how `tried` reads, the token cost of a big page) is in the response itself.
+    """
+    base = "http://127.0.0.1:8777/api/web"
+    return (
+        "BLOCKED WEB PAGE? A 403, or a page whose text is 'Just a moment…' / 'verify you are "
+        "human', means the site refuses robots — not that it is down. The Studio has a stealth "
+        "fetcher that gets past it, and a keyless search:\n"
+        f"  curl -s -X POST {base}/fetch -H 'content-type: application/json' "
+        "-d '{\"url\":\"<url>\",\"chars\":20000}'\n"
+        f"  curl -s --get {base}/search --data-urlencode 'q=<query>'\n"
+        "Never report a page as unreachable without trying it. Do not install scrapling or a "
+        "browser yourself — one is already running."
+    )
+
+
 def _graphify_note() -> str:
     """System-prompt note injected when cc_graphify is on. The STUDIO owns building the graph and
     installing graphify (background, zero-token, no pipx/PATH) — so this note steers Claude to USE
@@ -421,6 +983,43 @@ def _graphify_subagent_note(cwd: str = "") -> str:
     )
 
 
+def _browser_rule_note() -> str:
+    """Two facts every agent needs about browsers, and nothing else.
+
+    This exists because the opposite was tried. The full visual-review note is ~697 tokens and a
+    subagent prompt is not shared with the parent's cache, so a ten-agent fan-out paid ~7k for a
+    harness most of them never used — and it was switched off for subagents to save exactly that.
+
+    The saving cost more than it saved. Not knowing a shared browser existed, three agents each
+    built their own screenshot pipeline, and one of them opened with `taskkill /IM chrome.exe`,
+    which kills every Chrome on the machine. They then killed each other's browsers, and the
+    user's, about twenty times in an afternoon, and re-took the failed shots each time.
+
+    So this is the 139-token version: the rule, and the one-line alternative that makes the rule
+    easy to follow. Sent to every subagent unconditionally, because a fan-out is exactly the
+    situation in which it matters and exactly the one where nobody remembers to pass it on.
+    """
+    host = str(settings.get("host") or "127.0.0.1")
+    if host in ("0.0.0.0", "::"):
+        host = "127.0.0.1"
+    port = settings.get("port") or 8777
+    return (
+        "SHARED BROWSER: a headless Chrome is already running on this machine and other agents "
+        "may be using it right now. NEVER kill browsers by name — taskkill /IM, pkill, killall, "
+        "Stop-Process -Name — that kills the user's own browser with every tab they had open, "
+        "and every other agent's mid-screenshot. Stop only what you started, by pid. "
+        # Measured on this machine: forcing software cost 25 of 32 cores rendering one 3D scene,
+        # with the GPU idle. `--enable-unsafe-swiftshader` alone is the right flag — it PERMITS
+        # a fallback when no GPU is usable, which is what stops a 3D shot coming back black.
+        "If you launch a browser yourself, never pass --use-angle=swiftshader: it FORCES software "
+        "rendering (measured here at 11x slower, and 25 of 32 cores on one 3D page). Pass only "
+        "--enable-unsafe-swiftshader, which permits a fallback without demanding one. For a "
+        "screenshot use the shared browser, which needs nothing launched or cleaned up:\n"
+        f"  curl -s -X POST http://{host}:{port}/api/review/render -H 'content-type: application/json' "
+        "-d '{\"project\":\"<abs path>\",\"mode\":\"scene\",\"times\":[0,500,1200]}'"
+    )
+
+
 def _memory_off_note() -> str:
     """Injected when cc_memory is OFF: don't read/use/update the persistent auto-memory."""
     return (
@@ -484,6 +1083,51 @@ def _apply_1m(model: str) -> str:
     return m
 
 
+_PROMPT_FP = DATA_DIR / "prompt_fingerprints.json"
+
+
+def _snapshot_flag(project_id: str, notes: list[str], resuming: bool) -> list[str]:
+    """Decide `--system-prompt-snapshot` for this launch (CLI 2.1.257).
+
+    The flag records the whole system prompt once per conversation and replays it verbatim
+    on every later request and resume, so the prompt-cache prefix stops moving. It is off by
+    default for anyone passing ``--append-system-prompt`` — which the Studio always does —
+    because a recorded prompt makes a LATER launch's different append text be ignored until
+    the next compaction. That is the whole footgun: turn off a Chat-helpers toggle and the
+    note it controls would still be in the prompt.
+
+    So the flag is not passed blind. The assembled notes are fingerprinted per project:
+
+      * notes unchanged  -> ``on``  — replay the record, keep the cache prefix stable
+      * notes changed AND we are resuming -> ``off`` — the new text must apply NOW
+      * fresh conversation -> ``on`` — there is no record to ignore, so this writes one
+
+    Measured on this machine: the flag is accepted but currently inert (2.1.257 records
+    nothing in the transcript, matching the help's "no effect where system-prompt recording
+    is not yet enabled"). It costs nothing to send and starts working when recording does.
+    """
+    if not settings.get("cc_prompt_snapshot", False):
+        return []
+    import hashlib
+    fp = hashlib.sha256("\n\n".join(notes).encode("utf-8", "replace")).hexdigest()[:16]
+    key = project_id or "default"
+    try:
+        store = json.loads(_PROMPT_FP.read_text(encoding="utf-8"))
+        if not isinstance(store, dict):
+            store = {}
+    except Exception:
+        store = {}
+    changed = store.get(key) != fp
+    if changed:
+        store[key] = fp
+        try:
+            _PROMPT_FP.parent.mkdir(parents=True, exist_ok=True)
+            _PROMPT_FP.write_text(json.dumps(store, indent=1), encoding="utf-8")
+        except OSError:
+            pass
+    return ["--system-prompt-snapshot", "off" if (changed and resuming) else "on"]
+
+
 def _context_window_note(model: str) -> str:
     """Tell the session how big its context window actually IS.
 
@@ -521,12 +1165,19 @@ def _claude_args(exe: str, message: str, session_id: Optional[str], model: str,
     if permission_mode and permission_mode != "default":
         args += ["--permission-mode", permission_mode]
     notes: list[str] = []
-    if settings.get("studio_tools_prompt", True):
+    # Two conditions, and the second is the one that was missing: the note only exists when a
+    # generator is actually switched on. Turning the tabs off used to hide the buttons while
+    # still telling the agent the API was there.
+    if settings.get("studio_tools_prompt", True) and plugins.generation_available():
         notes.append(_studio_note())
+    if web_tools.enabled():
+        notes.append(_web_note())
     if settings.get("cc_autolearn"):
         notes.append(_autolearn_note())
     if settings.get("cc_graphify"):
         notes.append(_graphify_note())
+    if settings.get("cc_blender_kiln"):
+        notes.append(_blender_kiln_note())
     if not settings.get("cc_memory", True):
         notes.append(_memory_off_note())
     win_note = _context_window_note(model)   # model already carries [1m] — _apply_1m runs before this
@@ -551,6 +1202,8 @@ def _claude_args(exe: str, message: str, session_id: Optional[str], model: str,
         args += ["--append-subagent-system-prompt", _graphify_subagent_note()]
     if notes:
         args += ["--append-system-prompt", "\n\n".join(notes)]
+    # One-shot send: it has no project of its own, so the fingerprint lives under a shared key.
+    args += _snapshot_flag("", notes, bool(session_id))
     return args
 
 
@@ -583,12 +1236,41 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
     if permission_mode and permission_mode != "default":
         args += ["--permission-mode", permission_mode]
     notes: list[str] = []
-    if settings.get("studio_tools_prompt", True):
+    # Two conditions, and the second is the one that was missing: the note only exists when a
+    # generator is actually switched on. Turning the tabs off used to hide the buttons while
+    # still telling the agent the API was there.
+    if settings.get("studio_tools_prompt", True) and plugins.generation_available():
         notes.append(_studio_note())
+    if web_tools.enabled():
+        notes.append(_web_note())
     if settings.get("cc_autolearn"):
         notes.append(_autolearn_note())
     if settings.get("cc_graphify"):
         notes.append(_graphify_note())
+    if settings.get("cc_blender_kiln"):
+        notes.append(_blender_kiln_note())
+    if settings.get("cc_phases", True) and project_id:
+        notes.append(_phases_note(project_id))
+    if _review_on(cwd):
+        notes.append(_review_note(cwd))
+    else:
+        # The full note already carries the rule and the endpoint. Where it is NOT sent — a
+        # project with no page to render — the two-line version still goes, because the danger
+        # is not about reviewing art: it is about one process killing every browser on the box.
+        notes.append(_browser_rule_note())
+    # Independent of the review harness on purpose. They answer different questions — one shows
+    # the picture, the other says why — and turning off the expensive one should not remove the
+    # cheap one.
+    if _live_on(cwd):
+        notes.append(_live_note(cwd))
+    # The forge is a note of its own with its own switch: off means an agent is never told it exists.
+    if _forge_on(cwd):
+        notes.append(_forge_note())
+    # The toolbox stands apart from the live link: it needs no browser, only asset code to write.
+    if _ops_on(cwd):
+        notes.append(_ops_note())
+    if permission_mode == "plan":
+        notes.append(_plan_note())
     if not settings.get("cc_memory", True):
         notes.append(_memory_off_note())
     win_note = _context_window_note(model)   # model already carries [1m] — _apply_1m runs before this
@@ -616,10 +1298,37 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
         notes.append(_pinned_model_note(model))
     # Same for this session's subagents; the workspace path is baked in so the command they get
     # is runnable as written.
+    # Measured: graphify costs a subagent ~166 tokens, the review note ~697 — and a subagent
+    # prompt is NOT shared with the parent's cache, so a ten-agent fan-out paid ~8.6k for it.
+    # An agent sent to grep for a symbol has no use for a contact-sheet harness, so review is
+    # off here unless you ask for it (Settings -> Planning & review). Graphify stays: it is the
+    # one that stops an agent re-discovering the repo, which costs far more than it does.
+    # 139 tokens, unconditional. The full review note stays opt-in below; this is only the rule
+    # and its one-line alternative, which is what a fan-out actually needs — see the docstring
+    # on _browser_rule_note for what leaving it out cost.
+    sub_notes = [_browser_rule_note()]
     if settings.get("cc_graphify"):
-        args += ["--append-subagent-system-prompt", _graphify_subagent_note(cwd)]
+        sub_notes.append(_graphify_subagent_note(cwd))
+    # A research fan-out is exactly where a blocked page costs most: N agents each writing up
+    # "could not access" instead of reading the page.
+    if web_tools.enabled():
+        sub_notes.append(_web_note())
+    if settings.get("cc_review_subagents") and _review_on(cwd):
+        sub_notes.append(_review_note(cwd))
+    # No separate switch for the fan-out here, unlike the review note. That one is ~700 tokens
+    # EACH and ten agents pay 7k for a harness most never touch; this is ~440, and the agent you
+    # send to fix a visual bug is exactly the one that needs it.
+    if _live_on(cwd):
+        sub_notes.append(_live_note(cwd))
+    if _forge_on(cwd):
+        sub_notes.append(_forge_note())
+    if _ops_on(cwd):
+        sub_notes.append(_ops_note())
+    if sub_notes:
+        args += ["--append-subagent-system-prompt", "\n\n".join(sub_notes)]
     if notes:
         args += ["--append-system-prompt", "\n\n".join(notes)]
+    args += _snapshot_flag(project_id, notes, bool(session_id))
     return args
 
 
@@ -788,6 +1497,38 @@ def live_state(project_id: str) -> dict:
             "tps": tps, "gen_s": round(gen, 1), "model": model}
 
 
+def note_graph_read(root: str, symbol: str) -> None:
+    """Put "Reading the code graph" on the live indicator, where Thinking/Writing/Running go.
+
+    Every other label comes from the stream, because every other activity IS the stream. The
+    graph is read by a PreToolUse hook — a separate process that runs BEFORE the tool and never
+    appears in the stream at all — so nothing in the normal path could ever know it happened.
+    The hook's own query is therefore what reports it, and the label lands where a person is
+    already watching instead of only in the transcript afterwards.
+
+    It is deliberately only set mid-turn. Announcing activity on an idle session would be
+    inventing one, and the pulse is trusted precisely because it never does that."""
+    try:
+        want = str(Path(root).resolve()).lower()
+    except (OSError, ValueError):
+        return
+    for live in list(_live.values()):
+        sig = getattr(live, "sig", ())
+        if len(sig) < 2:
+            continue
+        try:
+            if str(Path(str(sig[1])).resolve()).lower() != want:
+                continue
+        except (OSError, ValueError):
+            continue
+        with live.lock:
+            if not (live.turn_active or live.last_write > live.last_result):
+                return                       # idle — say nothing
+            live.activity = ("Reading the code graph · " + symbol)[:64]
+        _publish_live(live, force=True)      # push it now; the pulse polls, but this is instant
+        return
+
+
 def _publish_live(live: "_Live", force: bool = False) -> None:
     """Push this session's live state to WS clients so the chat updates the instant Claude
     does — no polling latency. Throttled to ~7/s per project (forced on turn start/end and
@@ -808,20 +1549,146 @@ def _publish_live(live: "_Live", force: bool = False) -> None:
         pass
 
 
+def _pid_alive(pid: int) -> bool:
+    if not pid:
+        return False
+    try:
+        import psutil
+        return psutil.pid_exists(int(pid)) and psutil.Process(int(pid)).is_running()
+    except Exception:
+        return False
+
+
+class _Adopted:
+    """Stands in for Popen when we inherited a session from a previous backend.
+
+    Windows will not hand a new parent the stdin of a child it did not create, so `stdin` here is
+    always None. It used to follow that an adopted session could be watched and stopped but not
+    written to, and that the next message had to respawn it with `--resume`. That reads like a
+    fair trade until you remember that background agents live INSIDE the process being replaced,
+    and go with it.
+
+    The pipe is not reached through this object at all any more. A keeper process holds it and
+    takes messages through a folder (`_inbox_put`), which ANY backend can write to. So this class
+    is now only what its name says: a handle for watching and, when asked, stopping."""
+    __slots__ = ("pid", "stdin", "stdout", "returncode")
+
+    def __init__(self, pid: int):
+        self.pid = int(pid)
+        self.stdin = None            # always; messages go to the keeper (see the docstring)
+        self.stdout = None
+        self.returncode = None
+
+    def poll(self):
+        if self.returncode is None and not _pid_alive(self.pid):
+            self.returncode = 0
+        return self.returncode
+
+    def wait(self, timeout: float = 0.0):
+        end = time.time() + (timeout or 0)
+        while _pid_alive(self.pid) and time.time() < end:
+            time.sleep(0.05)
+        return self.poll()
+
+    def terminate(self):
+        _force_kill_tree(self.pid)
+
+    kill = terminate
+
+
+def _reg_path(project_id: str) -> Path:
+    return LIVE_DIR / (re.sub(r"[^A-Za-z0-9._-]", "_", project_id or "x") + ".json")
+
+
+def _register(live: "_Live", cwd: str) -> None:
+    try:
+        _reg_path(live.project_id).write_text(json.dumps({
+            "project_id": live.project_id, "pid": getattr(live.proc, "pid", 0),
+            "session_id": live.session_id or "", "cwd": cwd,
+            "log": str(live.log_path), "offset": 0,
+            # how the NEXT backend talks to this session without restarting it
+            "inbox": live.inbox, "keeper_pid": live.keeper_pid,
+            "sig": list(live.sig or ()), "started": time.time(),
+        }), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _reg_checkpoint(live: "_Live") -> None:
+    """Called at a turn boundary — the natural place to say 'a new backend may resume here'."""
+    p = _reg_path(live.project_id)
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    d["offset"] = int(live.read_from)
+    if live.session_id:
+        d["session_id"] = live.session_id
+    try:
+        p.write_text(json.dumps(d), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _unregister(project_id: str) -> None:
+    try:
+        _reg_path(project_id).unlink()
+    except OSError:
+        pass
+
+
+def _tail_lines(live: "_Live"):
+    """Yield complete lines from the session log as the child appends them.
+
+    The child writes stdout straight to this file, so there is no pipe to break when the backend
+    dies: the process keeps running and keeps appending, and the next backend resumes the tail
+    from the last checkpoint. Node writes to a regular file synchronously, so the file is as
+    live as the pipe was."""
+    try:
+        f = open(live.log_path, "rb")
+    except OSError:
+        return
+    try:
+        f.seek(live.read_from)
+        buf = b""
+        gone = 0
+        while True:
+            chunk = f.read(1 << 16)
+            if not chunk:
+                if live.proc.poll() is not None:
+                    gone += 1
+                    if gone > 4:            # exited, and the tail is drained
+                        break
+                else:
+                    gone = 0
+                time.sleep(0.04)
+                continue
+            gone = 0
+            buf += chunk
+            while True:
+                nl = buf.find(b"\n")
+                if nl < 0:
+                    break
+                yield buf[:nl]
+                buf = buf[nl + 1:]
+            live.read_from = f.tell() - len(buf)
+        if buf.strip():
+            yield buf
+    finally:
+        try:
+            f.close()
+        except Exception:
+            pass
+
+
 def _live_reader(live: "_Live") -> None:
     """Drain the process's stream-json stdout: capture the real session id and track
     turn boundaries (``result`` ends a turn; the first activity line starts one) to
     keep the busy state accurate even when Claude coalesces queued messages."""
-    stdout = live.proc.stdout
-    if stdout is None:
-        return
     try:
-        for raw in stdout:
-            try:
-                live.logf.write(raw if isinstance(raw, (bytes, bytearray)) else str(raw).encode())
-            except Exception:
-                pass
-            line = (raw.decode("utf-8", "ignore") if isinstance(raw, (bytes, bytearray)) else str(raw)).strip()
+        for raw in _tail_lines(live):
+            line = (raw.decode("utf-8", "ignore") if isinstance(raw, (bytes, bytearray))
+                    else str(raw)).strip()
             if not line:
                 continue
             try:
@@ -837,6 +1704,7 @@ def _live_reader(live: "_Live") -> None:
                     # restart resumes THIS one even if something else touched the folder
                     mission.remember_active_session(live.project_id, sid)
             elif typ == "result":
+                _reg_checkpoint(live)          # a new backend may safely resume from here
                 with live.lock:
                     live.turn_active = False   # turn finished
                     live.last_result = time.time()   # busy clears unless a newer write is pending
@@ -848,7 +1716,12 @@ def _live_reader(live: "_Live") -> None:
                             "wall_s": max(0.0, live.last_result - live.turn_started),
                             "model": live.turn_model or (live.sig[2] if len(live.sig) > 2 else ""),
                             "effort": (live.sig[5] if len(live.sig) > 5 else "default"),
-                            "msgs": live.turn_msgs, "compacting": bool(live.compacting)}
+                            "msgs": live.turn_msgs, "compacting": bool(live.compacting),
+                            # The CLI prices the turn itself, on its own rate card, and includes
+                            # every subagent the turn spawned. Banked rather than discarded — see
+                            # spend.py for why the Dashboard's cost card was the smallest number
+                            # on the screen.
+                            "cost": float(ev.get("total_cost_usd") or 0)}
                     live.cur_tokens = 0
                     live.cur_text = ""
                     live.cur_kind = ""
@@ -864,6 +1737,13 @@ def _live_reader(live: "_Live") -> None:
                                      float(turn["wall_s"]), int(turn["msgs"]))
                     except Exception:
                         pass
+                # A /compact IS billed, so unlike the speed record this one counts it.
+                try:
+                    from . import spend
+                    spend.record(live.project_id, str(turn["model"]), float(turn["cost"]),
+                                 int(turn["tokens"]))
+                except Exception:
+                    pass
                 # A turn error MIGHT be auth — but it's just as likely a 429, a tool failure, a refusal,
                 # or code the user is writing that merely mentions "401"/"unauthorized". NEVER pop the
                 # login modal from turn text; if it looks auth-ish, VERIFY against the real account and
@@ -875,6 +1755,15 @@ def _live_reader(live: "_Live") -> None:
                             claude_auth.verify_soon("session")
                     else:
                         claude_auth.report_ok("session")
+                except Exception:
+                    pass
+                # Did this turn prove anything about the model? A refusal ("issue with the
+                # selected model") greys that entry in the picker; a clean turn clears a stale
+                # one. Reads the text already in hand — no probe, no extra call.
+                try:
+                    model_access.note_turn(
+                        str(turn["model"]) or (live.sig[2] if len(live.sig) > 2 else ""),
+                        str(ev.get("result") or ""))
                 except Exception:
                     pass
                 _publish_live(live, force=True)   # turn ended → clients update instantly
@@ -909,7 +1798,8 @@ def _live_reader(live: "_Live") -> None:
             live.outstanding = 0
             live.turn_active = False
         try:
-            live.logf.close()
+            if live.logf is not None:
+                live.logf.close()
         except Exception:
             pass
 
@@ -1069,6 +1959,167 @@ def _claim_pending_btw(project_id: str) -> str:
     return note
 
 
+# --- the session's stdin, held outside the backend ---------------------------
+#
+# MEASURED, not assumed: a `claude -p --input-format stream-json` process EXITS ONE SECOND AFTER
+# ITS STDIN CLOSES. The backend owned the write end of that pipe, so stopping the backend closed
+# it, and the session - with every background agent living inside it - was gone before the
+# replacement backend had finished starting. No guard in this file could ever have prevented
+# that: by the time the new backend runs, there is nothing left to guard.
+#
+# So the pipe is held by a KEEPER process instead (session_keeper.py), and a message is a file
+# dropped into a folder rather than a write down a pipe only one backend can reach. Any backend,
+# now or later, can send to a session it did not start - which is what makes adoption real
+# instead of a respawn wearing its name.
+
+_WRITE_ACK = 5.0                     # wait this long for the keeper's receipt before judging
+_msg_seq = itertools.count()
+
+
+def _new_inbox(project_id: str) -> Path:
+    """A fresh mailbox for ONE session instance.
+
+    Per instance and not per project, deliberately. A respawn's incoming keeper and the outgoing
+    one overlap for a moment, and if they shared a folder the dying keeper could pick up a message
+    meant for the new session, write it into a closed pipe, and delete it - lost, with nothing
+    logged. A folder no other process has ever seen cannot be read by the wrong one."""
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", project_id or "x")
+    return LIVE_DIR / ("%s.%d.inbox" % (safe, time.time_ns()))
+
+
+def _keeper_python() -> str:
+    """The interpreter that runs the keeper, or "" if there is not one to hand.
+
+    A frozen build ships no python. Then there is no keeper and the old direct pipe is used:
+    degraded - a restart still ends that session - but never broken."""
+    exe = sys.executable or ""
+    if exe and not getattr(sys, "frozen", False):
+        return exe
+    cand = Path(exe).parent / ("python.exe" if os.name == "nt" else "python")
+    return str(cand) if cand.exists() else ""
+
+
+def _start_keeper(project_id: str):
+    """(read fd for the CLI, inbox, keeper Popen) - or (None, None, None) for a direct pipe.
+
+    The keeper starts BEFORE the CLI, and the order is not cosmetic: the write end must already be
+    held when the CLI opens the read end, or the CLI sees EOF and exits within the second."""
+    py = _keeper_python()
+    if not py:
+        return None, None, None
+    inbox = _new_inbox(project_id)
+    try:
+        inbox.mkdir(parents=True, exist_ok=True)
+        r_fd, w_fd = os.pipe()
+    except OSError:
+        return None, None, None
+    flags = 0
+    if os.name == "nt":
+        flags = (subprocess.CREATE_NO_WINDOW |             # type: ignore[attr-defined]
+                 subprocess.CREATE_NEW_PROCESS_GROUP)      # type: ignore[attr-defined]
+    root = str(Path(__file__).resolve().parent.parent)
+    env = {**os.environ, "ASSET_STUDIO_KEEPER": project_id, "PYTHONPATH": root}
+    # The last two are how the keeper eventually lets go: a backend heartbeat and this session's
+    # own log. Half an hour with neither means the app is closed and nothing is in flight.
+    argv = [py, "-u", "-m", "asset_studio.session_keeper", str(inbox), str(inbox / "child.pid"),
+            str(BACKEND_BEAT), str(SESS_DIR / ("%s.log" % project_id))]
+
+    def _go(extra: int):
+        return subprocess.Popen(argv, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                                stdout=w_fd, stderr=subprocess.DEVNULL,
+                                creationflags=flags | extra, close_fds=True)
+
+    try:
+        try:
+            kp = _go(_BREAKAWAY)
+        except OSError:
+            kp = _go(0)
+    except Exception:
+        for fd in (r_fd, w_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return None, None, None
+    try:
+        os.close(w_fd)               # the keeper holds it now, and nobody else may
+    except OSError:
+        pass
+    return r_fd, inbox, kp
+
+
+def _inbox_put(live: "_Live", data: bytes) -> bool:
+    """Hand a message to the keeper. False ONLY when the session itself is gone.
+
+    The inbox is a queue on disk, which is stronger than a pipe buffer: a message the keeper is
+    slow to pick up is still delivered, and it outlives this backend. So a slow keeper is never
+    reported as a dead session. That distinction is not pedantry - "the write failed" is what
+    triggers a respawn, and the respawn is what used to kill the background agents."""
+    inbox = Path(live.inbox)
+    final = inbox / ("%020d-%03d.msg" % (time.time_ns(), next(_msg_seq) % 1000))
+    tmp = final.with_suffix(".tmp")
+    try:
+        inbox.mkdir(parents=True, exist_ok=True)
+        tmp.write_bytes(data)
+        os.replace(tmp, final)       # atomic: the keeper never reads half a message
+    except OSError:
+        return False
+    end = time.time() + _WRITE_ACK
+    while time.time() < end:
+        if not final.exists():       # the keeper deleted it - the CLI has the bytes
+            return True
+        if live.proc.poll() is not None:
+            try:
+                final.unlink()
+            except OSError:
+                pass
+            return False
+        time.sleep(0.02)
+    return live.proc.poll() is None  # still running: the message stays queued, not lost
+
+
+def keeper_alive(inbox: str) -> bool:
+    """Is a keeper holding this session's stdin? Read from its heartbeat, so the answer is true
+    for a session this backend never started."""
+    if not inbox:
+        return False
+    try:
+        beat = Path(inbox) / "keeper.beat"
+        return beat.is_file() and (time.time() - beat.stat().st_mtime) < 30.0
+    except OSError:
+        return False
+
+
+def _stop_keeper(inbox: str) -> None:
+    """Only ever after the session it served is already dead. The keeper notices on its own within
+    two polls; removing the mailbox just means no message written a moment too late is delivered
+    into a session that no longer exists."""
+    if not inbox:
+        return
+    try:
+        shutil.rmtree(inbox, ignore_errors=True)
+    except Exception:
+        pass
+
+
+def sweep_keeper_mail() -> int:
+    """Drop mailboxes no registered session refers to. Called at startup, after adoption, so a
+    crash cannot leave the live folder filling up with dead sessions' mail."""
+    keep = {str(r.get("inbox") or "") for r in _read_registry()}
+    gone = 0
+    try:
+        for d in LIVE_DIR.glob("*.inbox"):
+            if str(d) in keep:
+                continue
+            if keeper_alive(str(d)):      # a keeper we have no record of is still a live session
+                continue
+            shutil.rmtree(d, ignore_errors=True)
+            gone += 1
+    except OSError:
+        pass
+    return gone
+
+
 def _spawn_live(project_id: str, args: list[str], cwd: str, sig: tuple) -> "_Live":
     # A /btw note still pending from the OLD process must survive the respawn (it used to be
     # deleted here and lost). Claim it now, re-deliver it into the new session below.
@@ -1079,20 +2130,74 @@ def _spawn_live(project_id: str, args: list[str], cwd: str, sig: tuple) -> "_Liv
     logf = open(SESS_DIR / f"{project_id}.log", "wb", buffering=0)
     flags = 0
     if os.name == "nt":
-        flags = subprocess.CREATE_NO_WINDOW  # type: ignore[attr-defined]
-    # Private marker so cleanup_orphans() can recognise OUR live streams (and never the user's IDE
+        # A new process group as well, so a console signal aimed at the backend does not travel
+        # down to a session that is meant to outlive it.
+        flags = (subprocess.CREATE_NO_WINDOW |            # type: ignore[attr-defined]
+                 subprocess.CREATE_NEW_PROCESS_GROUP)      # type: ignore[attr-defined]
+    # Private marker so adopt_orphans() can recognise OUR live streams (and never the user's IDE
     # or hand-run `claude`) and reap ones left behind by a crashed/killed previous backend.
     # --append-subagent-system-prompt is gated behind this flag in the CLI; without it the
     # subagent instruction is silently ignored.
     env = {**os.environ, "ASSET_STUDIO_CC": "1", "CLAUDE_CODE_ENABLE_APPEND_SUBAGENT_PROMPT": "1"}
+    # The phase tools (TaskCreate/TaskUpdate) ship to Haiku only by default — measured on 2.1.235,
+    # an Opus 5 or Sonnet 5 session is handed no phase tool of any kind, which is why the Phases
+    # panel sat empty on every workspace. This flag restores them for every model (verified: opus
+    # goes 29 tools -> 33 with TaskCreate present). Off by settings.cc_phases, same switch as the
+    # note, so one toggle governs the whole feature.
+    if settings.get("cc_phases", True):
+        env["CLAUDE_CODE_ENABLE_TODO_TOOLS"] = "1"
     alt = mission.alt_prefix(project_id)
     if alt:
         env.update(_alt_env(alt, str(sig[2]) if len(sig) > 2 else "default"))
-    proc = subprocess.Popen(
-        args, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, creationflags=flags, bufsize=0,
-    )
+    # stdout goes to the LOG, not a pipe. A pipe dies with this process and takes the session
+    # with it; a file does not, so the session survives a restart or a crash and the next backend
+    # picks the tail up where this one stopped.
+    #
+    # stdin is the same problem in the other direction, and it is the one that was still open: a
+    # stream-json session exits ONE SECOND after its stdin closes, so while the backend held the
+    # write end, stopping the backend ended the session. The keeper holds it now.
+    r_fd, inbox, keeper = _start_keeper(project_id)
+
+    def _start(extra: int):
+        return subprocess.Popen(
+            args, cwd=cwd, env=env,
+            stdin=(r_fd if r_fd is not None else subprocess.PIPE), stdout=logf,
+            stderr=subprocess.STDOUT, creationflags=flags | extra, bufsize=0,
+        )
+
+    try:
+        try:
+            proc = _start(_BREAKAWAY)
+        except OSError:
+            proc = _start(0)          # a job object forbade breakaway; still better than a pipe
+    except Exception:
+        if keeper is not None:        # no session to serve -> the keeper has no reason to live
+            try:
+                keeper.terminate()
+            except Exception:
+                pass
+        if r_fd is not None:
+            try:
+                os.close(r_fd)
+            except OSError:
+                pass
+        raise
+    if r_fd is not None:
+        try:
+            os.close(r_fd)            # the CLI owns the read end now; nobody else may
+        except OSError:
+            pass
     live = _Live(project_id, proc, logf, sig, None)
+    if keeper is not None and inbox is not None:
+        live.inbox = str(inbox)
+        live.keeper_pid = keeper.pid
+        # The keeper forwards nothing until it is told which process it serves, and gives up if it
+        # is never told - so a backend that dies mid-spawn leaves no stray keeper behind.
+        try:
+            (inbox / "child.pid").write_text(str(proc.pid), encoding="utf-8")
+        except OSError:
+            pass
+    _register(live, cwd)
     threading.Thread(target=_live_reader, args=(live,), daemon=True).start()
     _start_reaper()
     if carried_btw:
@@ -1114,22 +2219,47 @@ def _is_compact_cmd(message: str) -> bool:
 
 
 def _write_msg(live: "_Live", text: str, compact: bool = False) -> bool:
-    """Queue a user message into the live session's stdin. Returns False if the
-    process has died (caller should respawn)."""
+    """Queue a user message for the live session. False means the SESSION IS GONE.
+
+    Nothing else may return False, and the difference is the whole point. The caller treats False
+    as "respawn", a respawn kills the process, and background agents live inside the process — so
+    a slow keeper reported as a dead session costs the user their agents. A message handed to the
+    keeper is a file on disk: if it is picked up late it is still delivered, and it survives this
+    backend entirely.
+    """
     payload = {"type": "user", "message": {"role": "user",
                "content": [{"type": "text", "text": text}]}}
     data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
     try:
         with live.lock:
-            if not live.alive or live.proc.stdin is None or live.proc.poll() is not None:
+            if not live.alive or live.proc.poll() is not None:
                 live.alive = False
                 return False
-            live.proc.stdin.write(data)
-            live.proc.stdin.flush()
+            inbox = live.inbox
+            if not inbox and live.proc.stdin is None:
+                # An inherited session from before the keeper existed: alive, watchable, but with
+                # nobody holding its stdin. Say so honestly rather than marking a running process
+                # dead — the caller decides, and it knows about the agents.
+                return False
+        if inbox:
+            # Outside the lock: delivery can wait on another process, and the reader thread needs
+            # this lock to keep the feed moving while it does.
+            if not _inbox_put(live, data):
+                with live.lock:
+                    live.alive = False
+                return False
+        else:
+            with live.lock:
+                if not live.alive or live.proc.stdin is None or live.proc.poll() is not None:
+                    live.alive = False
+                    return False
+                live.proc.stdin.write(data)
+                live.proc.stdin.flush()
+        with live.lock:
             live.outstanding += 1
             live.last_write = time.time()
-            if not live.turn_active:                 # starting a turn → begin the live timer NOW,
-                live.turn_started = live.last_write   # so "Thinking… 3s" shows during the pre-output
+            if not live.turn_active:                 # starting a turn -> begin the live timer NOW,
+                live.turn_started = live.last_write   # so "Thinking... 3s" shows during the pre-output
                 live.activity = "Thinking"            # load phase, before any tokens stream
                 live.turn_committed = 0
                 live.gen_s = 0.0
@@ -1141,12 +2271,12 @@ def _write_msg(live: "_Live", text: str, compact: bool = False) -> bool:
                 live.cur_block_base = 0
                 live.cur_text = ""
                 live.cur_kind = ""
-                live.compacting = compact             # show "Compacting…" for the whole /compact turn
-        _publish_live(live, force=True)   # turn start ("Thinking…") shows the instant it's queued
+                live.compacting = compact             # show "Compacting..." for the whole /compact turn
+        _publish_live(live, force=True)   # turn start ("Thinking...") shows the instant it is queued
         return True
     except Exception:
         with live.lock:
-            live.alive = False
+            live.alive = live.proc.poll() is None     # only a gone process is a dead session
         return False
 
 
@@ -1217,17 +2347,28 @@ def _kill_live(live: "_Live") -> None:
             _kill_proc_tree(proc)
     finally:
         try:
-            live.logf.close()
+            if live.logf is not None:
+                live.logf.close()
         except Exception:
             pass
+        # The keeper exists to serve THIS process; with it gone the keeper would notice within
+        # two polls anyway. Clearing the inbox now just means no message written a moment too
+        # late is delivered into a session that no longer exists.
+        if live.inbox:
+            _stop_keeper(live.inbox)
 
 
-def _has_recent_agent_activity(project_id: str, window: float = 300.0) -> bool:
+def _has_recent_agent_activity(project_id: str, window: float = _IDLE_TIMEOUT) -> bool:
     """True if a subagent/workflow journal for this project was written within `window` seconds —
     i.e. a background fan-out (the Workflow tool, Task subagents) is STILL running even though the
     foreground chat turn ended and the stream went quiet. The reaper and the settings-respawn use
     this so long background work is never killed just because the chat looks idle. Cheap in the
-    common case: it's only consulted for a process that ALREADY tripped the 15-min idle check."""
+    common case: it's only consulted for a process that ALREADY tripped the 15-min idle check.
+
+    The window matches the idle timeout on purpose. It was 300s while the timeout was 900s, so a
+    session that had been quiet for fifteen minutes was reaped if its agents had been quiet for
+    six — and a background agent that thinks for six minutes is not a stopped one. The two
+    numbers now agree, so the guard covers the whole period it is guarding."""
     cutoff = time.time() - window
 
     def _fresh(root: Path, pattern: str) -> bool:
@@ -1267,6 +2408,65 @@ def _has_recent_agent_activity(project_id: str, window: float = 300.0) -> bool:
     return False
 
 
+def _open_background(project_id: str) -> list:
+    """Background agents that were dispatched and never reported an outcome — the authoritative
+    "do not kill this process" signal.
+
+    A background agent (the Agent tool, a Workflow fan-out) runs as a CHILD of the chat's own CLI
+    process. So ANY respawn of that process orphans it, and an orphaned in-process child cannot be
+    adopted by the replacement — only lost, with no result recorded. That is precisely how a pair
+    of agents ended up "stopped, no completion record found" after a model switch.
+
+    `subagents.open_background` reads the recorded task-notifications, so it knows an agent is still
+    owed a result even when its transcript has been quiet for a while — more reliable than a file
+    mtime. `_has_recent_agent_activity` (journal mtimes) is kept as the fast fallback. Either being
+    positive means a respawn or reap must be DEFERRED, never forced: the settings/model change
+    lands on the next send once the agents are done, which costs nothing, while killing them costs
+    the whole task.
+    """
+    try:
+        from . import subagents
+        bg = subagents.open_background(project_id)
+        if bg:
+            return bg
+    except Exception:
+        pass
+    if _has_recent_agent_activity(project_id):
+        return [{"agent_id": "?", "description": "a background fan-out"}]
+    return []
+
+
+def _owed_background(project_id: str) -> list:
+    """Background agents owed a result, asked STRICTLY: only a dispatch with no recorded outcome.
+
+    The difference from `_open_background` is which way being wrong hurts. An INVOLUNTARY stop
+    (the reaper, a respawn nobody asked for) should be prevented on the faintest sign of life, so
+    that one uses the generous question and counts journal mtimes too. A refusal shown to the user
+    is the opposite: it must never fire because an agent finished four minutes ago and its file is
+    still warm. So this one asks only the question with a real answer in it.
+    """
+    try:
+        from . import subagents
+        return subagents.open_background(project_id)
+    except Exception:
+        return []
+
+
+def _agents_block(project_id: str, what: str) -> str:
+    """The sentence to refuse with, or "" when nothing is at risk.
+
+    One wording in one place, because five paths need it and each of them, phrased separately,
+    used to give the user a different account of the same event."""
+    owed = _owed_background(project_id)
+    if not owed:
+        return ""
+    names = ", ".join(str(a.get("description") or a.get("agent_id") or "")[:44] for a in owed[:3])
+    more = "" if len(owed) <= 3 else " and %d more" % (len(owed) - 3)
+    return ("%d background agent%s still working (%s%s). %s would stop them mid-task with no "
+            "result recorded. Wait for them to report back, or stop them first."
+            % (len(owed), "s" if len(owed) > 1 else "", names, more, what))
+
+
 def _start_reaper() -> None:
     global _reaper_started
     if _reaper_started:
@@ -1274,8 +2474,16 @@ def _start_reaper() -> None:
     _reaper_started = True
 
     def loop() -> None:
+        n = 0
         while True:
+            _beat()                       # tell every keeper a backend is still here
             time.sleep(60.0)
+            n += 1
+            if n % 10 == 0:               # every ten minutes, not every one: it reads /proc
+                try:
+                    sweep_untracked()
+                except Exception:
+                    pass
             now = time.time()
             for pid, live in list(_live.items()):
                 dead = (not live.alive) or live.proc.poll() is not None
@@ -1285,7 +2493,7 @@ def _start_reaper() -> None:
                     # touches the stream — reaping the "idle" process would kill the whole workflow
                     # (this is what killed an 84-agent deep-research run). Keep it alive while its
                     # journals are still being written.
-                    if idle and not dead and _has_recent_agent_activity(live.project_id):
+                    if idle and not dead and _open_background(live.project_id):
                         continue
                     with _live_lock:
                         if _live.get(pid) is live:
@@ -1296,41 +2504,270 @@ def _start_reaper() -> None:
     threading.Thread(target=loop, daemon=True).start()
 
 
+BACKEND_BEAT = LIVE_DIR / "backend.beat"
+_ORPHAN_GRACE = 1800.0        # 30 min with no backend AND no output = nobody is waiting
+
+
+def _beat() -> None:
+    """Say a backend is running. The keepers read this, and it is the ONLY thing that stops a
+    session living for ever after the app is closed: stdin is now held outside the backend, so
+    nothing else would ever close it."""
+    try:
+        BACKEND_BEAT.write_text("%.0f" % time.time(), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def sweep_untracked() -> int:
+    """Stop a live CLI that no backend is tracking and nothing is waiting on.
+
+    Deliberately hard to satisfy, because being wrong here is the exact mistake this whole file
+    is about. All four must hold: it carries our marker, no `_live` entry claims it, no registry
+    record claims it (another backend might), no background agent is owed a result, and its log
+    has not been written for longer than the idle timeout."""
+    try:
+        procs = _our_live_processes()
+    except Exception:
+        return 0
+    if not procs:
+        return 0
+    mine = {getattr(l.proc, "pid", 0) for l in _live.values()}
+    claimed = {int(r.get("pid") or 0) for r in _read_registry()}
+    now = time.time()
+    stopped = 0
+    for pr in procs:
+        pid = int(pr.get("pid") or 0)
+        if pid in mine or pid in claimed:
+            continue
+        proj = _project_of_cmdline(str(pr.get("cmdline") or ""))
+        if not proj:
+            continue                 # cannot say whose it is, so cannot say it is finished
+        if _open_background(proj):
+            continue
+        # Positive evidence of staleness, not the absence of evidence. Falling through to the
+        # kill when the log could not be read would have made an unreadable file a death
+        # sentence, which is the opposite of how every other decision in this file is made.
+        try:
+            log = SESS_DIR / ("%s.log" % proj)
+            if not log.exists() or (now - log.stat().st_mtime) < _IDLE_TIMEOUT:
+                continue
+        except OSError:
+            continue
+        _force_kill_tree(pid)
+        stopped += 1
+    return stopped
+
+
 def shutdown_all() -> None:
-    """Close every live session's stdin so the child claude processes exit cleanly."""
-    for live in list(_live.values()):
-        _kill_live(live)
-    _live.clear()
+    """Let go of the live sessions as the backend stops.
+
+    A session that is mid-turn, or that has a subagent fan-out still running, is LEFT RUNNING on
+    purpose. It was spawned detached, its output goes to a log file rather than to a pipe of
+    ours, and its registry entry lets the next backend adopt it — so a restart costs nothing
+    instead of killing the work. Closing every session here undid all of that, and it is why a
+    restart used to stop the agents: the survival machinery only ever protected against a crash,
+    while an orderly shutdown still shot them.
+
+    NOTHING IS KILLED HERE ANY MORE. Not even a session that looks idle.
+
+    It used to close the ones that read idle, on the reasoning that an idle session has nothing
+    in flight to lose. The reasoning was sound and the READING was not. "Idle" is
+    `_stream_busy`, which is false in several states that are not idle at all: a parent waiting
+    on background agents writes nothing to the stream; a message can be queued and not yet
+    started; and an ADOPTED session reads its predecessor's final `result` out of the log, which
+    moves `last_result` past `last_write` and makes a perfectly live session look finished. The
+    only guard was `_has_recent_agent_activity`, and a background agent that thinks for longer
+    than its window loses even that.
+
+    Each wrong reading cost a real conversation, because `_kill_live` is a TREE kill and the
+    CLI's background agents live inside the process it kills. When a supervisor loop restarted
+    the backend thirty-six times in a row, the reading only had to be wrong once.
+
+    So the rule is now unconditional and needs no reading at all: THE BACKEND STOPPING NEVER
+    STOPS A SESSION. Every one is checkpointed — the next backend resumes tailing exactly where
+    this one stopped — and left running.
+
+    Idle CLIs still get collected: the 15-minute reaper takes them while a backend is up, and the
+    next start-up adopts them so they are managed rather than orphaned. The worst case is an idle
+    process living until the app is opened again, which costs some memory. Being wrong the other
+    way costs the user their work.
+    """
+    for _pid, live in list(_live.items()):
+        try:
+            _reg_checkpoint(live)             # where the next backend picks the log up
+        except Exception:                     # never let a shutdown hang on a bad checkpoint
+            continue
 
 
-def cleanup_orphans() -> int:
-    """Kill live-session claude streams left over from a PREVIOUS backend (a crash or a hard
-    supervisor-kill skips the graceful shutdown, so on Windows the child claude processes orphan).
-    A duplicate stream on the same project doubles its API calls — that's what burned the rate
-    limit (429) and broke a workspace after a restart. Matched by our private env marker so the
-    user's own IDE / hand-run `claude` are never touched. Called once on startup, before any new
-    session is spawned."""
-    killed = 0
+def _classify_orphans(procs: list, reg: list) -> tuple:
+    """(adopt, kill) for a set of candidate processes and registry entries.
+
+    Pure on purpose: the real thing enumerates every process on the machine, so the decision it
+    makes has to be testable without one real session anywhere near it.
+
+    A process we can match to a registry entry is a session THIS backend can take over. Anything
+    else carrying our marker is an untracked duplicate, and a duplicate stream on one project
+    doubles its API calls -- which is exactly what burned the rate limit and broke a workspace
+    after a restart. So the old protection is kept in full; what changes is that a session we can
+    identify is resumed rather than killed."""
+    by_pid = {int(r.get("pid") or 0): r for r in reg if r.get("pid")}
+    adopt, kill = [], []
+    unmatched = []
+    taken: set = set()
+    for p in procs:
+        pid = int(p.get("pid") or 0)
+        r = by_pid.get(pid)
+        if r and p.get("marker"):
+            adopt.append((p, r))
+            taken.add(str(r.get("project_id") or ""))
+        else:
+            unmatched.append(p)
+
+    # A process we could not match is not automatically a duplicate. It used to be treated as
+    # one and tree-killed, which meant that losing a registry record — a file write that did not
+    # land, a backend that died between spawn and register, competing backends rewriting it
+    # during a restart loop — ended somebody's running agents. The rate-limit protection is only
+    # needed for a REAL duplicate: a second stream on a project whose session we have already
+    # adopted. Anything else is left running, and the next checkpoint picks it back up.
+    for p in unmatched:
+        proj = _project_of_cmdline(str(p.get("cmdline") or ""))
+        if proj and proj in taken:
+            kill.append(p)
+    return adopt, kill
+
+
+_SETTINGS_RE = re.compile(r"[\\/]btw[\\/]([^\\/\"]+)\.settings\.json")
+
+
+def _project_of_cmdline(cmdline: str) -> str:
+    """Which project a live stream belongs to, read off its own command line.
+
+    Every session is launched with `--settings <data>/btw/<project_id>.settings.json`, so the id
+    is there even when our bookkeeping for it is gone. That is what lets a duplicate be told from
+    a session we merely lost track of.
+    """
+    m = _SETTINGS_RE.search(cmdline or "")
+    return m.group(1) if m else ""
+
+
+def _read_registry() -> list:
+    out = []
+    try:
+        files = list(LIVE_DIR.glob("*.json"))
+    except OSError:
+        return out
+    for f in files:
+        try:
+            d = json.loads(f.read_text(encoding="utf-8"))
+        except Exception:
+            try:
+                f.unlink()
+            except OSError:
+                pass
+            continue
+        if isinstance(d, dict) and d.get("project_id"):
+            out.append(d)
+    return out
+
+
+def _our_live_processes() -> list:
+    """Every claude live-stream process started by a Studio backend -- ours or a previous one.
+
+    Matched on the private env marker so the user's own IDE or a hand-run `claude` is never a
+    candidate, which is the invariant that made reaping safe in the first place."""
+    found = []
     try:
         import psutil
     except Exception:
-        return 0
+        return found
     me = os.getpid()
     for p in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
             if p.pid == me:
                 continue
             cl = " ".join(p.info.get("cmdline") or [])
-            if "stream-json" not in cl:        # only the persistent live-stream claude processes
+            if "stream-json" not in cl:        # only the persistent live-stream processes
                 continue
-            if p.environ().get("ASSET_STUDIO_CC") == "1":   # ...and only OURS
-                p.kill()
-                killed += 1
+            found.append({"pid": p.pid, "cmdline": cl,
+                          "marker": p.environ().get("ASSET_STUDIO_CC") == "1"})
         except Exception:
             continue
-    if killed:
-        print(f"[cc_session] reaped {killed} orphaned live session(s) from a previous backend run")
-    return killed
+    return [p for p in found if p["marker"]]
+
+
+def _adopt_one(rec: dict) -> bool:
+    """Rebuild a _Live around a process we inherited, and resume tailing its log."""
+    pid = int(rec.get("pid") or 0)
+    project_id = str(rec.get("project_id") or "")
+    if not pid or not project_id:
+        return False
+    live = _Live(project_id, _Adopted(pid), None, tuple(rec.get("sig") or ()),
+                 rec.get("session_id") or None)
+    log = rec.get("log")
+    if log:
+        live.log_path = Path(log)
+    # Resume from the last completed turn, not from byte zero: replaying finished turns would
+    # re-run their side effects, and starting at the end would lose whatever the old backend
+    # never got to read.
+    live.read_from = int(rec.get("offset") or 0)
+    live.adopted = True
+    # THE POINT OF THE KEEPER. Before it, an adopted session could be watched and stopped but not
+    # written to, so the next message respawned the process -- and a background agent lives INSIDE
+    # the process. The inbox belongs to the SESSION, not to whichever backend started it, so an
+    # inherited session takes messages exactly like one this backend launched itself.
+    live.inbox = str(rec.get("inbox") or "")
+    live.keeper_pid = int(rec.get("keeper_pid") or 0)
+    if live.inbox and not keeper_alive(live.inbox):
+        live.inbox = ""          # no keeper: a write there would go nowhere and look like it worked
+    with _live_lock:
+        _live[project_id] = live
+    threading.Thread(target=_live_reader, args=(live,), daemon=True).start()
+    _start_reaper()
+    return True
+
+
+def adopt_orphans() -> dict:
+    """Take over live sessions a previous backend left running; kill only what cannot be taken.
+
+    Called once on startup, before any new session is spawned. Returns a small report so the
+    startup log says what actually happened rather than a bare count."""
+    reg = _read_registry()
+    procs = _our_live_processes()
+    adopt, kill = _classify_orphans(procs, reg)
+
+    adopted = 0
+    for _p, rec in adopt:
+        try:
+            if _adopt_one(rec):
+                adopted += 1
+        except Exception:
+            continue
+
+    killed = 0
+    for p in kill:
+        try:
+            _force_kill_tree(int(p["pid"]))
+            killed += 1
+        except Exception:
+            continue
+
+    # Registry entries whose process is gone are stale bookkeeping, not sessions.
+    stale = 0
+    live_pids = {int(p["pid"]) for p in procs}
+    for rec in reg:
+        if int(rec.get("pid") or 0) not in live_pids:
+            _unregister(str(rec.get("project_id") or ""))
+            stale += 1
+
+    if adopted or killed:
+        print(f"[cc_session] adopted {adopted} live session(s) from a previous backend, "
+              f"killed {killed} untracked, cleared {stale} stale record(s)")
+    return {"adopted": adopted, "killed": killed, "stale": stale}
+
+
+def cleanup_orphans() -> int:
+    """Kept for callers that predate adoption; the count is what they expected."""
+    return adopt_orphans()["killed"]
 
 
 # Marker prepended to a message that arrives WHILE Claude is mid-turn. When Claude
@@ -1393,11 +2830,29 @@ def _btw_settings_file(project_id: str) -> Path:
     # skip, this is executed by the harness. It never blocks — the graph misses local closures,
     # CSS and dynamic dispatch, where grep is the correct tool — and it stays silent unless it
     # has a real answer. Subagents fire hooks too, so they get it as well.
-    if settings.get("cc_graphify"):
+    # Registered when EITHER is on. The hook carries three guards that are independent of each
+    # other — the code graph, the browser-massacre refusal, and the blocked-page hint — and
+    # gating the whole process on graphify alone silently disabled the other two.
+    if settings.get("cc_graphify") or web_tools.enabled():
         gh = Path(__file__).resolve().parent / "graph_hook.py"
-        pre.append({"matcher": "Grep|Read", "hooks": [
+        # Bash is in the matcher because leaving it out silently disabled the whole thing: a
+        # session told to search with `grep` in Bash made 283 shell calls and 0 Grep calls, so
+        # the hook fired zero times while looking perfectly installed. The hook returns in
+        # microseconds for a command that is not a search, so the cost is one process spawn.
+        pre.append({"matcher": "Grep|Read|Glob|Bash|PowerShell|WebFetch|WebSearch", "hooks": [
             {"type": "command", "command": f'"{sys.executable}" "{gh}"', "timeout": 8}]})
     cfg: dict = {"hooks": {"PreToolUse": pre, "PostToolUse": entry}}
+    # Compaction and phase events. Both answer a question the transcript answers too late: after a
+    # /compact its newest assistant turn is still the PRE-compact one, and the task store's files
+    # are rewritten on every status change so their timestamps cannot say when a run began. These
+    # fire a handful of times per session, not per tool call, so the cost is nothing.
+    sh = Path(__file__).resolve().parent / "session_hook.py"
+    scmd = f'"{sys.executable}" "{sh}" "{hook_events.file_for(project_id)}"'
+    shook = [{"matcher": "", "hooks": [{"type": "command", "command": scmd, "timeout": 10}]}]
+    # InstructionsLoaded names every CLAUDE.md and memory file the session took on. See
+    # session_hook._EVENTS for why the two Worktree events are deliberately NOT in this list.
+    for ev in ("PreCompact", "PostCompact", "TaskCreated", "TaskCompleted", "InstructionsLoaded"):
+        cfg["hooks"][ev] = shook
     # Fast mode. A headless/SDK session is refused with "sdk_opt_in_required" unless
     # flagSettings.fastMode is set, and BOTH keys are needed — verified against the CLI:
     # flagSettings alone still reports off, the pair reports fast_mode_state="on".
@@ -1485,6 +2940,34 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
                 # fast mode is read from the settings file at startup, so the same applies:
                 # without this the toggle would appear to do nothing until something else respawned
                 bool(settings.get("cc_fast_mode")))
+    # /compact INTERRUPTS THE TURN, AND A BACKGROUND AGENT DOES NOT SURVIVE THAT.
+    #
+    # Compaction is not a quiet bookkeeping step: the CLI stops what it is doing to make room.
+    # Any background agent dispatched in that turn is interrupted with it, and — because an
+    # interrupt leaves no transcript marker — no completion record is ever written. The next
+    # session can then only report it as "stopped, no completion record found", which is exactly
+    # what happened here: two agents, both ending `[Request interrupted by user]` in the same
+    # second, with their work half done.
+    #
+    # Nothing else in this backend interrupts a session, so this is the one place it can be
+    # prevented. Refuse while background agents are open and say which ones.
+    if _is_compact_cmd(message) and not new_session:
+        blocked = _agents_block(project_id, "/compact interrupts the current turn, which")
+        if blocked:
+            return {"ok": False, "error": blocked}
+
+    # STARTING A NEW CONVERSATION, OR SWITCHING TO ANOTHER ONE, REPLACES THE PROCESS.
+    #
+    # Everything else on this path was made to defer instead of kill - a model change waits for
+    # the next send, the reaper skips a session with an agent open. These two cannot defer,
+    # because the user asked for a different conversation and there is only one process per
+    # project. So they refuse and say what is at stake, exactly as /compact does. Refusing is
+    # recoverable; the agents are not.
+    if (new_session or (session and session != getattr(_live.get(project_id), "session_id", ""))):
+        blocked = _agents_block(project_id, "Changing conversation restarts the session, which")
+        if blocked and _live.get(project_id) is not None:
+            return {"ok": False, "error": blocked}
+
     spawned = False
     resume: Optional[str] = None
     with _live_lock:
@@ -1499,8 +2982,14 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
             # a settings (sig) change respawns — but NOT mid-turn, so an in-progress answer
             # is never killed (the new settings apply on the next idle send). Also NOT while a
             # background workflow/subagent fan-out is running — respawning would kill it.
+            # A settings or MODEL change respawns — but never mid-turn, never while a background
+            # fan-out is running, and never while a background agent is still owed a result. The
+            # last of those is the one that bit: switching the chat model killed the process that
+            # hosted two background agents. The new model simply applies on the next send once
+            # they finish; the change is deferred, not lost.
             or (live.sig != want_sig and not _stream_busy(live)
-                and not _has_recent_agent_activity(project_id))
+                and not _has_recent_agent_activity(project_id)
+                and not _open_background(project_id))
         )
         if need_new:
             if new_session:
@@ -1514,6 +3003,15 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
             if live is not None:
                 _kill_live(live)
                 _live.pop(project_id, None)
+            _stop_shared(project_id)          # another engine on these very transcripts
+            # ...and a terminal still holding this conversation. It outlives its pane on
+            # purpose, so leaving the pane WITHOUT pressing "Back to chat" would otherwise
+            # leave two processes appending to one transcript.
+            try:
+                from . import terminal as _term
+                _term.close_for_project(project_id)
+            except Exception:
+                pass
             args = _claude_stream_args(exe, resume, model, permission_mode, fork, effort, project_id, cwd)
             try:
                 live = _spawn_live(project_id, args, cwd, want_sig)
@@ -1562,10 +3060,25 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
     is_compact = _is_compact_cmd(core) and not steering
 
     if not _write_msg(live, msg_out, compact=is_compact):
-        # process died at write time — respawn (resuming the same conversation) and retry once,
-        # so a queued message is never silently lost (e.g. after switching projects).
+        # THE WRITE FAILED. That is not the same as "the session is dead", and treating it as if
+        # it were is what used to kill the agents on a backend restart: an inherited session had
+        # no reachable stdin, the write failed, and this line tree-killed a perfectly healthy
+        # process - with a fan-out inside it - to make room for a replacement.
+        #
+        # A session with a keeper cannot reach here while it lives, because a keeper takes
+        # messages from any backend. What can still reach here is one started before the keeper
+        # existed. So: kill only what is already dead, and if it is alive with agents owed a
+        # result, refuse rather than take the decision on the user's behalf.
+        alive_now = live.proc.poll() is None
+        if alive_now:
+            blocked = _agents_block(project_id, "Restarting this session to deliver the message")
+            if blocked:
+                return {"ok": False, "error": blocked}
         old_sid = live.session_id
-        _force_kill_tree(getattr(live.proc, "pid", 0))  # ensure the old (presumed-dead) one can't linger
+        if not alive_now:
+            _force_kill_tree(getattr(live.proc, "pid", 0))   # make sure a dying one cannot linger
+        else:
+            _kill_live(live)                                 # orderly: closes the log, drops the mail
         with _live_lock:
             if _live.get(project_id) is live:
                 _live.pop(project_id, None)
@@ -1717,6 +3230,40 @@ def _run_companions(project_id: str, cwd: str, user_message: str, companions: li
                            comp.get("permission_mode", "default"))
 
 
+def _plan_note() -> str:
+    """Told to a session that starts in plan mode.
+
+    A headless session does not get `ExitPlanMode`, so the agent cannot leave plan mode by
+    itself. Without being told, it hunts for the tool, fails, and then gives the advice that
+    fits a terminal -- press Shift+Tab -- which does nothing in the Studio, where the mode
+    lives in the composer. One session burned four tool searches and a turn on exactly
+    that."""
+    return "\n".join((
+        "PLAN MODE IS ON, and you cannot turn it off from in here.",
+        "There is no ExitPlanMode tool in this session -- do not search for it, and do not "
+        "tell the user to press Shift+Tab. That is terminal advice and this is not a "
+        "terminal.",
+        "Every write is refused while this lasts: Edit, Write, NotebookEdit, and any Bash "
+        "that changes a file. Reading, searching and read-only commands all work.",
+        "So: research the task, write the phase list, and set out the plan you would carry "
+        "out. Then stop, and say plainly that the plan is ready and that the user leaves "
+        "plan mode with the mode control under the chat box, next to the send button. The "
+        "change takes effect on the next message. Do not start the work until it has.",
+    ))
+
+
+def forced_mode(mode: str, agent: str = "claude") -> str:
+    """Plan mode, when Settings says every session must start there.
+
+    Applied in the backend rather than the composer because a message can arrive from the chat, a
+    scheduled send or a rewind, and a rule the user set once should hold for all three. Only the
+    Claude Code engine understands "plan" -- Codex and the other terminal CLIs have their own
+    approval vocabulary, so they keep whatever was sent."""
+    if not settings.get("cc_force_plan"):
+        return mode
+    return "plan" if (agent == "claude" or alt_agent(agent)) else mode
+
+
 def send(
     project_id: str,
     message: str,
@@ -1740,6 +3287,7 @@ def send(
         message = (message.strip() + "\n\nultrathink").strip()  # max extended-thinking budget
     if not message.strip():
         return {"ok": False, "error": "empty message"}
+    permission_mode = forced_mode(permission_mode, agent)
 
     # Kimi K3 / Qwen = the SAME Claude Code engine pointed at that vendor's Anthropic-compatible
     # API, in an isolated session universe (the "<engine>--" id prefix). After this remap the whole
@@ -1849,7 +3397,8 @@ def send(
             args, cwd=cwd, stdout=logf, stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL, creationflags=flags,
             # same gate as the streaming path, or the subagent instruction is dropped here
-            env={**os.environ, "CLAUDE_CODE_ENABLE_APPEND_SUBAGENT_PROMPT": "1"},
+            env={**os.environ, "CLAUDE_CODE_ENABLE_APPEND_SUBAGENT_PROMPT": "1",
+                 **({"CLAUDE_CODE_ENABLE_TODO_TOOLS": "1"} if settings.get("cc_phases", True) else {})},
         )
     except Exception as e:
         try:
@@ -1877,6 +3426,133 @@ def cancel(project_id: str) -> dict:
         _kill_proc_tree(p)
     _reap(project_id)
     return {"ok": True}
+
+
+# --- handing the conversation to a real terminal ---------------------------
+#
+# The chat and the terminal are not two conversations. Both resume the same session id and
+# both append to the same transcript on disk, which is also exactly why only ONE of them may
+# be alive at a time -- see _stop_shared for why interleaved writes corrupt a history.
+#
+# So this is a handoff, not a split screen: stop the streaming session, start the TUI on the
+# id it was holding. Close the terminal and the next send resumes that same id, with
+# everything typed in the terminal already sitting in the feed.
+
+# Flags that only mean something to a headless session. The terminal's args ARE the streaming
+# args with these removed, so the model, the effort, the permission mode and every system note
+# are identical to what the chat would have been given. Hand-building a second list is how the
+# two drift apart, and a terminal that behaves differently from the chat is worse than none.
+_HEADLESS_FLAGS = {"-p", "--include-partial-messages", "--verbose"}
+_HEADLESS_PAIRS = {"--input-format", "--output-format"}
+
+
+def _tui_args(stream_args: list[str]) -> list[str]:
+    out: list[str] = []
+    drop_next = False
+    for a in stream_args:
+        if drop_next:
+            drop_next = False
+            continue
+        if a in _HEADLESS_PAIRS:
+            drop_next = True          # the flag AND its value
+            continue
+        if a in _HEADLESS_FLAGS:
+            continue
+        out.append(a)
+    return out
+
+
+def become_terminal(project_id: str, cols: int = 100, rows: int = 30, model: str = "default",
+                    permission_mode: str = "default", effort: str = "default",
+                    session: str = "", fresh: bool = False, cwd_hint: str = "") -> dict:
+    """Stop this project's streaming session and open its conversation in a real terminal.
+
+    `fresh` and `session` mirror the chat's own conversation picker. Without them the terminal
+    always reopened the pinned conversation — so asking for a NEW chat and then opening the
+    terminal handed you the old one back, and on a long history that replay is what left the
+    pane blank.
+    """
+    from . import terminal          # local: terminal.py depends on nothing here, keep it that way
+
+    ok, why = terminal.available()
+    if not ok:
+        return {"ok": False, "error": why}
+
+    # Already open? Hand back the SAME terminal.
+    #
+    # Leaving the tab unmounts the pane, which loses the terminal id, so coming back asked for a
+    # terminal again — and got a second CLI resumed on the same conversation. Two of them then
+    # append to one transcript and the turn you were waiting on stops making sense. Reattaching
+    # is also what you want anyway: the work carried on while you were away, and the scrollback
+    # replays it. "Restart" in the pane header is the way to a genuinely new one.
+    running = terminal.for_project(project_id)
+    if running:
+        return {"ok": True, "id": running, "label": "Claude Code", "reused": True}
+
+    if mission.alt_prefix(project_id):
+        return {"ok": False, "error": "This opens the Claude Code terminal. Switch the chat back "
+                                      "to Claude first, then hand the conversation over."}
+    # Guard, not a courtesy: stopping mid-turn throws away the answer being written, and the
+    # transcript would carry a half-finished turn into the terminal.
+    # Same reason, different door: the handoff STOPS the streaming session, and the agents are
+    # inside it. The terminal will still be there in a minute.
+    blocked = _agents_block(project_id, "Handing the conversation to a terminal stops this "
+                                        "session, which")
+    if blocked:
+        return {"ok": False, "error": blocked}
+    if is_sending(project_id):
+        return {"ok": False, "error": "A turn is running. Wait for it to finish, or press Stop "
+                                      "first — switching now would lose the answer being written."}
+    exe = find_claude()
+    if not exe:
+        return {"ok": False, "error": "claude was not found on this machine."}
+    cwd, session_id = _resolve(project_id)
+    # A folder the chat has never run in has no transcript to read a cwd from, and that is the
+    # ordinary case for "new project, straight to the terminal". The workspace knows the path.
+    cwd = cwd or cwd_hint
+    if not cwd:
+        return {"ok": False, "error": "This project has no folder on disk yet."}
+    if fresh:
+        session_id = None          # a new conversation means new — not the last one, resumed
+    elif session:
+        session_id = session       # the conversation picked in the chat's own dropdown
+
+    # One owner. Ours, any other engine pointed at the same transcripts, and any terminal that
+    # exited or was left behind (for_project above only matches a LIVE one).
+    cancel(project_id)
+    _stop_shared(project_id)
+    terminal.close_for_project(project_id)
+
+    args = _tui_args(_claude_stream_args(exe, session_id, _apply_1m(model), permission_mode,
+                                         False, effort, project_id, cwd))
+    # A .cmd shim is a batch file, so it needs its interpreter; a real .exe is spawned directly.
+    if os.name == "nt" and str(args[0]).lower().endswith((".cmd", ".bat")):
+        args = [os.environ.get("COMSPEC") or "cmd.exe", "/c", *args]
+
+    # Measured, not assumed: a claude spawned from inside another claude session inherits
+    # CLAUDE_CODE_CHILD_SESSION and then runs with transcript saving OFF. The transcript IS the
+    # handoff, so that one inherited variable would make everything typed here vanish on the way
+    # back to the chat -- silently, with the terminal looking perfectly healthy.
+    # ASSET_STUDIO_CC is stripped, not merely left unset: the backend does not carry it, but
+    # anything the backend was itself launched from might, and it would then be INHERITED here.
+    # It marks "a Studio live-stream process" and is the invariant reaping relies on.
+    _drop = {"CLAUDE_CODE_CHILD_SESSION", "ASSET_STUDIO_CC"}
+    env = {k: v for k, v in os.environ.items() if k not in _drop}
+    # Everything _spawn_live sets, because a note in the system prompt is only half of a feature
+    # and the other half rides here. Subagents need the first key to inherit their prompt; the
+    # Phases panel needs the second, or the terminal is TOLD about a panel it has no tool to fill.
+    env["CLAUDE_CODE_ENABLE_APPEND_SUBAGENT_PROMPT"] = "1"
+    if settings.get("cc_phases", True):
+        env["CLAUDE_CODE_ENABLE_TODO_TOOLS"] = "1"
+    # Deliberately NOT ASSET_STUDIO_CC=1: that marker means "a Studio live-stream process", and
+    # it is what makes reaping and adoption safe. A terminal is neither.
+
+    r = terminal.create(args, cwd, cols, rows, label="Claude Code", env=env,
+                        owns_project=project_id)
+    if r.get("ok"):
+        r["session_id"] = session_id or ""
+        r["cwd"] = cwd
+    return r
 
 
 def _parse_iso_epoch(s: str) -> Optional[float]:
@@ -1927,6 +3603,7 @@ def rewind(project_id: str, msg_uuid: str, message: str, model: str = "default",
     The original transcript is backed up first; optionally also revert file changes."""
     if not message.strip():
         return {"ok": False, "error": "empty message"}
+    permission_mode = forced_mode(permission_mode)
     _, pdir, _ = mission.project_dir(project_id)
     if not pdir.exists():
         return {"ok": False, "error": "no conversation to rewind for this project"}
@@ -1958,6 +3635,13 @@ def rewind(project_id: str, msg_uuid: str, message: str, model: str = "default",
             break
     if cut is None:
         return {"ok": False, "error": "could not find that message in the transcript"}
+
+    # Rewinding respawns the session to re-read the truncated file, which kills the process and
+    # any background agent living inside it. Refuse while one is open, the same rule /compact
+    # follows, so the edit never silently strands a fan-out.
+    blocked = _agents_block(project_id, "Editing a past message restarts the session, which")
+    if blocked:
+        return {"ok": False, "error": blocked}
 
     # kill the live session so the respawn re-reads the file from disk
     live = _live.pop(project_id, None)

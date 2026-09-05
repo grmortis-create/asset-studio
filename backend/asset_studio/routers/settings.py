@@ -27,6 +27,13 @@ KNOWN_KEYS = {
 }
 
 
+@router.get("/settings/agent-notes")
+def agent_notes(cwd: str = ""):
+    """Every note a session is told, each with its own switch and the tokens it costs per turn."""
+    from .. import cc_session
+    return cc_session.agent_notes_catalog(cwd)
+
+
 @router.get("/settings")
 def get_settings():
     return settings.all()
@@ -45,6 +52,22 @@ def _side_effects(patch: dict[str, Any]) -> None:
         try:
             from .. import graphify_index
             graphify_index.ensure_installed()
+        except Exception:
+            pass
+    # Same for the web tools: turning it on with nothing installed would be a switch that does
+    # nothing, which is indistinguishable from a broken feature.
+    if patch.get("cc_web_tools"):
+        try:
+            from .. import web_tools
+            web_tools.ensure_installed()
+        except Exception:
+            pass
+    # The forge, the review and the live link render in a headless browser; a PC with neither
+    # Chrome nor Edge gets one fetched the moment one of them is switched on.
+    if patch.get("cc_forge") or patch.get("cc_live") or patch.get("cc_review"):
+        try:
+            from .. import browser_install
+            browser_install.ensure_installed()
         except Exception:
             pass
     # Same for auto-learn: flipping it ON immediately kicks a scan (and the local-LLM
@@ -109,14 +132,25 @@ def list_output_styles():
 
 
 @router.get("/graphify/query")
-def graphify_query(root: str, q: str = "", to: str = "", limit: int = 12, path: str = ""):
+def graphify_query(root: str, q: str = "", to: str = "", limit: int = 12, path: str = "",
+                   scan: int = 1, via: str = ""):
     """Ask the code graph a question and get an answer small enough to work with.
 
     This exists because reading graph.json is ~475k tokens on a real project — half a context
     window — so the graph was technically available and practically unusable. A query costs a
     few hundred tokens: where a symbol is, what it uses, what uses it, or a path between two."""
     from .. import graphify_index
-    return graphify_index.query(root, q=q, to=to, limit=limit, path=path)
+    res = graphify_index.query(root, q=q, to=to, limit=limit, path=path, scan=bool(scan))
+    # via=hook means the graph hook asked, on the model's behalf, before a search ran. Only then
+    # does this touch the live indicator — a query you or the UI made is not the model working,
+    # and labelling it as such would make the pulse lie.
+    if via == "hook" and q and res.get("matches"):
+        try:
+            from .. import cc_session
+            cc_session.note_graph_read(root, q)
+        except Exception:
+            pass          # the answer matters; the label is a nicety
+    return res
 
 
 @router.get("/graphify/status")

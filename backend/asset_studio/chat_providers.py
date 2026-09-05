@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .config import DATA_DIR
+from . import quarantine
 
 STORE = DATA_DIR / "chat_providers.json"
 _lock = threading.Lock()
@@ -109,11 +110,11 @@ def _read() -> list[dict]:
         return []
     if _cache["stamp"] == stamp:
         return _cache["items"]          # type: ignore[return-value]
-    try:
-        raw = json.loads(STORE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        raw = []
-    items = [p for p in raw if isinstance(p, dict) and p.get("id")] if isinstance(raw, list) else []
+    # Falling back to [] here silently deletes every configured provider — the API keys are
+    # in the keychain, but the endpoints, models and routing are only in this file, and
+    # _write() would persist the empty list. Keep the bad copy before that can happen.
+    raw = quarantine.safe_load_json(STORE, [], expect=list)
+    items = [p for p in raw if isinstance(p, dict) and p.get("id")]
     _cache["stamp"], _cache["items"] = stamp, items
     return items
 
@@ -136,8 +137,29 @@ def get(pid: str) -> Optional[dict]:
     return None
 
 
-def key_name(pid: str) -> str:
-    return f"chat:{pid}"
+KEY_POOL_MAX = 8          # more than anyone has typed in, small enough to probe every time
+
+
+def key_name(pid: str, slot: int = 0) -> str:
+    """Where a provider's key lives. Slot 0 keeps the name it has always had, so nothing that
+    was stored before this existed has to move."""
+    return f"chat:{pid}" if slot <= 0 else f"chat:{pid}#{slot + 1}"
+
+
+def keys_for(pid: str) -> list:
+    """Every key stored for this provider, in slot order.
+
+    A gateway can hold one request per key in flight and queue the rest. Spreading a fan-out
+    over several keys then multiplies what gets through — but only where the limit is really
+    per key, so measure before believing it: OpenRouter meters per ACCOUNT and extra keys there
+    change nothing at all."""
+    from . import keychain
+    out = []
+    for slot in range(KEY_POOL_MAX):
+        v = (keychain.get_key(key_name(pid, slot)) or "").strip()
+        if v and v not in out:
+            out.append(v)
+    return out
 
 
 def has_key(pid: str) -> bool:
@@ -184,6 +206,27 @@ def validate(spec: dict, *, updating: str = "") -> dict:
         "note": str(spec.get("note", "")).strip(),
         "key_url": str(spec.get("key_url", "")).strip(),
         "preset": str(spec.get("preset", "")).strip(),
+        # Route this Anthropic provider through the Studio so every upstream request streams.
+        # OpenRouter drops a connection after 120s of SILENCE, and a non-streaming request is one
+        # long silence -- its whole duration is the gap. Measured: the same hard turn took 118.6s
+        # non-streaming (1.4s from being killed) and 166.6s streaming across 2414 chunks, never
+        # at risk. Nothing about the model or the prompt size changes; only the silence does.
+        "force_stream": bool(spec.get("force_stream", False)),
+        # Share another provider's chats. Two routes to the same model -- a metered one and a
+        # free one, say -- then keep ONE conversation, so switching between them continues the
+        # work instead of opening an empty chat next to it.
+        "session_with": str(spec.get("session_with", "")).strip(),
+        # Models to fall back to when the first one cannot serve the request -- it is rate
+        # limited, down, or filtered. The gateway does the switch itself, inside the same call,
+        # so the agent never sees the failure. Measured: with the primary's daily quota spent,
+        # naming one fallback turned a 429 into an answer in 12.4s.
+        "fallback_models": [str(m).strip() for m in (spec.get("fallback_models") or [])
+                            if str(m).strip()][:5],
+        # Passed through untouched as the request's `provider` object: order, only, ignore, sort,
+        # require_parameters and the rest. It picks between the machines serving ONE model, so it
+        # does nothing for a model with a single endpoint -- check before setting it.
+        "provider_routing": (spec.get("provider_routing")
+                             if isinstance(spec.get("provider_routing"), dict) else {}),
     }
 
 
@@ -222,8 +265,23 @@ def prefix(pid: str) -> str:
     return f"{pid}--"
 
 
+def _home_stem(pid: str, table: dict) -> str:
+    """Whose session universe `pid` uses. Follows `session_with` to the end of the chain and
+    stops on a cycle, so no pair of settings can hang a caller."""
+    seen: set = set()
+    cur = str(pid)
+    while cur not in seen:
+        seen.add(cur)
+        nxt = str((table.get(cur) or {}).get("session_with") or "").strip()
+        if not nxt or nxt == cur or nxt not in table:
+            break
+        cur = nxt
+    return cur
+
+
 def home_dirname(pid: str) -> str:
-    return f"{pid}-home"
+    """The folder holding this provider's chats — its own, or the one it was pointed at."""
+    return f"{_home_stem(pid, {str(p.get('id')): p for p in _read()})}-home"
 
 
 def engines() -> dict[str, dict]:
@@ -248,9 +306,13 @@ def engines() -> dict[str, dict]:
 
 
 def effective_base_url(p: dict) -> str:
-    """Where the claude CLI should actually point. An OpenAI-protocol provider is served
-    through this backend's translating bridge — the CLI only speaks the Messages API."""
-    if str(p.get("protocol", "anthropic")) == "openai":
+    """Where the claude CLI should actually point.
+
+    An OpenAI-protocol provider is served through this backend's translating bridge — the CLI only
+    speaks the Messages API. An Anthropic provider goes direct, unless it is marked `force_stream`,
+    in which case it takes the same road for a different reason: the bridge streams upstream on its
+    behalf so a long quiet turn is never mistaken for a dead connection."""
+    if str(p.get("protocol", "anthropic")) == "openai" or p.get("force_stream"):
         from .config import settings
         host = settings.get("host") or "127.0.0.1"
         if host in ("0.0.0.0", "::"):

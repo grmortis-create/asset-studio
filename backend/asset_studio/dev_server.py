@@ -18,6 +18,8 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+
+from .config import settings
 from typing import Optional
 
 _URL_RE = re.compile(rb"https?://(?:localhost|127\.0\.0\.1|\[::1\]):(\d+)[^\s\x1b]*")
@@ -59,39 +61,134 @@ def _listening() -> dict[int, int]:
     return out
 
 
+_TITLE_RE = re.compile(rb"<title[^>]*>(.*?)</title>", re.I | re.S)
+_probe_cache: dict[str, tuple[float, str]] = {}
+_PROBE_TTL = 20.0
+
+
+def _title_of(url: str) -> str:
+    """What the server at `url` calls its front page, or "".
+
+    Three servers can all be rooted in the same project and serve completely different things —
+    one the built game, one a directory listing of the repo, one a probe harness. The port alone
+    cannot tell them apart, and the working directory is identical for all three. The page title
+    is what actually distinguishes them, so it is worth one short request."""
+    now = time.time()
+    hit = _probe_cache.get(url)
+    if hit and hit[0] > now:
+        return hit[1]
+    title = ""
+    try:
+        import urllib.request
+        with urllib.request.urlopen(url, timeout=0.7) as r:
+            body = r.read(4096)
+        m = _TITLE_RE.search(body)
+        if m:
+            title = " ".join(m.group(1).decode("utf-8", "replace").split())[:70]
+    except Exception:
+        pass
+    _probe_cache[url] = (now + _PROBE_TTL, title)
+    return title
+
+
+def running_servers(project: Path) -> list[dict]:
+    """Every local server held by a process running inside this project, lowest port first.
+
+    NOT filtered by process name, and that is the fix. The old check required "node" in the
+    process name, so a game served by `python -m http.server` was invisible — a project with
+    three live servers on 8080, 8090 and 8097 showed none of them, and the menu fell back to
+    listing .html files to serve through the Studio's own port instead. What makes a port this
+    project's server is the WORKING DIRECTORY of the process holding it. The language that
+    started it is not evidence of anything.
+
+    The Studio's own port is excluded: it is the thing showing you this menu, not your game.
+    """
+    out: list[dict] = []
+    # The home folder is registered as a workspace on this machine, and EVERY project sits
+    # inside it — so a plain "is the cwd under the root" test handed it every server running
+    # anywhere, including three belonging to PowderPeaks. A folder that contains all your
+    # projects is not one of them. Same rule the graph builder uses, imported rather than
+    # restated, so the two can never drift apart.
+    try:
+        from .graphify_index import absurd_root
+        if absurd_root(str(project)):
+            return out
+    except Exception:
+        pass
+    root = str(project.resolve()).lower()
+    try:
+        import psutil
+    except Exception:
+        return out
+    try:
+        mine = int(settings.get("port", 8777) or 8777)
+    except Exception:
+        mine = 8777
+    seen: set[int] = set()
+    try:
+        conns = psutil.net_connections(kind="inet")
+    except Exception:
+        return out
+    for c in conns:
+        if c.status != "LISTEN" or not c.pid or not c.laddr:
+            continue
+        # Never offer a server the STUDIO itself is running. Its configured port is the obvious
+        # one, but `open_in_browser` also spins up ad-hoc file servers on random high ports from
+        # inside this very process — and their working directory is the Studio folder, so they
+        # looked exactly like the user's app when the Studio folder was the open workspace.
+        # Matching on our own pid catches all of them, present and future.
+        if c.pid == os.getpid():
+            continue
+        port = int(c.laddr.port)
+        if port == mine or port in seen:
+            continue
+        host = str(c.laddr.ip or "")
+        if host not in ("127.0.0.1", "0.0.0.0", "::", "::1"):
+            continue
+        try:
+            proc = psutil.Process(c.pid)
+            cwd = (proc.cwd() or "").lower()
+            name = proc.name() or ""
+        except Exception:
+            continue
+        if not (cwd == root or cwd.startswith(root + os.sep)):
+            continue
+        seen.add(port)
+        url = f"http://127.0.0.1:{port}/"
+        out.append({"url": url, "port": port, "proc": name, "title": _title_of(url)})
+    # A directory listing is a working server that is not an app. Rank it last, so "the game"
+    # wins over "the folder the game is in" even when the folder got the lower port. This is the
+    # difference between showing the servers and picking the right one.
+    def _rank(d: dict):
+        t = (d.get("title") or "").lower()
+        return (1 if (not t or t.startswith("directory listing")) else 0, d["port"])
+
+    out.sort(key=_rank)
+    return out
+
+
 def running_url(project: Path) -> str:
     """The URL of a dev server already serving this project, or "".
 
-    Covers one the Studio started AND one the user started in their own terminal — the check is
-    "a node process whose working directory is inside this project is listening on a port".
+    Covers one the Studio started AND one the user started in their own terminal.
     """
     key = str(project.resolve()).lower()
     with _lock:
         rec = _running.get(key)
         if rec and rec["proc"].poll() is None and rec.get("url"):
             return str(rec["url"])
-    try:
-        import psutil
-    except Exception:
-        return ""
-    root = str(project.resolve()).lower()
-    for pid, port in _listening().items():
-        try:
-            p = psutil.Process(pid)
-            if "node" not in (p.name() or "").lower():
-                continue
-            cwd = (p.cwd() or "").lower()
-        except Exception:
-            continue
-        if cwd == root or cwd.startswith(root + os.sep):
-            return f"http://127.0.0.1:{port}/"
-    return ""
+    servers = running_servers(project)
+    return servers[0]["url"] if servers else ""
 
 
 def describe(project: Path) -> dict:
-    """{"url": ..., "script": ...} for the UI — what is live now and what could be started."""
+    """What is live now and what could be started — for the localhost menu."""
+    servers = running_servers(project)
     url = running_url(project)
-    return {"url": url, "script": script_for(project) or ""} if (url or script_for(project)) else {}
+    script = script_for(project) or ""
+    if not (url or script or servers):
+        return {}
+    return {"url": url, "script": script, "servers": servers}
 
 
 def start(project: Path, timeout: float = 60.0) -> dict:

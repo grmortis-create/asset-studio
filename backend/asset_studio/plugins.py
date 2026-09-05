@@ -91,9 +91,17 @@ PLUGINS: list[dict[str, Any]] = [
      "label": "Token-efficiency directive",
      "desc": "On Fable sessions, add a short instruction to act instead of re-surveying the repo. "
              "Changes style only, never reasoning depth."},
+    {"id": "cc_prompt_snapshot", "kind": "service", "group": "Chat helpers", "setting": "cc_prompt_snapshot",
+     "label": "Reuse the system prompt",
+     "desc": "Record the system prompt once per conversation and replay it word for word, so the "
+             "prompt cache keeps its prefix across resumes and day boundaries. The Studio still "
+             "sends the new text on the one launch where you change a setting above. Needs CLI "
+             "2.1.257 or newer."},
     {"id": "studio_tools_prompt", "kind": "service", "group": "Chat helpers", "setting": "studio_tools_prompt",
      "label": "Studio generator API",
-     "desc": "Tell the agent it can generate images and 3D models by calling the Studio's own API."},
+     "desc": "Tell the agent it can generate images and 3D models by calling the Studio's own "
+             "API. Only applies when at least one generator tab (Image, 2D, 3D, Texture, Rig, "
+             "Pipeline) is on — with all of them off the agent is never told the API exists."},
 
     # ── Background services ─────────────────────────────────────────────────
     {"id": "voice_enabled", "kind": "service", "group": "Background services", "setting": "voice_enabled",
@@ -132,6 +140,22 @@ def enabled(pid: str) -> bool:
     if p["kind"] == "service":
         return bool(settings.get(str(p["setting"]), default))
     return bool(_tab_state().get(pid, default))
+
+
+# The surfaces that actually GENERATE. Dashboard, Catalog and Compare only look at results, so
+# having them on says nothing about wanting an image made.
+GENERATORS = {"image", "studio2d", "studio3d", "texture", "rig", "pipeline"}
+
+
+def generation_available() -> bool:
+    """Is any asset generator switched on in Settings?
+
+    The system-prompt note describing the generator API was gated only on its own toggle, which
+    defaults to on. So a user who had turned off every generation tab was still told the API
+    existed — and the agent used it, in about nine requests out of ten on a game project. A
+    capability that is not in the app should not be in the prompt either: if it is switched off,
+    the agent should not know it is there at all, rather than know and be asked not to."""
+    return any(enabled(p) for p in GENERATORS)
 
 
 def enabled_tabs() -> list[str]:

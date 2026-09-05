@@ -1,0 +1,945 @@
+"""Subagents — what the Task/Agent tool actually did, not just what it reported.
+
+A subagent is a black box in most tools: one call goes out, one paragraph comes back, and the
+cost, the reasoning and every file it touched are gone. None of that is a limitation of the CLI.
+It writes the whole thing down:
+
+    ~/.claude/projects/<project>/<session>/subagents/agent-<agentId>.jsonl
+
+Every entry there carries ``isSidechain: true`` and the ``agentId``, and the parent transcript's
+``toolUseResult`` carries the SAME id alongside the summary the model was given:
+
+    agentId, agentType, resolvedModel, status, prompt,
+    totalDurationMs, totalTokens, totalToolUseCount,
+    toolStats{readCount, searchCount, bashCount, editFileCount, linesAdded, linesRemoved,
+              otherToolCount},
+    usage{input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, ...}
+
+So the id is the join. This module reads both sides and hands the UI a subagent it can inspect:
+its own timeline, its bill, and — because the transcript holds its real tool calls — the exact
+files it edited. That last one is what makes a collision between two agents detectable rather
+than a matter of guesswork.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+from pathlib import Path
+from typing import Optional
+
+from . import mission
+from . import pricing
+
+# A subagent transcript written within this many seconds is still being written to.
+RUNNING_WINDOW = 90.0
+# A dispatched background agent that has gone quiet has NOT stopped. Measured on a real Fable run:
+# five minutes between progress records while it worked through one long turn. At 90 seconds it
+# vanished from the pill, the header and the feed, which reads as "it died" — so `running` (is it
+# moving) and `open` (was it dispatched and never reported an outcome) are now separate questions.
+OPEN_WINDOW = 1800.0
+# Bytes from the end of an agent's own transcript when asking what it is doing. One turn is never
+# larger than this, and reading the whole file to answer a status line would defeat the purpose.
+_ACT_TAIL = 48_000
+# Input keys worth showing, best first: the file matters more than the flags, the command more
+# than the shell.
+_ACT_KEYS = ("file_path", "path", "notebook_path", "command", "pattern", "url", "query",
+             "description", "prompt")
+# Content blocks that count as the agent having said something. An attachment or a system record
+# is bookkeeping around the message and must not be read as the message's last word.
+_BLOCK_KINDS = ("tool_use", "tool_result", "text", "thinking")
+# HOW MUCH OF A TRANSCRIPT TO READ, COUNTED IN RECORDS.
+#
+# It used to be counted in bytes, and that number cannot be right for two agents at once. A
+# coding agent writes records of about 1.5 KB. An agent driving Blender writes a viewport
+# screenshot as inline base64 and its records reach 641 KB — four hundred times larger.
+#
+# Measured on a real run: 51 records, 2.6 MB, the largest 641 KB. The 48 KB activity window
+# therefore covered 0.07 of ONE record, so it never contained a single complete line and the
+# status read "(nothing)". The 512 KB panel window recovered 2 records out of 51, so the
+# subagent panel said "nothing recorded yet" about an agent that was six tool calls in. The agent
+# was fine. The window was the wrong shape.
+#
+# So: read backwards until there are enough COMPLETE records, whatever they weigh, with a byte
+# ceiling so a pathological file still cannot be read whole.
+_TAIL_RECORDS = 400            # the panel shows a timeline; this is generous for one
+_ACT_RECORDS = 12              # the status line only needs the last tool call
+_TAIL_CAP = 24 * 1024 * 1024   # never read more than this from one file, whatever it holds
+
+# An image is a FACT, not a payload. The timeline needs to know a screenshot came back; it does
+# not need the pixels, and carrying them costs a JSON parse, a REST response and a React render
+# apiece. Replaced in the raw text, so the megabyte is never built into a Python object at all.
+# Base64 holds no quote and no backslash, so cutting inside the quotes leaves valid JSON.
+_BIG_BLOB = re.compile(r'"[A-Za-z0-9+/=]{2000,}"')
+
+
+def _scrub(line: str) -> str:
+    return _BIG_BLOB.sub(lambda m: '"(binary, %d KB omitted)"' % (len(m.group(0)) // 1024), line)
+
+
+def _tail_records(path: Path, want: int, cap: int = _TAIL_CAP) -> list[str]:
+    """The last `want` COMPLETE records of a transcript, however large each one is.
+
+    Doubling seek-backs rather than one fixed window: the common case reads 64 KB and stops, and
+    the screenshot case keeps going until it has real records instead of returning half of one."""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return []
+    step = 64 * 1024
+    while True:
+        start = max(0, size - step)
+        try:
+            with path.open("rb") as fh:
+                fh.seek(start)
+                if start:
+                    fh.readline()          # drop the partial record the seek landed inside
+                blob = fh.read(min(step + (1 << 20), cap))
+        except OSError:
+            return []
+        lines = [ln for ln in blob.decode("utf-8", "ignore").splitlines() if ln.strip()]
+        if len(lines) >= want or start == 0 or step >= cap:
+            return lines[-want:]
+        step *= 4
+
+
+def _dirs(project_id: str) -> list[Path]:
+    """Every `subagents/` folder for this project, newest first."""
+    try:
+        root, pdir, _ = mission.project_dir(project_id)
+        pdir = pdir.resolve()
+        if root.resolve() not in pdir.parents:
+            return []
+    except Exception:
+        return []
+    out: list[Path] = []
+    try:
+        for sd in pdir.iterdir():
+            if sd.is_dir() and sd.name != "memory":
+                sub = sd / "subagents"
+                if sub.is_dir():
+                    out.append(sub)
+    except OSError:
+        return []
+    return sorted(out, key=lambda d: d.stat().st_mtime, reverse=True)
+
+
+def _file_for(project_id: str, agent_id: str) -> Optional[Path]:
+    name = f"agent-{agent_id}.jsonl"
+    for d in _dirs(project_id):
+        f = d / name
+        if f.is_file():
+            return f
+    return None
+
+
+def _entries(path: Path, records: int = _TAIL_RECORDS) -> list[dict]:
+    """The tail of one transcript, as parsed entries.
+
+    Counted in RECORDS. A byte window is the wrong shape for this file: the same 512 KB is three
+    hundred records of a coding agent and less than one record of an agent taking screenshots.
+    """
+    out: list[dict] = []
+    for raw in _tail_records(path, records):
+        try:
+            o = json.loads(_scrub(raw))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(o, dict):
+            out.append(o)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# What one subagent touched
+# ---------------------------------------------------------------------------
+_EDIT_TOOLS = {"Edit", "MultiEdit", "Write", "NotebookEdit"}
+_READ_TOOLS = {"Read", "Grep", "Glob"}
+
+
+def _paths_in(inp: dict) -> list[str]:
+    out = []
+    for k in ("file_path", "notebook_path", "path"):
+        v = inp.get(k)
+        if isinstance(v, str) and v.strip():
+            out.append(v)
+    return out
+
+
+def touched(project_id: str, agent_id: str) -> dict:
+    """The files a subagent edited and read, from ITS OWN tool calls.
+
+    The summary the model gets counts edits (`editFileCount`) but names no file, so this is the
+    only place the paths exist. Exact — no guessing from timestamps, which is what you would be
+    reduced to if several agents ran at once.
+    """
+    f = _file_for(project_id, agent_id)
+    if not f:
+        return {"edited": [], "read": [], "commands": 0}
+    edited: dict[str, int] = {}
+    read: dict[str, int] = {}
+    commands = 0
+    for o in _entries(f):
+        c = (o.get("message") or {}).get("content")
+        if not isinstance(c, list):
+            continue
+        for b in c:
+            if not isinstance(b, dict) or b.get("type") != "tool_use":
+                continue
+            name = b.get("name") or ""
+            inp = b.get("input") or {}
+            if name in ("Bash", "PowerShell"):
+                commands += 1
+            bucket = edited if name in _EDIT_TOOLS else read if name in _READ_TOOLS else None
+            if bucket is None:
+                continue
+            for p in _paths_in(inp):
+                bucket[p] = bucket.get(p, 0) + 1
+    return {
+        "edited": [{"path": p, "times": n} for p, n in sorted(edited.items(), key=lambda x: -x[1])],
+        "read": [{"path": p, "times": n} for p, n in sorted(read.items(), key=lambda x: -x[1])][:40],
+        "commands": commands,
+    }
+
+
+# ---------------------------------------------------------------------------
+# The bill
+# ---------------------------------------------------------------------------
+# Two sources, and neither is complete on its own.
+#
+# A FOREGROUND agent's result carries the lot: toolStats, usage, totalDurationMs. A BACKGROUND
+# one (`isAsync`) is recorded the moment it is launched, so its record holds the prompt, the
+# model and an output file — and no numbers at all, because it has not done anything yet.
+# Nothing ever goes back to fill them in.
+#
+# So the numbers are computed from the agent's OWN transcript, which every agent has, and the
+# parent's figures are laid over the top wherever they exist. Every subagent then shows a bill,
+# and the authoritative version wins where it was recorded.
+
+_SEARCH_TOOLS = {"Grep", "Glob", "ToolSearch"}
+
+
+def _epoch(iso: str) -> float:
+    if not iso:
+        return 0.0
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _ledger(path: Path) -> dict:
+    """Duration, tokens and tool counts, read out of one subagent's own transcript."""
+    first = last = 0.0
+    tokens = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "cache_write_1h": 0}
+    # What the agent STARTED with, and how full it ever got.
+    #
+    # An agent's first request already carries a context: the system prompt, the tool schemas and
+    # whatever the parent handed it. A `Task` agent inherits only its prompt and lands around
+    # 13-17k here; a `/subtask`, which is given the parent's whole conversation, lands far higher.
+    # That one number is the difference between the two, and nothing else on the card shows it.
+    #
+    # `peak` is the largest single request the agent made — how close its own window came to
+    # filling. Summing usage across turns cannot answer either question, because every turn
+    # re-sends the same growing prefix and the sum counts it again each time.
+    inherited = peak = 0
+    stats = {"read": 0, "search": 0, "bash": 0, "edits": 0, "added": 0, "removed": 0, "other": 0}
+    tools = 0
+    model = ""
+    turns = 0
+    for o in _entries(path, records=_TAIL_RECORDS):
+        t = _epoch(o.get("timestamp") or "")
+        if t:
+            first = first or t
+            last = t
+        m = o.get("message") or {}
+        if m.get("model"):
+            model = str(m["model"])
+        u = m.get("usage") or {}
+        if u:
+            turns += 1
+            tokens["input"] += int(u.get("input_tokens") or 0)
+            tokens["output"] += int(u.get("output_tokens") or 0)
+            tokens["cache_read"] += int(u.get("cache_read_input_tokens") or 0)
+            tokens["cache_write"] += int(u.get("cache_creation_input_tokens") or 0)
+            # The 1-hour cache TTL bills at twice the 5-minute one. The split is only in the
+            # nested `cache_creation` object; without it the bill is short by that difference.
+            cc = u.get("cache_creation")
+            if isinstance(cc, dict):
+                tokens["cache_write_1h"] += int(cc.get("ephemeral_1h_input_tokens") or 0)
+            ctx = (int(u.get("input_tokens") or 0)
+                   + int(u.get("cache_read_input_tokens") or 0)
+                   + int(u.get("cache_creation_input_tokens") or 0))
+            if turns == 1:
+                inherited = ctx
+            peak = max(peak, ctx)
+        c = m.get("content")
+        if not isinstance(c, list):
+            continue
+        for b in c:
+            if not isinstance(b, dict) or b.get("type") != "tool_use":
+                continue
+            tools += 1
+            name = b.get("name") or ""
+            inp = b.get("input") or {}
+            if name in _EDIT_TOOLS:
+                stats["edits"] += 1
+                if name == "Write":
+                    stats["added"] += len(str(inp.get("content") or "").split("\n"))
+                elif name == "MultiEdit":
+                    for e in inp.get("edits") or []:
+                        a, r, _h = mission._diff_stat(e.get("old_string", ""), e.get("new_string", ""))
+                        stats["added"] += a
+                        stats["removed"] += r
+                else:
+                    a, r, _h = mission._diff_stat(inp.get("old_string", ""), inp.get("new_string", ""))
+                    stats["added"] += a
+                    stats["removed"] += r
+            elif name in ("Read", "NotebookRead"):
+                stats["read"] += 1
+            elif name in _SEARCH_TOOLS:
+                stats["search"] += 1
+            elif name in ("Bash", "PowerShell"):
+                stats["bash"] += 1
+            else:
+                stats["other"] += 1
+    return {
+        "ms": int(max(0.0, last - first) * 1000),
+        "tools": tools,
+        "turns": turns,
+        "model": model,
+        "usage": tokens,
+        # The same arithmetic the CLI uses for `totalTokens`: everything that crossed the wire.
+        # cache_write_1h is a SUBSET of cache_write, so it must not be counted a second time.
+        "tokens": sum(v for k, v in tokens.items() if k != "cache_write_1h"),
+        "inherited": inherited,
+        "peak": peak,
+        "ctx_max": mission.model_window(model),
+        # List price for this agent's own tokens. Not what a Max plan is charged — the UI says
+        # so — but the only figure that makes two agents or two models comparable.
+        "cost": pricing.cost(model, tokens),
+        "stats": stats,
+    }
+
+
+def _merge(computed: dict, parent: dict) -> dict:
+    """The parent's figures win where it has them; the computed ones fill every gap."""
+    out = dict(computed)
+    for k, v in (parent or {}).items():
+        if v in (None, "", 0, {}, []):
+            continue
+        if k in ("usage", "stats") and isinstance(v, dict):
+            merged = dict(out.get(k) or {})
+            merged.update({kk: vv for kk, vv in v.items() if vv})
+            out[k] = merged
+        else:
+            out[k] = v
+    # The bill has to match the usage that is on screen. The parent's figures win above, so the
+    # price is worked out again from whatever survived rather than from what we computed first.
+    if out.get("usage"):
+        out["cost"] = pricing.cost(str(out.get("model") or ""), out["usage"])
+    return out
+
+
+# ---------------------------------------------------------------------------
+# One subagent, in full
+# ---------------------------------------------------------------------------
+def detail(project_id: str, agent_id: str, limit: int = 400) -> dict:
+    """A subagent's own timeline, rendered with the SAME event builder as the main feed.
+
+    Reusing it is the point: a subagent's thinking, its diffs and its commands then look exactly
+    like the parent's, because they are drawn by the same code rather than by a second, lesser
+    renderer that drifts away from it.
+    """
+    f = _file_for(project_id, agent_id)
+    if not f:
+        return {"ok": False, "error": "no transcript for that agent", "lines": []}
+    events: list = []
+    started = ended = ""
+    for o in _entries(f):
+        ts = o.get("timestamp") or ""
+        if ts:
+            started = started or ts
+            ended = ts
+        typ = o.get("type")
+        m = o.get("message") or {}
+        c = m.get("content")
+        if typ == "user":
+            if isinstance(c, str) and c.strip():
+                events.append({"kind": "user", "ts": ts, "text": mission._clean(c)})
+            elif isinstance(c, list):
+                for b in c:
+                    if not isinstance(b, dict):
+                        continue
+                    if b.get("type") == "text" and (b.get("text") or "").strip():
+                        events.append({"kind": "user", "ts": ts, "text": mission._clean_md(b["text"])})
+                    elif b.get("type") == "tool_result":
+                        txt, ok = mission._result_text(b)
+                        if txt.strip():
+                            events.append({"kind": "result", "ts": ts, "ok": ok,
+                                           "text": mission._clean_out(txt)})
+        elif typ == "assistant" and isinstance(c, list):
+            thought = False
+            for b in c:
+                if not isinstance(b, dict):
+                    continue
+                bt = b.get("type")
+                if bt in ("thinking", "redacted_thinking"):
+                    txt = mission._clean(b.get("thinking") or "")
+                    if txt or not thought:
+                        thought = True
+                        events.append({"kind": "thinking", "ts": ts, "text": txt})
+                elif bt == "text" and (b.get("text") or "").strip():
+                    events.append({"kind": "text", "ts": ts, "text": mission._clean_md(b["text"])})
+                elif bt == "tool_use":
+                    events.append(mission._tool_event(b, ts))
+    row = _merge(_ledger(f), _summaries(project_id, {f.parent.parent.name}).get(agent_id) or {})
+    row.update({
+        "agent_id": agent_id,
+        "running": time.time() - f.stat().st_mtime <= RUNNING_WINDOW
+        and str(row.get("status") or "") != "completed",
+        "started": started,
+        "ended": ended,
+        "session": f.parent.parent.name,
+        "bytes": f.stat().st_size,
+    })
+    return {"ok": True, "agent": row, "lines": events[-limit:],
+            "touched": touched(project_id, agent_id)}
+
+
+# ---------------------------------------------------------------------------
+# Every subagent of a project
+# ---------------------------------------------------------------------------
+# Measured at 0.14s for 15 agents, 0.20s with the file lists. That is fine once and wasteful
+# forty times a minute: the feed asks on every poll whenever a card is on screen, and the bottom
+# bar asks as well. Nothing here changes faster than a subagent writes a line, so a few seconds
+# of cache turns a per-poll cost into a per-few-seconds one and the numbers still tick visibly.
+_LIST_TTL = 3.0
+_list_cache: dict = {}
+
+
+def list_for(project_id: str, session: str = "", with_files: bool = False) -> dict:
+    """Every subagent this project has run, newest first, with its bill and its footprint."""
+    key = (project_id, session, with_files)
+    hit = _list_cache.get(key)
+    now = time.time()
+    if hit and now - hit[0] < _LIST_TTL:
+        return hit[1]
+    out = _list_uncached(project_id, session, with_files)
+    # STAMPED WHEN THE WORK FINISHED, not when it started. Stamping with the earlier `now` meant
+    # any scan slower than the TTL produced an entry that was already expired on arrival — so a
+    # slow project could never be cached at all, and every single poll paid the full scan. The
+    # cache was mathematically incapable of hitting in exactly the case it existed for.
+    done = time.time()
+    _list_cache[key] = (done, out)
+    if len(_list_cache) > 64:                    # a long session opens a handful of projects
+        for k in [k for k, v in _list_cache.items() if done - v[0] > 60]:
+            _list_cache.pop(k, None)
+    return out
+
+
+def _list_uncached(project_id: str, session: str = "", with_files: bool = False) -> dict:
+    dirs = _dirs(project_id)
+    summaries = _summaries(project_id, {d.parent.name for d in dirs} or None)
+    seen: dict = {}
+    now = time.time()
+    for d in dirs:
+        if session and d.parent.name != session:
+            continue
+        for f in sorted(d.glob("agent-*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True):
+            aid = f.stem[len("agent-"):]
+            if aid in seen:
+                continue
+            mt = f.stat().st_mtime
+            row = _merge(_ledger(f), summaries.get(aid) or {})
+            row["agent_id"] = aid
+            # A launch record says the agent STARTED and never that it stopped, so a background
+            # agent would look finished the moment it went quiet. Its own transcript is the only
+            # thing that knows: still being written to = still working. And a recorded outcome
+            # ends it — unless the agent has written since, which makes that outcome stale.
+            row["running"] = (now - mt) <= RUNNING_WINDOW and not _finished(row, mt)
+            row["updated"] = mt
+            row["idle_s"] = round(now - mt, 1)
+            # Dispatched and never heard from again is not the same as finished. A background
+            # agent goes quiet for minutes inside one long turn, and dropping it at 90 seconds
+            # made a working agent look dead everywhere at once. `open` keeps it on screen; the
+            # idle time beside it is what tells the user whether to worry.
+            # `_finished` and nothing else. This used to ALSO test the status unconditionally,
+            # which is a different question with a different answer: it treats any recorded
+            # outcome as the last word, so an agent that was resumed after completing could never
+            # show as working again. One test, in one place, or the panel and the bar disagree —
+            # and they did, in both directions, on the same afternoon.
+            row["open"] = (bool(row.get("background"))
+                           and not _finished(row, mt)
+                           and (now - mt) <= OPEN_WINDOW)
+            # Only for the one or two agents that are actually live: reading the tail of every
+            # agent this project ever ran, to fill a status line, is the mistake this file exists
+            # to avoid.
+            if row["running"] or row["open"]:
+                act = _last_activity(f)
+                if act:
+                    row["activity"] = act
+            row["session"] = d.parent.name
+            if with_files:
+                row["touched"] = touched(project_id, aid)
+            seen[aid] = row
+    rows = sorted(seen.values(), key=lambda r: r.get("updated", 0), reverse=True)
+    return {
+        "agents": rows,
+        "running": sum(1 for r in rows if r.get("running")),
+        # Quiet but not finished. Counted apart from `running` so the UI can say "working" and
+        # "dispatched, quiet for 5m" differently instead of showing nothing for both.
+        "open": sum(1 for r in rows if r.get("open") and not r.get("running")),
+        "tokens": sum(int(r.get("tokens") or 0) for r in rows),
+    }
+
+
+def _last_activity(path: Path) -> dict:
+    """What this agent is doing right now, read from the end of its own transcript.
+
+    TWO questions, not one, and answering only the first is what made a working agent look dead.
+
+    The tool it last asked for is the easy half: the newest `tool_use` block. But a tool that
+    FINISHED thirteen minutes ago is not what the agent is doing, and showing it as though it were
+    is worse than showing nothing — the panel read "Bash python -" for thirteen minutes while the
+    agent was in fact writing a very long file, and the only honest conclusion available from the
+    screen was that the command had hung. It had not: it returned in 0.3 seconds.
+
+    So `phase` answers the second half. The newest real message record decides it. An assistant
+    message ending in a `tool_use` means that tool is still running, because its result would have
+    been appended after it. Anything else — a `tool_result`, an attachment, plain text — means the
+    tool is done and the agent is generating.
+
+    That distinction is the whole explanation for a transcript that has gone quiet: a turn writes
+    NOTHING until the message completes, so a long think plus a large file is many minutes of
+    silence with nothing wrong. `phase` plus the idle time says so instead of leaving the user to
+    guess.
+
+    Bounded on purpose: the tail only, newest record first. The transcript of a long agent runs to
+    megabytes and this is called from a status poll.
+    """
+    tail = _tail_records(path, _ACT_RECORDS)
+    if not tail:
+        return {}
+
+    phase = ""
+    out: dict = {}
+    for raw in reversed(tail):
+        raw = raw.strip()
+        if not raw.startswith("{"):
+            continue
+        try:
+            o = json.loads(_scrub(raw))
+        except Exception:
+            continue
+        content = (o.get("message") or {}).get("content")
+        if not isinstance(content, list):
+            continue
+        if not phase:
+            # The newest message with real content settles it, and only that one.
+            tail_kind = ""
+            for b in content:
+                if isinstance(b, dict) and b.get("type") in _BLOCK_KINDS:
+                    tail_kind = b.get("type")
+            if tail_kind:
+                phase = "tool" if (o.get("type") == "assistant" and tail_kind == "tool_use") \
+                    else "generating"
+        for b in reversed(content):
+            if not isinstance(b, dict) or b.get("type") != "tool_use":
+                continue
+            inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+            out = {"tool": str(b.get("name") or "tool"), "detail": ""}
+            for k in _ACT_KEYS:
+                v = inp.get(k)
+                if isinstance(v, str) and v.strip():
+                    out["detail"] = " ".join(v.split())[:140]
+                    break
+            break
+        if out and phase:
+            break
+    if not (out or phase):
+        return {}
+    out.setdefault("tool", "")
+    out.setdefault("detail", "")
+    # No record at all still means it is doing something -- it exists and has not finished.
+    out["phase"] = phase or "generating"
+    return out
+
+
+def working(project_id: str, window: float = OPEN_WINDOW) -> list:
+    """THE ONE DEFINITION OF "an agent is working", used by every screen that shows a count.
+
+    There used to be three, and the user saw all three at once. The chat feed counted any agent
+    file touched in the last 180 seconds, so a finished agent still counted and a quiet one did
+    not. The left rail counted 90 seconds with an outcome check. The bottom-bar pill counted 90
+    seconds plus a 30-minute "dispatched and never reported" window. One fan-out therefore read
+    as 2 under the chat, 0 in the rail and 1 in the bar, and nothing on screen said which was
+    right. A number that disagrees with itself is worse than no number.
+
+    An agent counts if it is MOVING (it wrote within the running window) or if it is OWED (it was
+    dispatched in the background and no outcome has been recorded). Each row carries `moving`, so
+    a caller that wants to say "3 working, 1 quiet" can, without asking a second question.
+    """
+    cut = time.time() - RUNNING_WINDOW
+    out = []
+    for a in running(project_id, window=window):
+        a["moving"] = float(a.get("updated") or 0) > cut
+        if a["moving"] or a.get("background"):
+            out.append(a)
+    return out
+
+
+def open_background(project_id: str, window: float = OPEN_WINDOW) -> list:
+    """Background agents that were dispatched and have not reported an outcome.
+
+    A wider window than `running` on purpose. This answers "would something be destroyed if the
+    session were interrupted right now", and a background agent can sit quiet for many minutes
+    inside one long tool call without having stopped. Being wrong here costs the user an agent,
+    so the question is asked generously.
+    """
+    return [a for a in running(project_id, window=window) if a.get("background")]
+
+
+def running(project_id: str, window: float = RUNNING_WINDOW) -> list:
+    """The subagents of this project that are still working.
+
+    THE LEFT RAIL ASKS THIS EVERY 1.5 SECONDS, so what it costs is what the whole app costs.
+
+    It used to answer through `list_for`, which builds the full picture of every subagent the
+    project has ever run: the parent transcript joined for each prompt, label and bill, plus each
+    agent's own transcript opened for its token ledger. On a real project here that is 523 MB of
+    parent transcripts and 125 agent files — seconds of work, repeated every poll, to print a
+    number that is almost always zero.
+
+    A count needs two facts per agent: was its file written inside the window, and did the parent
+    record it as completed. The first is an mtime. The second is now free, because the parent scan
+    is incremental. So nothing is opened unless something is genuinely running, and the common
+    answer — nothing is — costs one scandir per session folder.
+    """
+    cut = time.time() - window
+    fresh: list[tuple[str, str, float]] = []          # (agent_id, session, mtime)
+    for d in _dirs(project_id):
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    if not (e.name.startswith("agent-") and e.name.endswith(".jsonl")):
+                        continue
+                    try:
+                        mt = e.stat().st_mtime
+                    except OSError:
+                        continue
+                    if mt > cut:
+                        fresh.append((e.name[6:-6], d.parent.name, mt))
+        except OSError:
+            continue
+    if not fresh:
+        return []
+    # Only the sessions that actually hold a live agent, and only their new bytes.
+    summaries = _summaries(project_id, {s for _, s, _ in fresh})
+    seen: dict = {}
+    for aid, sess, mt in sorted(fresh, key=lambda r: r[2], reverse=True):
+        if aid in seen:
+            continue
+        row = dict(summaries.get(aid) or {})
+        # A launch record says the agent STARTED and never that it stopped; the outcome is
+        # written later — as `completed` on a foreground agent, or as a queued notification on a
+        # background one. Recent writes AND no outcome newer than them = still working.
+        if _finished(row, mt):
+            continue
+        row.update({"agent_id": aid, "session": sess, "updated": mt, "running": True})
+        seen[aid] = row
+    return list(seen.values())
+
+
+# ---------------------------------------------------------------------------
+# Two agents in the same file
+# ---------------------------------------------------------------------------
+def _symbols_for(root: str, paths: list) -> dict:
+    """Ask the code graph which symbols live in these files.
+
+    Best effort by design: the graph is built in the background and may not be ready yet, and
+    "both agents wrote this FILE" is worth saying even when the symbol names are not to hand.
+    """
+    out: dict = {}
+    if not root or not paths:
+        return out
+    try:
+        import httpx
+    except Exception:
+        return out
+    for p in list(paths)[:12]:
+        try:
+            r = httpx.get("http://127.0.0.1:8777/api/graphify/query",
+                          params={"root": root, "q": os.path.basename(p)}, timeout=1.5)
+            names = [m.get("name", "") for m in (r.json().get("same_file") or [])
+                     if isinstance(m, dict) and m.get("name")]
+            if names:
+                out[p] = names[:12]
+        except Exception:
+            continue
+    return out
+
+
+def collisions(project_id: str, root_path: str = "") -> list:
+    """Files that more than one RUNNING subagent has edited.
+
+    This is the failure mode of parallel work, and it stays invisible until the second agent
+    overwrites the first one's edit. Both sides come from the agents' own tool calls, so a
+    warning here means both really did write that file — not merely that they overlapped in time.
+    """
+    live = running(project_id)
+    if len(live) < 2:
+        return []
+    by_file: dict = {}
+    for a in live:
+        for e in touched(project_id, a["agent_id"])["edited"]:
+            by_file.setdefault(e["path"], set()).add(a["agent_id"])
+    clashes = {p: ids for p, ids in by_file.items() if len(ids) > 1}
+    if not clashes:
+        return []
+    syms = _symbols_for(root_path, list(clashes))
+    return [{"path": p, "agents": sorted(ids), "symbols": syms.get(p, [])}
+            for p, ids in sorted(clashes.items())]
+
+
+# ---------------------------------------------------------------------------
+# What the parent recorded about each subagent
+# ---------------------------------------------------------------------------
+# One cursor per transcript: path -> (bytes_consumed, records_so_far).
+# Only complete lines are ever consumed, so a half-written line at the tail of a LIVE transcript
+# is re-read next time rather than lost.
+_scan_cursor: dict[str, tuple[int, list]] = {}
+_scan_lock = threading.Lock()
+_SCAN_MAX = 96
+
+
+def _summary_records(path: Path) -> list:
+    """Every subagent record the parent wrote in this transcript — reading only what is new.
+
+    THIS IS THE HOT PATH OF THE WHOLE APP, and it used to re-read the file from byte zero on
+    every call. The left rail polls the running-agent count every 1.5s; that count comes from
+    here; and one real project holds 523 MB of transcripts across nine sessions. Measured inside
+    the backend, with a turn streaming and the GIL contended, a single call took 6 to 10 SECONDS.
+    A new one started every 1.5s, so five or six were always in flight — and a browser allows six
+    connections per origin. The pool was permanently full, every other request queued behind it,
+    and the conversation feed simply never loaded. That is the blank chat, and why an idle CPU and
+    a healthy backend were consistent with it.
+
+    A transcript is append-only, so the fix is a cursor: remember where the last read stopped and
+    parse only the bytes added since. The first call after a restart pays the full scan once. A
+    transcript that SHRANK was truncated (the Studio rewinds conversations by truncating them),
+    so that one is read again from the start.
+
+    Returns finished records rather than raw entries, which also bounds what the cache holds: a
+    parsed entry carries the agent's whole prompt and result, a record carries them trimmed.
+    """
+    key = str(path)
+    try:
+        size = path.stat().st_size
+    except OSError:
+        with _scan_lock:
+            _scan_cursor.pop(key, None)
+        return []
+
+    # These endpoints run in a threadpool, so two requests can reach the same file at once.
+    # Unlocked, both would read the same bytes and append the same records to the SAME list.
+    # The scan is milliseconds now, so serialising it costs nothing worth measuring.
+    with _scan_lock:
+        seen = _scan_cursor.get(key)
+        if seen and seen[0] <= size:
+            pos, rows = seen[0], seen[1]
+            if pos == size:
+                return rows                  # nothing appended since the last look
+        else:
+            pos, rows = 0, []                # first sight, or the file was truncated
+
+        try:
+            with path.open("rb") as fh:
+                if pos:
+                    fh.seek(pos)
+                for raw in fh:
+                    # A partial final line means the CLI is mid-write. Stop before it and leave
+                    # the cursor put, so the finished line is picked up on the next call.
+                    if not raw.endswith(b"\n"):
+                        break
+                    pos += len(raw)
+                    # TWO kinds of line matter, and only one of them was ever read. A `toolUseResult`
+                    # carries a foreground agent's numbers; a <task-notification> carries a
+                    # BACKGROUND one's outcome, which is the only place that outcome is ever written.
+                    if b'"agentId"' not in raw and b"task-notification" not in raw:
+                        continue
+                    try:
+                        o = json.loads(raw.decode("utf-8", "ignore"))
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        continue
+                    if isinstance(o, dict):
+                        row = _record(o) or _notify_record(o)
+                        if row:
+                            rows.append(row)
+        except OSError:
+            return rows
+
+        _scan_cursor[key] = (pos, rows)
+        if len(_scan_cursor) > _SCAN_MAX:
+            _scan_cursor.pop(next(iter(_scan_cursor)), None)   # oldest out, never a full flush
+        return rows
+
+
+def _record(o: dict) -> Optional[dict]:
+    """One subagent record out of a parent transcript entry, or None."""
+    tr = o.get("toolUseResult")
+    if not isinstance(tr, dict) or not tr.get("agentId"):
+        return None
+    st = tr.get("toolStats") or {}
+    us = tr.get("usage") or {}
+    content = tr.get("content")
+    row = {
+        "agent_id": str(tr["agentId"]),
+        "agent_type": str(tr.get("agentType") or ""),
+        "description": mission._clean(str(tr.get("description") or ""), 200),
+        "model": str(tr.get("resolvedModel") or ""),
+        "status": str(tr.get("status") or ""),
+        "background": bool(tr.get("isAsync")),
+        "output_file": str(tr.get("outputFile") or ""),
+        "prompt": mission._clean(str(tr.get("prompt") or ""), 6000),
+        "result": mission._clean_out(content, 6000) if isinstance(content, str) else "",
+        "ts": o.get("timestamp") or "",
+    }
+    if tr.get("totalDurationMs"):
+        row["ms"] = int(tr["totalDurationMs"])
+    if tr.get("totalTokens"):
+        row["tokens"] = int(tr["totalTokens"])
+    if tr.get("totalToolUseCount"):
+        row["tools"] = int(tr["totalToolUseCount"])
+    if st:
+        row["stats"] = {
+            "read": int(st.get("readCount") or 0),
+            "search": int(st.get("searchCount") or 0),
+            "bash": int(st.get("bashCount") or 0),
+            "edits": int(st.get("editFileCount") or 0),
+            "added": int(st.get("linesAdded") or 0),
+            "removed": int(st.get("linesRemoved") or 0),
+            "other": int(st.get("otherToolCount") or 0),
+        }
+    if us:
+        # The real bill. `totalTokens` hides that nearly all of it is usually a cache READ,
+        # which costs about a tenth of writing those same tokens fresh.
+        row["usage"] = {
+            "input": int(us.get("input_tokens") or 0),
+            "output": int(us.get("output_tokens") or 0),
+            "cache_read": int(us.get("cache_read_input_tokens") or 0),
+            "cache_write": int(us.get("cache_creation_input_tokens") or 0),
+        }
+    return row
+
+
+# A background task's outcome, queued into the conversation as a notification.
+_NOTIFY_ID = re.compile(r"<task-id>\s*([^<\s]+)\s*</task-id>")
+_NOTIFY_STATUS = re.compile(r"<status>\s*([^<]*?)\s*</status>")
+_NOTIFY_FILE = re.compile(r"<output-file>\s*([^<]*?)\s*</output-file>")
+_NOTIFY_SUMMARY = re.compile(r"<summary>\s*(.*?)\s*</summary>", re.S)
+
+# An outcome has been recorded. Anything else means the task is still open.
+_TERMINAL = {"completed", "stopped", "failed", "error", "cancelled", "canceled",
+             "killed", "timed_out", "timeout"}
+
+
+def _notify_record(o: dict) -> Optional[dict]:
+    """One background task's OUTCOME, read out of the notification queued for the parent.
+
+    A BACKGROUND agent never gets a `toolUseResult` carrying its numbers. The parent writes
+    `status: async_launched` when it dispatches one and never says another word about it — so
+    reading only `toolUseResult`, as this module did, left every background agent this project
+    has ever run stuck at "async_launched": no verdict, no result, nothing to show when one
+    finished. Sixty-nine of them, against forty-two foreground agents that all reported fine.
+
+    The outcome is written, just somewhere else: the CLI queues a <task-notification> into the
+    conversation carrying the task id, its status, a one-line summary and the output file. That
+    is the completion record for a background agent, and this reads it.
+    """
+    if o.get("type") != "queue-operation":
+        return None
+    text = o.get("content")
+    if not isinstance(text, str) or "<task-notification>" not in text:
+        return None
+    m = _NOTIFY_ID.search(text)
+    if not m:
+        return None
+    row: dict = {"agent_id": m.group(1), "background": True}
+    st = _NOTIFY_STATUS.search(text)
+    if st and st.group(1):
+        row["status"] = st.group(1)
+        # WHEN the verdict was reached, which is what makes it possible to tell a current one
+        # from a stale one. See _finished().
+        row["status_at"] = _epoch(str(o.get("timestamp") or ""))
+    of = _NOTIFY_FILE.search(text)
+    if of and of.group(1):
+        row["output_file"] = of.group(1)
+    sm = _NOTIFY_SUMMARY.search(text)
+    if sm and sm.group(1):
+        row["result"] = mission._clean(sm.group(1), 2000)
+    return row
+
+
+# THE RACE, MEASURED. An outcome is recorded in the parent's transcript, and the agent's OWN
+# transcript is flushed a fraction of a second afterwards. Measured on two real agents: the
+# verdict landed 0.1 SECONDS before the last write, every time.
+#
+# Compared exactly, that reads as "the verdict is older than the file, so it is stale" — and a
+# finished agent then went on counting for the whole thirty-minute window. That is what put
+# "2 agents" on the bar with nothing delegated and an empty panel beside it. It also had a second
+# cost nobody had seen yet: `open_background` guards /compact, a new conversation and the restart
+# warning, so every one of those would have refused for half an hour AFTER the agents were done.
+#
+# The rule this margin protects is about a verdict that is MINUTES stale — a resume reporting an
+# agent it could not find as "stopped" while that agent was mid-write. Those measured 152s and
+# 440s. Ten seconds separates the two cases cleanly and leaves the real rule intact.
+_VERDICT_GRACE = 10.0
+
+
+def _finished(row: dict, mtime: float) -> bool:
+    """Has this agent's outcome been recorded — and is that verdict still true?
+
+    A verdict meaningfully older than the agent's own last write is stale, and this is not
+    hypothetical. On resume, the CLI reports any background agent it cannot find a completion
+    record for as "stopped"; one of those was writing its transcript at that very moment, so the
+    rail said one agent was running while the conversation said it had stopped. The file is live
+    evidence and the notification is a statement made at a point in time, so the newer one wins —
+    but only when it is newer by more than the two writes take to land.
+    """
+    st = str(row.get("status") or "").lower()
+    if st not in _TERMINAL:
+        return False
+    at = float(row.get("status_at") or 0.0) or _epoch(str(row.get("ts") or ""))
+    if not at:
+        return True                       # nothing to compare against — take the verdict
+    return at >= mtime - _VERDICT_GRACE
+
+
+def _summaries(project_id: str, sessions: Optional[set] = None) -> dict:
+    """The parent's own record of each subagent, keyed by agent id.
+
+    The parent transcript is where the prompt, the label and (for a foreground agent) the bill
+    live. The subagent transcript has none of that, so without this join a finished agent shows
+    its work and not what it was asked for or what it cost.
+    """
+    out: dict = {}
+    try:
+        root, pdir, _ = mission.project_dir(project_id)
+        pdir = pdir.resolve()
+        if root.resolve() not in pdir.parents:
+            return out
+    except Exception:
+        return out
+    # Every session that owns a subagents folder, not only the newest — the agents on screen are
+    # often from the conversation you were in an hour ago.
+    files = [pdir / (sid + ".jsonl") for sid in sorted(sessions)] if sessions else list(pdir.glob("*.jsonl"))
+    for f in files:
+        for row in _summary_records(f):
+            # Merge rather than replace: a background agent can be recorded twice, once at
+            # launch with the prompt and once at collection with the numbers.
+            out[row["agent_id"]] = _merge(out.get(row["agent_id"]) or {}, row)
+    return out

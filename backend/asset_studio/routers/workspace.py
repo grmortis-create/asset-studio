@@ -28,6 +28,18 @@ def _guard(fn, *a, **k):
         raise HTTPException(500, str(e))
 
 
+@router.post("/discover")
+def discover(body: dict | None = None):
+    """Folders on this machine that look like projects and are not open yet; add them when asked.
+
+    `{"add": true}` opens every one found (the first-run path does this by itself when nothing is
+    open); without it this only lists them, so a person can pick."""
+    from .. import workspace as _ws
+    found = _ws.discover_projects()
+    added = _ws.add_roots([f["path"] for f in found]) if (body or {}).get("add") else 0
+    return {"found": found, "added": added}
+
+
 @router.get("/roots")
 def roots():
     return workspace.roots()

@@ -6,6 +6,7 @@ survive a backend restart, and a single daemon thread checks every few seconds f
 """
 from __future__ import annotations
 
+import datetime
 import json
 import threading
 import time
@@ -13,6 +14,7 @@ import uuid
 from typing import Optional
 
 from .config import DATA_DIR
+from . import quarantine
 
 _LOCK = threading.Lock()
 _FILE = DATA_DIR / "scheduled.json"
@@ -20,11 +22,60 @@ _started = False
 _KEEP_FINISHED = 24 * 3600.0   # keep sent/failed records this long for the UI, then prune
 
 
-def _load() -> list[dict]:
+#: Monday is 0, matching ``datetime.weekday()``. A job with an empty set is one-shot, which is
+#: what every job written before this existed looks like — so old rows keep their old behaviour
+#: without a migration.
+WEEKDAYS = (0, 1, 2, 3, 4, 5, 6)
+
+
+def _clean_weekdays(raw) -> list[int]:
+    """Normalise whatever the caller sent into a sorted, de-duplicated set of 0-6."""
+    out: set[int] = set()
+    for v in (raw or []):
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            continue
+        if n in WEEKDAYS:
+            out.add(n)
+    return sorted(out)
+
+
+def _next_occurrence(weekdays: list[int], hhmm: str, after: float) -> Optional[float]:
+    """Epoch seconds of the next *local* ``hhmm`` on one of ``weekdays``, strictly after ``after``.
+
+    Strictly, deliberately: the caller reschedules a job the moment it fires, and a boundary of
+    ">=" would land on the same instant and fire again immediately, and again, forever.
+
+    Returns None if the weekday set is empty (a one-shot job) or the time is unparseable, and the
+    caller then treats the job as finished rather than guessing at a schedule.
+    """
+    if not weekdays:
+        return None
     try:
-        return json.loads(_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return []
+        hh, mm = (int(x) for x in str(hhmm).split(":", 1))
+    except (ValueError, TypeError):
+        return None
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return None
+    start = datetime.datetime.fromtimestamp(after)
+    # 0..7 rather than 0..6: when today is the only chosen weekday and its time has already
+    # passed, the answer is the same weekday NEXT week, which is offset 7.
+    for offset in range(8):
+        day = (start + datetime.timedelta(days=offset)).date()
+        if day.weekday() not in weekdays:
+            continue
+        cand = datetime.datetime.combine(day, datetime.time(hh, mm))
+        ts = cand.timestamp()
+        if ts > after:
+            return ts
+    return None
+
+
+def _load() -> list[dict]:
+    # An unreadable file used to mean "no jobs", and the next _save() wrote that emptiness
+    # back — every pending and recurring job dropped without a word. Keep the bytes.
+    return quarantine.safe_load_json(_FILE, [], expect=list)
 
 
 def _save(jobs: list[dict]) -> None:
@@ -46,14 +97,32 @@ def list_jobs() -> list[dict]:
 
 def create_job(data: dict) -> dict:
     now = time.time()
+    weekdays = _clean_weekdays(data.get("repeat_weekdays"))
+    repeat_time = str(data.get("repeat_time") or "")
+    send_at = float(data.get("send_at") or now)
+    if weekdays:
+        # A repeating job is defined by its weekday set and time of day, so derive the first
+        # run from those rather than trusting a send_at the UI may not have computed. Falling
+        # back to the clock of send_at keeps the call usable without a repeat_time.
+        if not repeat_time:
+            repeat_time = datetime.datetime.fromtimestamp(send_at).strftime("%H:%M")
+        first = _next_occurrence(weekdays, repeat_time, now - 1)
+        if first is not None:
+            send_at = first
+        else:
+            weekdays = []          # unparseable time — degrade to the one-shot it already was
     job = {
         "id": uuid.uuid4().hex[:12],
         "project_id": data.get("project_id", ""),
         "path": data.get("path", ""),
         "root_name": data.get("root_name", ""),
         "message": data.get("message", ""),
-        "send_at": float(data.get("send_at") or now),
+        "send_at": send_at,
         "created_at": now,
+        "repeat_weekdays": weekdays,   # [] = fire once, exactly as before this existed
+        "repeat_time": repeat_time if weekdays else "",
+        "last_run_at": None,
+        "run_count": 0,
         "model": data.get("model", "default"),
         "permission_mode": data.get("permission_mode", "acceptEdits"),
         "effort": data.get("effort", "default"),
@@ -137,8 +206,23 @@ def _loop() -> None:
             res_by_id = {j["id"]: j for j in due}
             for j in jobs:
                 r = res_by_id.get(j.get("id"))
-                if r is not None:
-                    j.update(status=r["status"], error=r["error"], sent_at=r["sent_at"])
+                if r is None:
+                    continue
+                j.update(status=r["status"], error=r["error"], sent_at=r["sent_at"])
+                j["last_run_at"] = r["sent_at"]
+                j["run_count"] = int(j.get("run_count") or 0) + 1
+                # A repeating job goes straight back to pending on its next occurrence instead
+                # of retiring. _next_occurrence is strictly-after, so the new time can never be
+                # the one just fired — that is what stops it re-firing on the very next sweep.
+                weekdays = _clean_weekdays(j.get("repeat_weekdays"))
+                if not weekdays:
+                    continue
+                nxt = _next_occurrence(weekdays, j.get("repeat_time") or "", time.time())
+                if nxt is None:
+                    continue        # unusable schedule — leave it finished rather than spin
+                j["send_at"] = nxt
+                j["status"] = "pending"
+                j["sent_at"] = None   # keeps the pruner from ageing out a live recurring job
             cutoff = time.time() - _KEEP_FINISHED
             jobs = [j for j in jobs if j.get("status") in ("pending", "sending") or (j.get("sent_at") or 0) > cutoff]
             _save(jobs)

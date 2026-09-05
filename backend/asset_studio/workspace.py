@@ -8,6 +8,7 @@ dirs (home / Downloads / Desktop / Documents). Anything else is refused.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -173,6 +174,106 @@ def roots() -> list[dict]:
         seen.add(str(rp).lower())
         out.append({"id": _claude_id(str(rp)), "name": rp.name, "path": str(rp), "opened": True})
     return out
+
+
+# ---------------------------------------------------------------------------
+# Finding the user's projects on a PC the Studio has never seen
+# ---------------------------------------------------------------------------
+# Claude Code's own registry first — every folder the person ever ran `claude` in, with its exact
+# path — then the folders people keep projects in, one level deep, judged by what a project leaves
+# behind (a git repo, a package.json, a page, a CLAUDE.md). Names are the folder names: that is
+# what the person calls them everywhere else.
+_PROJECT_MARKS = (".git", "package.json", "index.html", "CLAUDE.md", ".claude", "pyproject.toml",
+                  "project.godot", "Cargo.toml", "go.mod")
+_DISCOVER_DIRS = ("Desktop", "Documents", "Downloads", "Projects", "projects", "dev", "code", "src",
+                  "repos", "git", "work", "games", "OneDrive/Desktop", "OneDrive/Documents")
+
+
+def _claude_registry_projects() -> list[Path]:
+    out: list[Path] = []
+    try:
+        cfg = Path.home() / ".claude.json"
+        if cfg.is_file():
+            data = json.loads(cfg.read_text(encoding="utf-8", errors="replace"))
+            for k in (data.get("projects") or {}).keys():
+                try:
+                    p = Path(k)
+                    if p.is_dir():
+                        out.append(p.resolve())
+                except OSError:
+                    continue
+    except Exception:
+        pass
+    return out
+
+
+def discover_projects(limit: int = 60) -> list[dict]:
+    """Folders on this machine that look like projects and are not open in the Studio yet."""
+    have = {str(p).lower() for p in _project_roots() + _extra_roots()}
+    found: list[Path] = []
+    seen: set[str] = set()
+
+    def add(p: Path) -> None:
+        k = str(p).lower()
+        if k in have or k in seen:
+            return
+        seen.add(k)
+        found.append(p)
+
+    for p in _claude_registry_projects():
+        add(p)
+    home = Path.home()
+    for sub in _DISCOVER_DIRS:
+        base = home / sub
+        try:
+            if not base.is_dir():
+                continue
+            for child in sorted(base.iterdir(), key=lambda c: c.name.lower()):
+                if len(found) >= limit:
+                    break
+                try:
+                    if not child.is_dir() or child.name.startswith(".") or child.name.lower() in _ENTRY_SKIP:
+                        continue
+                    if any((child / m).exists() for m in _PROJECT_MARKS):
+                        add(child.resolve())
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return [{"path": str(p), "name": p.name} for p in found[:limit]]
+
+
+def add_roots(paths: list[str]) -> int:
+    """Open these folders in the Studio (persisted), skipping any already open. Returns how many were new."""
+    cur = [str(s) for s in (settings.get("workspace_roots") or [])]
+    have = {str(Path(s).resolve()).lower() for s in cur if s}
+    added = 0
+    for s in paths:
+        try:
+            p = Path(s).resolve()
+        except OSError:
+            continue
+        if not p.is_dir() or str(p).lower() in have:
+            continue
+        cur.append(str(p))
+        have.add(str(p).lower())
+        added += 1
+    if added:
+        settings.update({"workspace_roots": cur})
+        invalidate_roots()
+    return added
+
+
+def autodiscover_roots() -> int:
+    """The first run on a new PC: nothing open, no Claude Code project yet — open what is theirs.
+
+    Only when the list is EMPTY, so an existing setup is never padded with folders nobody asked
+    for; and only when the setting allows it. Returns how many folders were opened."""
+    if not settings.get("workspace_autodiscover", True):
+        return 0
+    if roots():
+        return 0
+    return add_roots([d["path"] for d in discover_projects()])
 
 
 def list_dir(path: str) -> dict:
@@ -660,6 +761,21 @@ def _find_chrome() -> str:
     if raw:
         cand += [raw, str(Path(raw) / "chrome.exe")]
     if os.name == "nt":
+        # Windows keeps every installed browser's real path in the registry ("App Paths"), whatever
+        # drive or folder it went to. Ask there first: a Chrome on E: is found on the first try.
+        try:
+            import winreg
+            for exe in ("chrome.exe", "msedge.exe"):
+                for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                    try:
+                        with winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\%s" % exe) as k:
+                            v = str(winreg.QueryValueEx(k, None)[0] or "").strip().strip('"')
+                            if v:
+                                cand.append(v)
+                    except OSError:
+                        continue
+        except Exception:
+            pass
         for drive in ("C:", "D:", "E:", "F:"):
             cand.append(rf"{drive}\Program Files\Google\Chrome\Application\chrome.exe")
             cand.append(rf"{drive}\Program Files (x86)\Google\Chrome\Application\chrome.exe")
@@ -667,6 +783,18 @@ def _find_chrome() -> str:
     else:
         cand += ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
                  shutil.which("google-chrome") or "", shutil.which("chromium") or ""]
+    # A copy the Studio fetched itself, or the one the web tools' Playwright pulled: the fresh-PC path.
+    try:
+        from . import browser_install
+        cand += browser_install.local_candidates()
+    except Exception:
+        pass
+    if os.name == "nt":
+        # Last: Edge is Chromium and is on every Windows 10/11 PC, so the forge, the review and the
+        # live link work on day one with nothing to download.
+        for drive in ("C:", "D:"):
+            cand.append(rf"{drive}\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
+            cand.append(rf"{drive}\Program Files\Microsoft\Edge\Application\msedge.exe")
     for c in cand:
         try:
             if c and Path(c).is_file():
@@ -817,6 +945,38 @@ def _build_age(entry: Path, root: Path) -> tuple[bool, float]:
         return False, newest
 
 
+def _live_entries(root: Path) -> list[dict]:
+    """The servers actually running for this project, as menu entries.
+
+    Shaped exactly like a file entry so the menu renders them with no special case: `rel` is what
+    the row shows, and `dev.url` is what opening it uses. A server's page TITLE is the label,
+    because three servers rooted in one folder are told apart by what they serve, not by their
+    port — "Powder Peaks" against "Directory listing for /"."""
+    try:
+        servers = dev_server.running_servers(root)
+    except Exception:
+        return []
+    now = time.time()
+    out: list[dict] = []
+    for srv in servers:
+        host = srv["url"].replace("http://", "").rstrip("/")
+        out.append({
+            "path": srv["url"],                  # unique key, and what open_url receives
+            "rel": srv.get("title") or host,
+            "project": str(root),
+            "project_name": root.name,
+            "score": 100000 - srv["port"],
+            "mtime": now,
+            "built": False,
+            "stale": False,
+            "source_mtime": 0.0,
+            "live": True,
+            "dev": {"url": srv["url"], "script": "", "proc": srv.get("proc", ""),
+                    "title": srv.get("title", "")},
+        })
+    return out
+
+
 def find_entries(folder, limit: int = 10) -> list[dict]:
     """Every page in this project that could BE the app, best first.
 
@@ -842,8 +1002,10 @@ def find_entries(folder, limit: int = 10) -> list[dict]:
                     cands.append((_entry_score(e.relative_to(root), root.name), e.stat().st_mtime, e))
             except OSError:
                 continue
+    # NB: `live` is already used further down for a different thing, hence the name.
+    live_rows = _live_entries(root)
     if not cands:
-        return []
+        return live_rows
     cands.sort(key=lambda c: (c[0], c[1]), reverse=True)
 
     out: list[dict] = []
@@ -854,6 +1016,11 @@ def find_entries(folder, limit: int = 10) -> list[dict]:
         stale, newest_src = (_build_age(p, root) if built else (False, 0.0))
         pkey = str(project).lower()
         dev = dev_server.describe(project) if pkey not in seen_projects else {}
+        # A running server is its OWN row now, at the top. Leaving the url on the file entry too
+        # made build/index.html claim to be the live dev server as well — the same address
+        # offered twice, once truthfully and once not. Keep only what this row can still do:
+        # offer to START one.
+        dev = {"script": dev.get("script", "")} if dev.get("script") else {}
         seen_projects.add(pkey)
         out.append({
             "path": str(p),
@@ -871,9 +1038,9 @@ def find_entries(folder, limit: int = 10) -> list[dict]:
     # dev server IS the latest, so it wins outright. Ordering only ever changes WITHIN a project,
     # so which project the button picks is unchanged.
     top = out[0]
-    if top["stale"] or top["dev"]:
+    if top["stale"] or top["dev"].get("url"):
         same = [e for e in out if e["project"] == top["project"]]
-        live = next((e for e in same if e["dev"]), None)
+        live = next((e for e in same if e["dev"].get("url")), None)
         if live is not None and live is not top:
             out.remove(live)
             out.insert(0, live)
@@ -883,7 +1050,11 @@ def find_entries(folder, limit: int = 10) -> list[dict]:
                 # no dev server to run it, so the newer hand-written page is the better answer
                 out.remove(fresh)
                 out.insert(0, fresh)
-    return out
+    # A RUNNING server is the live truth and outranks every file on disk. It used to be invisible
+    # here: the menu only ever listed .html files to serve through the Studio's own port, so a
+    # game already being served on 127.0.0.1:8080 was nowhere in the list and the user was
+    # offered a two-day-old build instead.
+    return live_rows + out
 
 
 def open_in_browser(path: str) -> dict:
@@ -1071,8 +1242,19 @@ def rename_root(path: str, new_name: str) -> dict:
     if str(new).lower() != str(old).lower() and new.exists():
         raise FileExistsError(f"'{safe}' already exists next to it")
     old_id = _claude_id(str(old))
-    try:                                   # 1) live claude stream on the old cwd
+    # A rename kills the live session (its cwd is about to move) and every background agent in
+    # it. Refuse instead: the folder will still be renameable when they are done.
+    try:
         from . import cc_session
+        blocked = cc_session._agents_block(old_id, "Renaming the folder stops this project's "
+                                                   "session, which")
+        if blocked:
+            raise PermissionError(blocked)
+    except PermissionError:
+        raise
+    except Exception:
+        pass
+    try:                                   # 1) live claude stream on the old cwd
         live = cc_session._live.pop(old_id, None)
         if live:
             cc_session._kill_live(live)

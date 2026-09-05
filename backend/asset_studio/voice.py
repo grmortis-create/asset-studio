@@ -153,6 +153,11 @@ def status() -> dict:
         "model": _WORKER["model"] or (settings.get("voice_model") or "large-v3"),
         "worker_error": _WORKER["error"],
         "task": (settings.get("voice_task") or "translate"),
+        # Which engine actually answers, and whether the cloud one is usable. The UI shows
+        # "Groq (no key)" rather than letting the user discover it on their first dictation.
+        "engine": str(settings.get("voice_engine") or "local").lower(),
+        "groq_model": str(settings.get("voice_groq_model") or "whisper-large-v3"),
+        "groq_key": bool(groq_key()),
     }
 
 
@@ -270,9 +275,96 @@ def _spawn_worker(model_name: str) -> None:
             return
 
 
+GROQ_BASE = "https://api.groq.com/openai/v1/audio"
+GROQ_MAX_BYTES = 25 * 1024 * 1024      # free-tier upload ceiling; bigger needs the paid tier
+
+
+def groq_key() -> str:
+    """The Groq key, preferring a voice-specific slot but falling back to the chat provider's.
+
+    Most people who have a Groq key already pasted it once for chat; making them paste the same
+    key twice to use the same account is friction for no benefit.
+    """
+    from . import keychain
+    for name in ("voice:groq", "chat:groq"):
+        try:
+            k = keychain.get_key(name)
+        except Exception:
+            k = None
+        if k:
+            return k.strip()
+    return ""
+
+
+def _groq_transcribe(audio: bytes, filename: str, task: str) -> dict:
+    """Send one clip to Groq and return the same {'text','language'} the local worker returns.
+
+    Two endpoints, not one: /translations always answers in English, /transcriptions answers in
+    the language spoken. voice_task decides which, exactly as it does locally.
+
+    The model is pinned to whisper-large-v3 for translate whatever the setting says, because
+    Groq's translations endpoint rejects whisper-large-v3-turbo outright — the distilled model
+    has no translation head. Silently sending turbo there would fail every Greek dictation.
+    """
+    key = groq_key()
+    if not key:
+        return {"error": "No Groq API key. Settings -> General -> Voice input, or switch the "
+                         "engine back to Local."}
+    if len(audio) > GROQ_MAX_BYTES:
+        return {"error": f"Clip is {len(audio) / 1e6:.1f} MB; Groq accepts 25 MB. "
+                         f"Record something shorter or use the Local engine."}
+    translating = task == "translate"
+    model = str(settings.get("voice_groq_model") or "whisper-large-v3").strip()
+    if translating and model.endswith("turbo"):
+        model = "whisper-large-v3"
+    url = f"{GROQ_BASE}/{'translations' if translating else 'transcriptions'}"
+    try:
+        import httpx
+        r = httpx.post(
+            url,
+            headers={"Authorization": f"Bearer {key}"},
+            files={"file": (filename or "audio.webm", audio, "application/octet-stream")},
+            data={"model": model, "response_format": "verbose_json", "temperature": "0"},
+            timeout=httpx.Timeout(connect=15.0, read=120.0, write=120.0, pool=15.0),
+        )
+    except Exception as e:
+        return {"error": f"Groq unreachable ({type(e).__name__}). Check the network, or switch "
+                         f"the engine back to Local."}
+    if r.status_code == 401:
+        return {"error": "Groq rejected the API key (401). Check it in Settings."}
+    if r.status_code == 429:
+        return {"error": "Groq rate limit reached — wait a moment, or switch to Local."}
+    if r.status_code != 200:
+        detail = ""
+        try:
+            detail = str((r.json().get("error") or {}).get("message") or "")[:200]
+        except Exception:
+            detail = r.text[:200]
+        return {"error": f"Groq error {r.status_code}: {detail}"}
+    try:
+        d = r.json()
+    except Exception:
+        return {"error": "Groq returned a response that was not JSON."}
+    text = (d.get("text") or "").strip()
+    if not text:
+        return {"error": "Groq heard nothing in that clip."}
+    # /translations reports the language it heard, not the language it produced.
+    return {"text": text, "language": d.get("language") or ("en" if translating else "")}
+
+
 def transcribe(audio: bytes, filename: str = "audio.webm", task: str = "") -> dict:
     """Blocking transcription (called from a threadpool endpoint). Ensures the worker is up, writes
     the audio to a temp file, sends one request, returns ``{'text','language'}`` or ``{'error'}``."""
+    # Normalise the task BEFORE branching: the cloud engine picks its endpoint from it, and the
+    # local path re-uses the same value below.
+    task = (task or settings.get("voice_task") or "translate").lower()
+    if task not in ("translate", "transcribe"):
+        task = "translate"
+    # Cloud engine short-circuit. Deliberately above the install and worker checks — Groq needs
+    # neither faster-whisper installed nor a model resident, and gating it behind a local install
+    # would make the cloud option depend on the very thing it exists to avoid.
+    if str(settings.get("voice_engine") or "local").lower() == "groq":
+        return _groq_transcribe(audio, filename, task)
     if not is_installed():
         ensure_installed()
         return {"error": "Voice is still installing — try again in a moment."}
@@ -284,9 +376,6 @@ def transcribe(audio: bytes, filename: str = "audio.webm", task: str = "") -> di
         if _WORKER["error"]:
             return {"error": "Voice model failed to load: " + _WORKER["error"]}
         return {"error": "Voice model is still loading (first-time model download) — try again shortly."}
-    task = (task or settings.get("voice_task") or "translate").lower()
-    if task not in ("translate", "transcribe"):
-        task = "translate"
     suffix = os.path.splitext(filename)[1] or ".webm"
     tmp = None
     try:
