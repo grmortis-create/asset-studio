@@ -1176,15 +1176,36 @@ def run(path: str) -> dict:
     return {"ok": True, "action": "ran", "ext": ext}
 
 
+# Folders that are never somebody's project, and opening one as a workspace only ever goes wrong.
+_NEVER_OPEN = {"windows", "winnt", "program files", "program files (x86)", "programdata",
+               "$recycle.bin", "system volume information", "recovery", "perflogs", "$windows.~ws"}
+
+
+def openable(p: Path) -> bool:
+    """May this folder be opened as a workspace?
+
+    Anything the person names, on any drive. A project moved to `E:\\claude\\…` is still their
+    project, and the old rule — home, Downloads, Desktop, Documents, or beside an open project —
+    answered that with "location not allowed" and nothing else to try.
+
+    Two things are still refused, because neither is ever a project: a drive root (opening `C:\\`
+    means walking the whole machine) and Windows' own folders.
+    """
+    parts = [x.strip("\\/").lower() for x in p.parts]
+    if len(parts) <= 1:
+        return False
+    return not any(seg in _NEVER_OPEN for seg in parts)
+
+
 def add_root(path: str) -> dict:
-    """Open an existing folder in the workspace (persist it as a root so it's
-    browsable/editable). Gated to standard base dirs / project siblings."""
+    """Open an existing folder in the workspace (persist it as a root so it's browsable/editable)."""
     p = Path(path).resolve()
     if not p.exists() or not p.is_dir():
         raise FileNotFoundError(str(p))
-    if not (_within(p, _project_roots()) or _within(p, _create_bases())):
-        raise PermissionError("location not allowed — open a folder inside your home / Downloads / "
-                              "Desktop / Documents, or next to an existing project")
+    # The old allowances stay, so nothing that opened before stops opening.
+    if not (openable(p) or _within(p, _project_roots()) or _within(p, _create_bases())):
+        raise PermissionError("that folder cannot be opened as a workspace — it is a drive root or "
+                              "one of Windows' own folders. Open the project folder itself.")
     sp = str(p)
     cur = list(settings.get("workspace_roots") or [])
     if sp not in cur:
