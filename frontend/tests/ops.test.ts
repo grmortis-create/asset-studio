@@ -420,7 +420,25 @@ function plane(n = 4, size = 2): { pos: Float32Array; idx: Uint32Array } {
 // no browser. What is checked is the promise the whole editor rests on — a key written in the
 // editor is the key a game finds, and a sidecar applied by the game does what the editor showed.
 import { applyEdits, makeOps, sceneReport, stableKeys } from "../src/components/engine/edit/ops";
-const THREE: any = await import(new URL("../enginetest/three.module.js", import.meta.url).href);
+// A three.js build, from wherever this machine has one. `data/` is NOT in the repository - it
+// holds settings, keys and copies of other people's projects - so a fresh checkout has only the
+// second candidate, which npm writes the moment `npm install` runs. Without this, `npm test`
+// failed on a clean clone with ERR_MODULE_NOT_FOUND and told nobody why.
+const { existsSync } = await import("node:fs");
+const { pathToFileURL } = await import("node:url");
+const threeAt = (): string => {
+  const here = new URL(".", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1");
+  for (const c of ["../enginetest/three.module.js",
+                   "../../frontend/node_modules/three/build/three.module.js",
+                   "../../node_modules/three/build/three.module.js"]) {
+    const abs = new URL(c, import.meta.url);
+    const file = decodeURIComponent(abs.pathname).replace(/^\/([A-Za-z]:)/, "$1");
+    if (existsSync(file)) return pathToFileURL(file).href;
+  }
+  throw new Error("no three.js build found near " + here
+    + " - run `npm install` in frontend/, which puts one in node_modules");
+};
+const THREE: any = await import(threeAt());
 {
   const T = THREE;
   const mk = (name: string) => { const m = new T.Mesh(new T.BoxGeometry(1, 1, 1), new T.MeshStandardMaterial()); m.name = name; return m; };
