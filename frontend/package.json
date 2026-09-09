@@ -6,7 +6,7 @@
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build && npm run build:ops",
+    "build": "tsc --noEmit && vite build && npm run build:ops && npm run build:assetopen",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "electron": "electron .",
@@ -16,7 +16,12 @@
     "build:ops": "esbuild src/components/engine/edit/ops.ts --bundle --format=esm --platform=browser --outfile=dist/forge-ops.js --log-level=warning",
     "test:model": "esbuild tests/model.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/model.test.mjs --log-level=warning && node ../data/tmp/model.test.mjs",
     "test:ops": "esbuild tests/ops.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/ops.test.mjs --log-level=warning && node ../data/tmp/ops.test.mjs",
-    "test": "npm run test:edit && npm run test:ops && npm run test:model"
+    "test": "npm run test:edit && npm run test:ops && npm run test:model && npm run test:open && npm run test:shading && npm run test:forgescript && npm run test:feedscroll",
+    "build:assetopen": "esbuild src/components/engine/edit/assetOpen.ts --bundle --format=esm --platform=browser --outfile=dist/asset-open.js --log-level=warning",
+    "test:open": "node tests/openasset.test.mjs",
+    "test:shading": "esbuild tests/shading.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/shading.test.mjs --log-level=warning && node ../data/tmp/shading.test.mjs",
+    "test:forgescript": "esbuild tests/forgescript.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/forgescript.test.mjs --log-level=warning && node ../data/tmp/forgescript.test.mjs",
+    "test:feedscroll": "esbuild tests/feedscroll.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/feedscroll.test.mjs --log-level=warning && node ../data/tmp/feedscroll.test.mjs"
   },
   "dependencies": {
     "@google/model-viewer": "^4.0.0",
@@ -35,6 +40,8 @@
     "@types/prismjs": "^1.26.6",
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.5",
+    "esbuild": "^0.25.12",
+    "three": "^0.183.2",
     "@vitejs/plugin-react": "^4.3.4",
     "autoprefixer": "^10.4.20",
     "concurrently": "^9.1.2",

@@ -604,22 +604,55 @@ def _forge_note() -> str:
         host = "127.0.0.1"
     base = f"http://{host}:{settings.get('port') or 8777}"
     return (
-        "FORGE — code that MAKES an asset, rendered in a lit studio, so you see what you built"
-        " before it ships. Numbers come back with the picture.\n"
+        "FORGE — build an asset in code, then look at it, move it and measure it in a lit studio."
+        " Blender's loop, for assets that are written instead of modelled.\n"
         f"  curl -s -X POST {base}/api/live/forge -H 'content-type: application/json'"
-        " -d '{\"project\":\"<absolute project path>\",\"js\":\"…add(thing)…\",\"views\":[\"3q\",\"front\"]}'"
-        " — auto-framed so it is never cropped, with triangle and material counts. `import()` works"
-        " inside it, so preview the game's real buildX() rather than a copy. three.js and PlayCanvas.\n"
-        "  Give every run a \"label\" (what it is: 'dino v3') and \"tags\" (its subject: character,"
-        " creature, building, prop, vehicle, environment, weapon, ui, effect), so the Engine window"
-        " shelves it where a person will look.\n"
-        "  READ `findings` FIRST — it says what the picture cannot. `ref` (set once, then remembered)"
-        " puts the TARGET in the sheet, so you compare instead of remembering. NOT CHECKED names parts"
-        " under 24px: a view frames the WHOLE subject, so a claw lands on twelve pixels and no look"
-        " can judge it — feed those names back as `focus` to frame that part alone. STANCE says what"
-        " touches the ground. \"variants\":[{…params}] renders versions side by side, \"turntable\":8"
-        " judges form, \"passes\":[\"silhouette\",\"wireframe\",\"faces\"] are Blender's overlays.\n"
-        "  It shares the one headless Chrome with the review and the live link — never start your own."
+        " -d '{\"project\":\"<absolute project path>\",\"js\":\"…add(thing)…\",\"views\":[\"3q\"]}'"
+        " — `import()` works inside js, so preview the game's real buildX(), not a copy."
+        " three.js and PlayCanvas.\n"
+        "  1. AIM. POST /api/live/aim, same project and js: 36 angles swept, every silhouette"
+        " scored against your reference, the best angle and where your proportions differ returned"
+        " AS NUMBERS — no image, no image tokens. Set the target once with \"ref\":\"<image"
+        " path>\"; it is remembered. Never judge a render against a picture taken from another"
+        " angle.\n"
+        "  2. MEASURE. \"numbers\":true on /forge — findings, every part's size in pixels, what"
+        " touches the ground, how many surfaces the body is, the nodes you can move, and no sheet."
+        " Hundreds of tokens instead of thousands. Do it after every edit. With a \"ref\" you also"
+        " get, free, at the top of `findings`: `score.overlap` (how much of the reference's OUTLINE"
+        " you cover), `placement.parts` (where each named part landed, 0..1 with y down — the"
+        " reference panel is ruled the same, so read the target off it and subtract), and SINCE"
+        " YOUR LAST SHOT, which names what moved or vanished under the same \"label\". An outline"
+        " cannot see inside itself, so that last line is the only one that catches a detail you"
+        " broke by accident.\n"
+        "  3. LOOK when the numbers stop moving. \"views\" takes a preset (3q front back side"
+        " left top bottom low hero back3q) or any angle of your own — \"az=35,el=12\", with"
+        " \"zoom=2\" to fill twice the panel. \"focus\":[\"claw\"] frames ONE part, so a 12px"
+        " detail becomes 500. Also \"passes\":[\"silhouette\",\"wireframe\",\"faces\"],"
+        " \"turntable\":8, \"variants\":[{…}].\n"
+        # THE HABIT THIS EXISTS TO BREAK: judging a whole asset from one angle, because a second
+        # angle used to cost a second build. It costs 0.34s now, and an agent will only take the
+        # other angles if it is told they are nearly free.
+        "  3b. WALK ROUND IT. What you built STAYS on the bench: POST /api/live/look takes the"
+        " same \"views\"/\"focus\"/\"turntable\"/\"edits\"/\"ref\" with no js and no rebuild."
+        " Measured on one chest — build 3.0s, four more angles 0.6s, an orbit 0.34s, one part"
+        " framed 0.19s. \"orbit\":[40,15] turns 40 further round and lifts 15 from where you are;"
+        " every answer carries \"at\". Judging a whole asset from one angle now costs MORE than"
+        " not.\n"
+        "  4. MOVE IT, no rebuild: \"edits\":[{\"target\":\"wing\",\"rotate\":[0,-20,0]},"
+        "{\"target\":\"head\",\"move\":[0,0.1,0]},{\"target\":\"tail\",\"scale\":1.2},"
+        "{\"target\":\"backSpike\",\"visible\":false}] — grabbed by name, children come with"
+        " it. The transforms come back; write the ones you keep into your builder, because nothing"
+        " is saved for you.\n"
+        "  READ `findings` FIRST. NOT CHECKED names the parts too small to have been judged."
+        " BUILD counts your surfaces and the ones that interpenetrate — nothing is forbidden, but"
+        " one soft skin is usually one implicit surface or a weld, and that is decided early or"
+        " patched seam by seam.\n"
+        "  \"clear\":false ADDS to the bench instead of replacing it, so an asset can be built a"
+        " part at a time and looked at as it grows — and the Engine window follows the bench live,"
+        " so a person watches it happen instead of seeing it arrive finished.\n"
+        "  Label every run, and \"tags\" its subject (character, creature, building, prop,"
+        " vehicle, environment, weapon, ui, effect), so the Engine window shelves it where a"
+        " person will look. One shared headless Chrome — never start your own."
     )
 
 
@@ -878,20 +911,128 @@ def _blender_kiln_note() -> str:
     `blender` MCP server is registered with the CLI. Announcing a skill Claude cannot drive is
     worse than silence: it plans around tools that will not resolve and fails mid-task.
     """
+    if not _kiln_skill():
+        # The skill is a separate download, not part of the Studio. Announcing a pipeline whose
+        # instructions are not on the machine sends the agent after a skill that will never
+        # resolve, so say the one useful thing instead.
+        return (
+            "BLENDER-KILN: the `kiln` skill is switched on but is NOT installed on this PC. "
+            "Install it into ~/.claude/skills/blender-kiln, or turn the switch off in "
+            "Settings -> Planning & review. Until then use the forge and gltf-transform for 3D "
+            "work, and say the kiln is unavailable rather than pretending it ran."
+        )
     return (
         "BLENDER-KILN is installed (skill name: `kiln`) — a 3D asset pipeline: brief, source, "
         "import, cleanup, texture, optimize, export GLB. Reach for it for 3D asset production, "
         "not for ordinary code work.\n"
-        "What is already on THIS machine — prefer these over the skill's cloud defaults:\n"
-        "  - Hunyuan3D locally through ComfyUI (shape: hunyuan3d-dit-v2-1-fp16.ckpt via "
-        "Hy3D_2_1SimpleMeshGen; texture: hunyuan3d-paint-v2-0-turbo). Do NOT fall back to a "
-        "HuggingFace Space and do NOT re-download weights.\n"
-        "  - gltf-transform CLI for decimation and web-shrinking. gltfpack is NOT installed.\n"
-        "  - Blender 5.2 under 'C:/Program Files/Blender Foundation'.\n"
+        "What is on THIS machine, checked just now — prefer these over the skill's cloud "
+        "defaults, and do not plan around the ones marked missing:\n"
+        + "".join("  - %s\n" % line for line in _kiln_facts()) +
         "The mcp__blender__* tools only exist while Blender is open with the MCP addon on :9876. "
         "Check before you plan around them; if they are missing, say so and use the Bash/"
         "gltf-transform path instead of pretending the pipeline ran."
     )
+
+
+_KILN_TTL = 120.0
+_kiln_cache: tuple = (0.0, [])
+
+
+def _kiln_skill() -> bool:
+    """Is the kiln skill on this PC? It is a separate download, not part of the Studio."""
+    try:
+        return (Path.home() / ".claude" / "skills" / "blender-kiln" / "SKILL.md").is_file()
+    except OSError:
+        return False
+
+
+def _blender_exe() -> str:
+    """Blender, wherever this PC put it. Settings first, then PATH, then the usual folders."""
+    want = ((settings.get("tools") or {}).get("blender_path") or "blender").strip()
+    if want and Path(want).is_file():
+        return want
+    found = shutil.which(want or "blender")
+    if found:
+        return found
+    best = ""
+    for base in ("C:/Program Files/Blender Foundation", "C:/Program Files (x86)/Blender Foundation",
+                 str(Path.home() / "Applications"), "/Applications", "/usr/share/blender"):
+        try:
+            d = Path(base)
+            if not d.is_dir():
+                continue
+            for sub in sorted(d.iterdir(), reverse=True):     # newest version folder first
+                exe = sub / ("blender.exe" if os.name == "nt" else "blender")
+                if exe.is_file():
+                    best = str(exe)
+                    break
+        except OSError:
+            continue
+        if best:
+            break
+    return best
+
+
+def _hunyuan_models() -> list:
+    """Hunyuan3D weights sitting in the local ComfyUI, by file name. Empty means: not downloaded."""
+    try:
+        from .services import _detect_comfyui
+        _cmd, where = _detect_comfyui(None)
+    except Exception:
+        where = ""
+    if not where:
+        return []
+    out = []
+    try:
+        models = Path(where) / "models"
+        for sub in ("checkpoints", "diffusion_models", "unet", "diffusers"):
+            d = models / sub
+            if not d.is_dir():
+                continue
+            for f in d.iterdir():
+                if "hunyuan3d" in f.name.lower():
+                    out.append(f.name)
+    except OSError:
+        pass
+    return sorted(set(out))[:4]
+
+
+def _kiln_facts() -> list:
+    """One line per backend, saying what is here rather than what was here when this was written.
+
+    THE NOTE USED TO ASSERT ALL THREE. It named a Blender version, a CLI and two checkpoint files
+    that happened to be on the machine it was written on, and every agent on every other machine
+    was told the same thing. A tool that is announced and then absent is worse than one that was
+    never mentioned: the plan is already built around it by the time it fails.
+    """
+    global _kiln_cache
+    now = time.time()
+    if _kiln_cache[1] and now - _kiln_cache[0] < _KILN_TTL:
+        return _kiln_cache[1]
+    out = []
+
+    weights = _hunyuan_models()
+    if weights:
+        out.append("Hunyuan3D locally through ComfyUI (%s). Do NOT fall back to a HuggingFace "
+                   "Space and do NOT re-download weights." % ", ".join(weights))
+    else:
+        out.append("Hunyuan3D weights: NOT on this PC. Local image-to-3D needs ComfyUI with the "
+                   "Hunyuan3D models installed — say so rather than downloading gigabytes.")
+
+    gltf = ((settings.get("tools") or {}).get("gltf_transform_cmd") or "gltf-transform").strip()
+    if shutil.which(gltf):
+        out.append("gltf-transform CLI for decimation and web-shrinking (`%s`)." % gltf)
+    else:
+        out.append("gltf-transform: NOT installed (`npm i -g @gltf-transform/cli` adds it).")
+    if shutil.which("gltfpack"):
+        out.append("gltfpack is installed.")
+
+    exe = _blender_exe()
+    out.append(("Blender at '%s'." % exe) if exe
+               else "Blender: NOT found on this PC, so the mcp__blender__* half cannot run.")
+
+    _kiln_cache = (now, out)
+    return out
 
 
 def _web_note() -> str:
@@ -2932,6 +3073,25 @@ def _btw_sweep_once() -> None:
                 pass
 
 
+def _note_sig() -> tuple:
+    """Every setting that decides WHICH notes go into the appended system prompt.
+
+    The rule, and the reason this is a list rather than a hash of the prompt: the appended prompt
+    is fixed for the life of the CLI process, so a switch that changes it has to respawn the
+    session or it does nothing until something else happens to respawn. Turning the forge off, for
+    instance, stopped the endpoint at once — but a session already running still carried the
+    paragraph telling it the forge existed, so it would try, be refused, and waste a call.
+
+    The prompt is NOT hashed, deliberately. The phases note carries the live phase list, which
+    changes several times a minute; hashing it would respawn the session constantly. What is
+    stable is the set of switches, so that is what is compared.
+    """
+    keys = ("cc_forge", "cc_live", "cc_ops", "cc_review", "cc_graphify", "cc_web_tools",
+            "cc_phases", "cc_memory", "cc_blender_kiln", "cc_fable_efficient",
+            "studio_tools_prompt")
+    return tuple(bool(settings.get(k, True)) for k in keys)
+
+
 def _send_streaming(project_id: str, message: str, cwd: str, model: str,
                     permission_mode: str, fork: bool, effort: str, exe: str,
                     new_session: bool, session: str, newest_session: Optional[str]) -> dict:
@@ -2942,7 +3102,9 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
                 (settings.get("cc_output_style") or "").strip(),
                 # fast mode is read from the settings file at startup, so the same applies:
                 # without this the toggle would appear to do nothing until something else respawned
-                bool(settings.get("cc_fast_mode")))
+                bool(settings.get("cc_fast_mode")),
+                # ...and so does every switch that adds or removes a note.
+                _note_sig())
     # /compact INTERRUPTS THE TURN, AND A BACKGROUND AGENT DOES NOT SURVIVE THAT.
     #
     # Compaction is not a quiet bookkeeping step: the CLI stops what it is doing to make room.

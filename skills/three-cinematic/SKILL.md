@@ -198,7 +198,7 @@ mat.onBeforeCompile = (sh) => {
 
 After the pass, **screenshot the real game and judge it** — don't trust "it runs":
 
-- In Asset Studio projects: `python "C:\Users\Administrator\Downloads\STUDIO\backend\asset_studio\tools\browse.py" http://localhost:PORT --out shot.png --wait 2500 --console` — then READ the image and check: Does it have depth (fog)? Are objects grounded (shadows)? Is there one palette? Does anything glow? Any console errors?
+- In Asset Studio projects: `python "<STUDIO>\backend\asset_studio\tools\browse.py" http://localhost:PORT --out shot.png --wait 2500 --console` (`<STUDIO>` is wherever the Asset Studio folder sits on this PC) — then READ the image and check: Does it have depth (fog)? Are objects grounded (shadows)? Is there one palette? Does anything glow? Any console errors?
 - Iterate: one change per screenshot. Typical fixes, in likelihood order: fog missing/wrong color →
   exposure too low → shadows absent on ground → colors clashing → everything same roughness.
 
