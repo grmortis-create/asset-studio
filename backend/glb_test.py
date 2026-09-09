@@ -94,5 +94,36 @@ check("...bound to the Studio's own three, not to a 404", engine.STUDIO_THREE in
 check("its helpers are served too", bool(engine.loader_source(B, "SkeletonUtils.js")))
 check("and nothing else is", engine.loader_source(B, "../../../secrets.js") is None)
 
+print("\nWhat the workspace says a model IS")
+# THE CONTRACT THE EDITOR READS. A .glb has no text, and `read_file` correctly returns none. The
+# Engine window used to default that missing field to "" and open an editor over the emptiness --
+# the file named in the header, nothing in the viewport, and "the asset did not build" as the only
+# word on the subject. The window's half of this is held in frontend/tests/openmodel.test.ts.
+from asset_studio import workspace as _ws  # noqa: E402
+
+_M = _TMP / "says-model"
+_M.mkdir(parents=True, exist_ok=True)
+# read_file refuses a path outside every open folder, and a temp dir is outside all of them. What
+# is under test here is how a file is CLASSIFIED, not who may look at it, so the gate is told the
+# truth about this one directory and put back afterwards.
+_was = _ws._browse_roots
+_ws._browse_roots = lambda fresh=False: [_M.resolve()]
+try:
+    _glb = _M / "thing.glb"
+    _glb.write_bytes(b"glTF" + bytes(16))
+    _txt = _M / "thing.js"
+    _txt.write_text("export const build = () => null;\n", encoding="utf-8")
+
+    _r = _ws.read_file(str(_glb))
+    check("a .glb is a model", _r.get("kind") == "model", _r.get("kind"))
+    check("...and carries no text at all", "text" not in _r, sorted(_r))
+    check("...but says how big it is", _r.get("size", 0) > 0, _r.get("size"))
+
+    _r2 = _ws.read_file(str(_txt))
+    check("a source file still comes back as text", _r2.get("kind") == "text", _r2.get("kind"))
+    check("...with the text in it", _r2.get("text", "").startswith("export const build"))
+finally:
+    _ws._browse_roots = _was
+
 print("\n  %d passed, %d failed, %d skipped" % (ok, fail, skip))
 raise SystemExit(0 if not fail else 2)

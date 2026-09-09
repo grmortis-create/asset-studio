@@ -260,6 +260,11 @@ export const api = {
   /** A model file with its compression already taken out, so anything can open it. */
   engineModelUrl: (project: string, file: string) =>
     `/api/engine/model?project=${encodeURIComponent(project)}&file=${encodeURIComponent(file)}`,
+  /** The same file addressed by its ABSOLUTE path, for the times the project is not known — the
+   *  file picker and the `?edit=` deep link both hand over a path and nothing else, and the
+   *  window may be showing every project at once. Same decompression, same headers. */
+  engineModelPath: (path: string) =>
+    `/api/engine/model?project=&path=${encodeURIComponent(path)}`,
   engineSheetUrl: (path: string) => `/api/engine/sheet?path=${encodeURIComponent(path)}`,
   engineModuleUrl: (project: string, engineKind = "") =>
     `/api/engine/module?project=${encodeURIComponent(project)}&engine_kind=${encodeURIComponent(engineKind)}`,

@@ -121,10 +121,9 @@ export function wrapForgeScript(code: string, threeUrl: string): string {
     // instead of the other. They arrive on the context the editor passes; outside the editor
     // there is no context, and a name that cannot work says WHICH name and why rather than
     // failing as a ReferenceError that explains nothing.
-    "  const __rawc = __c, __argn = arguments.length;",
     "  __c = __c || {};",
     "  const __need = (n) => async () => {",
-    "    throw new Error(n + '() needs the editor. It was given: ' + (__c && typeof __c === 'object' ? (Object.keys(__c).join(',') || 'an empty object') + ' [args=' + __argn + ' raw=' + (typeof __rawc) + ']' : String(typeof __c)));",
+    "    throw new Error(n + '() needs the editor: it is only available when the Studio runs this');",
     "  };",
     "  const loadGLB = __c.loadGLB || __need('loadGLB');",
     "  const buildAsset = __c.buildAsset || __need('buildAsset');",

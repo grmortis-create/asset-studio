@@ -40,6 +40,22 @@ interface BenchState {
 }
 
 const RESTART = "Restart the backend to use this — the engine endpoints are newer than the running process.";
+
+/**
+ * THE STUDIO'S OWN THREE, LAST, ON EVERY LIST.
+ *
+ * The editor's viewport is three whatever the game is built with. Half the games here are
+ * PlayCanvas, Phaser or Pixi and have no three anywhere, so every URL found beside the project
+ * 404s, `loadEngine` throws, and opening a .glb ends in a paragraph about node_modules — for a
+ * file that needs nothing from the game at all.
+ *
+ * Last, so a three.js game still gets its OWN build: a mesh made by one copy of three does not
+ * belong in a scene held by another, and that failure is silent.
+ */
+function withStudioThree(urls: string[]): string[] {
+  const own = "/vendor/three/three.module.js";
+  return urls.includes(own) ? urls : [...urls, own];
+}
 const is404 = (e: any) => /\b404\b/.test(String(e?.message || ""));
 const slug = (s: string) => (s || "").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
 /** How long a generation made while this window was open stays marked as news. */
@@ -56,6 +72,22 @@ function projectOf(g: { project: string; project_name: string }, projects: Engin
   const s = slug(g.project_name);
   if (!s) return undefined;
   return projects.find((p) => slug(p.name) === s || (!!p.sub && slug(p.sub) === s));
+}
+
+/**
+ * THE THREE LINES THAT OPEN A MODEL FILE.
+ *
+ * A .glb can be reached three ways — a card in the Library, a row in the file picker, a
+ * `?edit=` link — and each of them used to hold its own idea of what opening one means. One of
+ * the three wrote nothing at all. So it is written once, here.
+ *
+ * The Studio serves the file with its compression already taken out, and the editor loads it with
+ * a loader bound to the same three the viewport uses. From there it is an ordinary object.
+ */
+function modelCode(name: string, file: string, url: string): string {
+  return `// ${name} — ${file}\n`
+    + `const obj = await loadGLB(${JSON.stringify(url)});\n`
+    + `if (!obj) throw new Error("the model loaded but held no scene");\nadd(obj);\n`;
 }
 
 export default function Engine() {
@@ -136,11 +168,9 @@ export default function Engine() {
     if (!p) return;
     const proj = q.get("project");
     if (proj) setSelProject(proj);
-    let dead = false;
-    api.wsFile(p)
-      .then((f) => { if (dead) return; setEditFile({ path: p, code: f.text || "" }); setMode("edit"); })
-      .catch(() => { /* a bad path leaves the picker to say so */ });
-    return () => { dead = true; };
+    // ONE WAY A PATH BECOMES AN EDITOR SOURCE. This read the file itself and defaulted its
+    // text to "", which is how a link to a .glb opened an editor over nothing at all.
+    openRef.current(p);
   }, []);
 
   // The settings themselves: fetched once, cached for the next boot, and fetched again whenever
@@ -156,6 +186,8 @@ export default function Engine() {
   }, []);
   useEffect(() => { try { localStorage.setItem("engine.lastMode", mode); } catch { /* ignore */ } }, [mode]);
 
+  // The deep-link effect runs once, on mount, and must not re-run when the opener is rebuilt.
+  const openRef = useRef<(p: string) => void>(() => {});
   const openedAt = useRef(Date.now() / 1000);
   /** Set once the first run has been picked; the window's first automatic pick must not change the tab. */
   const picked = useRef(false);
@@ -196,10 +228,40 @@ export default function Engine() {
   const openInEditor = useCallback(async (p: string) => {
     try {
       const f = await api.wsFile(p);
-      setEditFile({ path: p, code: f.text || "" });
+      // A MODEL IS NOT TEXT, AND `f.text || ""` MADE ONE LOOK LIKE EMPTY TEXT.
+      //
+      // `/api/workspace/file` answers a .glb with its kind and its size and no `text` field —
+      // correctly, because there is no text in it. Defaulting that to "" opened the editor on an
+      // empty source: the header named the file, the viewport stayed empty, and the only thing on
+      // screen was "the asset did not build". That is every report of a model opening to nothing.
+      // A model is opened the way the Library's own button opens one instead.
+      const name = p.replace(/\\/g, "/").split("/").pop() || p;
+      if (f.kind === "model") {
+        setEditFile({
+          path: p,
+          // A synthetic index row. The editor reads `model` off it to know that this IS a model,
+          // and a model belongs to NO engine: it loads into the editor's own three whatever the
+          // game around it happens to be built with.
+          asset: { id: p, name, type: "model", model: "", file: name, path: p, line: 0,
+                   export: "", table: "", key: "", index: -1, engine: "", subject: "other",
+                   tags: [], size: f.size || 0, mtime: f.mtime || 0 },
+          // `convert` means it is not glTF at all — an .obj or an .stl — and only the
+          // workspace endpoint can turn one into something a loader reads.
+          code: modelCode(name, name, f.convert ? api.wsModel(p) : api.engineModelPath(p)),
+        });
+        setMode("edit");
+        return;
+      }
+      if (typeof f.text !== "string") {
+        // Name the file and say what it is, rather than opening an empty editor over it.
+        setApiErr(`${name} has nothing to edit — the workspace reads it as ${f.kind}.`);
+        return;
+      }
+      setEditFile({ path: p, code: f.text });
       setMode("edit");
     } catch (e) { fail(e, "the file"); }
   }, [fail]);
+  openRef.current = openInEditor;
 
   // ONE ENTRY OF THE LIBRARY, BUILT AND LOOKED AT — not the file that happens to contain it.
   //
@@ -236,9 +298,7 @@ export default function Engine() {
       setEditFile({
         path: a.path,
         asset: a,
-        code: `// ${a.name} — ${modelFile}\n`
-          + `const obj = await loadGLB(${JSON.stringify(url)});\n`
-          + `if (!obj) throw new Error("the model loaded but held no scene");\nadd(obj);\n`,
+        code: modelCode(a.name, modelFile, url),
       });
       setMode("edit");
       return;
@@ -530,14 +590,7 @@ export default function Engine() {
     // Vite rewrites three's `./three.core.js` to a URL on its own origin, which is why a running
     // dev server can serve a split build that the backend endpoint cannot.
     if (genDev && k) urls.push(`${genDev.replace(/\/+$/, "")}/node_modules/${MODULE_FILES[k]}`);
-    // THE STUDIO'S OWN THREE, LAST. Half the games here are PlayCanvas, Phaser or Pixi and have
-    // no three anywhere; for those every URL above 404s, `loadEngine` throws, and a .glb opened
-    // to an empty grid with no error a person could read. A model is a FILE - showing one in the
-    // editor's viewport shares nothing with the game - so the project's three is a preference
-    // here, not a requirement. Tried last, so a three game still gets its own and a mesh the
-    // loader builds still joins the scene the viewport is already showing.
-    if (k !== "playcanvas") urls.push("/vendor/three/three.module.js");
-    return urls;
+    return k === "playcanvas" ? urls : withStudioThree(urls);
   }, [gen, projects, genDev]);
 
   // What the Edit tab is pointed at. A source FILE wins over the last recorded run, because only
@@ -555,7 +608,7 @@ export default function Engine() {
       for (const q of projects) if (q.module === "three" || /three/i.test(q.engine)) { const u = api.engineModuleUrl(q.path, "three"); if (!urls.includes(u)) urls.push(u); break; }
       return {
         kind: "live", code: "", path: "", project: liveProject, label: name + " · live",
-        devUrl: p?.dev_url || "", moduleUrls: urls, engine: "three",
+        devUrl: p?.dev_url || "", moduleUrls: withStudioThree(urls), engine: "three",
       };
     }
     if (editFile) {
@@ -595,6 +648,9 @@ export default function Engine() {
       if (pcProject) pcUrls.push(api.engineModuleUrl(pcProject.path, "playcanvas"));
       for (const p of projects) if (isPc(p) && p !== pcProject) { pcUrls.push(api.engineModuleUrl(p.path, "playcanvas")); break; }
       for (const u of pcUrls) if (!urls.includes(u)) urls.push(u);
+      // AND THE STUDIO'S OWN, LAST. This is the list a .glb in a PlayCanvas game arrives on, and
+      // without it the model reached the editor and then stopped on "could not load the project's
+      // own engine" — true of the GAME, and nothing to do with the file being opened.
       // ONE ROW OF THE ASSET INDEX runs the way a recorded run does: it is a snippet that CALLS
       // the game's code, not the game's code. Imported as a module it would run its top-level
       // await at import time and then export nothing to build with — which is exactly what
@@ -602,7 +658,7 @@ export default function Engine() {
       return {
         kind: asset ? "asset" : "file", code: editFile.code, path: editFile.path, project: proj,
         label: asset ? asset.name : editFile.path.replace(/\\/g, "/").split("/").pop() || editFile.path,
-        devUrl: owner?.dev_url || detail?.dev_url || "", moduleUrls: urls,
+        devUrl: owner?.dev_url || detail?.dev_url || "", moduleUrls: withStudioThree(urls),
         // A MODEL IS NEITHER ENGINE'S. `loadGLB` returns a three object, and in a PlayCanvas
         // project this said "playcanvas" for it too - so the editor built it in a hidden
         // PlayCanvas studio, which cannot run loadGLB at all and cannot hold what it returns.

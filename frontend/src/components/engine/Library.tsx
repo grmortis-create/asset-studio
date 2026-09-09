@@ -56,6 +56,17 @@ function joinUnder(root: string, rel: string): string {
   return r + "/" + String(rel || "").replace(/^[\\/]+/, "");
 }
 
+/**
+ * Can the Edit tab open this row itself?
+ *
+ * A model can: the Studio serves it decompressed and the editor loads it with a loader bound to
+ * its own three. It was left out of this test, so a .glb went to `onOpenFile` instead — which
+ * asked for the TEXT of a binary file, got none, and opened the editor on an empty string.
+ */
+function openable(a: LibraryAsset): boolean {
+  return a.type === "code" || a.type === "spec" || a.type === "model" || !!a.model;
+}
+
 export function Library({ project, game = "", onOpenFile, onOpenAsset }: Props) {
   const [items, setItems] = useState<LibraryAsset[]>([]);
   const [byType, setByType] = useState<Record<string, number>>({});
@@ -225,7 +236,7 @@ export function Library({ project, game = "", onOpenFile, onOpenAsset }: Props) 
                 {g.items.map((a) => {
                   const active = sel?.id === a.id;
                   return (
-                    <button key={a.id} onClick={() => setSel(a)} onDoubleClick={() => ((a.type === "code" || a.type === "spec") && onOpenAsset ? onOpenAsset(a) : onOpenFile(a.path))}
+                    <button key={a.id} onClick={() => setSel(a)} onDoubleClick={() => (onOpenAsset && openable(a) ? onOpenAsset(a) : onOpenFile(a.path))}
                       title={`${a.name}\n${a.file}${a.line ? ":" + a.line : ""}\n${a.subject}`}
                       className={cls("w-36 text-left rounded-lg border bg-panel2 overflow-hidden transition-colors",
                         active ? "border-brand ring-1 ring-brand/50" : "border-line hover:border-muted/60")}>
@@ -298,17 +309,21 @@ export function Library({ project, game = "", onOpenFile, onOpenAsset }: Props) 
           </div>
 
           <div className="flex flex-wrap gap-2">
-            {(sel.type === "code" || sel.type === "spec") && (
+            {openable(sel) && (
               <>
                 {onOpenAsset && (
                   <button onClick={() => onOpenAsset(sel)} className="btn btn-sm inline-flex items-center gap-1.5"
-                    title="Build THIS one in the Edit tab and look at it — not the file that declares it">
-                    <Box size={12} /> Build it
+                    title={sel.type === "model"
+                      ? "Open it in the Edit tab: orbit it, move it, and put things beside it"
+                      : "Build THIS one in the Edit tab and look at it — not the file that declares it"}>
+                    <Box size={12} /> {sel.type === "model" ? "Open it" : "Build it"}
                   </button>
                 )}
-                <button onClick={() => onOpenFile(sel.path)} className="btn btn-sm inline-flex items-center gap-1.5" title="Open the file it is declared in">
-                  <ExternalLink size={12} /> Open the file
-                </button>
+                {sel.type !== "model" && (
+                  <button onClick={() => onOpenFile(sel.path)} className="btn btn-sm inline-flex items-center gap-1.5" title="Open the file it is declared in">
+                    <ExternalLink size={12} /> Open the file
+                  </button>
+                )}
               </>
             )}
             <button onClick={() => api.wsReveal(sel.path).catch(() => {})} className="btn btn-sm inline-flex items-center gap-1.5" title="Show the file in its folder">
