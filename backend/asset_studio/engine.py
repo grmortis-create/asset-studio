@@ -739,6 +739,24 @@ def module_source(project: str, engine_kind: str = "", file: str = "") -> Option
     return out, "text/javascript"
 
 
+# The Studio's own three, copied into the bundle by `npm run build:three`. It is what a project
+# with no three of its own gets, so a PlayCanvas or Phaser game can still open a .glb.
+STUDIO_THREE = "/vendor/three/three.module.js"
+
+
+def three_url(project: str) -> str:
+    """The three the editor should run for this project: its own if it has one, ours if not.
+
+    ONE RULE, used by the loader below and by the viewport in the window, because a GLTFLoader
+    bound to one copy of three and a viewport running another produces meshes the scene refuses —
+    the exact failure the `from 'three'` rewrite exists to prevent.
+    """
+    from urllib.parse import quote
+    if module_path(project, "three") is not None:
+        return "/api/engine/module?project=%s&engine_kind=three" % quote(str(project), safe="")
+    return STUDIO_THREE
+
+
 VENDOR = Path(__file__).resolve().parent / "vendor"
 # The three files a glTF loader is: the loader, and the two helpers it imports. Vendored rather
 # than looked for, because half these games do not install three at all — they drop a single
@@ -764,7 +782,10 @@ def loader_source(project: str, name: str = "GLTFLoader.js") -> Optional[tuple]:
         return None
     from urllib.parse import quote
     proj = quote(str(project), safe="")
-    three = "/api/engine/module?project=%s&engine_kind=three" % proj
+    # The project's own three when it HAS one — a mesh the loader builds then joins the same scene
+    # the viewport is already showing. The Studio's own when it does not, which is what makes a
+    # .glb open at all in a PlayCanvas, Phaser or Pixi game.
+    three = three_url(project)
     out = _BARE_THREE.sub(lambda m: "%s%s%s%s" % (m.group(1), m.group(2), three, m.group(2)), text)
 
     def sibling(m):

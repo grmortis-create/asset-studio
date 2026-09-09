@@ -57,14 +57,42 @@ else:
 check("nothing outside the project can be asked for",
       glb.resolve(B, "../../../Windows/System32/drivers/etc/hosts") is None)
 
-print("\nA loader bound to the project's own three")
-t, media = engine.loader_source(B)
-import re
+# THE TWO KINDS OF PROJECT, both built here so this holds on any machine. A game that ships three
+# must get ITS three — a mesh the loader builds then joins the same scene the viewport is already
+# showing, and a second copy would produce meshes that scene refuses. A game that has none must
+# still be able to open a .glb, because a model is a FILE and showing one shares nothing with the
+# game. Getting this backwards is what drew an empty grid for every PlayCanvas project.
+import re                                            # noqa: E402
+import tempfile                                      # noqa: E402
+
+_TMP = Path(tempfile.mkdtemp(prefix="studio-three-"))
+HAS3 = _TMP / "has-three"
+NO3 = _TMP / "no-three"
+(HAS3 / "node_modules" / "three" / "build").mkdir(parents=True, exist_ok=True)
+(HAS3 / "node_modules" / "three" / "build" / "three.module.js").write_text(
+    "export const Group = 1;\n", encoding="utf-8")
+NO3.mkdir(parents=True, exist_ok=True)
+
+print("\nWhich three a project gets")
+check("a project that ships three gets its own",
+      engine.three_url(str(HAS3)).startswith("/api/engine/module"), engine.three_url(str(HAS3)))
+check("a project with none gets the Studio's",
+      engine.three_url(str(NO3)) == engine.STUDIO_THREE, engine.three_url(str(NO3)))
+
+print("\nA loader bound to whichever three the viewport will run")
+t, media = engine.loader_source(str(HAS3))
 check("the loader is served", len(t) > 50_000 and media == "text/javascript", len(t))
 check("...with no bare `three` import left", not re.search(r"from\s*['\"]three['\"]", t))
 check("...pointing at this project's engine", "/api/engine/module?project=" in t)
 check("...and its own two helpers coming back here", t.count("/api/engine/loader?project=") >= 2)
+
+t2, _ = engine.loader_source(str(NO3))
+check("a project with no three still gets a working loader", len(t2) > 50_000, len(t2))
+check("...with no bare `three` left to fail on", not re.search(r"from\s*['\"]three['\"]", t2))
+check("...bound to the Studio's own three, not to a 404", engine.STUDIO_THREE in t2)
+
 check("its helpers are served too", bool(engine.loader_source(B, "SkeletonUtils.js")))
 check("and nothing else is", engine.loader_source(B, "../../../secrets.js") is None)
+
 print("\n  %d passed, %d failed, %d skipped" % (ok, fail, skip))
 raise SystemExit(0 if not fail else 2)

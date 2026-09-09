@@ -530,6 +530,13 @@ export default function Engine() {
     // Vite rewrites three's `./three.core.js` to a URL on its own origin, which is why a running
     // dev server can serve a split build that the backend endpoint cannot.
     if (genDev && k) urls.push(`${genDev.replace(/\/+$/, "")}/node_modules/${MODULE_FILES[k]}`);
+    // THE STUDIO'S OWN THREE, LAST. Half the games here are PlayCanvas, Phaser or Pixi and have
+    // no three anywhere; for those every URL above 404s, `loadEngine` throws, and a .glb opened
+    // to an empty grid with no error a person could read. A model is a FILE - showing one in the
+    // editor's viewport shares nothing with the game - so the project's three is a preference
+    // here, not a requirement. Tried last, so a three game still gets its own and a mesh the
+    // loader builds still joins the scene the viewport is already showing.
+    if (k !== "playcanvas") urls.push("/vendor/three/three.module.js");
     return urls;
   }, [gen, projects, genDev]);
 
