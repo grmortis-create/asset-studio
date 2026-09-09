@@ -4,6 +4,7 @@ import {
   applySkin, applyTheme, getStoredProjectCli, getStoredSkin, getStoredTheme,
   SkinId, storeProjectCli, ThemeId,
 } from "../theme";
+import { getStoredDetail, storeDetail, type FeedDetail } from "../components/feedDetail";
 
 export type TabId =
   | "dashboard"
@@ -84,6 +85,12 @@ interface AppState {
   // Presentation only — it never touches the session, the transcript or the send path.
   skin: SkinId;
   setSkin: (s: SkinId) => void;
+
+  // HOW MUCH OF A COMMAND'S OUTPUT THE CHAT SHOWS. Not a look — the look decides the shape of
+  // a row, this decides how many rows there are. One choice for the whole studio, because it is
+  // about how you read rather than about which project you are in.
+  feedDetail: FeedDetail;
+  setFeedDetail: (d: FeedDetail) => void;
 
   // Workspaces that have switched themselves to the console look, whatever `skin` says.
   // A project can turn the look ON for itself; it cannot turn it off for a studio that is
@@ -219,6 +226,12 @@ export const useStore = create<AppState>((set, get) => ({
   setSkin: (s) => {
     applySkin(s);
     set({ skin: s });
+  },
+
+  feedDetail: getStoredDetail(),
+  setFeedDetail: (d) => {
+    storeDetail(d);
+    set({ feedDetail: d });
   },
 
   projectCli: getStoredProjectCli(),

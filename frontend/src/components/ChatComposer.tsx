@@ -24,6 +24,7 @@ import {
   Zap, Globe,} from "lucide-react";
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
+import { FEED_DETAILS, detailSummary } from "./feedDetail";
 import type { AgentInfo, ScheduledJob, SearchEntry, SlashCommand, WorkspaceRoot } from "../types";
 import { cls, pollWhileVisible } from "./ui";
 import { VoiceButton } from "./VoiceButton";
@@ -162,6 +163,8 @@ export function ChatComposer({
   const cli = cliLook ?? studioCli;
   const projectCli = useStore((s) => !!s.projectCli[projectId]);
   const setProjectCli = useStore((s) => s.setProjectCli);
+  const feedDetail = useStore((s) => s.feedDetail);
+  const setFeedDetail = useStore((s) => s.setFeedDetail);
 
   const [msg, setMsg] = useState("");
   const [sending, setSending] = useState(false);
@@ -877,6 +880,26 @@ export function ChatComposer({
               </span>
             </button>
           ))}
+          {/* HOW MUCH OF A COMMAND'S OUTPUT THIS CHAT SHOWS. Here because this is where the wall
+              of output is when it annoys you — Settings is for when you go looking on purpose.
+              One store field, so the two controls cannot disagree. */}
+          <div className="w-full rounded-md border border-line bg-panel2/40 px-2 py-1.5">
+            <div className="flex items-center gap-2">
+              <Terminal size={14} className="shrink-0 text-muted/60" />
+              <span className="text-xs font-medium">Command output</span>
+            </div>
+            <div className="mt-1.5 flex rounded-md border border-line overflow-hidden">
+              {FEED_DETAILS.map((d) => (
+                <button key={d.id} type="button" onClick={() => setFeedDetail(d.id)}
+                  title={d.hint}
+                  className={cls("flex-1 px-2 py-1 text-[11px] transition-colors",
+                    feedDetail === d.id ? "bg-brand-600 text-white" : "text-muted hover:bg-panel2")}>
+                  {d.label}
+                </button>
+              ))}
+            </div>
+            <p className="text-[10px] text-muted/70 leading-tight mt-1">{detailSummary(feedDetail)}</p>
+          </div>
           {/* set-once preferences, moved out of the input row so it stops feeling crowded */}
           <div className="flex items-center justify-between gap-2">
             <label className="label !mb-0">Voice language</label>

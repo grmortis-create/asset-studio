@@ -21,6 +21,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   SquareTerminal,
+  Terminal,
   Trash2,
   Wand2,
   Wrench,
@@ -28,6 +29,7 @@ import {
 import { api } from "../api/client";
 import { EnginePane } from "./SettingsEngine";
 import { settingSlug } from "../components/ui";
+import { FEED_DETAILS, detailSummary } from "../components/feedDetail";
 import AgentTerminal from "../components/AgentTerminal";
 import { LookSwitcher } from "../components/LookSwitcher";
 import { BarEditorBody } from "../components/StatusBar";
@@ -1263,6 +1265,8 @@ function AppearanceSection() {
   const theme = useStore((s) => s.theme);
   const setTheme = useStore((s) => s.setTheme);
   const skin = useStore((s) => s.skin);
+  const feedDetail = useStore((s) => s.feedDetail);
+  const setFeedDetail = useStore((s) => s.setFeedDetail);
   const showStatusBar = useStore((s) => s.showStatusBar);
   const setShowStatusBar = useStore((s) => s.setShowStatusBar);
   const [notifyDone, setNotifyDone] = useState(true);
@@ -1280,6 +1284,24 @@ function AppearanceSection() {
         can switch itself on from the chat box's settings menu (the ⚙ next to the model). The
         switcher is also at the bottom of the list on the left.
       </p>
+      {/* THE SAME STORE FIELD AS THE COMPOSER'S MENU. A write is untouched by all three: an
+          edit's diff is the work, a command's output is a note about the work. */}
+      <div className="max-w-md mb-4" data-setting={settingSlug("Command output")}>
+        <label className="label flex items-center gap-1.5"><Terminal size={12} /> Command output</label>
+        <div className="flex rounded-md border border-line overflow-hidden">
+          {FEED_DETAILS.map((d) => (
+            <button key={d.id} type="button" onClick={() => setFeedDetail(d.id)} title={d.hint}
+              className={cls("flex-1 px-3 py-1.5 text-xs transition-colors",
+                feedDetail === d.id ? "bg-brand-600 text-white" : "text-muted hover:bg-panel2")}>
+              {d.label}
+            </button>
+          ))}
+        </div>
+        <p className="text-[11px] text-muted mt-1.5 leading-snug">
+          {detailSummary(feedDetail)} A file write is the same in all three — an edit's diff is the
+          work, and only the note about the work is folded.
+        </p>
+      </div>
       <div className="max-w-xs">
         <label className="label flex items-center gap-1.5"><Palette size={12} /> Theme</label>
         <select className="input" value={theme} onChange={(e) => setTheme(e.target.value as any)}>
@@ -1818,6 +1840,9 @@ const FIND: Find[] = [
   { label: "Use the GPU", pane: "engine", also: "software rendering driver headless chrome", what: "Off renders in software: slower, but it works with no graphics driver." },
   { label: "Close the browser after", pane: "engine", also: "idle minutes memory chrome reap", what: "A browser nobody has used for this long is closed to free memory." },
   { label: "Tell subagents too", pane: "engine", also: "fan out review note tokens", what: "Whether every subagent also carries the visual-review note." },
+
+  { label: "Command output", pane: "general", also: "chat feed minimal normal full shell bash lines truncate show more verbose quiet",
+    what: "How much of what a command printed the chat shows: minimal, normal or full." },
 
   // Skills
   { label: "Skills", pane: "skills", also: "skill claude enable disable forge-director web-build-weight wand",

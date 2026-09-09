@@ -4,6 +4,7 @@ import { AlertTriangle, Bot, Brain, ChevronDown, ChevronRight, ChevronUp, Clock,
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
 import { SubAgentCard } from "./SubAgentCard";
+import { resultView } from "./feedDetail";
 import Prism from "prismjs";
 import "prismjs/components/prism-typescript";
 import "prismjs/components/prism-jsx";
@@ -1747,13 +1748,13 @@ const DIFF_PREVIEW = 14;
 // because this is console/code text — the prose font made it unreadable. Line-numbered output
 // (Read, grep -n) gets a real gutter so the numbers stop competing with the content.
 const NUMBERED = /^\s*(\d+)([:\t ])(.*)$/;
-const RESULT_CLAMP = 10;
-
 function ResultBlock({ text, ok, cli }: { text: string; ok?: boolean; cli?: boolean }) {
   const [open, setOpen] = useState(false);
+  // WHICH OF THE THREE MODES. `open` is the reader's own decision and beats it, so changing the
+  // mode never takes back something you have already asked to see.
+  const detail = useStore((s) => s.feedDetail);
   const lines = (text || "").replace(/\s+$/, "").split("\n");
-  const shown = open ? lines : lines.slice(0, RESULT_CLAMP);
-  const hidden = lines.length - shown.length;
+  const { shown, hidden, expand, collapse } = resultView(lines, detail, open);
   const nums = shown.map((l) => l.match(NUMBERED));
   // only treat it as numbered when MOST rows agree — one stray "3 files" must not shift the rest
   const gutter = shown.length > 2 && nums.filter(Boolean).length >= Math.ceil(shown.length * 0.7);
@@ -1763,6 +1764,9 @@ function ResultBlock({ text, ok, cli }: { text: string; ok?: boolean; cli?: bool
   // Same clamp, same gutter, same expander in both looks — only the frame round it differs.
   const body = (
     <>
+      {/* MINIMAL DRAWS NO BOX AT ALL. An empty bordered strip above a "show 24 lines" button
+          reads as a broken result rather than a folded one. */}
+      {shown.length > 0 && (
       <div className={cls("overflow-x-auto", cli ? "" : "px-2 py-1")}>
         {shown.map((l, i) => {
           const m = gutter ? nums[i] : null;
@@ -1777,12 +1781,11 @@ function ResultBlock({ text, ok, cli }: { text: string; ok?: boolean; cli?: bool
           );
         })}
       </div>
-      {hidden > 0 && !open && (
-        <button className={btn} onClick={(e) => { e.stopPropagation(); setOpen(true); }}>
-          … show {hidden} more line{hidden === 1 ? "" : "s"}
-        </button>
       )}
-      {open && lines.length > RESULT_CLAMP && (
+      {!!expand && (
+        <button className={btn} onClick={(e) => { e.stopPropagation(); setOpen(true); }}>{expand}</button>
+      )}
+      {collapse && (
         <button className={btn} onClick={(e) => { e.stopPropagation(); setOpen(false); }}>collapse</button>
       )}
     </>
