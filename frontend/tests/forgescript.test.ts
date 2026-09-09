@@ -49,7 +49,20 @@ ok("a method call named add is not the forge's add",
 const wrapped = wrapForgeScript(RUN, "https://example.test/three.module.js");
 
 ok("it becomes a module with a build function", /export async function build\(/.test(wrapped));
-ok("...that the editor's first signature fits", wrapped.includes("build(THREE, params)"));
+ok("...that the editor's first signature still fits", /build\(THREE, params(, __c)?\)/.test(wrapped));
+
+// ONE VOCABULARY, OR THE APP'S OWN GENERATED CODE THROWS. `world.run` destructures these five
+// into every snippet it runs, and the snippet the Studio writes for a model is
+// `const obj = await loadGLB(url); add(obj);` — so a wrapper without them turned the Studio's own
+// output into `ReferenceError: loadGLB is not defined`, reported to the person as the unhelpful
+// and true "the asset did not build". The list is checked as a list so the next name added to one
+// wrapper cannot be forgotten in the other.
+for (const name of ["loadGLB", "buildAsset", "buildFrom", "importProject", "toObject"]) {
+  ok("the wrapper offers " + name, new RegExp("const " + name + " =").test(wrapped), name);
+}
+ok("...and takes the context they come from", /build\(THREE, params, __c\)/.test(wrapped));
+ok("a name that cannot work outside the editor SAYS SO, rather than not existing",
+   /needs the editor/.test(wrapped));
 // EVERY name the forge destructures into a run, not just the obvious ones. The first version of
 // this wrapper supplied four, and the chest died on `log is not defined` — in the editor, in a
 // photograph, after it had already got past the first two faults.
