@@ -149,6 +149,44 @@ ok("...it opens the folder as a workspace instead", /openDroppedFolders\(/.test(
 ok("a drop that lands on nothing is swallowed at the window",
    /addEventListener\("drop"/.test(ws) && /addEventListener\("dragover"/.test(ws), "no window guard");
 
+// 2b. ...and it must not answer for a target that DID want the drag. The guard is last in the
+//     bubble chain, so without this check it would overwrite the cursor every real target set,
+//     and every folder drop would show the same "no" sign whether it worked or not.
+ok("the guard stands aside for a target that claimed the drag",
+   /if \(e\.defaultPrevented\) return;/.test(ws));
+ok("...and tells the truth where nothing wants it", /dropEffect = "none"/.test(ws));
+
+// 3. THE PINNED STRIP. Every WorkspaceTree row calls preventDefault on dragover so one row can
+//    be dropped on another to reorder it. Claiming EVERY drag that way is what made a folder
+//    unusable over the pinned strip: the cursor said yes, and the row's drop handler - which
+//    only knows how to reorder - had no row to move and did nothing at all.
+const tree = readFileSync(join(process.cwd(), "src", "components", "WorkspaceTree.tsx"), "utf8");
+ok("a row claims a drag only while a row is being dragged",
+   /onDragOver=\{d\?\.path \?/.test(tree),
+   (tree.match(/onDragOver=\{[^\n]*/) || ["?"])[0]);
+ok("...and the same for its drop", /onDrop=\{d\?\.path \?/.test(tree),
+   (tree.match(/onDrop=\{[^\n]*/) || ["?"])[0]);
+
+// 4. ONE TARGET FOR THE WHOLE COLUMN, so the pinned strip, the header, the workspace button and
+//    the gaps between them all behave the same instead of being four separate discoveries.
+ok("the explorer column takes a folder", /folderTarget\("explorer"\)/.test(ws));
+
+// 5. ...and the file tree inside it keeps its narrower meaning to ITSELF. Without this the
+//    column would light up too and, on release, open the folder as a workspace at the same
+//    moment the tree imported it - one gesture doing both things it is allowed to mean.
+{
+  // The whole file-tree element, from the class that rings it to the hint it draws: both its
+  // dragover and its drop have to stop there, or the column behind opens a workspace at the
+  // same moment the tree imports into one.
+  const from = ws.indexOf('wsDrag && "ring-2');
+  const to = ws.indexOf("{wsDrag && (", from);
+  ok("the file tree element can be found", from > 0 && to > from, from + ".." + to);
+  const el = ws.slice(from, to);
+  const stops = (el.match(/e\.stopPropagation\(\)/g) || []).length;
+  ok("the file tree stops the drag reaching the column behind it", stops >= 2,
+     stops + " stopPropagation calls in it");
+}
+
 // ---------------------------------------------------------------- report
 if (fails.length) {
   console.error("\nFAILED " + fails.length + " of " + (pass + fails.length));

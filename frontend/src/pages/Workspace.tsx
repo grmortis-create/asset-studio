@@ -158,7 +158,7 @@ export default function Workspace() {
   // other three do not. A folder dropped here OPENS as a workspace; the same folder dropped on
   // the file tree is IMPORTED into the open project. One gesture, two meanings, decided by where
   // it lands - so exactly one place may claim it at a time.
-  const [folderDrop, setFolderDrop] = useState<"" | "panel" | "rail" | "picker">("");
+  const [folderDrop, setFolderDrop] = useState<"" | "panel" | "rail" | "explorer">("");
   const [tabs, setTabs] = useState<OpenTab[]>([]);
   // Which pane each open file lives in, and which of a pane's files it is showing. Keyed by
   // path and by pane id rather than held on the tab itself, so a pane that goes away (a
@@ -198,7 +198,17 @@ export default function Workspace() {
     // was dragged - every unsaved tab and every running turn gone, from a slip of the mouse.
     // preventDefault on the window is the only thing that covers the gaps BETWEEN the targets.
     const swallow = (e: DragEvent) => {
-      if (Array.from(e.dataTransfer?.types || []).includes("Files")) e.preventDefault();
+      if (!Array.from(e.dataTransfer?.types || []).includes("Files")) return;
+      // A TARGET THAT WANTED IT HAS ALREADY SAID SO. React calls preventDefault on the native
+      // event, and this listener is last in the bubble chain, so `defaultPrevented` is how the
+      // window can tell "somebody claimed this" from "nobody did" - and not clobber the cursor
+      // the claimant set.
+      if (e.defaultPrevented) return;
+      e.preventDefault();                      // ...which is what stops Electron navigating
+      // Nobody wants it, so say so. Without this every square inch of the app shows a copy
+      // cursor and then does nothing, which reads as a broken feature rather than as a
+      // gesture that does not apply here. "none" also means no drop event fires at all.
+      if (e.type === "dragover" && e.dataTransfer) e.dataTransfer.dropEffect = "none";
     };
     window.addEventListener("dragover", swallow);
     window.addEventListener("drop", swallow);
@@ -795,7 +805,7 @@ export default function Workspace() {
   }
 
   /** The three callbacks every workspaces drop target shares. `where` is which one lit up. */
-  function folderTarget(where: "panel" | "rail" | "picker") {
+  function folderTarget(where: "panel" | "rail" | "explorer") {
     const mine = (e: React.DragEvent) => carriesFiles(e.dataTransfer.types, [ROOT_DND, TAB_DND, PANE_DND]);
     return {
       onDragOver: (e: React.DragEvent) => {
@@ -2072,7 +2082,18 @@ ${text.trim()}`;
 
         {/* explorer */}
         {showExplorer && (
-        <div className="w-60 shrink-0 bg-panel/60 border-r border-line flex flex-col min-h-0">
+        /* THE WHOLE COLUMN TAKES A FOLDER. The pinned strip, the header, the workspace button
+           and the gaps between them all mean the same thing - open it - so one target covers
+           them instead of four that each have to be found. The file tree inside has its own,
+           narrower meaning (import into the open project) and stops the event there. */
+        <div className={cls("w-60 shrink-0 bg-panel/60 border-r border-line flex flex-col min-h-0 relative",
+                            folderDrop === "explorer" && "ring-2 ring-inset ring-brand/60 bg-brand/5")}
+          {...folderTarget("explorer")}>
+          {folderDrop === "explorer" && (
+            <div className="pointer-events-none absolute inset-x-0 bottom-1 z-20 text-center text-[10px] text-brand font-medium">
+              drop to open as a workspace
+            </div>
+          )}
           <div className="px-2 py-1.5 flex items-center justify-between">
             <span className="text-[11px] font-semibold tracking-wide text-muted">EXPLORER</span>
             <div className="flex items-center gap-0.5">
@@ -2089,9 +2110,7 @@ ${text.trim()}`;
               the other, and pushed the file explorer down the column. Right-click still opens the
               workspace menu, exactly as it did on the picker this replaces. */}
           <div className="px-2 mb-1">
-            <button className={cls("input !py-1 text-xs flex items-center gap-1.5 w-full text-left",
-                                   folderDrop === "picker" && "ring-2 ring-brand/70 bg-brand/10")}
-              {...folderTarget("picker")}
+            <button className="input !py-1 text-xs flex items-center gap-1.5 w-full text-left"
               onClick={() => { setWsPanel(true); setWsQuery(""); }}
               onContextMenu={(e) => { e.preventDefault(); if (activeRoot) openRootMenu(activeRoot, e.clientX, e.clientY); }}
               title={activeRoot ? `${activeRoot.path}
@@ -2141,6 +2160,10 @@ click to switch workspace` : "choose a workspace"}>
             onDragOver={(e) => {
               if (e.dataTransfer.types.includes(ROOT_DND)) return;   // that one is for a pane
               e.preventDefault();
+              // STOPPED HERE. The column behind would otherwise light up as well and, on the
+              // drop, open the folder as a workspace at the same time as this imported it -
+              // one gesture doing both of the two things it is allowed to mean.
+              e.stopPropagation();
               e.dataTransfer.dropEffect = activeRoot ? "copy" : "link";
               if (!wsDrag) setWsDrag(true);
             }}
@@ -2150,7 +2173,7 @@ click to switch workspace` : "choose a workspace"}>
                moment a person most wants to open a folder was the one moment the drop did
                nothing at all. Same gesture, and the only outcome that makes sense here. */
             onDrop={(e) => {
-              e.preventDefault(); setWsDrag(false);
+              e.preventDefault(); e.stopPropagation(); setWsDrag(false);
               if (activeRoot) importDrop(activeRoot.path, e.dataTransfer);
               else openDroppedFolders(e.dataTransfer);
             }}>

@@ -101,8 +101,13 @@ function Row({ p, x, kids, openKids, child }: {
       title={`${x.path}${x.branch ? `\non branch ${x.branch}` : ""}${d ? "\ndrag into a pane to open it there" : ""}`}
       draggable={!!d && !child}
       onDragStart={d && !child ? (e) => d.onStart(x, e) : undefined}
-      onDragOver={d ? (e) => e.preventDefault() : undefined}
-      onDrop={d ? (e) => { e.preventDefault(); if (d.path && d.path !== x.path) d.onDropRow(d.path, x.path); d.onEnd(); } : undefined}
+      /* A ROW being dragged is this row's business; anything else is not. Claiming every drag
+         here is what made a folder from Windows unusable over the pinned strip: dragover said
+         yes, the cursor said yes, and the drop handler - which only knows how to reorder - had
+         no row to move and did nothing at all. Left unclaimed, the drag passes through to the
+         panel or the explorer column behind, which knows what a folder means. */
+      onDragOver={d?.path ? (e) => e.preventDefault() : undefined}
+      onDrop={d?.path ? (e) => { e.preventDefault(); if (d.path !== x.path) d.onDropRow(d.path!, x.path); d.onEnd(); } : undefined}
       onDragEnd={d ? () => d.onEnd() : undefined}
       onContextMenu={p.onContext ? (e) => { e.preventDefault(); e.stopPropagation(); p.onContext!(x, e.clientX, e.clientY); } : undefined}
       className={cls("group w-full flex items-center gap-1.5 rounded text-xs text-left cursor-pointer",
