@@ -9,7 +9,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { ExternalLink } from "lucide-react";
 import { api } from "../api/client";
-import { Section, cls } from "../components/ui";
+import { Section, cls, settingSlug } from "../components/ui";
 import { ENGINE_DEFAULTS, VIEW_PRESETS, mergePrefs, type EnginePrefs } from "../components/engine/prefs";
 
 /** The forge's cameras, in step with `_VIEWS` in live.py. */
@@ -24,7 +24,8 @@ const RESTART = "The backend reads this after its next restart.";
 
 function Row({ label, hint, children }: { label: string; hint?: string; children?: ReactNode }) {
   return (
-    <div className="flex items-start justify-between gap-4 py-1.5 border-b border-line/40 last:border-0">
+    <div data-setting={settingSlug(label)}
+      className="flex items-start justify-between gap-4 py-1.5 border-b border-line/40 last:border-0 scroll-mt-24">
       <div className="min-w-0">
         <div className="text-sm">{label}</div>
         {hint && <div className="text-xs text-muted mt-0.5 max-w-lg">{hint}</div>}
@@ -101,9 +102,10 @@ function Switchboard({ rows }: { rows: Switch[] }) {
       <div className="-mx-1">
         {rows.map((r) => (
           <button key={r.key} type="button" disabled={!!r.blocked}
+            data-setting={settingSlug(r.label)}
             onClick={() => r.set(!r.on)}
             title={r.blocked || (r.on ? "Switch off" : "Switch on")}
-            className={cls("w-full text-left flex items-start gap-3 px-1 py-2 rounded-lg transition-colors",
+            className={cls("w-full text-left flex items-start gap-3 px-1 py-2 rounded-lg transition-colors scroll-mt-24",
               r.blocked ? "opacity-60 cursor-not-allowed" : "hover:bg-panel2/60 cursor-pointer")}>
             {/* The dot is the answer at a glance: lit means an agent can use this right now. */}
             <span className={cls("mt-1.5 h-2 w-2 rounded-full shrink-0",

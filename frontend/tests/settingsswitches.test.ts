@@ -98,6 +98,58 @@ const ids = Array.from(settings.matchAll(/^\s{4}id: "([a-z]+)", label:/gm)).map(
 ok("every pane id is unique", new Set(ids).size === ids.length, ids.join(", "));
 ok("both new panes are reachable", ids.includes("skills") && ids.includes("engine"), ids.join(", "));
 
+// ---------------------------------------------------------------- finding one
+
+console.log("\nEvery setting can be found by typing a word");
+
+ok("there is a search box", /placeholder="Find a setting/.test(settings));
+ok("...that lands on the row itself", /function landOn\(label: string\)/.test(settings)
+   && /data-setting="' \+ id \+ '"/.test(settings));
+ok("...using the same slug the rows carry",
+   /import \{ settingSlug \} from "\.\.\/components\/ui"/.test(settings)
+   && /settingSlug/.test(src("pages/SettingsEngine.tsx")),
+   "a second slug function is a second way to miss");
+ok("every tuning row carries its name", /data-setting=\{settingSlug\(label\)\}/.test(engine));
+ok("...and every switch does too", /data-setting=\{settingSlug\(r\.label\)\}/.test(engine));
+
+// The map itself.
+const findBlock = settings.slice(settings.indexOf("const FIND: Find[] = ["),
+                                 settings.indexOf("\n];", settings.indexOf("const FIND: Find[] = [")));
+const entries = Array.from(findBlock.matchAll(/\{ label: "([^"]+)", pane: "([a-z]+)"/g))
+  .map((m) => ({ label: m[1], pane: m[2] }));
+ok("the map has entries", entries.length >= 40, String(entries.length));
+ok("no setting is listed twice", new Set(entries.map((e) => e.pane + "/" + e.label)).size === entries.length);
+
+const paneIds = new Set(ids);
+for (const e of entries) {
+  if (!paneIds.has(e.pane)) fails.push('"' + e.label + '" points at a pane that does not exist: ' + e.pane);
+}
+ok("every entry points at a real pane",
+   entries.every((e) => paneIds.has(e.pane)), entries.filter((e) => !paneIds.has(e.pane)).map((e) => e.pane).join(", "));
+
+// EVERY SWITCH IS FINDABLE. Read out of the switchboard, so adding one and forgetting the map
+// fails here rather than when somebody cannot find it.
+const switchLabels = Array.from(arr.matchAll(/label: "([^"]+)"/g)).map((m) => m[1]);
+const findable = new Set(entries.map((e) => e.label));
+for (const l of switchLabels) {
+  ok('the switch "' + l + '" is findable', findable.has(l), "add it to FIND in Settings.tsx");
+}
+
+// ...AND EVERY AGENT NOTE. Same rule, other catalogue.
+const noteLabels = Array.from(settings.matchAll(/\{ key: "cc_[a-z_]+", label: "([^"]+)", group:/g)).map((m) => m[1]);
+ok("the note catalogue was found", noteLabels.length >= 8, String(noteLabels.length));
+for (const l of noteLabels) {
+  ok('the note "' + l + '" is findable', findable.has(l), "add it to FIND in Settings.tsx");
+}
+
+// AND NOTHING IS NAMED THAT DOES NOT EXIST. An entry for the engine pane must match a real row
+// or a real switch, or the search scrolls to nowhere.
+const engineRows = new Set(Array.from(engine.matchAll(/<Row label="([^"]+)"/g)).map((m) => m[1]));
+for (const l of switchLabels) engineRows.add(l);
+const enginePane = entries.filter((e) => e.pane === "engine");
+const ghosts = enginePane.filter((e) => !engineRows.has(e.label)).map((e) => e.label);
+ok("no engine entry names a row that is not there", ghosts.length === 0, ghosts.join(", "));
+
 // ----------------------------------------------------------------
 
 console.log("\n  " + pass + " passed, " + fails.length + " failed");

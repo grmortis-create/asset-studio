@@ -27,6 +27,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { EnginePane } from "./SettingsEngine";
+import { settingSlug } from "../components/ui";
 import AgentTerminal from "../components/AgentTerminal";
 import { LookSwitcher } from "../components/LookSwitcher";
 import { BarEditorBody } from "../components/StatusBar";
@@ -1374,9 +1375,9 @@ const NOTE_CATALOG: NoteRow[] = [
     why: "Starts every conversation in plan mode. The plan note is sent while a session is in plan mode." },
   { key: "cc_memory", label: "Memory", group: "studio", default: true, tokens: 43,
     why: "Off adds a short note that memory is not available; on costs nothing here." },
-  { key: "cc_forge", label: "Forge", group: "forge", default: true, tokens: 290, needs: "a browser, and a page to build for",
+  { key: "cc_forge", label: "The forge", group: "forge", default: true, tokens: 290, needs: "a browser, and a page to build for",
     why: "Render asset code in a lit studio with numbers and a reference. Its own note: off, and the agent is never told it exists; the endpoint refuses too." },
-  { key: "cc_ops", label: "Mesh ops and modelling tools", group: "forge", default: true, tokens: 109,
+  { key: "cc_ops", label: "Mesh tools", group: "forge", default: true, tokens: 109,
     why: "The library: skin, subsurf, bevel, unwrap, bakes, heat weights, remesh, booleans, check()." },
 ];
 
@@ -1761,6 +1762,114 @@ function SkillsSection() {
   );
 }
 
+// ---------------------------------------------------------------- find a setting
+//
+// TEN PANES, AND NO WAY IN. Nothing about the words "sweep leaked browser windows" says "Studio
+// engine", so the only way to find it was to open all ten panes and read them. This is the map:
+// what a setting is called, what it does, and which pane holds it.
+//
+// It is a MAP, NOT A SECOND COPY. The control stays the one place it always was; this only says
+// where to go. `also` is the words somebody would actually type — "fps", "size", "chrome" — which
+// are rarely the words on the label.
+//
+// settingsfind.test.ts reads the switchboard and the note catalogue out of the source and demands
+// this list cover both, so a switch nobody can find fails the build instead of being discovered
+// three weeks later.
+interface Find { label: string; pane: string; what: string; also?: string }
+
+const FIND: Find[] = [
+  // What is on — the six capabilities
+  { label: "Live game link", pane: "engine", also: "running game console scene inspect playcanvas three",
+    what: "Agents question and change the running game, and the Edit tab mirrors it." },
+  { label: "The forge", pane: "engine", also: "asset 3d model render studio numbers cc_forge",
+    what: "Build an asset in code, then look at it and measure it in a lit studio." },
+  { label: "Mesh tools", pane: "engine", also: "skin subsurf bevel unwrap bake remesh boolean weld cc_ops modelling",
+    what: "The modelling library agents import over HTTP." },
+  { label: "Visual review", pane: "engine", also: "screenshot contact sheet frames clock cc_review",
+    what: "Contact sheets of the running game on a stepped clock, with findings and metrics." },
+  { label: "Apply saved edits when a game opens", pane: "engine", also: "sidecar studio.edits.json placements",
+    what: "A project's studio.edits.json is applied by name to the running game as it opens." },
+  { label: "Sweep leaked browser windows", pane: "engine", also: "chrome memory orphan boot leak",
+    what: "A review browser that outlived its backend is closed at boot." },
+
+  // Studio engine — how it behaves
+  { label: "Open on", pane: "engine", also: "tab default asset edit game", what: "Which tab the Engine window shows when it opens." },
+  { label: "Game view size", pane: "engine", also: "resolution 720p 900p phone touch", what: "The frame the Game tab shows a game in." },
+  { label: "Shading", pane: "engine", also: "material solid wireframe preview", what: "How the editor draws an asset when it opens." },
+  { label: "Solid lighting", pane: "engine", also: "studio matcap flat three point", what: "The light rig behind solid shading." },
+  { label: "Solid colour", pane: "engine", also: "grey material single blender default", what: "Whether solid shading keeps each part's own colour." },
+  { label: "Transform space", pane: "engine", also: "global local gizmo axes", what: "Whether the gizmo moves along the world's axes or the part's." },
+  { label: "Skin weights", pane: "engine", also: "envelope bone heat rig armature", what: "How a mesh is bound to a skeleton." },
+  { label: "Overlays at open", pane: "engine", also: "grid axes outline bones icons", what: "Which overlays the editor starts with." },
+  { label: "Bake size", pane: "engine", also: "texture resolution ao normal curvature", what: "The texture size of an ambient occlusion, curvature or normal bake." },
+  { label: "Occlusion rays", pane: "engine", also: "ao samples quality bake", what: "More rays give a smoother shade and a slower bake." },
+  { label: "Re-bake delay", pane: "engine", also: "slider settle debounce ms", what: "How long after a slider settles the maps are baked again." },
+  { label: "Undo steps", pane: "engine", also: "history ctrl z", what: "How many steps the editor remembers." },
+  { label: "Pixel ratio", pane: "engine", also: "dpi retina sharpness performance", what: "How many device pixels the viewport draws per CSS pixel." },
+  { label: "Shadows", pane: "engine", also: "shadow map viewport", what: "Whether the editor's viewport casts shadows." },
+  { label: "Field of view", pane: "engine", also: "fov lens camera perspective", what: "The editor camera's lens." },
+  { label: "Orbit speed", pane: "engine", also: "mouse drag rotate sensitivity", what: "How fast dragging turns the view." },
+  { label: "Zoom speed", pane: "engine", also: "wheel scroll sensitivity", what: "How fast the wheel zooms." },
+  { label: "Invert orbit", pane: "engine", also: "reverse mouse direction", what: "Turn the view the other way when you drag." },
+  { label: "Default quality", pane: "engine", also: "forge draft normal high render", what: "The render quality a forge call uses when it names none." },
+  { label: "Framing", pane: "engine", also: "margin zoom fill panel forge", what: "Empty space kept around the subject in a forge render." },
+  { label: "Default views", pane: "engine", also: "camera angle three-quarter front back side top forge", what: "The cameras a forge call renders when it names none." },
+  { label: "Review quality", pane: "engine", also: "draft normal high contact sheet", what: "The render quality of a visual review." },
+  { label: "Use the GPU", pane: "engine", also: "software rendering driver headless chrome", what: "Off renders in software: slower, but it works with no graphics driver." },
+  { label: "Close the browser after", pane: "engine", also: "idle minutes memory chrome reap", what: "A browser nobody has used for this long is closed to free memory." },
+  { label: "Tell subagents too", pane: "engine", also: "fan out review note tokens", what: "Whether every subagent also carries the visual-review note." },
+
+  // Skills
+  { label: "Skills", pane: "skills", also: "skill claude enable disable forge-director web-build-weight wand",
+    what: "Instructions Claude loads only when it needs them. Each with its own switch." },
+
+  // Planning & review — the agent notes
+  { label: "Studio generators", pane: "planning", also: "2d 3d curl tools prompt", what: "The generators behind the tabs, callable by curl." },
+  { label: "Blocked web pages and search", pane: "planning", also: "403 cloudflare stealth fetch scrapling", what: "A stealth fetch for pages that refuse robots, and a keyless search." },
+  { label: "Code graph", pane: "planning", also: "graphify symbol callers grep", what: "Where a symbol is and what calls it, from the live graph instead of grep." },
+  { label: "Build phases panel", pane: "planning", also: "tasks steps progress", what: "The phase list beside the chat, kept current by the agent." },
+  { label: "Auto-learn skills", pane: "planning", also: "learned mining sessions qwen local", what: "Mine finished sessions for validated learnings, with no tokens." },
+  { label: "Blender kiln", pane: "planning", also: "mcp 3d pipeline export", what: "The Blender MCP asset pipeline." },
+  { label: "Fable token efficiency", pane: "planning", also: "cheap model routing", what: "How Fable is told to spend." },
+  { label: "Force plan mode", pane: "planning", also: "planning first ask", what: "Every turn starts in plan mode." },
+  { label: "Memory", pane: "planning", also: "remember recall facts", what: "The file-backed memory an agent writes to." },
+
+  // The other panes, at pane level
+  { label: "Appearance", pane: "general", also: "theme dark light skin look colour", what: "Theme and the look of the Studio." },
+  { label: "Voice", pane: "general", also: "speech dictation groq whisper microphone", what: "Which engine turns your speech into text." },
+  { label: "Tools", pane: "general", also: "comfyui blender path gltf-transform trellis hunyuan unirig", what: "Where the outside programs live on this machine." },
+  { label: "Chat models", pane: "models", also: "opus sonnet fable haiku effort default", what: "Which model each new conversation starts on." },
+  { label: "API keys", pane: "models", also: "token secret openai gemini anthropic key", what: "Keys for the services the Studio can call." },
+  { label: "Plugins", pane: "plugins", also: "marketplace install claude plugin", what: "Claude Code plugins this machine has installed." },
+  { label: "Default engines", pane: "generation", also: "provider image 3d rig texture", what: "Which generator each stage uses by default." },
+  { label: "Custom engines", pane: "providers", also: "openrouter endpoint base url provider", what: "Providers you added yourself." },
+  { label: "Cost", pane: "cost", also: "spend money usage dollars budget", what: "What the Studio has spent, and on what." },
+  { label: "Coding agents", pane: "agents", also: "codex gemini cursor terminal cli", what: "Somebody else's CLI, in a box of its own." },
+];
+
+/**
+ * Go to a setting: open its pane, then light the row up.
+ *
+ * The pane renders on the next frame, so the row is not there when the click is handled. Rather
+ * than guess one delay, it tries a few times and gives up quietly — a search that scrolls
+ * nowhere is better than one that throws.
+ */
+function landOn(label: string) {
+  const id = settingSlug(label);
+  let tries = 0;
+  const go = () => {
+    const el = document.querySelector('[data-setting="' + id + '"]') as HTMLElement | null;
+    if (!el) {
+      if (++tries < 8) window.setTimeout(go, 60);
+      return;
+    }
+    el.scrollIntoView({ block: "center", behavior: "smooth" });
+    el.classList.add("ring-2", "ring-brand", "rounded-lg");
+    window.setTimeout(() => el.classList.remove("ring-2", "ring-brand", "rounded-lg"), 2200);
+  };
+  window.setTimeout(go, 40);
+}
+
 const PANES: { id: string; label: string; icon: React.ReactNode; render: () => React.ReactNode }[] = [
   {
     id: "general", label: "General", icon: <SlidersHorizontal size={14} />,
@@ -1812,18 +1921,56 @@ export default function Settings() {
   const [pane, setPane] = useState(() => {
     try { return localStorage.getItem("settings-pane") || "general"; } catch { return "general"; }
   });
+  const [q, setQ] = useState("");
   const cur = PANES.find((p) => p.id === pane) || PANES[0];
   const pick = (id: string) => {
     setPane(id);
     try { localStorage.setItem("settings-pane", id); } catch { /* ignore */ }
   };
+  const paneLabel = (id: string) => PANES.find((p) => p.id === id)?.label || id;
+
+  // Match the label, what it does, AND the words somebody would actually type. Every word has to
+  // hit something, so "browser idle" narrows rather than widening.
+  const hits = useMemo(() => {
+    const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (!words.length) return [];
+    return FIND.filter((f) => {
+      const hay = (f.label + " " + f.what + " " + (f.also || "") + " " + paneLabel(f.pane)).toLowerCase();
+      return words.every((w) => hay.includes(w));
+    }).slice(0, 20);
+  }, [q]);
+
+  const goTo = (f: Find) => { pick(f.pane); setQ(""); landOn(f.label); };
 
   return (
     <div className="max-w-6xl mx-auto pb-12">
-      <div className="mb-4">
+      <div className="mb-4 flex items-center gap-4 flex-wrap">
         <h2 className="text-lg font-semibold flex items-center gap-2">
           <SettingsIcon size={18} className="text-brand" /> Settings
         </h2>
+        {/* THE WAY IN. Ten panes and no way to guess which one holds a setting; this is that way. */}
+        <div className="relative flex-1 min-w-[16rem] max-w-md">
+          <input className="input w-full text-sm" value={q} autoComplete="off"
+            placeholder="Find a setting — try browser, forge, tokens, fps"
+            onChange={(e) => setQ(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Escape") setQ(""); if (e.key === "Enter" && hits[0]) goTo(hits[0]); }} />
+          {!!q.trim() && (
+            <div className="absolute z-30 mt-1 w-full max-h-[26rem] overflow-auto rounded-xl border border-line bg-panel shadow-xl">
+              {hits.length === 0 ? (
+                <div className="px-3 py-3 text-xs text-muted">Nothing matches that.</div>
+              ) : hits.map((f) => (
+                <button key={f.pane + "/" + f.label} type="button" onClick={() => goTo(f)}
+                  className="w-full text-left px-3 py-2 hover:bg-panel2/70 border-b border-line/40 last:border-0">
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm">{f.label}</span>
+                    <span className="chip text-[9px] ml-auto shrink-0">{paneLabel(f.pane)}</span>
+                  </div>
+                  <div className="text-[11px] text-muted mt-0.5">{f.what}</div>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
       <div className="flex gap-5 items-start">
         <nav className="w-44 shrink-0 sticky top-4 space-y-0.5">

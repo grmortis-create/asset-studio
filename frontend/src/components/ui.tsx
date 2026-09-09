@@ -144,6 +144,16 @@ export const STATUS_COLOR: Record<string, string> = {
   canceled: "text-warn",
 };
 
+/**
+ * A setting's name, as a string a URL or a query selector can hold.
+ *
+ * Derived from the label rather than written beside it, so the two cannot disagree: rename the
+ * row and its anchor renames with it. Shared, because Settings searches for these and the panes
+ * are what carry them.
+ */
+export const settingSlug = (label: string) =>
+  label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+
 export function Section({
   title,
   desc,
@@ -156,7 +166,7 @@ export function Section({
   right?: React.ReactNode;
 }) {
   return (
-    <div className="card p-4">
+    <div className="card p-4" data-setting={settingSlug(title)}>
       <div className="flex items-start justify-between mb-3">
         <div>
           <h3 className="font-semibold">{title}</h3>
