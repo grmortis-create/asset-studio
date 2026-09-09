@@ -19,6 +19,10 @@ aiosqlite>=0.20,<1
 trimesh>=4.4,<5
 scipy>=1.13,<2
 python-dotenv>=1,<2
+# The file watcher behind the explorer and the code graph. It arrives with
+# uvicorn[standard] today, but a transitive dependency is not a contract and this is a
+# feature of its own, so it is asked for by name.
+watchfiles>=0.24,<2
 # Real terminals for the other coding agents (Codex, OpenCode, Gemini...). They draw their
 # own full-screen interface, so they need a pty rather than a pipe. Windows only —
 # POSIX uses the stdlib pty module.

@@ -256,13 +256,19 @@ print("\nThe forge has a switch of its own")
 
 
 class _Say:
-    """The settings object, with one key answered differently. Restored either way."""
+    """The settings object, with some keys answered differently. Restored either way.
 
-    def __init__(self, real, key, value):
-        self._real, self._key, self._value = real, key, value
+    Nothing here writes to settings.json. Whoever runs this file has their switches exactly as
+    they left them afterwards - which matters, because two of the switches these tests need are
+    OFF on a fresh install by design.
+    """
+
+    def __init__(self, real, key, value=None, **more):
+        self._real = real
+        self._over = dict(more) if key is None else {key: value, **more}
 
     def get(self, k, d=None):
-        return self._value if k == self._key else self._real.get(k, d)
+        return self._over[k] if k in self._over else self._real.get(k, d)
 
     def __getattr__(self, n):
         return getattr(self._real, n)
@@ -293,9 +299,12 @@ try:
 finally:
     live.settings = _real_settings
 
-# EVERY FORGE TEST BELOW NEEDS THE FORGE ON, and the user's switch is not this file's business.
-# Swapped, not written: whoever runs this still has the forge exactly as they left it.
-live.settings = _Say(_real_settings, "cc_forge", True)
+# EVERY TEST BELOW NEEDS THE FORGE AND THE LIVE LINK ON, and the user's switches are not this
+# file's business. Swapped, not written: whoever runs this still has them exactly as they left
+# them. `cc_live` is OFF on a fresh install on purpose, so without this the whole browser half
+# failed on a clean checkout with "Live game link is off" - a true statement about a default,
+# and nothing at all about the code under test.
+live.settings = _Say(_real_settings, None, cc_forge=True, cc_live=True)
 
 print("\nA real page, in a real browser")
 avail, why = live.available()
