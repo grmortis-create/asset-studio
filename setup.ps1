@@ -143,7 +143,13 @@ def paths(routes):
 have = set(paths(m.app.routes))
 need = ["/api/health", "/api/settings", "/api/plugins", "/api/chat-providers", "/api/plans",
         "/api/bridge/{pid}/v1/messages", "/api/mission/agents", "/api/workspace/raw",
-        "/api/jobs", "/api/providers"]
+        "/api/jobs", "/api/providers",
+        # The Studio engine, the forge and what every agent is told about. A router that fails to
+        # register leaves a whole window dead at runtime with no error anywhere, so name them here
+        # and let setup refuse rather than let the user find out by opening the tab.
+        "/api/engine/projects", "/api/engine/module", "/api/engine/loader",
+        "/api/live/forge", "/api/live/look", "/api/live/bench",
+        "/api/graphify/query", "/api/web/fetch", "/api/review/render"]
 missing = [n for n in need if n not in have]
 print("MISSING_ROUTES " + ", ".join(missing) if missing else "IMPORT_OK %d routes" % len(have))
 '@

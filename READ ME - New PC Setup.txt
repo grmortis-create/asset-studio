@@ -25,6 +25,11 @@ STEP 1  —  Prerequisites (the setup installs them for you when it can)
   Code already knows, plus project folders it finds on the Desktop, in Documents
   and Downloads. "Find my projects..." in the project menu does it again later.
 
+  Working the moment setup finishes, with nothing to configure: the code graph
+  (built per project in the background), the web fetch that gets past a blocked
+  page, and the Studio Engine window - its Library, its Blender-shaped editor and
+  the forge an agent builds assets in. The engine window is the bottom-left pill.
+
 
 STEP 2  —  Copy this whole STUDIO folder to the new PC
 ------------------------------------------------------
