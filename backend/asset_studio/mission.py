@@ -2117,6 +2117,132 @@ def _filter_kinds(events: list[dict], kinds: str) -> list[dict]:
     return [e for e in events if e.get("kind") in want] if want else events
 
 
+def _iso_epoch(iso: str) -> float:
+    """`2026-09-09T02:16:40.123Z` -> epoch seconds. 0.0 when there is nothing to read."""
+    if not iso:
+        return 0.0
+    try:
+        from datetime import datetime, timezone
+        t = iso.replace("Z", "+00:00")
+        d = datetime.fromisoformat(t)
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=timezone.utc)
+        return d.timestamp()
+    except Exception:
+        return 0.0
+
+
+# How far after the last visible event the CLI's own `result` may still land. The answer is
+# written, then the turn is priced and closed; on a long reply that gap is seconds, not minutes.
+_TURN_SLACK = 90.0
+
+
+def _turn_rows(project_id: str, events: list) -> list:
+    """One summary event after each finished turn, from what is known rather than what is guessed.
+
+    A turn begins at a user message and ends where the next one begins. Everything countable comes
+    from the events themselves — tool calls, the files an edit named, the lines it added and
+    removed, the wall time between the first and last of them. Everything priced comes from the
+    CLI, banked by `turns` at the moment it reported `result`, and joined here on the END time,
+    which is the reliable half: a turn can start minutes before its first visible event while the
+    model thinks, but `result` is stamped when the answer is complete.
+
+    A FIELD THAT IS NOT KNOWN IS NOT SENT. The running turn has not been priced yet, and an old
+    conversation predates the banking entirely; both still get their tools and their duration, and
+    the bar simply says less. Inventing the rest would make the one number a person actually
+    checks the one number they cannot trust.
+    """
+    try:
+        from . import turns as _turns
+    except Exception:
+        return events
+    banked = _turns.for_project(project_id)
+    if not banked and not events:
+        return events
+
+    subs: list = []
+    try:
+        from . import subagents as _subs
+        subs = list((_subs.list_for(project_id) or {}).get("agents") or [])
+    except Exception:
+        subs = []
+
+    out: list = []
+    turn: list = []
+
+    def close(bucket: list) -> None:
+        """Emit the summary for one finished turn, if it did anything worth summarising."""
+        body = [e for e in bucket if e.get("kind") != "user"]
+        if not body:
+            return
+        first = float(bucket[0].get("at") or 0)
+        last = float(body[-1].get("at") or 0)
+        tools = sum(1 for e in body if e.get("kind") == "tool")
+        files, added, removed = set(), 0, 0
+        for e in body:
+            if e.get("icon") == "edit":
+                if e.get("subtitle"):
+                    files.add(str(e["subtitle"]))
+                d = e.get("diff") or {}
+                added += int(d.get("added") or 0)
+                removed += int(d.get("removed") or 0)
+        # A turn whose events predate the epoch stamp can still be counted, just not timed.
+        span = round(max(0.0, last - first), 1) if (first and last) else 0.0
+        row = {"kind": "turn", "ts": body[-1].get("ts") or "", "at": last,
+               "tools": tools, "files": len(files),
+               "added": added, "removed": removed,
+               "wall_s": span, "wall_from": "feed"}
+
+        priced = None
+        for b in banked:
+            ts = float(b.get("ts") or 0)
+            if first <= ts <= last + _TURN_SLACK and (priced is None or ts > float(priced["ts"])):
+                priced = b
+        if priced:
+            row.update({"tokens": int(priced.get("tokens") or 0),
+                        "cost": float(priced.get("cost") or 0),
+                        "model": priced.get("model") or "",
+                        "effort": priced.get("effort") or "",
+                        "gen_s": float(priced.get("gen_s") or 0),
+                        "wall_s": round(float(priced.get("wall_s") or row["wall_s"]), 1),
+                        "wall_from": "cli"})
+            if priced.get("compacting"):
+                row["compacting"] = True
+
+        # The subagents this turn spawned. Their tokens are a SLICE of the turn's cost, never an
+        # addition to it: the CLI prices the whole turn and a Task is part of that turn.
+        a_n = a_tok = a_tools = 0
+        a_ms = 0.0
+        for a in subs:
+            # A subagent row stamps its start as ISO, not epoch - the same two clocks the feed
+            # itself had to be taught apart.
+            raw = a.get("ts")
+            ts = float(raw) if isinstance(raw, (int, float)) else _iso_epoch(str(raw or ""))
+            if first <= ts <= last + _TURN_SLACK:
+                a_n += 1
+                a_tok += int(a.get("tokens") or 0)
+                a_tools += int(a.get("tools") or 0)
+                a_ms += float(a.get("ms") or 0)
+        if a_n:
+            row.update({"agents": a_n, "agent_tokens": a_tok, "agent_tools": a_tools,
+                        "agent_s": round(a_ms / 1000.0, 1)})
+
+        if tools or priced or a_n:
+            out.append(row)
+
+    for e in events:
+        if e.get("kind") == "user" and not e.get("btw"):
+            close(turn)
+            turn = [e]
+        elif turn:
+            turn.append(e)
+        else:
+            turn = [e]           # a feed window that begins mid-turn still gets summarised
+        out.append(e)
+    close(turn)
+    return out
+
+
 def project_feed(project_id: str, limit: int = 150, session: str = "", kinds: str = "") -> dict:
     """Rich, Claude-Code-style event timeline from a project transcript: thinking
     (with token counts), messages, edits (with diffs), commands, todos, and tool
@@ -2146,9 +2272,20 @@ def project_feed(project_id: str, limit: int = 150, session: str = "", kinds: st
     events: list[dict] = []
     # tool_use id -> the agent card it created, so the result can be folded into the card
     pending_agents: dict[str, dict] = {}
+    def _stamp(from_i: int, at: float) -> None:
+        for e in events[from_i:]:
+            if at and "at" not in e:
+                e["at"] = at
+
+    _prev = (0, 0.0)
     for o in entries:
+        _stamp(_prev[0], _prev[1])          # whatever the LAST pass appended, however it exited
         typ = o.get("type")
         ts = (o.get("timestamp") or "")[11:19]
+        # ...and the same instant as a number, stamped onto whatever this entry appends. See
+        # `_turn_rows`: a display clock cannot be compared with the CLI's, or with a subagent's.
+        _at = _iso_epoch(o.get("timestamp") or "")
+        _prev = (len(events), _at)
         # A LIVE /btw is delivered by the PostToolUse hook, so the transcript records it as an
         # `attachment` carrying the hook's stdout — NOT as a `user` message. Every consumer that
         # filters on kind=="user" (the prompt history, above all) therefore dropped it forever.
@@ -2260,6 +2397,7 @@ def project_feed(project_id: str, limit: int = 150, session: str = "", kinds: st
         except Exception:
             pass
 
+    _stamp(_prev[0], _prev[1])              # the last entry has no next pass to stamp it
     awaiting = _awaiting_input(entries)
     try:
         from . import cc_session
@@ -2281,7 +2419,9 @@ def project_feed(project_id: str, limit: int = 150, session: str = "", kinds: st
         btw_pending = ""
     return {
         "btw_pending": btw_pending,
-        "lines": _filter_kinds(events, kinds)[-limit:],
+        # The summary bar goes on AFTER the kind filter, so hiding tool rows does not also hide
+        # the line that says how many there were.
+        "lines": _turn_rows(project_id, _filter_kinds(events, kinds))[-limit:],
         "working": _is_working(entries, newest.stat().st_mtime, awaiting, project_id),
         "tokens": _turn_tokens(entries),
         "agents_active": _active_agent_count(pdir, project_id),

@@ -1,6 +1,6 @@
-import { createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createContext, Fragment, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, Bot, Brain, ChevronDown, ChevronUp, Copy, CornerDownRight, FileText, Network as NetworkIcon, FolderOpen, Globe, HelpCircle, Image as ImageIcon, ListChecks, Loader2, Pencil, Play, RotateCcw, Search, Terminal, Wrench, X } from "lucide-react";
+import { AlertTriangle, Bot, Brain, ChevronDown, ChevronRight, ChevronUp, Clock, Copy, CornerDownRight, FileText, Network as NetworkIcon, FolderOpen, Globe, HelpCircle, Image as ImageIcon, ListChecks, Loader2, Pencil, Play, RotateCcw, Search, Terminal, Wrench, X } from "lucide-react";
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
 import { SubAgentCard } from "./SubAgentCard";
@@ -1469,6 +1469,7 @@ const CliRow = memo(function CliRow({ e, onAnswer, onRewind, onOpenAgent }: { e:
   // console line cannot hold a token breakdown and a list of files without becoming a wall.
   if (e.kind === "agent" && e.agent)
     return <div className="mt-1 pl-[2ch]"><SubAgentCard agent={e.agent} cli onOpen={onOpenAgent} /></div>;
+  if (e.kind === "turn") return <div className="pl-[2ch]"><TurnBar e={e} /></div>;
   if (e.kind === "tool") return <CliTool e={e} />;
   // A question needs real buttons to answer it, so it keeps its card — squared and
   // recoloured by the skin. Losing the buttons would cost you the answer, not a look.
@@ -1566,7 +1567,80 @@ function EventBody({ e, onAnswer, onRewind }: { e: FeedEvent; onAnswer?: (t: str
       </div>
     );
   if (e.kind === "result") return <ResultBlock text={e.text || ""} ok={e.ok} />;
+  if (e.kind === "turn") return <TurnBar e={e} />;
   return <ToolEvent e={e} />;
+}
+
+/** How long, in the shortest form that is still exact enough to act on. */
+function fmtSecs(sec: number): string {
+  if (!sec || sec < 0) return "";
+  if (sec < 60) return `${sec < 10 ? sec.toFixed(1) : Math.round(sec)}s`;
+  const m = Math.floor(sec / 60), r = Math.round(sec % 60);
+  if (m < 60) return `${m}m ${r}s`;
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
+/** The line under a finished answer: what it took, in the order a person asks it.
+ *
+ *  A FIELD THAT IS NOT KNOWN IS NOT DRAWN. The backend sends only what it has — the running turn
+ *  has not been priced yet, and a conversation older than the banking has no price at all — so a
+ *  missing token count means "not known", never "zero". Making one of these numbers up would
+ *  spoil the only ones worth reading.
+ *
+ *  The subagent figures are a SLICE of the turn, not an addition to it: the CLI prices the whole
+ *  turn on its own rate card and a Task the turn spawned is part of that turn. The word "of" in
+ *  the expanded view is doing real work.
+ */
+function TurnBar({ e }: { e: FeedEvent }) {
+  const [open, setOpen] = useState(false);
+  const t = e as any;
+  const bits: string[] = [];
+  if (t.tools) bits.push(`${t.tools} tool${t.tools === 1 ? "" : "s"}`);
+  if (t.files) bits.push(`${t.files} file${t.files === 1 ? "" : "s"}`);
+  if (t.tokens) bits.push(`${fmtTokens(t.tokens)} tok`);
+  if (t.agents) bits.push(`${t.agents} agent${t.agents === 1 ? "" : "s"}`);
+  if (t.wall_s) bits.push(fmtSecs(t.wall_s));
+  if (!bits.length) return null;
+
+  const rows: Array<[string, string, string]> = [];
+  if (t.tools) rows.push(["tool calls", String(t.tools), ""]);
+  if (t.files) rows.push(["files written", `${t.files}`,
+    [t.added ? `+${t.added}` : "", t.removed ? `−${t.removed}` : ""].filter(Boolean).join(" ")]);
+  if (t.tokens) rows.push(["tokens out", t.tokens.toLocaleString(), t.model || ""]);
+  if (t.cost) rows.push(["cost", `$${Number(t.cost).toFixed(4)}`, "the CLI's own price, subagents included"]);
+  if (t.gen_s) rows.push(["generating", fmtSecs(t.gen_s), t.wall_s ? `of ${fmtSecs(t.wall_s)} wall` : ""]);
+  else if (t.wall_s) rows.push(["took", fmtSecs(t.wall_s), t.wall_from === "cli" ? "" : "first to last event"]);
+  if (t.agents) {
+    rows.push(["subagents", String(t.agents), t.agent_tools ? `${t.agent_tools} tool calls` : ""]);
+    if (t.agent_tokens) rows.push(["their tokens", t.agent_tokens.toLocaleString(), "of the turn above, not extra"]);
+    if (t.agent_s) rows.push(["their time", fmtSecs(t.agent_s), "summed; they overlap"]);
+  }
+
+  return (
+    <div className="mt-1">
+      <button onClick={() => setOpen((v) => !v)}
+        title={open ? "Hide the detail" : "What this answer took"}
+        className="w-full flex items-center gap-2 px-2 py-1 rounded bg-panel2/50 hover:bg-panel2
+                   text-[11px] font-mono text-muted/70 hover:text-muted transition-colors">
+        <Clock size={11} className="shrink-0 text-muted/50" />
+        <span className="truncate text-left flex-1">{bits.join(" · ")}</span>
+        {t.compacting && <span className="shrink-0 text-warn/70">compacted</span>}
+        <ChevronRight size={12} className={cls("shrink-0 transition-transform", open && "rotate-90")} />
+      </button>
+      {open && (
+        <div className="mt-1 ml-2 pl-2 border-l border-line/60 grid grid-cols-[auto_auto_1fr] gap-x-3 gap-y-0.5
+                        text-[11px] font-mono">
+          {rows.map(([k, v, note]) => (
+            <Fragment key={k}>
+              <span className="text-muted/60">{k}</span>
+              <span className="text-text/80 text-right tabular-nums">{v}</span>
+              <span className="text-muted/40">{note}</span>
+            </Fragment>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }
 
 // Question card with the option buttons AND an "Other…" free-text answer, so you can

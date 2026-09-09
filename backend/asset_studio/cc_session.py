@@ -1888,6 +1888,16 @@ def _live_reader(live: "_Live") -> None:
                                  int(turn["tokens"]))
                 except Exception:
                     pass
+                # ...and the third consumer, the only one that keeps EVERY turn. `speed` drops a
+                # turn too small to be a useful sample and `spend` only accumulates, so neither
+                # can answer "what did the answer I am looking at cost". This can.
+                try:
+                    from . import turns as _turns
+                    _turns.record(live.project_id, str(turn["model"]), str(turn["effort"]),
+                                  int(turn["tokens"]), float(turn["gen_s"]), float(turn["wall_s"]),
+                                  int(turn["msgs"]), float(turn["cost"]), bool(turn["compacting"]))
+                except Exception:
+                    pass
                 # A turn error MIGHT be auth — but it's just as likely a 429, a tool failure, a refusal,
                 # or code the user is writing that merely mentions "401"/"unauthorized". NEVER pop the
                 # login modal from turn text; if it looks auth-ish, VERIFY against the real account and

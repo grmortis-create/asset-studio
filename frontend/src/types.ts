@@ -353,7 +353,26 @@ export interface FeedTodo {
   status: string;
 }
 export interface FeedEvent {
-  kind: "thinking" | "text" | "tool" | "result" | "user" | "question" | "graph" | "agent";
+  kind: "thinking" | "text" | "tool" | "result" | "user" | "question" | "graph" | "agent" | "turn";
+  /** "turn": what the finished answer above took. Only the fields the backend actually KNEW are
+   *  sent — a missing one means "not known", never zero. The `agent_*` figures are a SLICE of
+   *  `tokens` and `cost`, not an addition to them: the CLI prices the whole turn on its own rate
+   *  card, and a Task the turn spawned is part of that turn. */
+  at?: number;
+  tools?: number;
+  files?: number;
+  added?: number;
+  removed?: number;
+  wall_s?: number;
+  wall_from?: "cli" | "feed";
+  gen_s?: number;
+  cost?: number;
+  effort?: string;
+  compacting?: boolean;
+  agents?: number;
+  agent_tokens?: number;
+  agent_tools?: number;
+  agent_s?: number;
   ts: string;
   id?: string;   // transcript uuid (user messages) — used to rewind the conversation here
   /** a /btw side-note delivered mid-turn by the hook (recovered from the attachment entry) */
