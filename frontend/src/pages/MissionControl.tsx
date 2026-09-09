@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   Bell,
@@ -26,6 +26,7 @@ import { api } from "../api/client";
 import { useStore } from "../store/useStore";
 import type { CCAgent, CCPort, CCProject, FeedDiffLine, FeedEvent, FeedTodo, MissionOverview, UsageSummary } from "../types";
 import { Empty, Section, Spinner, cls, pollWhileVisible, timeAgo } from "../components/ui";
+import { atBottom, nextScrollTop } from "../components/feedScroll";
 import { SessionFeed } from "../components/SessionFeed";
 import { ContextMeter } from "../components/ContextMeter";
 import { ChatComposer } from "../components/ChatComposer";
@@ -875,6 +876,7 @@ function ProjectFeed({ id, active, fast, onAnswer }: { id: string; active: boole
   const ref = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const restore = useRef<number | null>(null);
+  const anchor = useRef<number | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -883,15 +885,21 @@ function ProjectFeed({ id, active, fast, onAnswer }: { id: string; active: boole
     return () => { alive = false; stop(); };
   }, [id, active, fast, limit]);
 
-  useEffect(() => {
+  // Same three reading positions as the conversation feed, same shared decision — including
+  // the third one this page never had: hold your place while you read back, instead of letting
+  // the next event slide the view out from under you.
+  useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    if (restore.current != null) {
-      el.scrollTop = el.scrollHeight - restore.current;
-      restore.current = null;
-    } else if (stick.current) {
-      el.scrollTop = el.scrollHeight;
-    }
+    const want = nextScrollTop({
+      scrollHeight: el.scrollHeight,
+      restore: restore.current,
+      stick: stick.current,
+      anchor: anchor.current,
+    });
+    if (want == null) return;
+    if (restore.current != null) { anchor.current = restore.current; restore.current = null; }
+    el.scrollTop = want;
   }, [events]);
 
   function loadEarlier() {
@@ -906,7 +914,10 @@ function ProjectFeed({ id, active, fast, onAnswer }: { id: string; active: boole
       ref={ref}
       onScroll={(e) => {
         const el = e.currentTarget;
-        stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+        stick.current = atBottom(el.scrollHeight, el.scrollTop, el.clientHeight, 24);
+        // Where to hold, when you are not following. Taken however you scrolled there — wheel,
+        // scrollbar or keyboard — because only this event sees all three.
+        anchor.current = stick.current ? null : el.scrollHeight - el.scrollTop;
       }}
       style={{ fontSize: font, lineHeight: 1.5, transform: "translateZ(0)", backfaceVisibility: "hidden" }}
       className="flex-1 min-h-0 overflow-y-auto rounded-md bg-bg border border-line p-2"

@@ -1,4 +1,4 @@
-import { createContext, memo, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle, Bot, Brain, ChevronDown, ChevronUp, Copy, CornerDownRight, FileText, Network as NetworkIcon, FolderOpen, Globe, HelpCircle, Image as ImageIcon, ListChecks, Loader2, Pencil, Play, RotateCcw, Search, Terminal, Wrench, X } from "lucide-react";
 import { api } from "../api/client";
@@ -26,6 +26,8 @@ function highlightCode(code: string, lang: string): string | null {
   try { return g ? Prism.highlight(code, g, lang) : null; } catch { return null; }
 }
 import { ccClaudePref, cls } from "./ui";
+import { atBottom, haveEverything, nextScrollTop, offerEarlier, widen, NOTHING_ASKED }
+  from "./feedScroll";
 import { WorkingPulse } from "./WorkingPulse";
 
 const fmtTokens = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
@@ -112,6 +114,11 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
   const programmatic = useRef(false);   // true while WE auto-scroll, so onScroll doesn't mistake it for the user
   const lastUp = useRef(0);             // last time the user wheeled UP — blocks snap-back re-engagement
   const restore = useRef<number | null>(null);
+  // HOW FAR YOU ARE FROM THE BOTTOM, while you are reading back. Held across every content
+  // change, so an answer being written below cannot move the line you are on. Distance from the
+  // BOTTOM rather than the top, because that is the edge new content arrives at — and it is the
+  // same measure "load earlier" already used, so prepending a page of history holds too.
+  const anchor = useRef<number | null>(null);
   const rowEls = useRef<Record<string, HTMLDivElement | null>>({});
   const [hlKey, setHlKey] = useState<string | null>(null);
   const handledJump = useRef<number>(-1);
@@ -128,6 +135,14 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
   // "Nothing here" and "nothing YET" are different answers, and printing the first while the
   // second is true is what made a slow load read as a wiped conversation.
   const [loaded, setLoaded] = useState(false);
+  // The last load came back SHORT of what it asked for, so there is nothing earlier to fetch.
+  // This replaces comparing the line count against the current `limit`: a response that arrives
+  // after the limit has already grown made that comparison hide the button it should have kept.
+  const [gotAll, setGotAll] = useState(false);
+  // The widest window asked for so far and the most it returned. "Is there more?" is answered by
+  // asking for more and seeing whether more arrives — never by comparing a count against the
+  // number requested, which is a budget over transcript records and not a promise.
+  const widest = useRef({ ...NOTHING_ASKED });
   const loadRef = useRef<() => void>(() => {});   // lets the live-stream poll pull the transcript NOW
   const prevLiveWorking = useRef(false);          // detect the working→done edge of a turn
   const handoffTimer = useRef<number | null>(null);
@@ -243,11 +258,26 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
     setEvents([]); setWorking(false); setAgents(0); setAgentOut(""); setCompanions({}); setLiveText("");
   }, [id, session]);
 
+  // THE WINDOW IS RESET WHEN THE CONVERSATION CHANGES — AND ONLY THEN.
+  //
+  // This used to live at the top of the loader effect below, which has `limit` among its own
+  // dependencies. So pressing "load earlier" set the limit to 650, the effect re-ran because the
+  // limit had changed, and its first line put the limit straight back to 150. The window could
+  // never grow, the same 150 lines came back, and the button appeared to do nothing — which is
+  // exactly what it did.
+  //
+  // Keyed on the conversation, the intention is kept ("a new conversation must not inherit the
+  // last one's window") without the effect undoing the thing that triggered it.
+  useEffect(() => {
+    setLimit(FEED_LIMIT);
+    wideOnPurpose.current = false;   // ...nor inherit the request that widened it
+    widest.current = { ...NOTHING_ASKED };
+    setGotAll(false);
+  }, [id, session, fresh]);
+
   useEffect(() => {
     convKey.current = `${id}|${session}`;
     setLoaded(false);
-    setLimit(FEED_LIMIT);        // a new conversation must not inherit the last one's window
-    wideOnPurpose.current = false;   // ...nor inherit the request that widened it
     if (!id || fresh) { setEvents([]); setWorking(false); setAgents(0); setAgentOut(""); setCompanions({}); return; }
     // THE BLANK-FEED BUG.
     //
@@ -298,9 +328,17 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
       inFlight.current = true;
       inFlightAt.current = Date.now();
       const key = `${id}|${session}`;
-      api.missionFeed(id, limit, session).then((r) => {
+      // The limit THIS request is asking for, captured. `limit` may have grown by the time the
+      // answer lands, and comparing the two is how the feed decided whether there is more.
+      const asked = limit;
+      api.missionFeed(id, asked, session).then((r) => {
+        // Superseded: a newer window owns the feed now, and this answer describes the old one.
+        if (mine !== loadGen.current) return;
         if (key !== convKey.current || rewinding.current) return;
-        setEvents(r.lines || []);
+        const lines = r.lines || [];
+        setEvents(lines);
+        setGotAll(haveEverything(widest.current, asked, lines.length));
+        widest.current = widen(widest.current, asked, lines.length);
         setWorking(!!r.working);
         setAgents(r.agents_active || 0);
         setAgent(r.agent || "");
@@ -346,7 +384,19 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
     }, 250);
     const onVis = () => { if (!document.hidden) { last = 0; load(); } };
     document.addEventListener("visibilitychange", onVis);
-    return () => { window.clearInterval(iv); document.removeEventListener("visibilitychange", onVis); };
+    return () => {
+      window.clearInterval(iv);
+      document.removeEventListener("visibilitychange", onVis);
+      // THIS EFFECT IS BEING REPLACED — the conversation changed, or you pressed "load earlier".
+      //
+      // Retire its generation and open the latch. Without this, a request this closure left in
+      // flight came back, found it still owned the latch, released it and re-ran ITS OWN `load`
+      // with the limit it had captured — so "load earlier" fetched the same 150 lines again, and
+      // could keep doing it, swallowing the new window's polls into `again` each time.
+      loadGen.current++;
+      inFlight.current = false;
+      again.current = false;
+    };
   }, [id, active, fast, limit, session, fresh]);
 
   // The cadence reads these; they must never be effect dependencies (see above).
@@ -415,20 +465,41 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
   }, [inflight.length, fresh]);
 
   // a freshly-opened conversation (switched workspace/session) starts pinned to the bottom
-  useEffect(() => { stick.current = true; }, [id, session, fresh]);
-
   useEffect(() => {
+    stick.current = true;
+    anchor.current = null;
+    restore.current = null;
+    setGotAll(false);
+  }, [id, session, fresh]);
+
+  // WHERE THE VIEW GOES WHEN THE CONTENT CHANGES. Three cases, in order.
+  //
+  // A layout effect, not an effect: it runs before the browser paints, so the correction is
+  // never visible. As a plain effect the old position was painted for one frame first, which is
+  // the flick you saw when an answer landed.
+  useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    if (restore.current != null) {
-      el.scrollTop = el.scrollHeight - restore.current;
-      restore.current = null;
-    } else if (stick.current) {
-      programmatic.current = true;
+    const want = nextScrollTop({
+      scrollHeight: el.scrollHeight,
+      restore: restore.current,
+      stick: stick.current,
+      anchor: anchor.current,
+    });
+    if (want == null) return;                 // nothing to say: leave the view exactly as it is
+    // Asking for earlier history hands the anchor over, so the position keeps being held after
+    // the page of history has landed.
+    if (restore.current != null) { anchor.current = restore.current; restore.current = null; }
+    programmatic.current = true;
+    el.scrollTop = want;
+    if (stick.current) {
+      // Following the bottom needs three goes: now, after layout, and after late content — an
+      // image or a code block that measures itself only once it has painted.
       const pin = () => { if (ref.current) ref.current.scrollTop = ref.current.scrollHeight; };
-      pin();
-      requestAnimationFrame(pin);                                  // after layout
-      window.setTimeout(() => { pin(); programmatic.current = false; }, 120);   // after late content/images
+      requestAnimationFrame(pin);
+      window.setTimeout(() => { pin(); programmatic.current = false; }, 120);
+    } else {
+      window.setTimeout(() => { programmatic.current = false; }, 0);
     }
   }, [events, agentOut, working, inflight, liveText]);
 
@@ -444,7 +515,9 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
     wideOnPurpose.current = true;
     setLimit(8000); // the studio keeps the whole transcript — pull the full conversation
   }
-  const mightHaveMore = events.length >= limit && limit < 8000;
+  // Whether there is more to fetch is decided by what the LAST response actually returned
+  // against what it asked for — never by the current `limit`, which may already have grown.
+  const mightHaveMore = offerEarlier(gotAll, limit, 8000);
 
   // optimistic bubbles: inflight messages whose text hasn't shown up in the
   // transcript yet (compare on first line, with any steering tag stripped).
@@ -475,29 +548,53 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
       // reliably means "I'm reading back — stop following" even mid-stream when the scroll
       // event would be swallowed by our own auto-pin. This is what keeps the view where you
       // left it while a new answer is still growing below.
-      onWheel={(e) => { if (e.deltaY < 0) { stick.current = false; lastUp.current = Date.now(); } }}
+      onWheel={(e) => {
+        if (e.deltaY < 0) {
+          stick.current = false;
+          lastUp.current = Date.now();
+          // Take the anchor NOW, on the input itself, so the very next content change already
+          // has somewhere to hold. Waiting for the scroll event loses the first arrival.
+          const el = ref.current;
+          if (el) anchor.current = el.scrollHeight - el.scrollTop;
+        }
+      }}
       onScroll={(e) => {
         if (programmatic.current) return;   // ignore our own auto-scroll; only the user unsticks the view
         const el = e.currentTarget;
-        const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
-        if (!atBottom) { stick.current = false; return; }
+        const bottom = atBottom(el.scrollHeight, el.scrollTop, el.clientHeight);
+        if (!bottom) {
+          stick.current = false;
+          // However you got here — wheel, scrollbar drag, Page Up, a find — this is the place
+          // to hold. Keyboard and scrollbar scrolling fire no wheel event, so this is the only
+          // hook that sees them.
+          anchor.current = el.scrollHeight - el.scrollTop;
+          return;
+        }
         // re-engage auto-follow only once you've settled at the bottom (not mid up-scroll),
         // so a small wheel-up near the bottom doesn't immediately snap you back down
-        if (Date.now() - lastUp.current > 500) stick.current = true;
+        if (Date.now() - lastUp.current > 500) { stick.current = true; anchor.current = null; }
       }}
       // translateZ(0) keeps the scroller on one stable GPU layer so text AA doesn't
       // flip subpixel↔grayscale mid-scroll (the "letters get darker" flicker on a
       // monitor with a custom DPI scale); backfaceVisibility hardens it further.
       data-feed-scroll
-      style={{ fontSize: font, lineHeight: 1.5, transform: "translateZ(0)", backfaceVisibility: "hidden" }}
+      // `overflowAnchor: none` because the position is held by hand above. The browser's own
+      // scroll anchoring picks its own element and fights the correction, which reads as a jitter
+      // when both move the view in the same frame.
+      style={{ fontSize: font, lineHeight: 1.5, transform: "translateZ(0)", backfaceVisibility: "hidden",
+               overflowAnchor: "none" }}
       className={cls("flex-1 min-h-0 overflow-y-auto bg-bg", cli ? "px-3 py-2" : "p-2", className)}
     >
       {mightHaveMore && (
         // break out of the container's padding so the strip sits flush under the header bar,
         // full-width, with the two controls merged into one seamless bar (no gaps)
         <div className={cls("sticky -top-2 z-10 -mt-2 mb-2 flex border-b border-line bg-panel", cli ? "-mx-3" : "-mx-2")}>
+          {/* THE COUNT, ON THE BUTTON. The view is deliberately held where it was when history
+              arrives above it, so a press that worked looked exactly like a press that did not —
+              which is how a dead button went unnoticed twice. This number moves. */}
           <button onClick={loadEarlier}
-            className="flex-1 py-1 text-[10px] text-muted hover:text-text hover:bg-panel2/70 transition-colors">↑ load earlier</button>
+            className="flex-1 py-1 text-[10px] text-muted hover:text-text hover:bg-panel2/70 transition-colors">
+            ↑ load earlier{events.length ? ` · ${events.length.toLocaleString()} shown` : ""}</button>
           <button onClick={loadAll} title="Load the entire conversation (kept on disk — VS Code can't show this)"
             className="px-3 py-1 text-[10px] text-muted hover:text-text hover:bg-panel2/70 border-l border-line transition-colors">full history</button>
         </div>

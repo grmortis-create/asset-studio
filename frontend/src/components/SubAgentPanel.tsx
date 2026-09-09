@@ -13,6 +13,11 @@ import { cls, pollWhileVisible } from "./ui";
 // and it is on disk the entire time the agent is working. So this is not a replay: point a pane
 // at a running agent and you watch it work beside the conversation that sent it.
 
+// The statuses the parent records for a finished agent. Anything else means it is
+// still working, however long it has been quiet.
+const TERMINAL = new Set(["completed", "stopped", "failed", "error", "cancelled",
+                          "canceled", "killed", "timed_out", "timeout"]);
+
 export function SubAgentPanel({ projectId, agentId, cli, onClose, onContinue }: {
   projectId: string;
   agentId: string;
@@ -40,10 +45,14 @@ export function SubAgentPanel({ projectId, agentId, cli, onClose, onContinue }: 
     }
   }, [projectId, agentId]);
 
-  // Poll while it is still working; a finished agent never changes again, so stop asking.
+  // Poll until the agent's OUTCOME is recorded, not until it goes quiet. `running` only means
+  // "wrote its transcript in the last 90 seconds", and an agent thinking through one long turn
+  // writes nothing for ten minutes. Stopping on quiet froze the panel on the agent's first step
+  // and never restarted it, so a working agent looked dead until the window was reloaded by hand.
+  const done = TERMINAL.has(String(data?.agent?.status || "").toLowerCase());
   useEffect(() => {
-    return pollWhileVisible(() => (data?.agent?.running !== false ? load() : undefined), 2500);
-  }, [load, data?.agent?.running]);
+    return pollWhileVisible(() => (done ? undefined : load()), 2500);
+  }, [load, done]);
 
   // Follow the tail while it runs, unless you have scrolled up to read something.
   useEffect(() => {
