@@ -69,6 +69,7 @@ import { buildTree, WorkspaceTree } from "../components/WorkspaceTree";
 import { RunningAgents } from "../components/RunningAgents";
 import { PANE_DND, PaneGrid, PresetButton, useLayout } from "../components/PaneGrid";
 import { preset, type Pane, type PresetId } from "../components/paneLayout";
+import { carriesFiles, openedMessage, planOpen, type Dropped } from "../components/dropFolder";
 
 /** What a tab sets while it is being dragged, so a pane can tell a file tab from a pane. */
 const TAB_DND = "application/x-studio-tab";
@@ -153,6 +154,11 @@ export default function Workspace() {
   const [rootEntries, setRootEntries] = useState<TreeEntry[]>([]);
   const [reloadKey, setReloadKey] = useState(0);
   const [wsDrag, setWsDrag] = useState(false);   // highlight the explorer while dragging files/folders over it
+  // ...and which workspaces target a folder is being dragged over, so that one lights up and the
+  // other three do not. A folder dropped here OPENS as a workspace; the same folder dropped on
+  // the file tree is IMPORTED into the open project. One gesture, two meanings, decided by where
+  // it lands - so exactly one place may claim it at a time.
+  const [folderDrop, setFolderDrop] = useState<"" | "panel" | "rail" | "picker">("");
   const [tabs, setTabs] = useState<OpenTab[]>([]);
   // Which pane each open file lives in, and which of a pane's files it is showing. Keyed by
   // path and by pane id rather than held on the tab itself, so a pane that goes away (a
@@ -185,9 +191,22 @@ export default function Workspace() {
   // A drag abandoned outside any drop target fires dragend and nothing else, so this is the only
   // place that can clear the highlight when you let go over the desktop.
   useEffect(() => {
-    const end = () => { setRootDrag(null); setDropHint(""); };
+    const end = () => { setRootDrag(null); setDropHint(""); setFolderDrop(""); };
     window.addEventListener("dragend", end);
-    return () => window.removeEventListener("dragend", end);
+    // A DROP THAT LANDS ON NOTHING MUST DO NOTHING. Without this, Electron treats an unclaimed
+    // file drop as a navigation and replaces the whole Studio with a file:// listing of whatever
+    // was dragged - every unsaved tab and every running turn gone, from a slip of the mouse.
+    // preventDefault on the window is the only thing that covers the gaps BETWEEN the targets.
+    const swallow = (e: DragEvent) => {
+      if (Array.from(e.dataTransfer?.types || []).includes("Files")) e.preventDefault();
+    };
+    window.addEventListener("dragover", swallow);
+    window.addEventListener("drop", swallow);
+    return () => {
+      window.removeEventListener("dragend", end);
+      window.removeEventListener("dragover", swallow);
+      window.removeEventListener("drop", swallow);
+    };
   }, []);
   // The shape of the main area. One arrangement for the window — a pane names its own project,
   // so the arrangement can hold two of them and cannot belong to either.
@@ -730,6 +749,76 @@ export default function Workspace() {
     if (ok || fail) toast(`Imported ${ok} item${ok !== 1 ? "s" : ""}${fail ? `, ${fail} failed` : ""}`, fail ? "warn" : "ok");
     else toast("Couldn't read the dropped item — try again, or use the workspace's import button.", "warn");
   }
+  /** A folder dragged from Windows onto the Workspaces list: open each one as a workspace.
+   *
+   *  This is the same drag `importDrop` handles over the file tree, and deliberately not the same
+   *  outcome - over an open project a folder is COPIED IN, over the workspaces list it is OPENED.
+   *  The target decides, which is the only way one gesture can honestly mean two things.
+   *
+   *  Both halves of a dropped item are read SYNCHRONOUSLY. `DataTransferItemList` is invalidated
+   *  by the first await, so `webkitGetAsEntry` has to happen before anything is asked of the
+   *  backend - the same trap `importDrop` already documents.
+   */
+  async function openDroppedFolders(dt: DataTransfer) {
+    const bridge = (window as any).studioBridge?.getPathForFile;
+    const files = Array.from(dt.files || []);
+    const entries = Array.from(dt.items || [])
+      .filter((i) => i.kind === "file")
+      .map((i) => (i as any).webkitGetAsEntry?.() || null);
+    const items: Dropped[] = files.map((f, i) => ({
+      name: f.name,
+      path: (bridge?.(f) || (f as any).path || "") as string,
+      isDir: entries[i] ? !!entries[i].isDirectory : null,
+    }));
+    const plan = planOpen(items);
+    if (!plan.ok) { toast(plan.why, "warn"); return; }
+
+    const opened: WorkspaceRoot[] = [], already: string[] = [], failed: string[] = [];
+    const known = new Set(roots.map((r) => wsNorm(r.path)));
+    for (const path of plan.paths) {
+      try {
+        const r = await api.wsAddRoot(path);
+        if (known.has(wsNorm(r.path))) already.push(r.name);
+        else opened.push(r);
+      } catch (e: any) {
+        failed.push(`${path.split(/[\\/]/).filter(Boolean).pop() || path}: ${e.message}`);
+      }
+    }
+    // The list is re-read rather than patched: a folder brings its worktrees and its git branch
+    // with it, and a hand-built row would be missing both until the next poll.
+    try { setRoots(applyRootPrefs(await api.wsRoots())); } catch { /* the toast still lands */ }
+    // LAND IN IT. Opening a folder and being left where you were is a step you would then have to
+    // take by hand every single time - the same reason the worktree dialog opens what it made.
+    if (opened[0]) { openInPane(opened[0]); setWsPanel(false); }
+    const said = openedMessage(opened.map((r) => r.name), already, failed, plan.skipped);
+    toast(said.text, said.tone);
+  }
+
+  /** The three callbacks every workspaces drop target shares. `where` is which one lit up. */
+  function folderTarget(where: "panel" | "rail" | "picker") {
+    const mine = (e: React.DragEvent) => carriesFiles(e.dataTransfer.types, [ROOT_DND, TAB_DND, PANE_DND]);
+    return {
+      onDragOver: (e: React.DragEvent) => {
+        if (!mine(e)) return;
+        e.preventDefault();
+        // "link", not "copy": the cursor is the only warning a person gets about which of the two
+        // meanings they are about to trigger, and this one references the folder rather than
+        // duplicating it. The file tree keeps the copy cursor, because it really does copy.
+        e.dataTransfer.dropEffect = "link";
+        setFolderDrop(where);
+      },
+      onDragLeave: (e: React.DragEvent) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node)) setFolderDrop("");
+      },
+      onDrop: (e: React.DragEvent) => {
+        if (!mine(e)) return;
+        e.preventDefault();
+        setFolderDrop("");
+        openDroppedFolders(e.dataTransfer);
+      },
+    };
+  }
+
   // open this workspace in its own window (Electron native window after the main.cjs change; browser tab otherwise)
   function detachWorkspace(rootPath?: string) {
     const u = new URL("/workspace", location.origin);
@@ -1876,8 +1965,10 @@ ${text.trim()}`;
               hidden whenever the explorer is. Now it opens the list itself, worktrees nested under
               the checkout they came from, and the folder picker is one of the actions at the foot
               of it rather than the whole button. */}
-          <button className={cls("p-2 rounded", wsPanel ? "text-brand bg-panel2" : "text-muted hover:text-text")}
-            title="Workspaces — every project, with its worktrees under it"
+          <button className={cls("p-2 rounded", wsPanel ? "text-brand bg-panel2" : "text-muted hover:text-text",
+                                 folderDrop === "rail" && "ring-2 ring-brand/70 bg-brand/10 text-brand")}
+            {...folderTarget("rail")}
+            title="Workspaces — every project, with its worktrees under it. Drop a folder here to open it."
             onClick={() => { setWsPanel((v) => !v); setWsQuery(""); }}><FolderOpen size={20} /></button>
           <button className="p-2 rounded text-muted hover:text-text" title="New project (created & opened here)" onClick={newProject}><FolderPlus size={20} /></button>
 
@@ -1896,7 +1987,10 @@ ${text.trim()}`;
           {wsPanel && (
             <>
               <div className="fixed inset-0 z-[70]" onClick={() => setWsPanel(false)} />
-              <div className="absolute left-full top-0 ml-1 z-[71] card p-0 w-72 max-h-[70vh] overflow-auto shadow-card">
+              {/* Drop a folder anywhere on this card and it becomes a workspace. */}
+              <div className={cls("absolute left-full top-0 ml-1 z-[71] card p-0 w-72 max-h-[70vh] overflow-auto shadow-card",
+                                  folderDrop === "panel" && "ring-2 ring-inset ring-brand/70 bg-brand/5")}
+                {...folderTarget("panel")}>
                 <div className="sticky top-0 bg-panel border-b border-line">
                   <div className="flex items-center gap-2 px-3 py-2">
                     <FolderOpen size={14} className="text-warn" />
@@ -1926,8 +2020,13 @@ ${text.trim()}`;
                   </div>
                 </div>
                 <div className="p-1">
+                  {folderDrop === "panel" && (
+                    <div className="px-2 py-2 mb-1 rounded border border-dashed border-brand/60 text-brand text-xs text-center">
+                      drop to open as a workspace
+                    </div>
+                  )}
                   {wsRows.length === 0 && (
-                    <div className="px-2 py-3 text-muted/60 text-xs">no workspaces yet — open or create one below</div>
+                    <div className="px-2 py-3 text-muted/60 text-xs">no workspaces yet — drop a folder here, or open one below</div>
                   )}
                   {wsRows.length > 0 && wsFiltered.length === 0 && (
                     <div className="px-2 py-3 text-muted/60 text-xs">nothing matches “{wsQuery}”</div>
@@ -1990,7 +2089,9 @@ ${text.trim()}`;
               the other, and pushed the file explorer down the column. Right-click still opens the
               workspace menu, exactly as it did on the picker this replaces. */}
           <div className="px-2 mb-1">
-            <button className="input !py-1 text-xs flex items-center gap-1.5 w-full text-left"
+            <button className={cls("input !py-1 text-xs flex items-center gap-1.5 w-full text-left",
+                                   folderDrop === "picker" && "ring-2 ring-brand/70 bg-brand/10")}
+              {...folderTarget("picker")}
               onClick={() => { setWsPanel(true); setWsQuery(""); }}
               onContextMenu={(e) => { e.preventDefault(); if (activeRoot) openRootMenu(activeRoot, e.clientX, e.clientY); }}
               title={activeRoot ? `${activeRoot.path}
@@ -2037,14 +2138,27 @@ click to switch workspace` : "choose a workspace"}>
           {showTree && (
           <div className={cls("flex-1 min-h-0 overflow-auto px-1 pb-2 relative", wsDrag && "ring-2 ring-inset ring-brand/60 bg-brand/5")}
             onContextMenu={(e) => { if (e.target === e.currentTarget && activeRoot) { e.preventDefault(); openRootMenu(activeRoot, e.clientX, e.clientY); } }}
-            onDragOver={activeRoot ? (e) => {
+            onDragOver={(e) => {
               if (e.dataTransfer.types.includes(ROOT_DND)) return;   // that one is for a pane
               e.preventDefault();
+              e.dataTransfer.dropEffect = activeRoot ? "copy" : "link";
               if (!wsDrag) setWsDrag(true);
-            } : undefined}
+            }}
             onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setWsDrag(false); }}
-            onDrop={activeRoot ? (e) => { e.preventDefault(); setWsDrag(false); importDrop(activeRoot.path, e.dataTransfer); } : undefined}>
-            {wsDrag && <div className="pointer-events-none absolute inset-x-0 bottom-1 text-center text-[10px] text-brand font-medium z-10">drop to import into {activeRoot?.name}</div>}
+            /* WITH A PROJECT OPEN a dropped folder is imported into it. WITH NONE there is
+               nothing to import into, and this used to be wired to `undefined` - so the one
+               moment a person most wants to open a folder was the one moment the drop did
+               nothing at all. Same gesture, and the only outcome that makes sense here. */
+            onDrop={(e) => {
+              e.preventDefault(); setWsDrag(false);
+              if (activeRoot) importDrop(activeRoot.path, e.dataTransfer);
+              else openDroppedFolders(e.dataTransfer);
+            }}>
+            {wsDrag && (
+              <div className="pointer-events-none absolute inset-x-0 bottom-1 text-center text-[10px] text-brand font-medium z-10">
+                {activeRoot ? `drop to import into ${activeRoot.name}` : "drop a folder to open it as a workspace"}
+              </div>
+            )}
             {rootEntries.map((e) => <TreeNode key={e.path} entry={e} depth={0} onOpen={openFile} activePath={activePath}
               onContext={(entry, x, y) => setMenu({ entry, x, y })} onDropImport={importDrop} nonce={reloadKey} />)}
             {rootEntries.length === 0 && <div className="text-xs text-muted px-2 py-3">empty</div>}
