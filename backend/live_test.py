@@ -133,7 +133,28 @@ check("with the catalogue one curl away", "forge-ops.md" in ops)
 check("and it stays short, because the catalogue carries the detail", len(ops) < 700, len(ops))
 check("and the one call that turns primitives into a surface", "skin(object)" in ops)
 check("the forge is its own note, out of the live one", "/api/live/forge" not in note and "/api/live/forge" in cc._forge_note())
-check("and the forge note stays short", len(cc._forge_note()) < 1500, len(cc._forge_note()))
+# The note grew when it stopped being a list of flags and became the loop: aim, measure, look,
+# move. It is paid on every turn, so it still has a ceiling — but a ceiling that lets it teach the
+# cheap half of the loop, which is what stops an agent reading a 2,300-token sheet eleven times.
+#
+# 1500 -> 2700 bought the loop itself, and then the three numbers that come back free with every
+# render: the outline score, where each part landed in the frame, and what moved since the last
+# shot. About 300 tokens a turn. It is worth that: without them an agent moved a diamond inset
+# across the front of a chest between two shots and could not tell, which cost far more than 300
+# tokens to find by hand.
+#
+# 2700 -> 3350 bought `look`, and that one is the cheapest of the lot. An agent judged a whole
+# asset from a single angle because a second angle cost a second build; a chest shipped showing
+# the open end of its own lid. A look is 0.34s and the note says so with the measurement, because
+# an agent will only take the other angles if it is told they are nearly free.
+_fn = cc._forge_note()
+check("and the forge note stays short", len(_fn) < 3350, len(_fn))
+check("...and it teaches the loop that costs almost nothing",
+      "/api/live/look" in _fn and "orbit" in _fn, len(_fn))
+check("...and that the bench is what a person watches", "bench live" in _fn, len(_fn))
+check("...and it teaches the three free numbers",
+      all(k in _fn for k in ("score.overlap", "placement.parts", "SINCE YOUR LAST SHOT")),
+      len(_fn))
 check("the catalogue groups the forge things apart", {r["group"] for r in cc.agent_notes_catalog()["notes"]} == {"studio", "forge"})
 from asset_studio import workspace as _wsd, browser_install as _bi
 check("project discovery answers with a list", isinstance(_wsd.discover_projects(limit=5), list))
@@ -143,6 +164,48 @@ check("it says to read the findings before the picture", "findings` FIRST" in cc
 check("it names what a whole-subject framing cannot judge",
       "NOT CHECKED" in cc._forge_note() and "focus" in cc._forge_note())
 check("the JSON path is not backslashed", "C:/games/thing" in note)
+
+# ---------------------------------------------------------------- the kiln note, on any PC
+# It used to ASSERT this machine's three facts in every agent's system prompt: a Blender version
+# under one exact folder, a gltf-transform on PATH, and two Hunyuan3D checkpoints already
+# downloaded. On any other PC all three were a lie, and a tool that is announced and then absent
+# is worse than one never mentioned - the plan is built around it before it fails.
+# A BARE PC IS NOT JUST AN EMPTY PATH. Hiding `which` leaves the folder scan, which finds the
+# real Blender on this machine - so the three sources are each replaced to get the answer a new
+# PC would get.
+_real = (cc._kiln_skill, cc.shutil.which, cc._blender_exe, cc._hunyuan_models)
+try:
+    cc._kiln_skill = lambda: False
+    _n = cc._blender_kiln_note()
+    check("with the skill not installed, the note says exactly that",
+          "NOT installed on this PC" in _n and "pipeline" not in _n, _n[:90])
+
+    cc._kiln_skill = lambda: True
+    cc.shutil.which = lambda *_a, **_k: None
+    cc._blender_exe = lambda: ""
+    cc._hunyuan_models = lambda: []
+    cc._kiln_cache = (0.0, [])
+    _joined = " ".join(cc._kiln_facts())
+    check("a PC without Blender is told so, not told where Blender is",
+          "Blender: NOT found" in _joined, _joined)
+    check("...and the same for gltf-transform", "gltf-transform: NOT installed" in _joined, _joined)
+    check("...and the same for the Hunyuan3D weights", "NOT on this PC" in _joined, _joined)
+    check("nothing claims a version this machine happens to have",
+          "Blender 5.2" not in _joined and "Program Files" not in _joined, _joined)
+    check("and the whole note still comes out", "BLENDER-KILN is installed" in cc._blender_kiln_note())
+finally:
+    cc._kiln_skill, cc.shutil.which, cc._blender_exe, cc._hunyuan_models = _real
+    cc._kiln_cache = (0.0, [])
+
+# The other half: the discovery really does find what is here, or the "missing" branch above
+# would be the only one anybody ever sees.
+check("Blender is found on a machine that has it", bool(cc._blender_exe()), cc._blender_exe())
+
+_facts_here = " ".join(cc._kiln_facts())
+check("on THIS machine it reports what is really here",
+      "Blender" in _facts_here and "Hunyuan3D" in _facts_here, _facts_here[:120])
+check("and the note is still short", len(cc._blender_kiln_note()) < 1400,
+      len(cc._blender_kiln_note()))
 
 print("\nThe route table")
 src_r = open("asset_studio/routers/live.py", encoding="utf-8").read()
@@ -186,6 +249,53 @@ try:
               (live.send_input, {"project": "C:/", "events": [{"type": "wait"}]}))))
 finally:
     live.enabled = _real_enabled
+
+print("\nThe forge has a switch of its own")
+# The forge is how an asset gets MADE, and a person may want it gone while the live link stays.
+# Same discipline as above: only the reader is swapped, settings.json is never written.
+
+
+class _Say:
+    """The settings object, with one key answered differently. Restored either way."""
+
+    def __init__(self, real, key, value):
+        self._real, self._key, self._value = real, key, value
+
+    def get(self, k, d=None):
+        return self._value if k == self._key else self._real.get(k, d)
+
+    def __getattr__(self, n):
+        return getattr(self._real, n)
+
+
+_real_settings = live.settings
+try:
+    live.settings = _Say(_real_settings, "cc_forge", False)
+    _off = {
+        "forge": live.forge("C:/", "add(1)"),
+        "aim": live.aim("C:/", "add(1)"),
+        "forge_clear": live.forge_clear("C:/"),
+        "thumbs": live.thumbs("C:/", ["x"]),
+    }
+    check("with the forge off, every door refuses",
+          all(v.get("ok") is False for v in _off.values()),
+          {k: v.get("ok") for k, v in _off.items()})
+    check("...and each says where the switch is",
+          all("Settings" in str(v.get("error", "")) for v in _off.values()),
+          [v.get("error") for v in _off.values()][:1])
+    check("...including the thumbnail renderer, which is the same machinery",
+          _off["thumbs"].get("ok") is False, _off["thumbs"])
+    # The live link is a different switch: turning the forge off must not take it with it.
+    check("...while the live link is untouched by it",
+          'settings.get("cc_forge"' not in cc._live_note.__doc__ if cc._live_note.__doc__ else True)
+    check("the agent is not told it exists either",
+          cc._forge_on(str(Path(__file__).resolve().parent)) is False)
+finally:
+    live.settings = _real_settings
+
+# EVERY FORGE TEST BELOW NEEDS THE FORGE ON, and the user's switch is not this file's business.
+# Swapped, not written: whoever runs this still has the forge exactly as they left it.
+live.settings = _Say(_real_settings, "cc_forge", True)
 
 print("\nA real page, in a real browser")
 avail, why = live.available()
@@ -528,6 +638,225 @@ else:
         review.shutdown()
     except Exception:
         pass
+
+print("\nWhere a part landed, and what moved since last time")
+# The fault this exists for, in one sentence: an agent moved a diamond inset across the front of
+# a chest between two shots and had no way to know. The silhouette could not see it — an outline
+# is blind to anything inside the outline — so positions have to be compared instead.
+_A = {"view": "front", "parts": [
+    {"name": "diamondOuter", "at": [0.395, 0.613], "box": [0.33, 0.53, 0.46, 0.69], "tris": 96},
+    {"name": "clasp", "at": [0.50, 0.60], "box": [0.45, 0.4, 0.55, 0.8], "tris": 240},
+    {"name": "sideDiamond", "at": [0.12, 0.60], "box": [0.08, 0.55, 0.16, 0.66], "tris": 48},
+]}
+_B = {"view": "front", "parts": [
+    {"name": "diamondOuter", "at": [0.302, 0.610], "box": [0.24, 0.53, 0.36, 0.69], "tris": 96},
+    {"name": "clasp", "at": [0.50, 0.60], "box": [0.45, 0.4, 0.55, 0.8], "tris": 240},
+    {"name": "lidGem", "at": [0.50, 0.20], "box": [0.47, 0.17, 0.53, 0.23], "tris": 32},
+]}
+_d = live._drift_finding(_B, _A)
+check("a part that moved is named, with the distance", "diamondOuter left 0.09" in _d, _d)
+check("...and where it went, from and to", "(0.40,0.61 -> 0.30,0.61)" in _d, _d)
+check("a part that vanished is named", "GONE: sideDiamond" in _d, _d)
+check("a part that appeared is named", "new: lidGem" in _d, _d)
+check("a part that did not move is not mentioned", "clasp" not in _d, _d)
+check("nothing moved means nothing is said", live._drift_finding(_A, _A) == "")
+check("two different cameras are never compared",
+      live._drift_finding({"view": "3q", "parts": _B["parts"]}, _A) == "")
+check("no history means no line", live._drift_finding(_B, {}) == "")
+
+_pf = live._placement_finding(_B)
+check("the placement line gives the view and the coordinates",
+      "front view" in _pf and "(0.50, 0.60)" in _pf, _pf)
+check("...and says the reference is ruled the same way", "0..1" in _pf, _pf)
+
+print("\nThe score runs on every shot, not only in the sweep")
+_HERE = Path(__file__).resolve().parent
+_src = (_HERE / "asset_studio" / "live.py").read_text(encoding="utf-8")
+check("forge scores the first RENDER, never the reference panel", "frames[1]" in _src)
+check("...and the record keeps the score, so the next shot can compare",
+      '"score": res.get("score")' in _src)
+check("...and keeps where every part was", '"placement": res.get("placement")' in _src)
+check("the previous run is read from the records, not the history list",
+      "forge-*.json" in _src and "def _last_run" in _src)
+_fj = (_HERE / "asset_studio" / "live_forge.py").read_text(encoding="utf-8")
+check("the browser can report a part's box in the frame", "F.where = function" in _fj)
+# Matched in two pieces because the sentence wraps in the source, and a check that depends on
+# where a comment happens to break is a check that fails for no reason.
+check("...in the picture's own coordinates, y down from the top",
+      "y from 0 at" in _fj and "the TOP to 1 at the bottom" in _fj)
+
+print("\nA lit render is not a silhouette pass")
+# The fault an agent found by cross-checking a render against `aim`: 0.62 against 0.91 on one
+# chest. `_mask_of_render` reads the silhouette pass — black on near-white — so pointed at an
+# ordinary lit render it selects the DARK BACKDROP and rejects the BRIGHT subject.
+import numpy as _np                                     # noqa: E402
+from PIL import Image as _PIm                           # noqa: E402
+_lit = _PIm.new("RGB", (200, 200), (26, 30, 38))        # the forge's own backdrop, #1a1e26
+_lit.paste(_PIm.new("RGB", (80, 100), (210, 200, 240)), (60, 50))
+
+
+def _bbox(m):
+    ys, xs = _np.where(m)
+    return (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())) if len(ys) else None
+
+
+check("the silhouette reader gets a lit render wrong, and that is why there are two",
+      _bbox(live._mask_of_render(_lit)) == (0, 0, 199, 199))
+check("the photo reader finds the subject, not the backdrop",
+      _bbox(live._mask_of_photo(_lit)) == (60, 50, 139, 149), _bbox(live._mask_of_photo(_lit)))
+check("the angle sweep still uses the silhouette reader",
+      "_compare_masks(_mask_of_render(im)" in _src)
+
+print("\nA render's score and aim's mean the same thing")
+# The v2 chest agent lost a shot to a score it could not trust, and said so: "the `score.overlap`
+# that comes back with a render is not trustworthy here". It was right. `aim` sweeps with no sky,
+# no floor and the silhouette override; a render measured the LIT picture and had to tell the
+# subject from its own backdrop by brightness. Measured on one chest at one angle: 0.899 against
+# 0.916. So a render now takes one extra hidden silhouette, at the same camera the placement was
+# measured through, and scores THAT.
+check("a render says which kind of frame its score came from",
+      live._score_against.__code__.co_varnames[:4] == ("ref_path", "frame", "view", "drawn"))
+check("the render takes a silhouette of its own", "__forge.setPass('silhouette')" in _src)
+check("...at the first view, the one placement was measured through",
+      "score_shot = await live.raw" in _src and "json.dumps(want[0]), float(margin)" in _src)
+check("...only when there is a reference to score against", "if score_ref:" in _src)
+check("...and it never reaches the sheet, so it costs no image tokens",
+      'shots.append(("score' not in _src and 'score_shot = ""' in _src)
+check("the score reads it as a silhouette, not as a photo", "drawn=sil is not None" in _src)
+# THE ORDER, and it is the whole difference. `__forge.view()` does not only fit the bounding
+# sphere — it renders, looks at the pixels, and backs off if the subject touches the border,
+# because a skinned mesh or a displacing shader draws outside its own box. So the pass has to be
+# ON before the framing, or the camera lands somewhere aim never puts it. Framing first and
+# swapping after measured 0.892 against aim's 0.916 on the same chest at the same angle; setting
+# the pass first makes both 0.916 exactly.
+_order = _src.split("if score_ref:", 1)[1][:400]
+check("the pass goes on BEFORE the framing, as it does in aim",
+      _order.index("setPass('silhouette')") < _order.index("__forge.view"), _order[:120])
+check("...and the framing call is the one that returns the picture",
+      "score_shot = await live.raw(\"__forge.view" in _src)
+check("a lit frame is still the fallback when no silhouette came back",
+      "sil if sil is not None else frames[1]" in _src)
+check("and the reason is written down where the next person will look",
+      "0.554" in (live._score_against.__doc__ or "")
+      and "0.899" in (live._score_against.__doc__ or ""))
+
+check("the floor leaves every pass, because it is not the subject",
+      "S.ground.visible = false" in _fj and "S.ground.enabled = false" in _fj)
+check("...and comes back afterwards", "S.ground.visible = passState.floor" in _fj)
+check("...even when the pass could not be set up", _fj.count("floorWas") >= 5)
+
+
+print("\nA silhouette cannot tell a front from a back")
+# The same agent: aim returned az=150 and az=330 at 0.889 and 0.887, and it had to go and read
+# `live_forge.py` to learn which one faced the clasp. Picking wrong photographs the back, which
+# is how the first chest ended up showing the open end of its own lid.
+check("aim says which way az points", "az=0 looks at the subject's front (+Z)" in _src)
+check("...naming all four quarters, so nothing has to be inferred",
+      "az=90 at its right side" in _src and "az=180 at its back" in _src)
+
+_az = live._az_of
+check("an azimuth is read out of a view spec", _az("az=330,el=30") == 330.0)
+check("...whichever order the parts come in", _az("el=30,az=45") == 45.0)
+check("...and wraps, so -30 and 330 are the same angle", _az("az=-30") == 330.0)
+check("a named preset has no azimuth to read", _az("3q") is None and _az("front") is None)
+
+_mf = live._mirror_finding
+_twins = [{"view": "az=150,el=25", "overlap": 0.889}, {"view": "az=330,el=25", "overlap": 0.887}]
+_warn = _mf(_twins)
+check("two opposite angles scoring the same are called out", _warn.startswith("MIRROR:"), _warn)
+check("...naming both, with their numbers",
+      "az=150,el=25" in _warn and "az=330,el=25" in _warn, _warn)
+check("...and saying what DOES break the tie", "placement.parts" in _warn, _warn)
+check("a clear winner is not called a mirror",
+      _mf([{"view": "az=330", "overlap": 0.91}, {"view": "az=150", "overlap": 0.62}]) == "")
+check("two nearby angles are not a mirror, however close their scores",
+      _mf([{"view": "az=330", "overlap": 0.91}, {"view": "az=340", "overlap": 0.909}]) == "")
+check("a preset sweep says nothing rather than guessing",
+      _mf([{"view": "3q", "overlap": 0.9}, {"view": "back", "overlap": 0.9}]) == "")
+check("nothing scored, nothing said", _mf([]) == "")
+check("the warning goes second, under the angle it is about", "lines.insert(1, twin)" in _src)
+
+
+print("\nOne decoder for every captured frame")
+_png = __import__("io").BytesIO()
+_lit.save(_png, "PNG")
+_url = "data:image/png;base64," + __import__("base64").b64encode(_png.getvalue()).decode()
+check("a data URL becomes an image", live._decode_shot(_url) is not None)
+check("an error string does not", live._decode_shot("no engine on the page") is None)
+check("and neither does nothing at all", live._decode_shot("") is None)
+
+
+print("\nLooking again, without building again")
+# The habit this exists to break: judging a whole asset from one angle, because a second angle
+# cost a second build. The forge's tab always survived between calls and so did the scene inside
+# it — `forge` simply chose to clear and re-run. Measured on the chest: build 3.0s, four more
+# angles 0.6s, an orbit 0.34s, one part framed 0.19s.
+check("there is a way to look without building", callable(getattr(live, "look", None)))
+_look_args = live.look.__code__.co_varnames[:live.look.__code__.co_argcount]
+check("...and it takes no js at all", "js" not in _look_args, _look_args)
+check("...it takes the same words the forge does",
+      all(k in _look_args for k in ("views", "focus", "turntable", "edits", "ref", "passes")))
+check("...plus an orbit and a zoom, relative to where the camera is",
+      "orbit" in _look_args and "zoom" in _look_args)
+check("it refuses politely when nothing has been built",
+      "Build it once with" in (io.open("asset_studio/live.py", encoding="utf-8").read()))
+check("it never clears the scene it is photographing",
+      "__forge.clear()" not in _src.split("def look(", 1)[1].split("\ndef ", 1)[0])
+check("...and never runs the agent's code again",
+      "__forge.params =" not in _src.split("def look(", 1)[1].split("\ndef ", 1)[0])
+check("the forge remembers which way it is looking", "F.at = function" in _fj)
+check("...and a preset is resolved to a real azimuth, not left to be guessed",
+      "Math.atan2(d[0], d[2])" in _fj)
+check("a render says where the camera ended up, so the next call can orbit from there",
+      '"at": got.get("at") or {}' in _src)
+
+print("\nThe bench: what the page is holding right now")
+# A generation is a finished run. The bench is what the agent has in front of it, and it changes
+# on every call including the ones that draw no picture — which is most of them.
+check("the bench can be read", callable(getattr(live, "bench", None)))
+check("...and it is guarded like the rest of the forge",
+      "_guard(project, forge=True)" in _src.split("def bench(", 1)[1].split("\ndef ", 1)[0])
+check("a run that does not clear APPENDS, so building a part at a time works",
+      "and then" in _src and "if clear or not old:" in _src)
+check("...which is what a mirror needs to rebuild the WHOLE scene", "def session_code" in _src)
+check("the bench says whether the tab is still there",
+      'b["open"] = bool(e and e.get("target"))' in _src)
+check("it is never written to disk, because it describes a browser",
+      "_bench: dict = {}" in _src)
+# A real folder that has simply never been on the bench. A folder that does not exist is refused
+# by the guard, which is a different question and already covered above.
+_b = live.bench(str(_HERE.parent))
+check("a project that has never been on the bench is empty, not an error",
+      _b.get("ok") and not _b.get("open"), _b)
+
+print("\nEvery creation can be looked at")
+# 59 of 507 generations on this machine showed nothing in the strip. Every one held its code: they
+# were made by the cheap half of the loop, which measures without spending a sheet.
+check("a picture can be drawn for a run that never drew one",
+      callable(getattr(live, "pictures", None)))
+_pic = _src.split("def pictures(", 1)[1].split("\ndef ", 1)[0]
+check("...only for the ones that have code and no picture",
+      "if png.is_file()" in _pic and 'code = str(rec.get("code")' in _pic)
+check("...in one visit for the whole batch", "_run_pictures(e, want_url, opts" in _src)
+check("a run whose code draws nothing is said once, not retried forever",
+      'rec["no_picture"]' in _pic)
+check("...and a whole batch that cannot be served gives up after two tries",
+      'int(rec.get("picture_tries") or 0) >= 2' in _pic)
+check("what it draws is kept beside the record it belongs to",
+      'rec_path.with_suffix(".png")' in _pic)
+
+print("\nThe reference is ruled in the same coordinates")
+from PIL import Image as _PI                          # noqa: E402
+_tmp = _HERE.parent / "data" / "tmp" / "_rule_probe.png"
+_tmp.parent.mkdir(parents=True, exist_ok=True)
+_flat = _PI.new("RGB", (200, 200), (40, 40, 40))
+_before = len(set(_flat.getdata()))
+live._rule(_flat)
+check("the grid is drawn", len(set(_flat.getdata())) > _before, len(set(_flat.getdata())))
+check("...and stays faint enough to read the picture under it",
+      max(sum(c) for c in _flat.getdata()) < 700, max(sum(c) for c in _flat.getdata()))
+
+live.settings = _real_settings           # the user's own switch, back as it was
 
 print("\n  %d passed, %d failed, %d skipped" % (ok, fail, skip))
 sys.exit(1 if fail else 0)

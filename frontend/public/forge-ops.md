@@ -90,3 +90,45 @@ Keys are object NAMES (`stableKeys`), so name every part you might want to grab 
 - `bevel` and `subsurf` recover quads from triangle pairs first; on a mesh that was never quads they still work, less regularly.
 - The isosurface is surface nets, not the marching-cubes table algorithm: same job, smoother output, no tables.
 - Bakes run on the CPU: 256² AO with 24 rays takes about a second; 512² about four.
+
+## Placing things a game's code did not make
+
+An engine editor has three operations a viewer does not: add, duplicate, remove. In the Studio's
+Edit tab they are `Shift+A`, `Shift+D` and `X`, and everything they do is kept in the same sidecar
+that already holds "move this part, hide that one".
+
+The reason it is a sidecar and not the scene: a procedural game has no scene file. The world is a
+function, it runs again on the next reload, and anything added to the scene is gone. So a
+placement is a RECIPE, applied after the code has finished building:
+
+```json
+{ "placed": [
+  { "id": "p1", "name": "block", "ref": { "kind": "primitive", "shape": "box" },
+    "pos": [3, 0, -2], "rot": [0, 0, 0], "scale": [2, 1, 1] },
+  { "id": "p2", "name": "another rock", "ref": { "kind": "clone", "of": "world/rock" },
+    "pos": [-4, 0, 0], "rot": [0, 0, 0], "scale": [1, 1, 1] },
+  { "id": "p3", "name": "tree", "ref": { "kind": "code", "file": "src/props.js", "export": "buildTree" },
+    "pos": [1, 0, 1], "rot": [0, 0, 0], "scale": [1, 1, 1] }
+] }
+```
+
+Four kinds of reference: `primitive` (box, sphere, cylinder, cone, plane, torus, pointLight,
+spotLight, dirLight), `code` (the game's own builder, called by name), `model` and `image` (a file
+the game ships), and `clone` — another one of an object the game itself built, which is the only
+way to copy something whose recipe lives in the game's code rather than in this document.
+
+**Delete means delete for something the editor placed, and HIDE for something the game built.**
+The code will build its own object again next run; a document that claimed to have deleted it
+would be lying to you on every reload.
+
+To load the same document in the running game, after its own world is built:
+
+```js
+const ops = await import('http://127.0.0.1:8777/forge-ops.js');
+const doc = await (await fetch('/studio-edits.json')).json();
+await ops.applyPlaced(scene, doc.placed, THREE, async (ref) => {
+  const m = await import('/' + ref.file);
+  return (m[ref.export] || m.default)();
+});
+ops.applyEdits(scene, doc);          // the moves, the hides, the world settings
+```

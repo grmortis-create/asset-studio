@@ -231,16 +231,35 @@ export const api = {
   engineTag: (id: string, subject: string, tags: string[]) =>
     req<{ ok: boolean; error?: string } & Partial<EngineGen>>("/api/engine/tag", { method: "POST", body: JSON.stringify({ id, subject, tags }) }),
   /** What a project already has: builders and spec tables in its code, model files, images. */
-  engineAssets: (project: string, extra: { type?: string; subject?: string; q?: string; fresh?: boolean } = {}) =>
+  /** EVERY game inside one workspace, each with its own dev server. A workspace here holds
+   *  three, and only the game that owns a file can serve it. */
+  engineGames: (project: string, fresh = false) =>
+    req<{ ok: boolean; error?: string; games: import("../types").EngineGame[] }>(
+      `/api/engine/games?project=${encodeURIComponent(project)}${fresh ? "&fresh=1" : ""}`),
+  engineAssets: (project: string,
+                 extra: { type?: string; subject?: string; q?: string; fresh?: boolean; root?: string } = {}) =>
     req<{ ok: boolean; error?: string; total: number; items: import("../types").LibraryAsset[];
-          by_type: Record<string, number>; by_subject: Record<string, number>; files_seen: number; truncated: boolean }>(
+          by_type: Record<string, number>; by_subject: Record<string, number>; files_seen: number;
+          truncated: boolean; games?: string[] }>(
       `/api/engine/assets?project=${encodeURIComponent(project)}&type=${encodeURIComponent(extra.type || "")}`
-      + `&subject=${encodeURIComponent(extra.subject || "")}&q=${encodeURIComponent(extra.q || "")}${extra.fresh ? "&fresh=1" : ""}`),
+      + `&subject=${encodeURIComponent(extra.subject || "")}&q=${encodeURIComponent(extra.q || "")}`
+      + `&root=${encodeURIComponent(extra.root || "")}${extra.fresh ? "&fresh=1" : ""}`),
   engineGeneration: (id: string) =>
     req<{ ok: boolean; error?: string; id: string; code: string; engine: string; project: string;
           label: string; ts: number; sheet: string; views: string[]; stats: EngineStats }>(
       `/api/engine/generation?id=${encodeURIComponent(id)}`),
   // Plain URLs, not fetches: an <img src> and a dynamic import() want a string.
+  /** Render a picture of each asset by calling the project's own builders. Batched and cached. */
+  engineThumbs: (project: string, ids: string[], size = 288) =>
+    req<{ ok: boolean; thumbs: Record<string, string>; rendered: number; error?: string;
+          errors?: Record<string, string> }>(
+      "/api/engine/thumbs", { method: "POST", body: JSON.stringify({ project, ids, size }) }),
+  /** A glTF loader bound to the project's own three, for projects that vendor three as one file. */
+  engineLoaderUrl: (project: string) =>
+    `/api/engine/loader?project=${encodeURIComponent(project)}&name=GLTFLoader.js`,
+  /** A model file with its compression already taken out, so anything can open it. */
+  engineModelUrl: (project: string, file: string) =>
+    `/api/engine/model?project=${encodeURIComponent(project)}&file=${encodeURIComponent(file)}`,
   engineSheetUrl: (path: string) => `/api/engine/sheet?path=${encodeURIComponent(path)}`,
   engineModuleUrl: (project: string, engineKind = "") =>
     `/api/engine/module?project=${encodeURIComponent(project)}&engine_kind=${encodeURIComponent(engineKind)}`,
@@ -255,6 +274,18 @@ export const api = {
   liveOpen: (project: string) =>
     req<{ ok?: boolean; engine: string; reachable: boolean; at?: string; tag?: string; hint?: string; error?: string }>(
       "/api/live/open", { method: "POST", body: JSON.stringify({ project }) }),
+  /** What the forge page is holding RIGHT NOW: the code that made the scene currently in it, a
+   *  signature for that code, and the camera the agent last looked from.
+   *
+   *  This is what makes watching an agent work live rather than after the fact. A generation is
+   *  a finished run; this is the bench, and it changes while the agent is still on it. */
+  liveBench: (project = "") =>
+    req<{
+      ok: boolean; open: boolean; sig: string; code: string; label?: string; ts?: number;
+      at?: { view?: string; az?: number; el?: number; zoom?: number; framed?: string };
+      stats?: { triangles?: number; meshes?: number; materials?: number };
+      error?: string;
+    }>("/api/live/bench?project=" + encodeURIComponent(project)),
   /** Run JavaScript in the live game and bring the value back, flattened. */
   liveEval: (project: string, js: string, depth = 6) =>
     req<{ ok: boolean; value?: any; error?: string; note?: string; form?: string }>(

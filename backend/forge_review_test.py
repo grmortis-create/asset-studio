@@ -63,10 +63,12 @@ try:
     check("at exactly the render's size", frame is not None and frame.size == (560, 560),
           getattr(frame, "size", None))
     # A 400x260 target in a 560x560 panel must keep its shape, not be stretched to square.
+    # Sampled OFF the quarter marks: the panel is ruled now, and x=140/280/420 are grid lines
+    # over both the letterbox and the artwork, so reading one measures the ruler, not the paste.
     px = frame.load()
     check("the picture is not stretched to fill",
-          px[280, 8] == (18, 21, 28) and px[280, 280] != (18, 21, 28),
-          (px[280, 8], px[280, 280]))
+          px[330, 8] == (18, 21, 28) and px[330, 280] != (18, 21, 28),
+          (px[330, 8], px[330, 280]))
 
     frame2, why2 = live._ref_frame(PROJECT, str(img), (200, 200))
     check("passing it again re-sets it and still works", frame2 is not None, why2)

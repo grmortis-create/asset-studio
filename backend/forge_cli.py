@@ -36,7 +36,18 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+# A Windows console is cp1252, and a refusal that says "Settings → Studio engine → Forge" has an
+# arrow in it. Without this the tool died with a UnicodeEncodeError while printing the reason it
+# was refusing, which reads to whoever ran it as a broken tool rather than as a switch being off.
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:                                    # pragma: no cover - not a real terminal
+        pass
 
+# The page the forge loads when no project is named. It is a scratch folder under data/, which
+# a fresh checkout has not got - so its absence must read as "name a project", not as a crash
+# inside the browser three steps later.
 HARNESS = str(Path(__file__).resolve().parent.parent / "data" / "ab" / "harness")
 
 
@@ -44,7 +55,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Render an asset you built in code.")
     ap.add_argument("file", help="a .js file: the body of an async function")
     ap.add_argument("--project", default=HARNESS, help="folder whose page loads the engine")
-    ap.add_argument("--views", default="3q", help="comma list: 3q front back side top low hero")
+    ap.add_argument("--views", default="3q",
+                    help="3q front back side left top bottom low hero back3q, or an angle "
+                         "of your own: az=35,el=12,zoom=2 . Separate several with ;")
     ap.add_argument("--turntable", type=int, default=0, help="N steps around, one framing")
     ap.add_argument("--passes", default="", help="comma list: silhouette wireframe normals")
     ap.add_argument("--variants", default="", help="JSON list of parameter objects")
@@ -53,13 +66,39 @@ def main() -> int:
     ap.add_argument("--label", default="")
     ap.add_argument("--size", default="640x640")
     ap.add_argument("--ground", action="store_true")
+    ap.add_argument("--margin", type=float, default=0.0,
+                    help="how much empty space around the subject; 1.0 is edge to edge")
+    ap.add_argument("--numbers", action="store_true",
+                    help="findings and measurements only, no sheet and no image tokens")
+    ap.add_argument("--aim", action="store_true",
+                    help="sweep the sphere and print the angle that matches --ref best")
+    ap.add_argument("--steps", type=int, default=12, help="azimuths in the aim sweep")
+    ap.add_argument("--els", default="-5,10,25", help="elevations in the aim sweep")
+    ap.add_argument("--edits", default="",
+                    help='move parts by name, no rebuild: '
+                         '[{"target":"wing","rotate":[0,-20,0]}]')
     a = ap.parse_args()
+
+    if a.project == HARNESS and not Path(HARNESS).is_dir():
+        print("No --project given, and the scratch harness is not on this machine:")
+        print("    " + HARNESS)
+        print("Point --project at a folder whose page loads three.js or PlayCanvas - your game.")
+        return 2
 
     code = Path(a.file).read_text(encoding="utf-8")
     try:
         w, h = (int(x) for x in a.size.lower().split("x"))
     except Exception:
         w, h = 640, 640
+
+    def split_views(t: str) -> list:
+        """`3q,side` is two views; `az=35,el=12` is ONE. Semicolons separate several specs."""
+        t = (t or "").strip()
+        if ";" in t:
+            return [x.strip() for x in t.split(";") if x.strip()]
+        if "=" in t:
+            return [t]
+        return [x.strip() for x in t.split(",") if x.strip()]
 
     from asset_studio import live, review
     opened = live.open_(a.project, wait_ms=3000)
@@ -68,10 +107,37 @@ def main() -> int:
         review.shutdown()
         return 1
 
+    if a.aim:
+        try:
+            got = live.aim(a.project, code, steps=a.steps,
+                           els=[float(x) for x in a.els.split(",") if x.strip()],
+                           ref=a.ref)
+        finally:
+            try:
+                review.shutdown()
+            except Exception:
+                pass
+        for f in (got.get("findings") or []):
+            print("!", f)
+        if not got.get("ok"):
+            print("error:", got.get("error"))
+            return 2
+        print("scored %d angles against %s" % (got.get("scored", 0), got.get("reference", "")))
+        for r in (got.get("ranked") or []):
+            print("   %-16s overlap %.3f" % (r["view"], r["overlap"]))
+        print("bands (model width / reference width, top to bottom)")
+        for b in (got.get("bands") or []):
+            print("   %3d-%3d%%   model %4dpx  ref %4dpx  ratio %s"
+                  % (b["from"] * 100, b["to"] * 100, b["model_px"], b["ref_px"], b["ratio"]))
+        return 0
+
     try:
         got = live.forge(
             a.project, code,
-            views=[v for v in a.views.split(",") if v],
+            views=split_views(a.views),
+            margin=a.margin,
+            numbers=a.numbers,
+            edits=json.loads(a.edits) if a.edits else None,
             width=w, height=h, label=a.label or Path(a.file).stem,
             ground=a.ground,
             turntable=a.turntable,
@@ -112,9 +178,24 @@ def main() -> int:
             print("   %-18s x%-3s %7s tris  %4s px%s" % (
                 str(pt.get("name"))[:18], pt.get("meshes"), pt.get("tris"),
                 px if px is not None else "?", flag))
+    if got.get("edits"):
+        print("edits applied (write these into the builder, nothing was saved)")
+        for e in got["edits"]:
+            print("   %-18s x%-3s pos %s  rot %s  scale %s"
+                  % (str(e.get("target"))[:18], e.get("found"), e.get("position"),
+                     e.get("rotation"), e.get("scale")))
+    if got.get("nodes"):
+        print("nodes you can move by name")
+        for nd in got["nodes"][:20]:
+            print("   %-18s x%-3s pos %s  rot %s  size %s"
+                  % (str(nd.get("name"))[:18], nd.get("count"), nd.get("position"),
+                     nd.get("rotation"), nd.get("size")))
     if got.get("console"):
         print("console:", json.dumps(got["console"][:6], ensure_ascii=False)[:500])
-    print("SHEET:", got.get("sheet") or "(none)")
+    if got.get("numbers_only"):
+        print("(numbers only - no sheet was drawn and no image tokens were spent)")
+    else:
+        print("SHEET:", got.get("sheet") or "(none)")
     return 0 if got.get("ok") else 2
 
 

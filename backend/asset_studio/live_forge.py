@@ -606,6 +606,58 @@ F.parts = function () {
    would take reading the picture -- but it can state OURS exactly, beside it. A creature the
    reference holds up on two legs, built as a flat four-point quadruped, is then a difference you
    cannot miss rather than one you have to notice. */
+/* ------------------------------------------------------------------- where
+   WHERE EACH PART SITS IN THE FRAME, in the same 0..1 coordinates the reference panel is ruled
+   with. This is the number that was missing, and its absence is measurable: an agent moved a
+   diamond inset off centre between two shots of the same chest and had no way to know, because
+   the only thing it could read about that diamond was that it was 34 pixels wide.
+
+   `px` says whether a part can be SEEN. This says whether it is in the RIGHT PLACE. They are
+   different questions and the second one is the one that decides whether a thing reads as the
+   thing it is copying.
+
+   Coordinates are the picture's own: x from 0 at the left edge to 1 at the right, y from 0 at
+   the TOP to 1 at the bottom, so they can be read straight off the ruled reference and
+   subtracted. Measured against whatever camera is set right now, so the caller has to say which
+   view it framed -- and `F.view` returns that name. */
+F.where = function () {
+  var out = [];
+  if (!S || S.flat || !S.canvas) return out;
+  var W = S.canvas.width || 1, H = S.canvas.height || 1;
+  var rows = meshBoxes();
+  var by = {}, order = [];
+  for (var i = 0; i < rows.length; i++) {
+    var r = rows[i], e = by[r.name];
+    if (!e) { e = by[r.name] = { name: r.name, n: 0, tris: 0, lo: null, hi: null }; order.push(e); }
+    e.n++;
+    e.tris += r.tris || 0;
+    /* The screen box of every mesh with this name, merged. A row of four planks is one entry
+       spanning all four, which is what "where are the planks" means. */
+    for (var c = 0; c < 8; c++) {
+      var pt = toPx(c & 1 ? r.hi[0] : r.lo[0], c & 2 ? r.hi[1] : r.lo[1], c & 4 ? r.hi[2] : r.lo[2]);
+      if (!pt) continue;
+      if (!e.lo) { e.lo = [pt[0], pt[1]]; e.hi = [pt[0], pt[1]]; continue; }
+      e.lo[0] = Math.min(e.lo[0], pt[0]); e.lo[1] = Math.min(e.lo[1], pt[1]);
+      e.hi[0] = Math.max(e.hi[0], pt[0]); e.hi[1] = Math.max(e.hi[1], pt[1]);
+    }
+  }
+  for (var j = 0; j < order.length; j++) {
+    var g = order[j];
+    if (!g.lo) continue;
+    var x0 = g.lo[0] / W, x1 = g.hi[0] / W, y0 = g.lo[1] / H, y1 = g.hi[1] / H;
+    out.push({
+      name: g.name, meshes: g.n, tris: Math.round(g.tris),
+      box: [r3(x0), r3(y0), r3(x1), r3(y1)],
+      at: [r3((x0 + x1) / 2), r3((y0 + y1) / 2)],
+      size: [r3(x1 - x0), r3(y1 - y0)],
+    });
+  }
+  /* Left to right, then top to bottom: the order a person reads a picture in, so the list can be
+     compared against the reference by eye without sorting it first. */
+  out.sort(function (a, b) { return (a.at[0] - b.at[0]) || (a.at[1] - b.at[1]); });
+  return out.slice(0, 60);
+};
+
 F.stance = function () {
   var out = { contacts: [], count: 0, front: 0, rear: 0, meshes_touching: 0 };
   var b = bounds();
@@ -726,18 +778,53 @@ var touchesBorder = function () {
    A sweep is the reason. Framed independently, a blade 60% wider is drawn the same size as a
    narrow one and the panels compare nothing — the only thing being varied is the thing the
    framing cancels out. One radius for the whole set, and the difference is what you see. */
+/* A NAMED PRESET IS A CONVENIENCE. IT MUST NEVER BE THE LIMIT.
+   Ten names cannot contain the angle a particular photograph was taken from, and an agent asked
+   to match a picture needs exactly that angle. So a view is either a preset name or a spec:
+
+     az=35            spin around the subject; 0 looks at its front (+Z), 90 at its right side
+     az=35,el=12      and lift the camera 12 degrees above the horizon
+     az=35,el=12,zoom=2   fill twice as much of the panel with it
+
+   zoom divides the framing margin, so zoom=3 is a close-up of the whole subject rather than of
+   one named part -- `focus` is still the right tool when the part has a name. */
+var dirOf = function (name) {
+  var s = String(name || '');
+  if (s.indexOf('=') < 0) return { d: DIRS[s] || DIRS['3q'], zoom: 1 };
+  var az = 0, el = 0, zoom = 1;
+  s.split(/[,;\s]+/).forEach(function (kv) {
+    var p = kv.split('=');
+    if (p.length !== 2) return;
+    var k = p[0].trim().toLowerCase(), v = parseFloat(p[1]);
+    if (!isFinite(v)) return;
+    if (k === 'az' || k === 'azimuth') az = v;
+    else if (k === 'el' || k === 'elev' || k === 'elevation') el = v;
+    else if (k === 'zoom' || k === 'z') zoom = v;
+  });
+  var a = az * Math.PI / 180;
+  var e = Math.max(-89, Math.min(89, el)) * Math.PI / 180;
+  return { d: [Math.sin(a) * Math.cos(e), Math.sin(e), Math.cos(a) * Math.cos(e)],
+           zoom: zoom > 0 ? Math.max(0.15, Math.min(20, zoom)) : 1 };
+};
+
 F.view = function (name, margin, hold, focus) {
   if (!S) return '';
+  /* WHICH WAY WE ARE LOOKING, kept. Nothing else in the forge stored it, so `look` had no angle
+     to orbit from and the Engine window had no camera to follow. */
+  S.view = String(name || '3q');
+  S.margin = margin || 1.06;
+  S.focus = focus ? (Array.isArray(focus) ? focus.slice() : [focus]) : null;
   /* Framing a PART is the whole answer to "I could not see the claws". The camera fits that
      object's own box, so a ten-pixel detail becomes five hundred, and everything else is allowed
      to leave the frame -- which is why the border check below is skipped when focused. */
   var only = focus ? pick(focus) : null;
   if (focus && (!only || !only.length)) { S.framed = 'no-such-part'; return F.shot(); }
   var b = bounds(only && only.length ? only : null);
-  var d = DIRS[name] || DIRS['3q'];
+  var aim = dirOf(name);
+  var d = aim.d;
   var len = Math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) || 1;
   var fov = 38 * Math.PI / 180;
-  var m = margin || 1.35;
+  var m = (margin || 1.35) / aim.zoom;
   S.framed = 'no-subject';
   if (b && hold > 0) {
     b = { c: b.c, size: b.size, radius: hold };
@@ -780,6 +867,10 @@ F.view = function (name, margin, hold, focus) {
     // A held frame is deliberate: refitting it would undo the comparison it exists for. The
     // caller sized it from the WIDEST member of the set, so nothing clips.
     if (hold > 0) { S.framed = 'held'; return F.shot(); }
+    /* SO IS A ZOOM. The two loops below exist to guarantee that nothing is ever cropped by
+       accident, and they would quietly undo a crop that was asked for on purpose. Someone who
+       wrote zoom=2.2 wants the frame filled and the edges cut. */
+    if (aim.zoom > 1.001) { S.framed = 'zoom'; return F.shot(); }
     for (var pass = 0; pass < 5; pass++) {
       F.shot();                            /* the projection needs current matrices */
       var w = worstNdc();
@@ -877,6 +968,10 @@ F.clearPass = function () {
       }
       if (passState.clear) S.camera.camera.clearColor = passState.clear;
     }
+    if (S.ground && passState.floor !== null && passState.floor !== undefined) {
+      if (S.kind === 'three') S.ground.visible = passState.floor;
+      else S.ground.enabled = passState.floor;
+    }
   } catch (e) {}
   passState = null;
   return true;
@@ -927,6 +1022,17 @@ F.setPass = function (name) {
   if (!S) return false;
   F.clearPass();
   if (!name || name === 'beauty') return true;
+  /* THE FLOOR IS NOT PART OF THE SUBJECT, in any pass. The silhouette override paints every
+     mesh in the scene black, the floor plane included, so a silhouette taken over a floor is a
+     silhouette of a rectangle. It is also what the overlap score is measured on, which is how an
+     agent read "every band exactly 510 pixels" and lost a shot working out why. The same is true
+     of wireframe and the rest: nobody inspects the topology of the backdrop. Hidden for the pass
+     and put back by clearPass. */
+  var floorWas = null;
+  if (S.ground) {
+    if (S.kind === 'three') { floorWas = S.ground.visible; S.ground.visible = false; }
+    else { floorWas = S.ground.enabled; S.ground.enabled = false; }
+  }
   try {
     if (S.kind === 'three') {
       var T = S.T;
@@ -937,7 +1043,7 @@ F.setPass = function (name) {
         : name === 'matcap' ? new T.MeshMatcapMaterial({ matcap: matcapTexture(T) })
         : new T.MeshBasicMaterial({ color: 0x000000 });
       passState = { kind: 'three', override: S.scene.overrideMaterial,
-                    bg: S.scene.background, mat: mat };
+                    bg: S.scene.background, mat: mat, floor: floorWas };
       S.scene.overrideMaterial = mat;
       if (name === 'silhouette') S.scene.background = new T.Color(0xf2f4f8);
     } else {
@@ -967,9 +1073,15 @@ F.setPass = function (name) {
         }
       }
       if (name === 'silhouette') S.camera.camera.clearColor = new S.pc.Color(0.95, 0.96, 0.97);
-      passState = { kind: 'pc', saved: saved, clear: keep, mat: pm };
+      passState = { kind: 'pc', saved: saved, clear: keep, mat: pm, floor: floorWas };
     }
-  } catch (e) { return false; }
+  } catch (e) {
+    /* Put the floor back by hand: passState was never set, so clearPass has nothing to undo. */
+    if (S.ground && floorWas !== null) {
+      if (S.kind === 'three') S.ground.visible = floorWas; else S.ground.enabled = floorWas;
+    }
+    return false;
+  }
   return true;
 };
 
@@ -983,6 +1095,226 @@ F.turn = function (deg) {
     else S.root.setLocalEulerAngles(0, deg || 0, 0);
   } catch (e) { return false; }
   return true;
+};
+
+/* HOW THE BODY IS BUILT, AS A NUMBER.
+   A creature that has to read as one soft skin is a different object from a pile of primitives
+   that intersect, and in a lit render at 400px the difference is invisible until it is too late
+   to change method. Two meshes whose boxes overlap are not necessarily a fault -- an eye sits
+   inside a head on purpose -- so this reports and never refuses. What it makes visible is the
+   SHAPE of the build: 122 surfaces with 300 overlapping pairs is a kitbash, 1 surface is a skin,
+   and only one of those two can have a seamless silhouette. */
+/* WHAT IS IN HERE, AND WHERE IT IS.
+   An agent cannot use a mouse, so "select the wing and rotate it" has to be a list of names and a
+   list of numbers. This is that list: every named node under the subject, with the transform it
+   currently has and the size of the box it occupies. It is what `F.apply` moves. */
+/* The camera, as a caller can use it: the spec string it was framed with, and that spec read
+   back as numbers. `az` and `el` are what an orbit is added to; `view` is what goes into the next
+   call. A preset like `3q` has no azimuth of its own, so it is resolved to one here rather than
+   left for the caller to guess. */
+F.at = function () {
+  if (!S) return null;
+  var name = S.view || '3q';
+  var a = dirOf(name);
+  var d = a.d;
+  var len = Math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) || 1;
+  var el = Math.asin(Math.max(-1, Math.min(1, d[1] / len))) * 180 / Math.PI;
+  var az = Math.atan2(d[0], d[2]) * 180 / Math.PI;
+  if (az < 0) az += 360;
+  var b = bounds();
+  return {
+    view: name,
+    az: Math.round(az * 10) / 10,
+    el: Math.round(el * 10) / 10,
+    zoom: a.zoom,
+    margin: S.margin || 1.06,
+    focus: S.focus || null,
+    framed: S.framed || '',
+    /* What a mirroring viewport needs to put its own camera in the same place. */
+    target: b ? [r3(b.c[0]), r3(b.c[1]), r3(b.c[2])] : null,
+    radius: b ? r3(b.radius) : 0
+  };
+};
+
+F.nodes = function (limit) {
+  var out = [];
+  if (!S || S.flat) return out;
+  var seen = {};
+  var push = function (o, name, pos, rot, scl, box) {
+    if (!name || seen[name]) { if (seen[name]) { seen[name].count++; return; } }
+    var row = { name: name, count: 1, position: pos, rotation: rot, scale: scl, size: box };
+    seen[name] = row;
+    out.push(row);
+  };
+  try {
+    if (S.kind === 'three') {
+      S.root.traverse(function (o) {
+        if (o === S.root) return;
+        var nm = nameOf(o);
+        if (!nm) return;
+        var b = new S.T.Box3().setFromObject(o);
+        var sz = b.isEmpty() ? [0, 0, 0]
+               : [r3(b.max.x - b.min.x), r3(b.max.y - b.min.y), r3(b.max.z - b.min.z)];
+        push(o, nm,
+             [r3(o.position.x), r3(o.position.y), r3(o.position.z)],
+             [r3(o.rotation.x * 180 / Math.PI), r3(o.rotation.y * 180 / Math.PI),
+              r3(o.rotation.z * 180 / Math.PI)],
+             [r3(o.scale.x), r3(o.scale.y), r3(o.scale.z)], sz);
+      });
+    } else {
+      var walk = function (e) {
+        if (e !== S.root && e.name) {
+          var lp = e.getLocalPosition(), lr = e.getLocalEulerAngles(), ls = e.getLocalScale();
+          push(e, e.name, [r3(lp.x), r3(lp.y), r3(lp.z)],
+               [r3(lr.x), r3(lr.y), r3(lr.z)], [r3(ls.x), r3(ls.y), r3(ls.z)], [0, 0, 0]);
+        }
+        var k = e.children || [];
+        for (var i = 0; i < k.length; i++) walk(k[i]);
+      };
+      walk(S.root);
+    }
+  } catch (e) { /* a listing must never cost the picture */ }
+  return out.slice(0, limit || 60);
+};
+
+/* MOVE IT. This is the half of a modelling tool that a renderer alone is not.
+   Each edit names a target and says what to do to it. Every field is optional, so an edit can be
+   only a nudge:
+
+     {"target":"wing", "rotate":[0,-20,0]}          turn it, degrees, relative
+     {"target":"wing", "rotation":[0,-20,0]}        set the angle outright
+     {"target":"head", "move":[0,0.1,0]}            nudge it, relative
+     {"target":"head", "position":[0,1.8,0.2]}      put it there
+     {"target":"tail", "scale":1.2}                 one number scales all three axes
+     {"target":"backSpike", "visible":false}        hide it to see what it was covering
+     {"target":"belly", "color":"#e8c39a"}          try a colour without a rebuild
+
+   Nothing is rebuilt, so an edit is instant, and NOTHING IS SAVED EITHER: the answer echoes the
+   transform each target ended up with, and the agent writes the numbers it liked into the builder
+   that made the asset. A viewer that silently became the source of truth would be a worse tool
+   than a viewer. */
+/* WHO TO GRAB WHEN A NAME MATCHES.
+   `pick` answers a different question — it finds GEOMETRY, because framing a camera on a group
+   that holds no triangles frames nothing. Moving is the opposite: a wing is a group with fourteen
+   meshes in it, and rotating each of the fourteen about its own origin is not the same operation
+   as rotating the wing about the shoulder. The second one is what a person means.
+
+   So: every node whose own name or material matches, minus any node that already has a matching
+   ancestor. The topmost match wins and its children come with it, which is what selecting a
+   parent does in Blender. */
+var pickNodes = function (want) {
+  var q = String(want || '').toLowerCase().trim();
+  var hits = [];
+  if (!S || !q) return hits;
+  var match = function (o) {
+    if (String(o.name || '').toLowerCase().indexOf(q) >= 0) return true;
+    var mats = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [];
+    for (var i = 0; i < mats.length; i++) {
+      if (mats[i] && String(mats[i].name || '').toLowerCase().indexOf(q) >= 0) return true;
+    }
+    return false;
+  };
+  var walk = function (o, under) {
+    if (o !== S.root && match(o)) {
+      if (!under) hits.push(o);
+      under = true;
+    }
+    var kids = o.children || [];
+    for (var i = 0; i < kids.length; i++) walk(kids[i], under);
+  };
+  walk(S.root, false);
+  return hits;
+};
+
+F.apply = function (edits) {
+  var done = [];
+  if (!S || !edits || !edits.length) return done;
+  var num3 = function (v, fallback) {
+    if (typeof v === 'number') return [v, v, v];
+    if (Array.isArray(v) && v.length === 3) return [Number(v[0]), Number(v[1]), Number(v[2])];
+    return fallback;
+  };
+  for (var i = 0; i < edits.length; i++) {
+    var ed = edits[i] || {};
+    var hit = pickNodes(ed.target || ed.name || '');
+    if (!hit || !hit.length) { done.push({ target: ed.target || '', found: 0 }); continue; }
+    for (var j = 0; j < hit.length; j++) {
+      var o = hit[j];
+      try {
+        var mv = num3(ed.move || ed.translate, null);
+        var pos = num3(ed.position, null);
+        var rot = num3(ed.rotation, null);
+        var spin = num3(ed.rotate || ed.turn, null);
+        var scl = num3(ed.scale, null);
+        if (S.kind === 'three') {
+          if (pos) o.position.set(pos[0], pos[1], pos[2]);
+          if (mv) o.position.set(o.position.x + mv[0], o.position.y + mv[1], o.position.z + mv[2]);
+          var D = Math.PI / 180;
+          if (rot) o.rotation.set(rot[0] * D, rot[1] * D, rot[2] * D);
+          if (spin) o.rotation.set(o.rotation.x + spin[0] * D, o.rotation.y + spin[1] * D,
+                                   o.rotation.z + spin[2] * D);
+          if (scl) o.scale.set(scl[0], scl[1], scl[2]);
+          if (ed.visible === false || ed.visible === true) o.visible = ed.visible;
+          if (ed.color && o.material) {
+            var ms = Array.isArray(o.material) ? o.material : [o.material];
+            for (var m = 0; m < ms.length; m++) {
+              if (ms[m] && ms[m].color && ms[m].color.set) ms[m].color.set(ed.color);
+            }
+          }
+          o.updateMatrixWorld(true);
+        } else {
+          if (pos) o.setLocalPosition(pos[0], pos[1], pos[2]);
+          if (mv) { var lp = o.getLocalPosition();
+                    o.setLocalPosition(lp.x + mv[0], lp.y + mv[1], lp.z + mv[2]); }
+          if (rot) o.setLocalEulerAngles(rot[0], rot[1], rot[2]);
+          if (spin) { var lr = o.getLocalEulerAngles();
+                      o.setLocalEulerAngles(lr.x + spin[0], lr.y + spin[1], lr.z + spin[2]); }
+          if (scl) o.setLocalScale(scl[0], scl[1], scl[2]);
+          if (ed.visible === false || ed.visible === true) o.enabled = ed.visible;
+        }
+      } catch (err) { /* one bad edit must not lose the others */ }
+    }
+    var o0 = hit[0], row = { target: ed.target || ed.name || '', found: hit.length };
+    try {
+      if (S.kind === 'three') {
+        row.position = [r3(o0.position.x), r3(o0.position.y), r3(o0.position.z)];
+        row.rotation = [r3(o0.rotation.x * 180 / Math.PI), r3(o0.rotation.y * 180 / Math.PI),
+                        r3(o0.rotation.z * 180 / Math.PI)];
+        row.scale = [r3(o0.scale.x), r3(o0.scale.y), r3(o0.scale.z)];
+      }
+    } catch (err) { /* the echo is a courtesy, not the operation */ }
+    done.push(row);
+  }
+  return done;
+};
+
+F.solidity = function () {
+  var out = { surfaces: 0, overlapping_pairs: 0, largest_share: 0 };
+  if (!S || S.flat) return out;
+  var rows = meshBoxes();
+  out.surfaces = rows.length;
+  if (!rows.length) return out;
+  var tot = 0, big = 0;
+  for (var i = 0; i < rows.length; i++) { tot += rows[i].tris || 0; big = Math.max(big, rows[i].tris || 0); }
+  out.largest_share = tot > 0 ? Math.round(big / tot * 100) : 0;
+  /* Quadratic, and deliberately so: a few hundred meshes is 50k box tests, which is nothing
+     beside one render, and any cheaper structure would be a lie about how exact this is. */
+  var cap = Math.min(rows.length, 400), pairs = 0;
+  for (var a = 0; a < cap; a++) {
+    for (var b = a + 1; b < cap; b++) {
+      var A = rows[a], B = rows[b], hit = true;
+      for (var k = 0; k < 3; k++) {
+        /* A shared face is not an overlap. Require real interpenetration, scaled to the smaller
+           box, so two blocks stacked on each other do not read as one fused mass. */
+        var slack = Math.min(A.hi[k] - A.lo[k], B.hi[k] - B.lo[k]) * 0.08;
+        if (A.lo[k] + slack >= B.hi[k] || B.lo[k] + slack >= A.hi[k]) { hit = false; break; }
+      }
+      if (hit) pairs++;
+    }
+  }
+  out.overlapping_pairs = pairs;
+  out.measured_of = cap;
+  return out;
 };
 
 F.stats = function () {
@@ -1043,6 +1375,7 @@ F.stats = function () {
   try {
     out.parts = F.parts();
     out.stance = F.stance();
+    out.solidity = F.solidity();
   } catch (e) { /* measurement must never cost the picture */ }
   if (log.length) out.log = log.slice(0, 30);
   return out;

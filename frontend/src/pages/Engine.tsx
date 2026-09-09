@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
+import { Camera,
   Box, Image as ImageIcon, Loader2, PanelBottomClose, PanelBottomOpen, PanelLeftClose,
   PanelLeftOpen, PanelRight, Radio,
 } from "lucide-react";
+import ModelViewer from "../components/ModelViewer";
 import { api } from "../api/client";
-import type { EngineGen, EngineProject } from "../types";
+import type { EngineGame, EngineGen, EngineProject, LibraryAsset } from "../types";
 import { cls, pollWhileVisible, useSticky } from "../components/ui";
 import { fmtTok } from "../components/SubAgentCard";
 import { GameRail, normPath } from "../components/engine/GameRail";
@@ -26,6 +27,17 @@ import { Library } from "../components/engine/Library";
 
 type EngineState = Awaited<ReturnType<typeof api.engineState>>;
 type Mode = "asset" | "edit" | "game" | "library";
+
+/** The live scene an agent is working on, as the window needs it. */
+interface BenchState {
+  project: string;
+  sig: string;
+  code: string;
+  label: string;
+  view: string;
+  tris: number;
+  meshes: number;
+}
 
 const RESTART = "Restart the backend to use this — the engine endpoints are newer than the running process.";
 const is404 = (e: any) => /\b404\b/.test(String(e?.message || ""));
@@ -86,15 +98,31 @@ export default function Engine() {
     { by_type: {}, by_subject: {}, by_project: {} });
   useEffect(() => { const t = window.setTimeout(() => setDq(query), 250); return () => window.clearTimeout(t); }, [query]);
   const [follow, setFollow] = useState(true);
+  // WHAT THE AGENT HAS ON THE BENCH, polled while watching. `sig` changes when the scene changes,
+  // and only then; the camera changes far more often and must not cost a rebuild.
+  const [bench, setBench] = useState<BenchState | null>(null);
   const [inspector, setInspector] = useState(true);
   const [live, setLive] = useState<LiveInfo | null>(null);
   /** An asset opened from its own source file. Only this can be written back to. */
-  const [editFile, setEditFile] = useState<Picked | null>(null);
+  const [editFile, setEditFile] = useState<(Picked & { asset?: LibraryAsset }) | null>(null);
+  /** Every game in the selected workspace, each with its own dev server. */
+  const [workGames, setWorkGames] = useState<EngineGame[]>([]);
+  /** Which one of them the window is showing — its folder inside the workspace, or "" for all. */
+  const [gameSub, setGameSub] = useState("");
   /** A RUNNING game opened in the editor through the live link: its scene mirrored by name. */
   const [liveProject, setLiveProject] = useState("");
   const [liveNote, setLiveNote] = useState("");
   const [railOpen, setRailOpen] = useSticky("engine.rail", true);
   const [stripOpen, setStripOpen] = useSticky("engine.strip", true);
+  // Stand where the agent stood. On by default while watching: seeing the same angle it
+  // saw is most of what makes a decision it made legible. Orbit at any time — this only
+  // sets the camera when a run arrives, it never holds it there.
+  const [matchCam, setMatchCam] = useSticky("engine.matchCam", true);
+  // Which shelf the bottom row is. Kept across sessions by hand, because the sticky helper holds
+  // switches and this is a choice of two.
+  const [stripMode, setStripMode] = useState<"runs" | "assets">(
+    () => (localStorage.getItem("engine.stripMode") === "assets" ? "assets" : "runs"));
+  useEffect(() => { localStorage.setItem("engine.stripMode", stripMode); }, [stripMode]);
 
   // `/engine?edit=<path>` opens a file in the editor straight away. An agent that has just
   // written a scene can hand the person that link, and the review harness can open it too.
@@ -172,6 +200,66 @@ export default function Engine() {
       setMode("edit");
     } catch (e) { fail(e, "the file"); }
   }, [fail]);
+
+  // ONE ENTRY OF THE LIBRARY, BUILT AND LOOKED AT — not the file that happens to contain it.
+  //
+  // A game keeps thirty creatures in one table and one function that builds any of them. Opening
+  // the FILE shows you the table; it does not show you the creature. So this writes the three
+  // lines that a person would write by hand — import the module, take that entry, call the
+  // builder with it — and hands them to the editor, which runs them in its own scene. The two
+  // call shapes are tried in order because a WebGL builder needs a device and a three.js one does
+  // not, and which of those a project is cannot be read off the name of the export.
+  // Written into every generated snippet. A project-relative path and a dev server rooted at a
+  // subfolder of that project are both ordinary, and the difference is invisible from here — so
+  // try the whole path, then drop one leading folder at a time, and report every attempt if none
+  // of them load. Cheap: a module that resolves is cached by the browser after the first hit.
+  const IMPORT_HELPER = `const __studioImport = async (rel) => {\n`
+    + `  const parts = String(rel).replace(/\\\\/g, "/").replace(/^\\/+/, "").split("/");\n`
+    + `  const tried = [];\n`
+    + `  for (let i = 0; i < parts.length; i++) {\n`
+    + `    const u = "/" + parts.slice(i).join("/");\n`
+    + `    tried.push(u);\n`
+    + `    try { return await import(/* @vite-ignore */ u); } catch (e) {}\n`
+    + `  }\n`
+    + `  throw new Error("could not import " + rel + " — tried " + tried.join(", "));\n`
+    + `};\n`;
+
+  const openAsset = useCallback((a: any) => {
+    if (!a) return;
+    // A MODEL IS OPENED, NOT BUILT. An entry whose recipe is a file has nothing to call: the
+    // Studio serves that file with its compression already removed, and the editor loads it with
+    // a loader bound to its own three. From there it is an ordinary object — orbit it, move it,
+    // scale it, duplicate it, put things beside it.
+    const modelFile = a.model || (a.type === "model" ? a.file : "");
+    if (modelFile) {
+      const url = api.engineModelUrl(a.project || selProject, modelFile);
+      setEditFile({
+        path: a.path,
+        asset: a,
+        code: `// ${a.name} — ${modelFile}\n`
+          + `const obj = await loadGLB(${JSON.stringify(url)});\n`
+          + `if (!obj) throw new Error("the model loaded but held no scene");\nadd(obj);\n`,
+      });
+      setMode("edit");
+      return;
+    }
+    if (a.type !== "code" && a.type !== "spec") { openInEditor(a?.path || ""); return; }
+    // EVERYTHING ELSE IS ONE CALL. Which file, which entry, which builder and which arguments are
+    // all decided by assetOpen.ts, in the one place the thumbnail renderer decides them too. The
+    // snippet stays readable, and stays editable — change the seed here and rebuild.
+    const ref = {
+      type: a.type, name: a.name, file: String(a.file || "").replace(/\\/g, "/"),
+      root: a.root || "", export: a.export || "", table: a.table || "",
+      key: a.key || "", index: Number(a.index) >= 0 ? Number(a.index) : -1,
+      deps: a.deps || [],
+    };
+    const code = `// ${a.name} — ${ref.file}\n`
+      + `const asset = ${JSON.stringify(ref, null, 2)};\n`
+      + `const obj = await buildAsset(asset);\n`
+      + `add(obj);\n`;
+    setEditFile({ path: a.path, code, asset: a });
+    setMode("edit");
+  }, [openInEditor, selProject]);
   // The person corrected a shelf in the Inspector: show it in the strip at once, then let the
   // next load bring the counts in line.
   const onTagged = useCallback((row: EngineGen) => {
@@ -180,7 +268,12 @@ export default function Engine() {
     loadHistory();
   }, [loadHistory]);
 
-  useEffect(() => pollWhileVisible(loadState, 2000), [loadState]);
+  // WHAT THE FORGE IS DOING THIS SECOND. A build is milliseconds and a sweep of 36 angles is
+  // five seconds; at a 2s heartbeat both can finish between two polls and the window never shows
+  // that anything happened. While something is running, ask faster.
+  const acts: any[] = (state as any)?.activity || [];
+  const forgeBusy = acts.some((a) => a?.running);
+  useEffect(() => pollWhileVisible(loadState, forgeBusy ? 700 : 2000), [loadState, forgeBusy]);
   useEffect(() => pollWhileVisible(loadProjects, 20000), [loadProjects]);
   useEffect(() => pollWhileVisible(loadHistory, 10000), [loadHistory]);
   const firstLimit = useRef(true);
@@ -225,7 +318,14 @@ export default function Engine() {
     // tab the person chose to open on. Every later follow, and every click, behaves as before.
     const first = !picked.current;
     picked.current = true;
-    if (manual || !first) setMode((m) => (m === "edit" && g.kind === "forge" && g.replayable ? "edit" : "asset"));
+    // WHERE A FOLLOWED RUN LANDS. Clicking a run is browsing, so it goes to the viewer unless
+    // you were already editing. Following is watching: it goes to the 3D viewport whenever the
+    // run can be replayed there, because a contact sheet is a photograph of a moment and the
+    // point of watching is to orbit the thing the agent just changed. Runs that drew no picture
+    // at all — the cheap half of the agent's loop — have nowhere else to go.
+    const replayable = g.kind === "forge" && g.replayable;
+    if (!manual) setMode((m) => (replayable ? "edit" : m === "edit" ? "asset" : m));
+    else if (!first || manual) setMode((m) => (m === "edit" && replayable ? "edit" : "asset"));
     const my = ++genReq.current;
     if (g.kind !== "forge" || !g.replayable) { setGen(null); setGenErr(""); setGenLoading(false); return; }
     setGenLoading(true);
@@ -295,6 +395,85 @@ export default function Engine() {
     selectItem(stub, false);
   }, [state?.latest?.id]);  // eslint-disable-line react-hooks/exhaustive-deps
 
+  // ---- the bench: what the agent is working on, right now ------------------------------------
+  //
+  // Polled rather than pushed, for the same reason the rest of this window polls: a socket that
+  // has to be reconnected after every backend restart is a socket that is down exactly when
+  // something interesting is happening. Only while watching, and only for one project.
+  useEffect(() => {
+    if (!follow) { setBench(null); return; }
+    // An empty project means "whichever one is being worked on", which is what the window shows
+    // when it opens on All projects — and that is exactly when a person is watching.
+    const proj = selProject;
+    let dead = false;
+    const load = () => api.liveBench(proj)
+      .then((b) => {
+        if (dead) return;
+        if (!b?.ok || !b.open || !b.code) { setBench(null); return; }
+        setBench({
+          project: proj, sig: b.sig || "", code: b.code, label: b.label || "on the bench",
+          view: b.at?.view || "",
+          tris: b.stats?.triangles || 0, meshes: b.stats?.meshes || 0,
+        });
+      })
+      .catch(() => { /* the tab may have been reaped; the next poll will say so */ });
+    const stop = pollWhileVisible(load, 1200);
+    return () => { dead = true; stop(); };
+  }, [follow, selProject]);   // eslint-disable-line react-hooks/exhaustive-deps
+
+  // WHICH GAME OWNS WHAT. A workspace here holds rot-haul on 5178 and rot-rush on 5179. Opening
+  // one of rot-rush's four hundred assets means asking 5179; asking the workspace's first server
+  // returns a 404 that reads exactly like a missing file, which is how thirty brainrots and
+  // fifty-five props came to look like broken assets.
+  useEffect(() => {
+    if (!selProject) { setWorkGames([]); return; }
+    let dead = false;
+    const load = () => api.engineGames(selProject)
+      .then((r) => { if (!dead) setWorkGames(r.games || []); })
+      .catch(() => { if (!dead) setWorkGames([]); });
+    load();
+    return () => { dead = true; };
+  }, [selProject]);
+  /** Where one asset's code can be fetched from, best first: its own game, then everything else. */
+  const basesFor = useCallback((root: string): string[] => {
+    const want = String(root || "").replace(/\\/g, "/").toLowerCase();
+    const urls: string[] = [];
+    const push = (u?: string) => { if (u && !urls.includes(u)) urls.push(u); };
+    const owner = workGames.find((g) => (g.sub || "").toLowerCase() === want);
+    push(owner?.dev_url);
+    for (const g of workGames) push(g.dev_url);
+    push(detail?.dev_url || "");
+    return urls.map((u) => u.replace(/\/+$/, ""));
+  }, [workGames, detail?.dev_url]);
+
+  // WHICH ONE YOU ARE LOOKING AT. Remembered per workspace, and cleared when the games change
+  // under it — a folder that no longer exists is a filter that quietly shows nothing.
+  useEffect(() => {
+    if (!workGames.length) return;
+    const subs = workGames.map((g) => g.sub).filter(Boolean);
+    setGameSub((cur) => (cur && !subs.includes(cur) ? "" : cur));
+  }, [workGames]);
+  useEffect(() => {
+    try { localStorage.setItem("engine.game." + normPath(selProject), gameSub); } catch { /* private mode */ }
+  }, [gameSub, selProject]);
+  useEffect(() => {
+    try { setGameSub(localStorage.getItem("engine.game." + normPath(selProject)) || ""); }
+    catch { setGameSub(""); }
+  }, [selProject]);
+
+  // HOW MUCH THE GAME HAS, on the tab itself. Without a number there, a person who cannot find
+  // their thirty brainrots has no way to tell "this project has none" from "I am on the wrong
+  // tab", and both look identical.
+  const [assetCount, setAssetCount] = useState(0);
+  useEffect(() => {
+    if (!selProject) { setAssetCount(0); return; }
+    let dead = false;
+    api.engineAssets(selProject, { root: gameSub })
+      .then((r: any) => { if (!dead) setAssetCount(r.total || 0); })
+      .catch(() => { if (!dead) setAssetCount(0); });
+    return () => { dead = true; };
+  }, [selProject, gameSub]);
+
   // ---- derived -----------------------------------------------------------------------------
   const selP = useMemo(() => projects.find((p) => normPath(p.path) === normPath(selProject)) || null, [projects, selProject]);
   // The backend already filtered by project, type, subject and search; the strip shows what came back.
@@ -314,6 +493,21 @@ export default function Engine() {
   const openPaths = useMemo(() => new Set((state?.tabs || []).map((t) => normPath(t.project))), [state?.tabs]);
   const isJustMade = useCallback((g: EngineGen) =>
     g.kind === "forge" && g.ts > openedAt.current && Date.now() / 1000 - g.ts < JUST_MADE_S, []);
+
+  // THE ANGLE THE AGENT RENDERED FROM. The record keeps what was asked for, which is not always
+  // what the panels were labelled: a sheet's first panel is the reference and a focus panel is
+  // named after the part, so the asked-for list is the honest one. A preset name is skipped —
+  // the viewport has its own idea of "3q", and pretending otherwise would move the camera to a
+  // place the agent never stood.
+  // The angle the agent is looking from. The bench knows it exactly and updates as the agent
+  // moves; a finished run only has the view names it asked for, which is the best that can be
+  // read from a record after the fact.
+  const agentAim = useMemo<string>(() => {
+    if (bench?.view) return bench.view;
+    const g: any = gen || {};
+    const all: string[] = [...(g.asked_views || []), ...(g.views || [])];
+    return all.find((v) => typeof v === "string" && v.includes("az=")) || "";
+  }, [gen, bench?.view]);
 
   const replay = useMemo<Replay | null>(() => gen
     ? { id: gen.id, label: gen.label, code: gen.code, engine: gen.engine, project: gen.project }
@@ -369,6 +563,13 @@ export default function Engine() {
         const u = api.engineModuleUrl(p, "three");
         if (!urls.includes(u)) urls.push(u);
       };
+      // THE OWNING GAME'S OWN ENGINE FIRST. rot-haul and rot-rush each install their own
+      // PlayCanvas; the workspace has none. Picking either one at random was picking the wrong
+      // one half the time.
+      const asset = editFile.asset;
+      const assetRoot = String(asset?.root || "");
+      const owner = workGames.find((g) => (g.sub || "").toLowerCase() === assetRoot.toLowerCase());
+      push(owner?.root);
       push(proj);
       push(selP?.root);
       push(home?.path);
@@ -387,10 +588,25 @@ export default function Engine() {
       if (pcProject) pcUrls.push(api.engineModuleUrl(pcProject.path, "playcanvas"));
       for (const p of projects) if (isPc(p) && p !== pcProject) { pcUrls.push(api.engineModuleUrl(p.path, "playcanvas")); break; }
       for (const u of pcUrls) if (!urls.includes(u)) urls.push(u);
+      // ONE ROW OF THE ASSET INDEX runs the way a recorded run does: it is a snippet that CALLS
+      // the game's code, not the game's code. Imported as a module it would run its top-level
+      // await at import time and then export nothing to build with — which is exactly what
+      // "the asset did not build" was, a true answer to the wrong question.
       return {
-        kind: "file", code: editFile.code, path: editFile.path, project: proj,
-        label: editFile.path.replace(/\\/g, "/").split("/").pop() || editFile.path,
-        devUrl: detail?.dev_url || "", moduleUrls: urls, engine: pcProject ? "playcanvas" : "three",
+        kind: asset ? "asset" : "file", code: editFile.code, path: editFile.path, project: proj,
+        label: asset ? asset.name : editFile.path.replace(/\\/g, "/").split("/").pop() || editFile.path,
+        devUrl: owner?.dev_url || detail?.dev_url || "", moduleUrls: urls,
+        engine: pcProject ? "playcanvas" : "three",
+        assetRoot, bases: basesFor(assetRoot),
+        assetKey: asset ? (asset.key || asset.export || asset.name) : "",
+      };
+    }
+    // THE BENCH WINS OVER THE LAST FINISHED RUN, while watching. A finished run is a photograph
+    // of a moment that has already passed; the bench is what the agent has in front of it.
+    if (bench?.code) {
+      return {
+        kind: "generation", code: bench.code, path: "", project: bench.project,
+        label: bench.label + " · live", devUrl: genDev || "", moduleUrls, engine: "three",
       };
     }
     if (gen?.code) {
@@ -400,7 +616,8 @@ export default function Engine() {
       };
     }
     return null;
-  }, [editFile, gen, genDev, moduleUrls, selP, detail, projects, liveProject]);
+  }, [editFile, gen, genDev, moduleUrls, selP, detail, projects, liveProject, workGames, basesFor,
+      bench?.sig, bench?.code, bench?.project, bench?.label]);
 
   // The Game tab into the Edit tab: open the game in the shared live tab, and if it is a three.js
   // game whose scene the shim can reach, mirror that scene in the editor.
@@ -435,17 +652,44 @@ export default function Engine() {
 
   return (
     <div className="h-full w-full flex flex-col bg-bg text-text">
-      <header className="h-11 shrink-0 flex items-center gap-3 px-3 border-b border-line bg-panel">
-        <Box size={16} className="text-brand" />
-        <span className="font-semibold text-sm">Studio Engine</span>
-        <div className="flex items-center gap-0.5 ml-1">
-          <button className={cls("tab", mode === "asset" && "tab-active")} onClick={() => setMode("asset")}>Asset</button>
+      {/* NOTHING LEAVES THE BAR. A narrow window used to push the status pills off the right edge
+          and wrap the title into two lines over the panel below it. The tabs and the game switch
+          never shrink; everything else is allowed to. */}
+      <header className="h-11 shrink-0 flex items-center gap-3 px-3 border-b border-line bg-panel overflow-hidden">
+        <Box size={16} className="text-brand shrink-0" />
+        <span className="font-semibold text-sm shrink-0 whitespace-nowrap">Studio Engine</span>
+        <div className="flex items-center gap-0.5 ml-1 shrink-0">
+          <button className={cls("tab", mode === "asset" && "tab-active")} onClick={() => setMode("asset")}
+            title="What agents have made: forge renders and review sheets. Pictures of past runs, not the game's own assets.">Runs</button>
           <button className={cls("tab", mode === "edit" && "tab-active")} onClick={() => setMode("edit")}
             title="Move around it, change its parameters, rig it and pose it">Edit</button>
           <button className={cls("tab", mode === "game" && "tab-active")} onClick={() => setMode("game")}>Game</button>
           <button className={cls("tab", mode === "library" && "tab-active")} onClick={() => setMode("library")}
-            title="What the project already has: its species and props in code, its model files, its images">Library</button>
+            title="What the game itself has: the species and props its code builds, its model files, its textures, its sprites">
+            Assets{assetCount ? <span className="ml-1 text-[10px] text-muted">{assetCount}</span> : null}</button>
         </div>
+        {/* WHICH GAME. A workspace here holds rot-haul, rot-rush and the folder around them, and
+            they share nothing but a parent: different engines, different ports, different assets.
+            Everything below this switch — the shelves, the bottom row, what opens in the editor —
+            is that one game. The dot says whether its own server is up, because that is what
+            decides whether its code can be fetched at all. */}
+        {workGames.filter((g) => g.sub).length > 1 && (
+          <div className="flex items-center gap-0.5 rounded-md bg-bg/60 ring-1 ring-line px-0.5 py-0.5 shrink-0">
+            <button onClick={() => setGameSub("")}
+              title="Every game in this workspace at once"
+              className={cls("px-2 py-0.5 rounded text-[11px] whitespace-nowrap",
+                gameSub === "" ? "bg-brand/15 text-brand" : "text-muted hover:text-text")}>all</button>
+            {workGames.filter((g) => g.sub).map((g) => (
+              <button key={g.sub} onClick={() => setGameSub(g.sub)}
+                title={g.dev_url ? `${g.root}\nserved at ${g.dev_url}` : `${g.root}\nno dev server running — its code cannot be fetched, so its assets will not build`}
+                className={cls("px-2 py-0.5 rounded text-[11px] whitespace-nowrap flex items-center gap-1",
+                  gameSub === g.sub ? "bg-brand/15 text-brand" : "text-muted hover:text-text")}>
+                <span className={cls("w-1.5 h-1.5 rounded-full", g.dev_url ? "bg-ok" : "bg-muted/40")} />
+                {g.sub}
+              </button>
+            ))}
+          </div>
+        )}
         {mode === "edit" && (
           <FilePicker project={selP?.path || gen?.project || ""} current={editFile?.path || ""}
             onPick={(p) => { setEditFile(p); if (p) setLiveProject(""); }} />
@@ -481,6 +725,22 @@ export default function Engine() {
           )
         )}
 
+        {/* WHAT THE FORGE IS DOING. Not what it made — what it is making. The measuring half of
+            an agent's loop draws no picture on purpose, so without this line a minute of real
+            work looks exactly like a minute of nothing. */}
+        {acts.slice(0, 2).map((a: any) => (
+          <span key={a.project + a.since}
+            className={cls("chip flex items-center gap-1.5 max-w-[26rem]",
+              a.running ? "text-accent border-accent/40 bg-accent/10" : "text-muted")}
+            title={`${a.label || ""}\n${a.detail || ""}\n${a.project_name || ""}`}>
+            <Loader2 size={11} className={a.running ? "animate-spin" : ""} />
+            <span className="truncate">
+              {a.phase}{a.label ? ` · ${a.label}` : ""}{a.detail ? ` · ${a.detail}` : ""}
+            </span>
+            <span className="text-muted/60 font-mono shrink-0">{a.seconds}s</span>
+          </span>
+        ))}
+
         {/* WHO IS WORKING. The window used to show only what had been rendered, so an agent
             modelling for half an hour — in Blender, or thinking through a long turn — left it
             looking completely idle. `moving` is "it wrote in the last 90 seconds"; quiet is not
@@ -502,9 +762,15 @@ export default function Engine() {
           <span className="chip">{games} game{games === 1 ? "" : "s"}</span>
           <span className="chip">{total} generation{total === 1 ? "" : "s"}</span>
           <button onClick={() => setFollow((v) => !v)}
-            title="Show each new generation the moment an agent makes it"
+            title="Watch the agent work: every run it makes opens here the moment it happens, in the 3D viewport, where you can orbit it"
             className={cls("chip transition-colors", follow ? "text-ok border-ok/40 bg-ok/10" : "hover:text-text")}>
-            <Radio size={11} /> {follow ? "following" : "follow new"}
+            <Radio size={11} /> {bench ? "live · " + (bench.tris ? bench.tris.toLocaleString() + " tris" : "empty")
+              : follow ? "watching" : "watch agent"}
+          </button>
+          <button onClick={() => setMatchCam(!matchCam)}
+            title="Open each run at the angle the agent rendered it from, instead of this window's default view. Orbiting is still yours."
+            className={cls("chip transition-colors", matchCam ? "text-brand border-brand/40 bg-brand/10" : "hover:text-text")}>
+            <Camera size={11} /> {matchCam ? "agent's angle" : "own angle"}
           </button>
           <button onClick={() => setInspector((v) => !v)} title={inspector ? "Hide the inspector" : "Show the inspector"}
             className={cls("p-1 rounded-md hover:bg-panel2", inspector ? "text-text" : "text-muted")}>
@@ -537,15 +803,17 @@ export default function Engine() {
           </button>
         )}
 
-        <main className="flex-1 min-w-0 relative bg-bg">
+        <main className="flex-1 min-w-0 relative bg-bg overflow-hidden">
           {mode === "game" ? (
             <GameFrame project={selP} detail={detail} loading={detailLoading} onRefresh={() => loadDetail(selProject)} />
           ) : mode === "library" ? (
-            <Library project={selP} onOpenFile={openInEditor} />
+            <Library project={selP} game={gameSub} onOpenFile={openInEditor} onOpenAsset={openAsset} />
           ) : mode === "edit" ? (
-            <Editor source={editSource} prefs={prefs} notice={editSource?.kind === "generation"
-              ? "Editing a recorded run: it has no file, so parameter changes are live only. Open the source to save them."
-              : ""} />
+            <Editor source={editSource} prefs={prefs}
+              aim={matchCam && editSource?.kind === "generation" ? agentAim : undefined}
+              notice={editSource?.kind === "generation"
+                ? "Editing a recorded run: it has no file, so parameter changes are live only. Open the source to save them."
+                : ""} />
           ) : notReplayable && selected ? (
             <SheetView item={selected} />
           ) : (
@@ -564,27 +832,165 @@ export default function Engine() {
 
       {/* The strip is a lot of screen. In the editor most of it is in the way, so it folds — and
           stays folded, because the choice is remembered. */}
-      <footer className={cls("shrink-0 border-t border-line bg-panel relative", stripOpen ? "h-52" : "h-7")}>
-        <button onClick={() => setStripOpen(!stripOpen)}
-          title={stripOpen ? "Fold the history away" : "Show the history"}
-          className="absolute top-1 right-2 z-10 p-0.5 rounded text-muted hover:text-text hover:bg-panel2">
-          {stripOpen ? <PanelBottomClose size={13} /> : <PanelBottomOpen size={13} />}
-        </button>
-        {stripOpen ? (
-          <HistoryStrip items={visible} total={total} selectedKey={selected ? keyOf(selected) : ""}
-            onSelect={(g) => selectItem(g, true)} type={typeF} onType={setTypeF} typeCounts={facets.by_type}
-            subject={subjectF} onSubject={setSubjectF} subjectCounts={facets.by_subject} query={query} onQuery={setQuery}
-            projectName={selP?.name || ""} onClearProject={() => setSelProject("")} isJustMade={isJustMade}
-            canMore={items.length < total && limit < 500} onMore={() => setLimit(500)} loading={histLoading} />
-        ) : (
-          <button onClick={() => setStripOpen(true)}
-            className="h-full w-full flex items-center gap-2 px-3 text-[11px] text-muted hover:text-text">
-            <span className="font-semibold tracking-wide">HISTORY</span>
-            <span>{visible.length} of {total}</span>
-            {selected && <span className="truncate opacity-70">· {selected.label}</span>}
+      {/* A BAR OF ITS OWN, rather than two controls floated over the shelf. The shelf switch used
+          to sit at the centre of the footer and the fold button at its right, both on top of a row
+          that already had a filter bar and a count in exactly those places — so which shelf you
+          were on was written across "Review sheets 31". Nothing overlaps now because nothing is
+          floated: the bar owns its line, the shelf owns the rest. */}
+      <footer className={cls("shrink-0 border-t border-line bg-panel flex flex-col", stripOpen ? "h-56" : "h-7")}>
+        <div className="h-6 shrink-0 flex items-center gap-1 px-2 border-b border-line/60">
+          {stripOpen ? (
+            <>
+              {(["runs", "assets"] as const).map((m) => (
+                <button key={m} onClick={() => setStripMode(m)}
+                  title={m === "runs" ? "Renders and review sheets agents have made"
+                                      : "What the game itself has: its species, builders, models and art"}
+                  className={cls("px-2 py-0.5 rounded text-[10px] uppercase tracking-wide",
+                    stripMode === m ? "bg-brand/15 text-brand" : "text-muted hover:text-text")}>
+                  {m}
+                </button>
+              ))}
+              {stripMode === "assets" && gameSub && (
+                <span className="text-[10px] text-muted/70 ml-1">{gameSub}</span>
+              )}
+            </>
+          ) : (
+            <button onClick={() => setStripOpen(true)}
+              className="flex items-center gap-2 text-[11px] text-muted hover:text-text min-w-0">
+              <span className="font-semibold tracking-wide">{stripMode === "assets" ? "ASSETS" : "HISTORY"}</span>
+              <span>{visible.length} of {total}</span>
+              {selected && <span className="truncate opacity-70">· {selected.label}</span>}
+            </button>
+          )}
+          <button onClick={() => setStripOpen(!stripOpen)}
+            title={stripOpen ? "Fold the shelf away" : "Show the shelf"}
+            className="ml-auto p-0.5 rounded text-muted hover:text-text hover:bg-panel2">
+            {stripOpen ? <PanelBottomClose size={13} /> : <PanelBottomOpen size={13} />}
           </button>
+        </div>
+        {stripOpen && (
+          <div className="flex-1 min-h-0">
+            {stripMode === "assets" ? (
+              <AssetStrip project={selP} game={gameSub} onOpen={openAsset} />
+            ) : (
+              <HistoryStrip items={visible} total={total} selectedKey={selected ? keyOf(selected) : ""}
+                onSelect={(g) => selectItem(g, true)} type={typeF} onType={setTypeF} typeCounts={facets.by_type}
+                subject={subjectF} onSubject={setSubjectF} subjectCounts={facets.by_subject} query={query} onQuery={setQuery}
+                projectName={selP?.name || ""} onClearProject={() => setSelProject("")} isJustMade={isJustMade}
+                canMore={items.length < total && limit < 500} onMore={() => setLimit(500)} loading={histLoading} />
+            )}
+          </div>
         )}
       </footer>
+    </div>
+  );
+}
+
+/** THE GAME'S OWN THINGS, along the bottom.
+ *
+ *  The same list the Assets tab shows, in one scrolling row, so it can sit under the viewport
+ *  while you build a scene: find a creature, click it, and it opens in the editor. Pictures come
+ *  from the same cache the Assets tab fills, so a shelf rendered once is rendered everywhere. */
+function AssetStrip({ project, game = "", onOpen }: {
+  project: { path: string; name: string } | null;
+  /** The game inside the workspace this row is showing, or "" for all of them. */
+  game?: string;
+  onOpen: (a: any) => void;
+}) {
+  const [rows, setRows] = useState<any[]>([]);
+  const [thumbs, setThumbs] = useState<Record<string, string>>({});
+  const [q, setQ] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!project?.path) { setRows([]); return; }
+    let dead = false;
+    setBusy(true);
+    api.engineAssets(project.path, { q, root: game })
+      .then((r: any) => { if (!dead) setRows(r.items || []); })
+      .catch(() => { if (!dead) setRows([]); })
+      .finally(() => { if (!dead) setBusy(false); });
+    return () => { dead = true; };
+  }, [project?.path, q, game]);
+
+  // Only the ones already rendered: this row must never start a browser on its own, or scrolling
+  // past a shelf would cost a dev server. Rendering is always something you ask for — which is
+  // why the button below exists, because a row that can only show what something else made would
+  // never show anything at all.
+  useEffect(() => {
+    if (!project?.path || !rows.length) return;
+    let dead = false;
+    api.engineThumbs(project.path, [], 288)
+      .then((r: any) => { if (!dead) setThumbs(r.thumbs || {}); })
+      .catch(() => {});
+    return () => { dead = true; };
+  }, [project?.path, rows.length]);
+
+  const [rendering, setRendering] = useState(false);
+  const [note, setNote] = useState("");
+  const pending = rows.filter((a: any) => (a.type === "code" || a.type === "spec") && !thumbs[a.id]);
+  const render = async () => {
+    if (!project?.path || rendering || !pending.length) return;
+    setRendering(true);
+    setNote(`rendering ${Math.min(40, pending.length)}…`);
+    try {
+      const r = await api.engineThumbs(project.path, pending.slice(0, 40).map((a: any) => a.id));
+      if (!r.ok) { setNote(r.error || "could not render"); return; }
+      setThumbs((t) => ({ ...t, ...(r.thumbs || {}) }));
+      const left = pending.length - Object.keys(r.thumbs || {}).length;
+      setNote(`${Object.keys(r.thumbs || {}).length} rendered`
+        + (left > 0 ? ` · ${left} to go` : "")
+        + (Object.keys(r.errors || {}).length ? ` · ${Object.keys(r.errors || {}).length} could not be drawn` : ""));
+    } catch (e: any) {
+      setNote(e?.message || "could not render");
+    } finally {
+      setRendering(false);
+    }
+  };
+
+  if (!project) {
+    return <div className="h-full flex items-center px-3 text-[11px] text-muted">Pick a game on the left to see its assets.</div>;
+  }
+  return (
+    <div className="h-full flex flex-col">
+      <div className="h-7 shrink-0 flex items-center gap-2 px-3 text-[11px] text-muted border-b border-line">
+        <span className="font-semibold tracking-wide">ASSETS</span>
+        <span className="truncate max-w-[14rem] text-text">{project.name}</span>
+        <span>{rows.length}</span>
+        {busy && <Loader2 size={11} className="animate-spin" />}
+        <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="find an asset…"
+          className="ml-2 bg-transparent border-b border-line focus:border-brand/60 outline-none text-[11px] px-1 w-56" />
+        {!!pending.length && (
+          <button onClick={render} disabled={rendering}
+            title="Render a picture of each one by calling the project's own builders. Kept, so this is a one-time cost per shelf."
+            className={cls("chip flex items-center gap-1 ml-1", rendering ? "opacity-60" : "hover:text-text")}>
+            {rendering ? <Loader2 size={11} className="animate-spin" /> : <Camera size={11} />}
+            {rendering ? "rendering" : `render ${Math.min(40, pending.length)} previews`}
+          </button>
+        )}
+        {note && <span className="text-[10px] text-muted truncate max-w-[18rem]" title={note}>{note}</span>}
+      </div>
+      <div className="flex-1 min-h-0 overflow-x-auto overflow-y-hidden flex items-center gap-2 px-3">
+        {rows.slice(0, 300).map((a: any) => (
+          <button key={a.id} onClick={() => onOpen(a)} title={`${a.name}\n${a.file}`}
+            className="w-28 shrink-0 rounded-lg border border-line hover:border-muted/60 bg-panel2 overflow-hidden text-left">
+            <div className="h-14 bg-black/40 flex items-center justify-center overflow-hidden">
+              {thumbs[a.id]
+                ? <img src={api.engineSheetUrl(thumbs[a.id])} loading="lazy" decoding="async" alt="" className="w-full h-full object-contain" />
+                : a.model || a.type === "model"
+                ? <ModelViewer src={api.engineModelUrl(project.path, String(a.model || a.file))}
+                    className="h-full w-full" />
+                : a.type === "image" || a.type === "texture"
+                ? <img src={api.wsRaw(a.path, project.path)} loading="lazy" decoding="async" alt="" className="w-full h-full object-cover" />
+                : <Box size={14} className="text-muted" />}
+            </div>
+            <div className="px-1.5 py-1">
+              <div className="truncate text-[11px] text-text">{a.name}</div>
+              <div className="truncate text-[9px] text-muted">{a.subject}</div>
+            </div>
+          </button>
+        ))}
+      </div>
     </div>
   );
 }

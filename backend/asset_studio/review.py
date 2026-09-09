@@ -74,7 +74,12 @@ _NAV_SETTLE = 0.8             # seconds of real time for the page to fetch and p
 # resolution the model can use, so it pays for a small image AND throws the craft away. Rule:
 # never shrink a frame below 1:1 unless the whole sheet would exceed the budget, and spend that
 # budget on fewer, larger cells rather than more, smaller ones.
-_SHEET_MAX = 2400             # long edge of the finished sheet, px
+# LONG EDGE OF THE FINISHED SHEET, PX. This is not a taste: a vision model keeps an image
+# 1:1 up to a ~1568px long edge and resizes anything longer before it ever looks. At 2400
+# every sheet was quietly scaled to 0.65, so a third of every pixel we rendered was thrown
+# away — we paid to render it, the model never saw it, and the subject inside got smaller
+# for nothing. Render at the size that survives.
+_SHEET_MAX = 1568
 # Named presets, because "how big should the sheet be" is a judgement about what the review is
 # FOR. `draft` answers "does the arc work" for a few hundred tokens; `high` is for judging craft.
 # N reviewers share one sheet, and a shared sheet sits in the cached prompt prefix, so the honest
@@ -83,7 +88,11 @@ _SHEET_MAX = 2400             # long edge of the finished sheet, px
 # image by its pixel count, so a tall sheet and a wide one of the same area cost the same. Capping
 # the long edge instead punished portrait layouts for no reason and let a 2-column sheet quietly
 # cost twice a 4-column one. Roughly: draft ~800 tokens, normal ~2200, high ~4300.
-QUALITY = {"draft": (600_000, 1), "normal": (1_700_000, 2), "high": (3_300_000, 2)}
+# The budget is the AREA of the whole sheet, and every preset now sits under the ~1.15Mpx a
+# model keeps unresized. `high` therefore does not buy a bigger canvas — a bigger one only
+# gets shrunk on arrival. It buys a sharper one: capture at 3x and downsample, so the
+# panel the model reads is supersampled instead of merely larger.
+QUALITY = {"draft": (600_000, 1), "normal": (1_120_000, 2), "high": (1_120_000, 3)}
 # A cell is never upscaled past its frame, and the pixel budget already bounds the sheet, so
 # this only ever needs to stop a single frame from producing an absurd canvas. It used to be 700,
 # which capped even a one-frame sheet at roughly half native and made interface text unreadable
@@ -107,6 +116,10 @@ _state: dict = {"proc": None, "ws": "", "port": 0, "profile": "", "seen": 0.0, "
 # reattaching to a live target preserves the page exactly as it was left.
 _tabs: dict = {}
 _TAB_IDLE = 15 * 60.0
+# THE TABS A RENDER IS USING RIGHT NOW. Two agents can review at the same moment, and the sweep
+# below closes any page the Studio does not recognise — so a page that IS being rendered into has
+# to be recognisable while it exists, not only after its `finally` puts it in `_tabs`.
+_inflight: set = set()
 _reaper_started = False
 
 
@@ -876,6 +889,7 @@ async def _run(spec: dict) -> dict:
             # `newWindow`: a current Chrome refuses a size on a plain tab; see live._open_target.
             tid = (await cdp.call("Target.createTarget",
                                   {"url": "about:blank", "width": w, "height": h, "newWindow": True}))["targetId"]
+        _inflight.add(tid)
         try:
             sid = (await cdp.call("Target.attachToTarget",
                                   {"targetId": tid, "flatten": True}))["sessionId"]
@@ -1075,20 +1089,29 @@ async def _run(spec: dict) -> dict:
             return {"ok": True, "shots": shots, "sheet_times": sheet_times, "notes": notes,
                     "shape": shape, "probe": probe_curve}
         finally:
+            _inflight.discard(tid)
             if skey:
                 _tabs[skey] = {"tid": tid, "seen": time.time()}
-                for k, v in list(_tabs.items()):   # do not hoard tabs nobody came back to
-                    if time.time() - v["seen"] > _TAB_IDLE:
-                        _tabs.pop(k, None)
-                        try:
-                            await cdp.call("Target.closeTarget", {"targetId": v["tid"]})
-                        except Exception:
-                            pass
             else:
                 try:
                     await cdp.call("Target.closeTarget", {"targetId": tid})
                 except Exception:
                     pass
+            # ON EVERY RENDER, not only on the ones that name a session. The reap used to sit
+            # inside the `if skey:` branch, so a warm tab was only ever closed by a LATER render
+            # that also passed a session — and a person who used a session once and never again
+            # left a whole game running in the browser for the rest of the day.
+            for k, v in list(_tabs.items()):       # do not hoard tabs nobody came back to
+                if time.time() - v["seen"] > _TAB_IDLE:
+                    _tabs.pop(k, None)
+                    try:
+                        await cdp.call("Target.closeTarget", {"targetId": v["tid"]})
+                    except Exception:
+                        pass
+            try:
+                await sweep_orphan_pages(cdp)
+            except Exception:
+                pass
 
 
 async def _send_input(cdp: _Cdp, sid: str, ev: dict) -> None:
@@ -1282,13 +1305,50 @@ def _font(size: int):
         return ImageFont.load_default()
 
 
+async def sweep_orphan_pages(cdp, keep: set = frozenset()) -> int:
+    """Close every page in the shared browser that nothing in the Studio owns.
+
+    A leaked page is not idle: a WebGL game keeps rendering, keeps its textures, and keeps its
+    share of an 8 GB card. Twelve copies of one game were found open at once here — 2.5 GB of VRAM
+    and 4.8 GB of RAM for tabs no one could see, because the only cleanup that existed ran inside
+    a render that passed a session name, and a run of renders without one swept nothing.
+
+    What is OWNED, and therefore never touched:
+      - a warm tab someone may come back to (`_tabs`),
+      - a tab a render is using this second (`_inflight`),
+      - a live-link tab: that is another agent's game, opened deliberately and held on purpose,
+      - anything the caller names in `keep`.
+    Everything else is a page no code can reach any more, so closing it loses nothing.
+    """
+    owned = {v.get("tid") for v in _tabs.values()} | set(_inflight) | set(keep)
+    try:                                  # the live link's tabs belong to whoever opened them
+        from . import live
+        owned |= {e.get("target") for e in live._tabs.values() if e.get("target")}
+    except Exception:
+        pass
+    try:
+        targets = (await cdp.call("Target.getTargets", {}))["targetInfos"]
+    except Exception:
+        return 0
+    closed = 0
+    for t in targets:
+        if t.get("type") != "page" or t.get("targetId") in owned:
+            continue
+        try:
+            await cdp.call("Target.closeTarget", {"targetId": t["targetId"]})
+            closed += 1
+        except Exception:
+            pass
+    return closed
+
+
 def _plan(fw: int, fh: int, n: int, budget: int = 0) -> tuple:
     """(columns, cell width) — the biggest cells whose sheet still fits the pixel budget.
 
     Prefers wide cells over many columns, never proposes a cell wider than the frame itself
     (upscaling costs pixels and invents detail that was never rendered), and never returns a sheet
     whose long edge exceeds what a vision model will keep."""
-    budget = budget or 1_700_000
+    budget = budget or 1_120_000
     for min_aspect in (0.95, 0.0):     # landscape-or-square first; anything, rather than nothing
         got = _plan_at(fw, fh, n, budget, min_aspect)
         if got[1]:
