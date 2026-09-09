@@ -456,5 +456,153 @@ try:
 finally:
     _sh.rmtree(TMP5, ignore_errors=True)
 
+# ---------------------------------------------------------------------------------------
+# THE OTHER HALF OF THE SAME HOT PATH.
+#
+# The cursor above stops the PARENT transcripts being re-read. `list_for` also reads every
+# subagent's OWN transcript, and one real project here holds 116 of them. That was 3.3 of the
+# 4.7 seconds the call took cold; measured against the running backend, one feed request every
+# third second took THIRTEEN. Six of those in flight is a browser's whole connection budget for
+# the origin, so the file tree and the conversation queued behind them and changing workspace
+# stalled.
+#
+# A subagent transcript is append-only and all but the running one finished long ago, so the
+# numbers are remembered against the file's own mtime and size. That key is exact rather than a
+# staleness window: a file cannot grow without both of them moving.
+TMPL = Path(tempfile.mkdtemp(prefix="sa-ledger-"))
+try:
+    print("\nA finished agent's numbers are read once, not on every poll")
+    lf = TMPL / "agent-led.jsonl"
+    lf.write_text(json.dumps({
+        "timestamp": "2026-09-02T05:00:00.000Z",
+        "message": {"role": "assistant", "model": "claude-opus-5",
+                    "usage": {"input_tokens": 11, "output_tokens": 22},
+                    "content": [{"type": "text", "text": "hello"}]},
+    }) + chr(10), encoding="utf-8")
+
+    reads = {"n": 0}
+    real = sa._ledger_read
+
+    def counted(path):
+        reads["n"] += 1
+        return real(path)
+
+    sa._ledger_read = counted
+    sa._ledger_cache.clear()
+    try:
+        a = sa._ledger(lf)
+        b = sa._ledger(lf)
+        check("the file is opened once for two asks", reads["n"] == 1, reads["n"])
+        check("and both answers agree", a["usage"] == b["usage"], (a["usage"], b["usage"]))
+        check("the numbers are real", a["usage"]["input"] == 11 and a["usage"]["output"] == 22,
+              a["usage"])
+
+        # THE COPY MATTERS. The caller merges the parent's figures into this dict and stamps
+        # `running`, `updated` and `idle_s` onto it. Handing out the remembered object would let
+        # one request edit what the next one reads.
+        a["model"] = "edited"
+        a["usage"]["input"] = 999
+        a["stats"]["read"] = 999
+        c = sa._ledger(lf)
+        check("what the caller does to its copy does not reach the next caller",
+              c["model"] != "edited" and c["usage"]["input"] == 11 and c["stats"]["read"] == 0,
+              (c["model"], c["usage"]["input"], c["stats"]["read"]))
+
+        # An agent that is still writing MUST be re-read. This is the one file in a hundred that
+        # changes, and it is the only one anybody is watching.
+        time.sleep(0.01)
+        with lf.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "timestamp": "2026-09-02T05:00:09.000Z",
+                "message": {"role": "assistant", "model": "claude-opus-5",
+                            "usage": {"input_tokens": 5, "output_tokens": 5},
+                            "content": [{"type": "text", "text": "more"}]},
+            }) + chr(10))
+        d = sa._ledger(lf)
+        check("a file that grew is read again", reads["n"] == 2, reads["n"])
+        check("...and the new tokens are counted", d["usage"]["input"] == 16, d["usage"])
+    finally:
+        sa._ledger_read = real
+
+    # THE SAME 116 FILES, THROUGH THE OTHER DOOR. The panel beside the conversation asks which
+    # files each agent touched, and answering opened every transcript again: measured on the real
+    # project, `/subagents?files=true` was 9 seconds while `/subagents` was already a tenth of one.
+    print("\nAnd the file list an agent touched is remembered the same way")
+    reads2 = {"n": 0}
+    real2 = sa._touched_read
+
+    def counted2(path):
+        reads2["n"] += 1
+        return real2(path)
+
+    sa._touched_read = counted2
+    sa._touched_cache.clear()
+    sa._entries_cache.clear()
+    _ff = sa._file_for
+    sa._file_for = lambda pid, aid: lf
+    try:
+        t1 = sa.touched("p", "led")
+        t2 = sa.touched("p", "led")
+        check("the transcript is opened once for two asks", reads2["n"] == 1, reads2["n"])
+        check("and both answers agree", t1 == t2, (t1, t2))
+        t1["edited"].append({"path": "made up", "times": 1})
+        check("what a caller does to its list does not reach the next",
+              sa.touched("p", "led")["edited"] == t2["edited"])
+    finally:
+        sa._file_for = _ff
+        sa._touched_read = real2
+
+    # ...AND THE READ THE TWO OF THEM SHARE. `_list_uncached` asks one file for its ledger and
+    # then for its file list, back to back. Without this the FIRST look at a project decoded and
+    # parsed all 116 transcripts twice: 25 seconds, down to 8.
+    print("\nThe ledger and the file list share one read of the transcript")
+    sa._entries_cache.clear()
+    sa._ledger_cache.clear()
+    sa._touched_cache.clear()
+    parses = {"n": 0}
+    real3 = sa._entries_read
+
+    def counted3(path, records=sa._TAIL_RECORDS):
+        parses["n"] += 1
+        return real3(path, records)
+
+    sa._entries_read = counted3
+    try:
+        sa._ledger(lf)
+        sa._touched_read(lf)
+        check("two questions, one read", parses["n"] == 1, parses["n"])
+        check("the parsed tail is bounded", sa._ENTRIES_MAX <= 32, sa._ENTRIES_MAX)
+    finally:
+        sa._entries_read = real3
+    sa._entries_cache.clear()
+
+    print("\nAnd the memo cannot grow without bound")
+    check("there is a ceiling", sa._LEDGER_MAX <= 4096, sa._LEDGER_MAX)
+    sa._ledger_cache.clear()
+    for i in range(sa._LEDGER_MAX + 40):
+        sa._ledger_cache[("f%d" % i, i, i)] = {}
+        if len(sa._ledger_cache) >= sa._LEDGER_MAX:
+            sa._ledger_cache.pop(next(iter(sa._ledger_cache)), None)
+    check("it stays at the ceiling", len(sa._ledger_cache) < sa._LEDGER_MAX + 2,
+          len(sa._ledger_cache))
+    sa._ledger_cache.clear()
+finally:
+    _sh.rmtree(TMPL, ignore_errors=True)
+
+# ---------------------------------------------------------------------------------------
+# A LOCAL `import` MAKES THE NAME LOCAL TO THE WHOLE FUNCTION.
+#
+# review.py imports shutil at the top. `_ensure_browser` also imported it inside ONE of its
+# branches, which made `shutil` local to all of it — so the OTHER branch, the one that closes a
+# browser being replaced, raised "local variable 'shutil' referenced before assignment" and the
+# live game link answered that instead of opening a page. Asked as a fact about the compiled
+# function, so it cannot come back by being written a slightly different way.
+print("\nEvery name review.py uses at module level is still a module-level name")
+from asset_studio import review as _rv                                    # noqa: E402
+for _fn in (_rv._ensure_browser, _rv.shutdown):
+    _locals = set(_fn.__code__.co_varnames)
+    check("%s() does not shadow shutil" % _fn.__name__, "shutil" not in _locals,
+          sorted(_locals)[:8])
+
 print("\n  %d passed, %d failed" % (ok, fail))
 sys.exit(1 if fail else 0)

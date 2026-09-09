@@ -16,7 +16,7 @@
     "build:ops": "esbuild src/components/engine/edit/ops.ts --bundle --format=esm --platform=browser --outfile=dist/forge-ops.js --log-level=warning",
     "test:model": "esbuild tests/model.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/model.test.mjs --log-level=warning && node ../data/tmp/model.test.mjs",
     "test:ops": "esbuild tests/ops.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/ops.test.mjs --log-level=warning && node ../data/tmp/ops.test.mjs",
-    "test": "npm run test:edit && npm run test:ops && npm run test:model && npm run test:open && npm run test:shading && npm run test:forgescript && npm run test:feedscroll && npm run test:dropfolder && npm run test:openmodel",
+    "test": "npm run test:edit && npm run test:ops && npm run test:model && npm run test:open && npm run test:shading && npm run test:forgescript && npm run test:feedscroll && npm run test:dropfolder && npm run test:openmodel && npm run test:pollshare",
     "build:three": "node scripts/copy-three.mjs",
     "build:assetopen": "esbuild src/components/engine/edit/assetOpen.ts --bundle --format=esm --platform=browser --outfile=dist/asset-open.js --log-level=warning",
     "test:open": "node tests/openasset.test.mjs",
@@ -24,7 +24,8 @@
     "test:forgescript": "esbuild tests/forgescript.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/forgescript.test.mjs --log-level=warning && node ../data/tmp/forgescript.test.mjs",
     "test:feedscroll": "esbuild tests/feedscroll.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/feedscroll.test.mjs --log-level=warning && node ../data/tmp/feedscroll.test.mjs",
     "test:dropfolder": "esbuild tests/dropfolder.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/dropfolder.test.mjs --log-level=warning && node ../data/tmp/dropfolder.test.mjs",
-    "test:openmodel": "esbuild tests/openmodel.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/openmodel.test.mjs --log-level=warning && node ../data/tmp/openmodel.test.mjs"
+    "test:openmodel": "esbuild tests/openmodel.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/openmodel.test.mjs --log-level=warning && node ../data/tmp/openmodel.test.mjs",
+    "test:pollshare": "esbuild tests/pollshare.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/pollshare.test.mjs --log-level=warning && node ../data/tmp/pollshare.test.mjs"
   },
   "dependencies": {
     "@google/model-viewer": "^4.0.0",

@@ -450,7 +450,10 @@ def _ensure_browser() -> str:
             except Exception:
                 pass
             if _state.get("profile"):
-                import shutil
+                # NO LOCAL `import shutil` HERE. One inside this function makes the name local to
+                # ALL of it, and the branch below — closing a browser that is being replaced —
+                # then raised UnboundLocalError before any browser was launched. The module
+                # imports shutil at the top; that is the one to use.
                 shutil.rmtree(_state["profile"], ignore_errors=True)
             _state.update({"proc": None, "ws": "", "port": 0, "profile": ""})
 
@@ -548,7 +551,6 @@ def shutdown() -> bool:
         except Exception:
             pass
     if profile:
-        import shutil
         shutil.rmtree(profile, ignore_errors=True)
     return True
 

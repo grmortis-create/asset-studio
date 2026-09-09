@@ -135,7 +135,33 @@ def _file_for(project_id: str, agent_id: str) -> Optional[Path]:
     return None
 
 
+# A FEW PARSED TAILS, no more. `_list_uncached` asks the same file for its ledger and then for
+# its file list, one after the other, so without this the first look at a project read every
+# transcript twice. Kept small on purpose: a parsed tail is the heaviest thing in this module,
+# where the two answers derived from it are a dozen numbers and a list of paths.
+_ENTRIES_MAX = 8
+_entries_cache: dict = {}
+
+
 def _entries(path: Path, records: int = _TAIL_RECORDS) -> list[dict]:
+    """The tail of one transcript, as parsed entries — read once for the questions that share it."""
+    try:
+        st = path.stat()
+        key = (str(path), st.st_mtime_ns, st.st_size, records)
+    except OSError:
+        return _entries_read(path, records)
+    got = _entries_cache.get(key)
+    if got is None:
+        got = _entries_read(path, records)
+        if len(_entries_cache) >= _ENTRIES_MAX:
+            _entries_cache.pop(next(iter(_entries_cache)), None)   # oldest out, not everything
+        _entries_cache[key] = got
+    # THE LIST ITSELF, not a copy. Every caller here reads it and derives something smaller; the
+    # entries are never edited, and copying a parsed tail would undo the point of holding one.
+    return got
+
+
+def _entries_read(path: Path, records: int = _TAIL_RECORDS) -> list[dict]:
     """The tail of one transcript, as parsed entries.
 
     Counted in RECORDS. A byte window is the wrong shape for this file: the same 512 KB is three
@@ -168,16 +194,45 @@ def _paths_in(inp: dict) -> list[str]:
     return out
 
 
+_TOUCHED_MAX = 512
+_touched_cache: dict = {}
+
+
 def touched(project_id: str, agent_id: str) -> dict:
+    """The files a subagent edited and read — read once per version of its transcript.
+
+    THE SAME 116 FILES `_ledger` READS, through a different door. The panel beside the
+    conversation asks for these, so `/subagents?files=true` re-opened every agent this project
+    ever ran on every look: 3.8 to 6.1 seconds, once per workspace switch, while `/subagents`
+    without them was already down to 0.10. Remembered against the file's own mtime and size, the
+    same way and for the same reason — append-only means that key names its contents exactly.
+    """
+    f = _file_for(project_id, agent_id)
+    if not f:
+        return {"edited": [], "read": [], "commands": 0}
+    try:
+        st = f.stat()
+        key = (str(f), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return _touched_read(f)
+    got = _touched_cache.get(key)
+    if got is None:
+        got = _touched_read(f)
+        if len(_touched_cache) >= _TOUCHED_MAX:
+            _touched_cache.pop(next(iter(_touched_cache)), None)   # oldest out, not everything
+        _touched_cache[key] = got
+    # A copy of the lists, so a caller that sorts or trims one does not edit what the next reads.
+    return {"edited": list(got["edited"]), "read": list(got["read"]),
+            "commands": got["commands"]}
+
+
+def _touched_read(f: Path) -> dict:
     """The files a subagent edited and read, from ITS OWN tool calls.
 
     The summary the model gets counts edits (`editFileCount`) but names no file, so this is the
     only place the paths exist. Exact — no guessing from timestamps, which is what you would be
     reduced to if several agents ran at once.
     """
-    f = _file_for(project_id, agent_id)
-    if not f:
-        return {"edited": [], "read": [], "commands": 0}
     edited: dict[str, int] = {}
     read: dict[str, int] = {}
     commands = 0
@@ -231,7 +286,44 @@ def _epoch(iso: str) -> float:
         return 0.0
 
 
+# ---------------------------------------------------------------------------
+# ONE SUBAGENT'S NUMBERS, REMEMBERED UNTIL ITS FILE CHANGES.
+#
+# `list_for` reads every `agent-*.jsonl` this project has ever written — 116 of them here — and it
+# sits behind the conversation feed on a 3-second cache. So one poll in every three paid the whole
+# scan, and measured against the running backend that poll took THIRTEEN SECONDS. Six of those in
+# flight is a browser's entire connection budget for the origin, which is why changing workspace
+# waited on nothing you could point at.
+#
+# A subagent transcript is APPEND-ONLY, and all but the one still running finished long ago. Keyed
+# on mtime and size the memo is exact rather than approximate: a file cannot grow without both
+# moving, so this repeats no work rather than serving anything stale.
+_LEDGER_MAX = 512
+_ledger_cache: dict = {}
+
+
 def _ledger(path: Path) -> dict:
+    """Duration, tokens and tool counts for one subagent — read once per version of its file."""
+    try:
+        st = path.stat()
+        key = (str(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return _ledger_read(path)
+    got = _ledger_cache.get(key)
+    if got is None:
+        got = _ledger_read(path)
+        if len(_ledger_cache) >= _LEDGER_MAX:
+            _ledger_cache.pop(next(iter(_ledger_cache)), None)   # oldest out, not everything
+        _ledger_cache[key] = got
+    # A COPY. The caller merges the parent's figures into this and stamps `running`, `updated` and
+    # the rest onto it; handing out the remembered dict would let one request edit another's.
+    out = dict(got)
+    out["usage"] = dict(got.get("usage") or {})
+    out["stats"] = dict(got.get("stats") or {})
+    return out
+
+
+def _ledger_read(path: Path) -> dict:
     """Duration, tokens and tool counts, read out of one subagent's own transcript."""
     first = last = 0.0
     tokens = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "cache_write_1h": 0}

@@ -46,7 +46,39 @@ const GET_TIMEOUT_MS = 90_000;
 
 type Init = RequestInit & { timeoutMs?: number };
 
+// ---------------------------------------------------------------------------
+// ONE REQUEST FOR ONE QUESTION, when several parts of the page ask in the same instant.
+//
+// Four components poll `/api/mission/live-status`, four poll `/api/mission/agents`, three poll
+// `/api/engine/state` and three the project's `/context` — each for its own meter, each on its own
+// timer. Measured across one workspace switch: 26 requests for the context of a single project and
+// 24 for the agent list. Duplicates are not free even when each is fast, because a browser allows
+// six connections per origin: they push the file tree and the conversation to the back of a queue
+// the person is actually waiting on.
+//
+// THIS IS A POLL WINDOW, NOT A CACHE. 900ms is shorter than the fastest of those timers, so every
+// meter still refreshes exactly as often as before — the window only collapses the pile-up.
+// Anything not on this list is untouched: a send, a save and a one-off read all go straight out.
+const SHARE_MS = 900;
+const SHARE_RE = /^\/api\/(mission\/(live-status|agents)|engine\/state)$|\/context$/;
+const _shared = new Map<string, { at: number; p: Promise<unknown> }>();
+
 async function req<T>(path: string, init?: Init): Promise<T> {
+  const method = ((init || {}).method || "GET").toUpperCase();
+  if (method !== "GET" || !SHARE_RE.test(path)) return send<T>(path, init);
+  const now = Date.now();
+  const hit = _shared.get(path);
+  if (hit && now - hit.at < SHARE_MS) return hit.p as Promise<T>;
+  const p = send<T>(path, init);
+  _shared.set(path, { at: now, p });
+  // A FAILURE IS NOT SHARED past the callers already holding it. Keeping a rejected promise for
+  // the rest of the window would make one blip look like a whole second of them.
+  p.catch(() => { if (_shared.get(path)?.p === p) _shared.delete(path); });
+  if (_shared.size > 32) for (const [k, v] of _shared) if (now - v.at > SHARE_MS) _shared.delete(k);
+  return p;
+}
+
+async function send<T>(path: string, init?: Init): Promise<T> {
   const { timeoutMs, ...rest } = init || {};
   const method = (rest.method || "GET").toUpperCase();
   const ms = timeoutMs ?? (method === "GET" ? GET_TIMEOUT_MS : 0);
