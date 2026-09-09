@@ -781,7 +781,12 @@ export interface EngineGen {
  *  spec table, a model file or an image. */
 export interface LibraryAsset {
   id: string;
-  type: "code" | "spec" | "model" | "image";
+  /** A texture is a picture a material samples; an image is one drawn as itself. Nothing in
+   *  a file says which, so the index reads the folder and the suffix conventions. */
+  type: "code" | "spec" | "model" | "texture" | "audio" | "image";
+  /** A table entry that names a .glb has nothing to build — it has something to show. The
+   *  index resolves the variable the entry references to the file on disk. */
+  model?: string;
   name: string;
   /** Project-relative, forward slashes. */
   file: string;
@@ -797,4 +802,21 @@ export interface LibraryAsset {
   tags: string[];
   size: number;
   mtime: number;
+  /** Which GAME inside the workspace owns it — `rot-rush`. Only that game's server has the file. */
+  root?: string;
+  /** The file's own local imports, so opening it can read the game's real palette and tables. */
+  deps?: string[];
+}
+
+/** One game inside a workspace. A research workspace holds several, each on its own port. */
+export interface EngineGame {
+  /** Absolute path to the game's own folder. */
+  root: string;
+  /** Where it sits inside the workspace — `rot-rush`, or "" for the workspace itself. */
+  sub: string;
+  name: string;
+  engine: string;
+  dev_url: string;
+  dev_script: string;
+  servers: Array<{ url: string; port: number; proc: string; title: string }>;
 }

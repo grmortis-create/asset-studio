@@ -1,0 +1,70 @@
+# -*- coding: utf-8 -*-
+"""The decoder, end to end: a Draco model becomes one anything can open."""
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+from asset_studio import glb, engine  # noqa: E402
+
+import os                                             # noqa: E402
+
+ok = fail = skip = 0
+
+
+def check(name, cond, got=None):
+    global ok, fail
+    if cond:
+        ok += 1
+        print("  PASS  %s" % name)
+    else:
+        fail += 1
+        print("  FAIL  %s  %s" % (name, repr(got)[:160]))
+
+
+def skipped(name, why):
+    global skip
+    skip += 1
+    print("  SKIP  %s - %s" % (name, why))
+
+
+# THE DRACO HALF NEEDS A REAL COMPRESSED MODEL, and a checkout carries none: a Draco GLB is
+# megabytes and belongs to somebody's game, not to this repository. Point STUDIO_TEST_GLB at a
+# project that holds one to run this half. On a machine without it the half is skipped and says
+# so, because a test that only passes at one desk is a test nobody trusts.
+B = os.environ.get("STUDIO_TEST_GLB") or \
+    r"C:\Users\Administrator\Desktop\brainrot 3d game research crazygames"
+MODEL = os.environ.get("STUDIO_TEST_GLB_FILE") or \
+    "rot-rush/src/assets/brainrots/bombardinocrocodillo.glb"
+src = glb.resolve(B, MODEL)
+print("\nA compressed model, made openable")
+if not src:
+    skipped("a Draco model decodes", "no model at " + os.path.join(B, MODEL))
+else:
+    check("the file is found inside the project", bool(src))
+    check("...and it really is Draco", "KHR_draco_mesh_compression" in glb.extensions(src), glb.extensions(src))
+    r = glb.plain(str(src))
+    check("it decodes", r.get("ok") and r.get("decoded"), r)
+    out = Path(r["path"])
+    check("...into a file with no compression left", not glb.needs_decode(out), glb.extensions(out))
+    check("...that is bigger, as decompression is", out.stat().st_size > src.stat().st_size,
+          [src.stat().st_size, out.stat().st_size])
+    r2 = glb.plain(str(src))
+    check("the second call is the cache", r2.get("cached") is True, r2)
+    check("a model that needs nothing is served as itself",
+          glb.plain(str(out))["path"] == str(out), glb.plain(str(out)))
+
+# This one needs no model at all. It is the containment rule, and it must hold everywhere.
+check("nothing outside the project can be asked for",
+      glb.resolve(B, "../../../Windows/System32/drivers/etc/hosts") is None)
+
+print("\nA loader bound to the project's own three")
+t, media = engine.loader_source(B)
+import re
+check("the loader is served", len(t) > 50_000 and media == "text/javascript", len(t))
+check("...with no bare `three` import left", not re.search(r"from\s*['\"]three['\"]", t))
+check("...pointing at this project's engine", "/api/engine/module?project=" in t)
+check("...and its own two helpers coming back here", t.count("/api/engine/loader?project=") >= 2)
+check("its helpers are served too", bool(engine.loader_source(B, "SkeletonUtils.js")))
+check("and nothing else is", engine.loader_source(B, "../../../secrets.js") is None)
+print("\n  %d passed, %d failed, %d skipped" % (ok, fail, skip))
+raise SystemExit(0 if not fail else 2)

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Box, Code2, ExternalLink, FolderOpen, Image as ImageIcon, Loader2, RefreshCw, Search, Table2, X } from "lucide-react";
+import { Camera, Music, Box, Code2, ExternalLink, FolderOpen, Image as ImageIcon, Loader2, RefreshCw, Search, Table2, X } from "lucide-react";
 import { api } from "../../api/client";
 import type { EngineProject, LibraryAsset } from "../../types";
 import { cls } from "../ui";
@@ -12,7 +12,8 @@ import { SUBJECT_ORDER } from "./HistoryStrip";
 // project, whether or not the forge ever drew it. Four kinds: a builder in code, one entry of a
 // spec table (where a game keeps its fifteen species), a model file, an image.
 
-const TYPE_LABEL: Record<string, string> = { spec: "Specs", code: "Builders", model: "Models", image: "Images" };
+const TYPE_LABEL: Record<string, string> = { spec: "Specs", code: "Builders", model: "Models",
+  texture: "Textures", audio: "Audio", image: "Images" };
 const TYPE_HINT: Record<string, string> = {
   spec: "One entry of a spec table in the code — a species, a hammer, an enemy. The builder next to it turns the entry into a thing.",
   code: "An exported function or class that builds something visual.",
@@ -32,7 +33,8 @@ function Chip({ on, label, count, onClick, title }: { on: boolean; label: string
 }
 
 function Icon({ a, size = 14 }: { a: LibraryAsset; size?: number }) {
-  if (a.type === "image") return <ImageIcon size={size} />;
+  if (a.type === "image" || a.type === "texture") return <ImageIcon size={size} />;
+  if (a.type === "audio") return <Music size={size} />;
   if (a.type === "model") return <Box size={size} />;
   if (a.type === "spec") return <Table2 size={size} />;
   return <Code2 size={size} />;
@@ -40,11 +42,21 @@ function Icon({ a, size = 14 }: { a: LibraryAsset; size?: number }) {
 
 interface Props {
   project: EngineProject | null;
+  /** Which GAME inside the workspace to show — `rot-rush`, or "" for all of them. */
+  game?: string;
   /** Open a source file in the Edit tab. */
   onOpenFile: (path: string) => void;
+  /** Build THIS entry and look at it, rather than opening the file that declares it. */
+  onOpenAsset?: (asset: LibraryAsset) => void;
 }
 
-export function Library({ project, onOpenFile }: Props) {
+/** A project-relative path made absolute, with the slashes the file API expects. */
+function joinUnder(root: string, rel: string): string {
+  const r = String(root || "").replace(/[\\/]+$/, "");
+  return r + "/" + String(rel || "").replace(/^[\\/]+/, "");
+}
+
+export function Library({ project, game = "", onOpenFile, onOpenAsset }: Props) {
   const [items, setItems] = useState<LibraryAsset[]>([]);
   const [byType, setByType] = useState<Record<string, number>>({});
   const [bySubject, setBySubject] = useState<Record<string, number>>({});
@@ -54,7 +66,45 @@ export function Library({ project, onOpenFile }: Props) {
   const [dq, setDq] = useState("");
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState("");
-  const [meta, setMeta] = useState<{ files: number; truncated: boolean }>({ files: 0, truncated: false });
+  const [meta, setMeta] = useState<{ files: number; truncated: boolean; totals: Record<string, number>; capped: Record<string, number> }>(
+    { files: 0, truncated: false, totals: {}, capped: {} });
+  // How many pictures exist beyond the per-folder cap. Shown, not hidden: "60" printed over a
+  // folder of 800 is exactly the impression that the window cannot see a game's assets.
+  const hidden = Object.values(meta.capped).reduce((a, b) => a + b, 0);
+  // A PICTURE OF EACH ONE, made by the game's own builders.
+  //
+  // A shelf of thirty creatures that all show the same table icon is a list, not a library. So
+  // the Studio renders them: it opens the project's page once, calls whatever in that file draws
+  // the entry, and keeps the frame. Rendering is opt-in per shelf and batched, because it costs a
+  // browser and a dev server — about three seconds for six, and nothing at all the second time.
+  const [thumbs, setThumbs] = useState<Record<string, string>>({});
+  const [thumbErr, setThumbErr] = useState<Record<string, string>>({});
+  const [rendering, setRendering] = useState(false);
+  const [renderNote, setRenderNote] = useState("");
+  useEffect(() => { setThumbs({}); setThumbErr({}); setRenderNote(""); }, [project?.path]);
+
+  const renderThumbs = async () => {
+    if (!project?.path || rendering) return;
+    const want = items.filter((a) => (a.type === "code" || a.type === "spec")
+                                     && !thumbs[a.id] && !thumbErr[a.id]).slice(0, 40);
+    if (!want.length) { setRenderNote("nothing left to render on this shelf"); return; }
+    setRendering(true);
+    setRenderNote(`rendering ${want.length}…`);
+    try {
+      const r = await api.engineThumbs(project.path, want.map((a) => a.id));
+      if (!r.ok) { setRenderNote(r.error || "could not render"); return; }
+      setThumbs((t) => ({ ...t, ...(r.thumbs || {}) }));
+      setThumbErr((e) => ({ ...e, ...(r.errors || {}) }));
+      const missed = Object.keys(r.errors || {}).length;
+      setRenderNote(`${Object.keys(r.thumbs || {}).length} rendered`
+        + (missed ? ` · ${missed} could not be drawn from their file alone` : ""));
+    } catch (e: any) {
+      setRenderNote(e?.message || "could not render");
+    } finally {
+      setRendering(false);
+    }
+  };
+
   const [sel, setSel] = useState<LibraryAsset | null>(null);
   useEffect(() => { const t = window.setTimeout(() => setDq(query), 250); return () => window.clearTimeout(t); }, [query]);
 
@@ -63,16 +113,17 @@ export function Library({ project, onOpenFile }: Props) {
     setLoading(true);
     setErr("");
     try {
-      const r = await api.engineAssets(project.path, { type, subject, q: dq, fresh });
+      const r = await api.engineAssets(project.path, { type, subject, q: dq, fresh, root: game });
       if (!r.ok) throw new Error(r.error || "could not scan the project");
       setItems(r.items || []);
       setByType(r.by_type || {});
       setBySubject(r.by_subject || {});
-      setMeta({ files: r.files_seen || 0, truncated: !!r.truncated });
+      setMeta({ files: r.files_seen || 0, truncated: !!r.truncated,
+                totals: (r as any).totals || {}, capped: (r as any).capped || {} });
     } catch (e: any) {
       setErr(/\b404\b/.test(String(e?.message)) ? "The backend is older than the Library; restart it to scan projects." : String(e?.message || e));
     } finally { setLoading(false); }
-  }, [project, type, subject, dq]);
+  }, [project, type, subject, dq, game]);
   useEffect(() => { load(); }, [load]);
   // A different project: the selection and the search belong to the old one.
   useEffect(() => { setSel(null); setQuery(""); setType(""); setSubject(""); }, [project?.path]);
@@ -89,6 +140,7 @@ export function Library({ project, onOpenFile }: Props) {
     const idx: Record<string, number> = {};
     for (const a of items) {
       const key = a.type === "spec" ? `${a.file} · ${a.table}` : a.type === "code" ? a.file : a.file.split("/").slice(0, -1).join("/") || "(root)";
+      // The file path already begins with the game folder, so the shelf reads as the drawer it is.
       if (idx[key] === undefined) { idx[key] = out.length; out.push({ key, label: key, items: [] }); }
       out[idx[key]].items.push(a);
     }
@@ -116,7 +168,7 @@ export function Library({ project, onOpenFile }: Props) {
             <span className="text-xs text-brand truncate max-w-[14rem]" title={project.path}>{project.name}</span>
             <div className="flex items-center gap-0.5 ml-1">
               <Chip on={type === ""} label="all" count={all} onClick={() => setType("")} />
-              {(["spec", "code", "model", "image"] as const).map((t) => ((byType[t] || 0) > 0 || type === t) && (
+              {(["spec", "code", "model", "texture", "audio", "image"] as const).map((t) => ((byType[t] || 0) > 0 || type === t) && (
                 <Chip key={t} on={type === t} label={TYPE_LABEL[t]} count={byType[t] || 0} title={TYPE_HINT[t]}
                   onClick={() => setType(type === t ? "" : t)} />
               ))}
@@ -127,8 +179,23 @@ export function Library({ project, onOpenFile }: Props) {
                 className="bg-transparent outline-none border-b border-transparent focus:border-line text-text placeholder:text-muted/60 w-48" />
               {query && <button onClick={() => setQuery("")} className="hover:text-text" title="Clear"><X size={10} /></button>}
             </label>
-            <span className="ml-auto text-[11px] text-muted font-mono" title={`${meta.files} files looked at${meta.truncated ? " (stopped early: a very large project)" : ""}`}>
-              {loading ? <Loader2 size={11} className="animate-spin inline" /> : `${items.length}${meta.truncated ? "+" : ""}`}
+            <button onClick={renderThumbs} disabled={rendering}
+              title="Render a picture of every builder and species on this shelf, by calling the project's own code. Cached after the first time."
+              className={cls("chip flex items-center gap-1", rendering ? "opacity-60" : "hover:text-text")}>
+              {rendering ? <Loader2 size={11} className="animate-spin" /> : <Camera size={11} />}
+              {rendering ? "rendering" : "render previews"}
+            </button>
+            {renderNote && <span className="text-[10px] text-muted max-w-[16rem] truncate" title={renderNote}>{renderNote}</span>}
+            <span className="ml-auto text-[11px] text-muted font-mono"
+              title={[`${meta.files} files looked at`,
+                      Object.entries(meta.totals).map(([k, v]) => `${v} ${k}`).join(", "),
+                      Object.keys(meta.capped).length
+                        ? "listed 60 per folder, so these folders show only part of themselves:\n  "
+                          + Object.entries(meta.capped).map(([k, v]) => `${k} (+${v} more)`).join("\n  ")
+                        : "",
+                      meta.truncated ? "stopped early: a very large project" : ""].filter(Boolean).join("\n")}>
+              {loading ? <Loader2 size={11} className="animate-spin inline" />
+                : `${items.length}${hidden > 0 ? ` of ${items.length + hidden}` : ""}${meta.truncated ? "+" : ""}`}
             </span>
             <button onClick={() => load(true)} className="text-muted hover:text-text" title="Scan the project again"><RefreshCw size={12} /></button>
           </div>
@@ -158,12 +225,18 @@ export function Library({ project, onOpenFile }: Props) {
                 {g.items.map((a) => {
                   const active = sel?.id === a.id;
                   return (
-                    <button key={a.id} onClick={() => setSel(a)} onDoubleClick={() => (a.type === "code" || a.type === "spec") && onOpenFile(a.path)}
+                    <button key={a.id} onClick={() => setSel(a)} onDoubleClick={() => ((a.type === "code" || a.type === "spec") && onOpenAsset ? onOpenAsset(a) : onOpenFile(a.path))}
                       title={`${a.name}\n${a.file}${a.line ? ":" + a.line : ""}\n${a.subject}`}
                       className={cls("w-36 text-left rounded-lg border bg-panel2 overflow-hidden transition-colors",
                         active ? "border-brand ring-1 ring-brand/50" : "border-line hover:border-muted/60")}>
                       <div className="h-20 bg-black/40 flex items-center justify-center text-muted overflow-hidden">
-                        {a.type === "image"
+                        {thumbs[a.id]
+                          ? <img src={api.engineSheetUrl(thumbs[a.id])} loading="lazy" decoding="async" alt=""
+                              className="w-full h-full object-contain" />
+                          : a.model || a.type === "model"
+                          ? <ModelViewer src={api.engineModelUrl(project.path, a.model || a.file)}
+                              className="h-full w-full" />
+                          : a.type === "image" || a.type === "texture"
                           ? <img src={api.wsRaw(a.path)} loading="lazy" decoding="async" alt="" className="w-full h-full object-contain" />
                           : <Icon a={a} size={22} />}
                       </div>
@@ -199,14 +272,21 @@ export function Library({ project, onOpenFile }: Props) {
             <button onClick={() => setSel(null)} className="text-muted hover:text-text" title="Close"><X size={12} /></button>
           </div>
 
-          {sel.type === "image" && (
+          {(sel.type === "spec" && sel.model) && (
+            <div className="h-48 rounded-lg overflow-hidden border border-line bg-black/40">
+              <ModelViewer src={api.engineModelUrl(project.path, sel.model)} className="h-full w-full" />
+            </div>
+          )}
+          {(sel.type === "image" || sel.type === "texture") && (
             <a href={api.wsRaw(sel.path)} target="_blank" rel="noopener" className="block rounded-lg border border-line bg-black/40 overflow-hidden" title="Open at full size">
               <img src={api.wsRaw(sel.path)} alt="" className="w-full max-h-64 object-contain" />
             </a>
           )}
           {sel.type === "model" && (
             <div className="rounded-lg border border-line bg-black/40 overflow-hidden h-56">
-              <ModelViewer src={/\.(glb|gltf)$/i.test(sel.file) ? api.wsRaw(sel.path) : api.wsModel(sel.path)} className="h-full w-full" />
+              <ModelViewer src={sel.model ? api.engineModelUrl(project.path, sel.model)
+                : /\.(glb|gltf)$/i.test(sel.file) ? api.engineModelUrl(project.path, sel.file)
+                : api.wsModel(sel.path)} className="h-full w-full" />
             </div>
           )}
 
@@ -219,9 +299,17 @@ export function Library({ project, onOpenFile }: Props) {
 
           <div className="flex flex-wrap gap-2">
             {(sel.type === "code" || sel.type === "spec") && (
-              <button onClick={() => onOpenFile(sel.path)} className="btn btn-sm inline-flex items-center gap-1.5" title="Open this file in the Edit tab">
-                <ExternalLink size={12} /> Open in Edit
-              </button>
+              <>
+                {onOpenAsset && (
+                  <button onClick={() => onOpenAsset(sel)} className="btn btn-sm inline-flex items-center gap-1.5"
+                    title="Build THIS one in the Edit tab and look at it — not the file that declares it">
+                    <Box size={12} /> Build it
+                  </button>
+                )}
+                <button onClick={() => onOpenFile(sel.path)} className="btn btn-sm inline-flex items-center gap-1.5" title="Open the file it is declared in">
+                  <ExternalLink size={12} /> Open the file
+                </button>
+              </>
             )}
             <button onClick={() => api.wsReveal(sel.path).catch(() => {})} className="btn btn-sm inline-flex items-center gap-1.5" title="Show the file in its folder">
               <FolderOpen size={12} /> Reveal

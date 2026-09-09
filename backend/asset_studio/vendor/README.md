@@ -1,0 +1,27 @@
+# Vendored three.js example modules
+
+Three files, copied unchanged from the three.js `examples/jsm` folder:
+
+| File | Upstream path |
+| --- | --- |
+| `GLTFLoader.js` | `three/examples/jsm/loaders/GLTFLoader.js` |
+| `BufferGeometryUtils.js` | `three/examples/jsm/utils/BufferGeometryUtils.js` |
+| `SkeletonUtils.js` | `three/examples/jsm/utils/SkeletonUtils.js` |
+
+three.js is MIT licensed, copyright the three.js authors
+(<https://github.com/mrdoob/three.js/blob/dev/LICENSE>).
+
+## Why they are copied rather than imported
+
+`engine.loader_source()` serves these to the browser with two rewrites: `from 'three'` becomes
+the endpoint that serves **the project's own** three, and the loader's two relative imports come
+back here. Both matter. A second copy of three produces meshes the first copy does not recognise,
+so a model loaded by an unrelated three cannot join the scene the editor is already showing.
+
+They are copied because half the games the Studio opens do not install three from npm at all —
+they drop a single `three.module.js` into a `vendor/` folder, and a package that is not installed
+has no `examples/` directory to read a loader out of. Vendoring three small files is what makes a
+GLB open in every project rather than only in the ones with a full node_modules.
+
+Do not edit them. To update, copy the three files again from the same three.js release and
+re-run `python glb_test.py` in `backend/`.

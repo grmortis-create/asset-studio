@@ -52,18 +52,33 @@ def enabled() -> bool:
 # ---------------------------------------------------------------------------
 def record(project: str, label: str, code: str, engine: str, stats: dict, views: list,
            sheet: str, ok: bool, error: str = "", engine_url: str = "",
-           tags: Optional[list] = None, category: str = "") -> str:
+           tags: Optional[list] = None, category: str = "",
+           extra: Optional[dict] = None) -> str:
     """Write the generation beside its sheet. Returns the id, or "" if it could not be written.
+
+    A run with NO SHEET is recorded too, and that is the whole reason a person can watch an agent
+    work. The cheap half of the loop draws no picture on purpose — measure, move a part, measure
+    again — and while those runs were skipped here, the Engine window showed nothing for minutes
+    at a time and an agent looked idle while it was busy. The code is what the window replays, and
+    a sheetless run has the code.
 
     Deliberately best-effort: a forge that renders correctly must never fail because the history
     could not be written. The picture is the deliverable; this is the archive.
     """
     try:
-        p = Path(sheet)
-        if not p.exists():
-            return ""
+        if sheet:
+            p = Path(sheet)
+            if not p.exists():
+                return ""
+            gid, out, sheet_path = "%s/%s" % (p.parent.name, p.stem), p.with_suffix(".json"), str(p)
+        else:
+            from .live import _slug
+            folder = _LIVE_DIR / _slug(project)
+            folder.mkdir(parents=True, exist_ok=True)
+            stem = "forge-%d" % int(time.time() * 1000)
+            gid, out, sheet_path = "%s/%s" % (folder.name, stem), folder / (stem + ".json"), ""
         rec = {
-            "id": "%s/%s" % (p.parent.name, p.stem),
+            "id": gid,
             "kind": "forge",
             "ts": time.time(),
             "project": str(Path(project)),
@@ -73,11 +88,15 @@ def record(project: str, label: str, code: str, engine: str, stats: dict, views:
             "engine_url": engine_url or "",
             "views": list(views or []),
             "stats": stats or {},
-            "sheet": str(p),
+            "sheet": sheet_path,
             "ok": bool(ok),
             "error": (error or "")[:2000],
             "code": code or "",
         }
+        # What the agent asked for, kept beside what it got: the angle it was standing at and the
+        # parts it moved. That is what lets the window put a watcher where the agent was.
+        if isinstance(extra, dict):
+            rec.update({k: v for k, v in extra.items() if k not in ("id", "kind", "code")})
         # The shelves: what it is and what it depicts, from the agent's tags first, else a guess
         # from the label, the code's own names and the material names.
         try:
@@ -86,7 +105,7 @@ def record(project: str, label: str, code: str, engine: str, stats: dict, views:
                                       tags, category))
         except Exception:
             pass
-        p.with_suffix(".json").write_text(json.dumps(rec), encoding="utf-8")
+        out.write_text(json.dumps(rec), encoding="utf-8")
         return rec["id"]
     except Exception:
         return ""
@@ -337,6 +356,136 @@ def projects(fresh: bool = False) -> dict:
             "cached": False}
 
 
+_GAMES_TTL = 8.0
+_games_cache: dict = {}
+# How deep inside a workspace a game may sit. `brainrot 3d game research crazygames/rot-rush` is
+# one level; nobody nests a second game two levels down without also giving it its own workspace.
+_GAME_DEPTH = 2
+
+
+def _is_game_folder(d: Path) -> tuple[bool, str, str]:
+    """Is this folder a game in its own right? Returns (yes, engine, dev script)."""
+    from . import dev_server
+    script = ""
+    try:
+        script = dev_server.script_for(d) or ""
+    except Exception:
+        script = ""
+    engine = ""
+    try:
+        for kind, (pkg, rel) in _MODULES.items():
+            if (d / "node_modules" / pkg / rel).exists():
+                engine = kind
+                break
+        if not engine:
+            got = _loose_build(d, list(_MODULES))
+            engine = got[1] if got else ""
+    except Exception:
+        pass
+    if engine or script:
+        return True, engine, script
+    # A page with no package and no engine folder is still a game you can open and edit.
+    try:
+        if (d / "index.html").is_file():
+            return True, engine, script
+    except OSError:
+        pass
+    return False, engine, script
+
+
+def games(path: str, fresh: bool = False) -> dict:
+    """EVERY game in one workspace, each with its own server — not the first one found.
+
+    A research workspace here holds three: rot-haul on 5178, rot-rush on 5179, rot-arena on 5181.
+    They share a parent folder and nothing else — different engines, different ports, different
+    asset trees. "The project's dev server" is therefore a question with three answers, and
+    answering it with the first one served every one of rot-rush's four hundred files from
+    rot-haul, where none of them exist. Anything that opens an asset has to ask which game owns
+    it first, so this is the list that answer comes from.
+    """
+    root = Path(path)
+    key = str(root).lower()
+    now = time.time()
+    hit = _games_cache.get(key)
+    if not fresh and hit and now - hit[0] < _GAMES_TTL:
+        return {"ok": True, "games": hit[1], "cached": True}
+    if not root.exists():
+        return {"ok": False, "error": "no such folder: %s" % path, "games": []}
+    try:
+        from . import assets_index, dev_server
+    except Exception:                                    # pragma: no cover - defensive
+        return {"ok": False, "error": "the asset index is unavailable", "games": []}
+
+    found: list[dict] = []
+    seen: set[str] = set()
+
+    def consider(d: Path, depth: int) -> None:
+        if len(found) >= 12:
+            return
+        try:
+            k = str(d.resolve()).lower()
+        except OSError:
+            return
+        if k in seen:
+            return
+        seen.add(k)
+        ok, engine, script = _is_game_folder(d)
+        if ok:
+            try:
+                sub = "" if d == root else d.relative_to(root).as_posix()
+            except ValueError:
+                sub = ""
+            found.append({
+                "root": str(d), "sub": sub, "name": sub or d.name,
+                "engine": engine, "dev_script": script, "dev_url": "", "servers": [],
+            })
+        if depth >= _GAME_DEPTH:
+            return
+        try:
+            kids = sorted([c for c in d.iterdir() if c.is_dir()], key=lambda c: c.name.lower())
+        except OSError:
+            return
+        for c in kids[:_SUB_SCAN]:
+            if assets_index._skip_dir(c.name):
+                continue
+            consider(c, depth + 1)
+
+    consider(root, 0)
+    # The port probe costs about 50 ms each, so it is done once per game and cached with the list.
+    for g in found:
+        try:
+            servers = dev_server.running_servers(Path(g["root"]))
+        except Exception:
+            servers = []
+        g["servers"] = servers
+        g["dev_url"] = servers[0]["url"] if servers else ""
+    # A game that is actually being served first, then the ones with a script, then by name. The
+    # window shows this list as-is and picks the first.
+    found.sort(key=lambda g: (not g["dev_url"], not g["dev_script"], g["name"].lower()))
+    _games_cache[key] = (now, found)
+    return {"ok": True, "games": found, "cached": False}
+
+
+def game_for(path: str, sub: str) -> dict:
+    """The game inside `path` that owns a file under `sub` — the asset index's `root` field."""
+    want = str(sub or "").replace("\\", "/").strip("/").lower()
+    gs = (games(path).get("games") or [])
+    best = None
+    for g in gs:
+        gsub = str(g.get("sub") or "").lower()
+        if not gsub:
+            continue
+        if want == gsub or want.startswith(gsub + "/"):
+            if best is None or len(gsub) > len(str(best.get("sub") or "")):
+                best = g
+    if best:
+        return best
+    for g in gs:
+        if not g.get("sub"):
+            return g
+    return gs[0] if gs else {}
+
+
 def project_detail(path: str) -> dict:
     """One project, in full — including where it is served from.
 
@@ -547,6 +696,9 @@ _SRC_TTL = 300.0
 _src_cache: dict = {}
 
 
+_BARE_THREE = re.compile(r"(\bfrom\s*)(['\"])three\2")
+
+
 def module_source(project: str, engine_kind: str = "", file: str = "") -> Optional[tuple]:
     """(text, media type) for an engine build, with its relative imports pointed back here."""
     p = module_path(project, engine_kind, file)
@@ -573,9 +725,53 @@ def module_source(project: str, engine_kind: str = "", file: str = "") -> Option
         return "%s%s%s%s" % (m.group(1), m.group(2), base, m.group(2))
 
     out = _REL_IMPORT.sub(point_here, text)
+    # AND THE BARE ONES. `three/examples/jsm/loaders/GLTFLoader.js` imports from 'three' by name,
+    # which a browser cannot resolve at all — and even if it could, it would be a SECOND three,
+    # whose classes the editor's scene would not recognise. Pointed at this endpoint it is the
+    # same instance the viewport is already using, which is the only version that can share a
+    # scene with it.
+    here = "/api/engine/module?project=%s&engine_kind=%s" % (
+        quote(str(project), safe=""), quote(str(engine_kind or "three"), safe=""))
+    out = _BARE_THREE.sub(lambda m: "%s%s%s%s" % (m.group(1), m.group(2), here, m.group(2)), out)
     if len(_src_cache) > 12:                      # a handful of engines, not a general cache
         _src_cache.clear()
     _src_cache[key] = (time.time(), out)
+    return out, "text/javascript"
+
+
+VENDOR = Path(__file__).resolve().parent / "vendor"
+# The three files a glTF loader is: the loader, and the two helpers it imports. Vendored rather
+# than looked for, because half these games do not install three at all — they drop a single
+# `three.module.js` into a `vendor/` folder, and a package that is not there has no examples in it.
+_LOADER_FILES = {"GLTFLoader.js", "BufferGeometryUtils.js", "SkeletonUtils.js"}
+
+
+def loader_source(project: str, name: str = "GLTFLoader.js") -> Optional[tuple]:
+    """A glTF loader wired to the project's OWN three, so what it builds joins the same scene.
+
+    Two rewrites and nothing else. `from 'three'` becomes this project's engine endpoint — the
+    same instance the viewport holds, because a second copy of three would produce meshes the
+    first one does not recognise. And the loader's own two relative imports come back here.
+    """
+    if name not in _LOADER_FILES:
+        return None
+    f = VENDOR / name
+    if not f.is_file():
+        return None
+    try:
+        text = f.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    from urllib.parse import quote
+    proj = quote(str(project), safe="")
+    three = "/api/engine/module?project=%s&engine_kind=three" % proj
+    out = _BARE_THREE.sub(lambda m: "%s%s%s%s" % (m.group(1), m.group(2), three, m.group(2)), text)
+
+    def sibling(m):
+        base = "/api/engine/loader?project=%s&name=%s" % (proj, quote(Path(m.group(3)).name, safe=""))
+        return "%s%s%s%s" % (m.group(1), m.group(2), base, m.group(2))
+
+    out = _REL_IMPORT.sub(sibling, out)
     return out, "text/javascript"
 
 
@@ -656,6 +852,15 @@ def _working_agents() -> list:
     return out
 
 
+def _activity() -> list:
+    """What the forge is doing this second, for the window's live line."""
+    try:
+        from . import live
+        return live.activity()
+    except Exception:                                    # pragma: no cover - defensive
+        return []
+
+
 def state() -> dict:
     """One call for the status pill: is the engine in use, and by what."""
     now = time.time()
@@ -695,6 +900,9 @@ def state() -> dict:
             "view": {"w": int(view.get("w") or 1280), "h": int(view.get("h") or 720),
                      "label": str(view.get("label") or "")},
             "latest": latest,
+            # WHAT IS HAPPENING RIGHT NOW, not what happened. A build is milliseconds, a sweep of
+            # 36 angles is five seconds, and both used to be invisible until the run finished.
+            "activity": _activity(),
             # Who is working. A generation says what was made; this says what is being made, and
             # by an agent that may never call the forge at all.
             "agents": _working_agents()}

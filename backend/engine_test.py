@@ -286,5 +286,131 @@ try:
 finally:
     shutil.rmtree(_proj, ignore_errors=True)
 
+print("\nThe index, on a game shaped like the ones it used to get wrong")
+# A classic game: script files wrapped in an IIFE, tables hung off one namespace object, a folder
+# of sprites, and a backup folder whose name starts with an underscore — which sorts first, and
+# used to eat the whole item budget before the walk ever reached the game's own code.
+_g = Path(_tf.mkdtemp(prefix="engine-index-"))
+try:
+    (_g / "js").mkdir()
+    (_g / "assets" / "sprites").mkdir(parents=True)
+    (_g / "assets" / "textures").mkdir(parents=True)
+    (_g / "audio").mkdir()
+    (_g / "_asset_backup_orig" / "h").mkdir(parents=True)
+    (_g / "js" / "data.js").write_text(
+        "'use strict';\n"
+        "const DATA = {};\n"
+        "DATA.EVOLUTIONS = [\n"
+        "  { id: 'caveman', name: 'CAVEMAN', body: { c: '#8a5' }, weapon: 'club' },\n"
+        "  { id: 'viking',  name: 'VIKING',  body: { c: '#59a' }, weapon: 'axe' },\n"
+        "  { id: 'knight',  name: 'KNIGHT',  body: { c: '#aaa' }, weapon: 'sword' },\n"
+        "];\n", encoding="utf-8")
+    (_g / "js" / "render.js").write_text(
+        "(function () {\n"
+        "  'use strict';\n"
+        "  function buildAvatar(spec) {\n"
+        "    const g = new THREE.Group();\n"
+        "    g.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1)));\n"
+        "    return g;\n"
+        "  }\n"
+        "  function smoothstep(a, b, x) { return new THREE.Vector3(x, x, x); }\n"
+        "  function fbm(x) { return new THREE.Vector3(x, x, x); }\n"
+        "})();\n", encoding="utf-8")
+    for _i in range(120):
+        (_g / "assets" / "sprites" / ("frame%03d.png" % _i)).write_bytes(b"x")
+    for _n in ("wall_albedo.png", "wall_normal.png", "floor_rough.png"):
+        (_g / "assets" / "textures" / _n).write_bytes(b"x")
+    (_g / "audio" / "hit.ogg").write_bytes(b"x")
+    for _i in range(200):
+        (_g / "_asset_backup_orig" / "h" / ("old%03d.png" % _i)).write_bytes(b"x")
+
+    _got = _ai.list_assets(str(_g), fresh=True)
+    _items = _got.get("items") or []
+    _names = {i["name"] for i in _items}
+    _kinds = {}
+    for _i2 in _items:
+        _kinds[_i2["type"]] = _kinds.get(_i2["type"], 0) + 1
+    check("a table hung off a namespace object is found",
+          "CAVEMAN" in _names and "KNIGHT" in _names, sorted(n for n in _names if n.isupper())[:5])
+    check("a builder inside an IIFE is found", "buildAvatar" in _names)
+    check("...and the maths helpers beside it are not",
+          "smoothstep" not in _names and "fbm" not in _names,
+          [n for n in ("smoothstep", "fbm") if n in _names])
+    check("a backup folder is not the project's art",
+          not any("_asset_backup_orig" in i["file"] for i in _items),
+          [i["file"] for i in _items if "backup" in i["file"]][:3])
+    check("textures are told apart from sprites", _kinds.get("texture", 0) == 3, _kinds)
+    check("audio is listed too", _kinds.get("audio", 0) == 1, _kinds)
+    check("one sprite folder cannot crowd out the rest",
+          _kinds.get("image", 0) <= _ai.MAX_PER_FOLDER and _kinds.get("spec", 0) == 3, _kinds)
+    check("...and the totals say how many there really are",
+          (_got.get("totals") or {}).get("image") == 120 and bool(_got.get("capped")),
+          [_got.get("totals"), _got.get("capped")])
+finally:
+    shutil.rmtree(_g, ignore_errors=True)
+
+# ---------------------------------------------------------------------------
+print("\nA workspace that holds more than one game")
+# The real shape of the research folder here: two games side by side, each with its own
+# package.json and its own dev script, and a legacy copy of one of them that is not a game at all.
+_w = Path(_tf.mkdtemp(prefix="engine-games-"))
+try:
+    for name, port in (("rot-haul", 5178), ("rot-rush", 5179)):
+        d = _w / name / "src" / "render"
+        d.mkdir(parents=True)
+        (_w / name / "package.json").write_text(
+            '{"scripts": {"dev": "vite --port %d"}, "dependencies": {"playcanvas": "^2"}}' % port,
+            encoding="utf-8")
+        (d / "props.ts").write_text(
+            "import { shade } from '../sim/palette.ts';\n"
+            "const NATURE = [{ id: 'nature.tree', name: 'Tree', size: [1,2,1], build(p){ return []; } },\n"
+            "                { id: 'nature.rock', name: 'Rock', size: [1,1,1], build(p){ return []; } }];\n"
+            "export const PROPS = [...NATURE];\n", encoding="utf-8")
+        (_w / name / "src" / "sim").mkdir(parents=True)
+        (_w / name / "src" / "sim" / "palette.ts").write_text("export const SHADE = 1;\n", encoding="utf-8")
+    (_w / "rot-haul-LEGACY").mkdir()
+    (_w / "rot-haul-LEGACY" / "package.json").write_text('{"scripts": {"dev": "vite"}}', encoding="utf-8")
+
+    _res = engine.games(str(_w), fresh=True)
+    _subs = [g["sub"] for g in _res.get("games") or []]
+    check("every game in the workspace is found, not just the first",
+          "rot-haul" in _subs and "rot-rush" in _subs, _subs)
+    check("...and a legacy copy is not one of them", "rot-haul-LEGACY" not in _subs, _subs)
+    check("each one knows its own dev script",
+          all(g["dev_script"] == "dev" for g in _res["games"] if g["sub"]), _res["games"])
+    check("the game that owns a file is the one asked for it",
+          engine.game_for(str(_w), "rot-rush").get("sub") == "rot-rush",
+          engine.game_for(str(_w), "rot-rush").get("sub"))
+    check("...including a file deep inside it",
+          engine.game_for(str(_w), "rot-rush/src/render/props.ts").get("sub") == "rot-rush")
+
+    print("\nOne shelf per game, and what a builder needs to be called")
+    _all = _ai.list_assets(str(_w), fresh=True)
+    check("the shelf says which games it found", set(_all.get("games") or []) >= {"rot-haul", "rot-rush"},
+          _all.get("games"))
+    _rush = _ai.list_assets(str(_w), root="rot-rush")
+    check("asking for one game gives only that game's things",
+          bool(_rush["items"]) and all(i["root"] == "rot-rush" for i in _rush["items"]),
+          sorted({i["root"] for i in _rush["items"]}))
+    check("...and half of what the whole workspace has",
+          _rush["total"] * 2 == _all["total"], (_rush["total"], _all["total"]))
+    _tree = next((i for i in _rush["items"] if i.get("key") == "nature.tree"), None)
+    check("an entry of a table the module never exports is still indexed", _tree is not None)
+    check("...and carries the game that owns it", (_tree or {}).get("root") == "rot-rush")
+    check("...and the file's own imports, so its real palette can be read too",
+          "rot-rush/src/sim/palette.ts" in ((_tree or {}).get("deps") or []), (_tree or {}).get("deps"))
+
+    print("\nThe thumbnail renderer calls the shared convention, not its own copy")
+    from asset_studio import live as _live
+    _js = _live._thumb_js(_tree or {})
+    check("it imports asset-open.js from the Studio", "/asset-open.js" in _js)
+    check("...and hands it the whole index row", "nature.tree" in _js and "rot-rush" in _js)
+    check("...and no longer carries a builder search of its own",
+          "looksBuilder" not in _js and "__partsToObject" not in _js)
+    check("...but still knows how THIS page loads a model file",
+          "instantiateRenderEntity" in _js and "GLTFLoader" in _js)
+finally:
+    shutil.rmtree(_w, ignore_errors=True)
+
 print("\n  %d passed, %d failed, %d skipped" % (ok, fail, skip))
 sys.exit(1 if fail else 0)

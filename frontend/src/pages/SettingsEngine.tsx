@@ -124,10 +124,15 @@ export function EnginePane() {
             options={[{ v: "wire", l: "Wireframe" }, { v: "solid", l: "Solid" }, { v: "material", l: "Material preview" }, { v: "rendered", l: "Rendered" }]}
             onChange={(v) => setPref({ shading: v }, "The editor opens in " + v + " shading.")} />
         </Row>
-        <Row label="Solid lighting" hint="Studio is a three-point rig. Matcap shows form without colour. Flat shows the colour alone.">
+        <Row label="Solid lighting" hint="Studio is a three-point rig. Matcap shows form without colour. Flat drops the shading and leaves the colour alone.">
           <Sel value={p.solid_light}
             options={[{ v: "studio", l: "Studio" }, { v: "matcap", l: "Matcap" }, { v: "flat", l: "Flat" }]}
             onChange={(v) => setPref({ solid_light: v }, "Solid lighting: " + v + ".")} />
+        </Row>
+        <Row label="Solid colour" hint="Material keeps each part's own base colour and colour map. Single paints the whole subject one grey, which is Blender's default and shows form with nothing else competing.">
+          <Sel value={p.solid_color}
+            options={[{ v: "material", l: "Material" }, { v: "single", l: "Single grey" }]}
+            onChange={(v) => setPref({ solid_color: v }, v === "material" ? "Solid keeps each part's own colour." : "Solid paints one grey.")} />
         </Row>
         <Row label="Transform space" hint="Global moves along the world's axes; local along the part's own.">
           <Sel value={p.space} options={[{ v: "global", l: "Global" }, { v: "local", l: "Local" }]}
@@ -209,7 +214,11 @@ export function EnginePane() {
           <Sel value={p.forge_quality} options={[{ v: "draft", l: "Draft" }, { v: "normal", l: "Normal" }, { v: "high", l: "High" }]}
             onChange={(v) => setPref({ forge_quality: v }, "Forge quality: " + v + ".", true)} />
         </Row>
-        <Row label="Default views" hint="The cameras a forge call renders when it names none. At least one stays on.">
+        <Row label="Framing" hint="Empty space kept around the subject. 1.0 fills the panel edge to edge; a call is widened automatically if it would clip.">
+          <Num value={p.forge_margin} min={1} max={2} step={0.02} unit="×"
+            onChange={(n) => setPref({ forge_margin: n }, "Forge framing " + n + "x.", true)} />
+        </Row>
+        <Row label="Default views" hint="The cameras a forge call renders when it names none. At least one stays on. A call can also aim anywhere: az=35,el=12,zoom=2.">
           <div className="flex flex-wrap gap-x-3 gap-y-1 justify-end max-w-sm">
             {FORGE_VIEWS.map((v) => <Check key={v.key} on={p.forge_views.includes(v.key)} label={v.label} onChange={() => toggleView(v.key)} />)}
           </div>

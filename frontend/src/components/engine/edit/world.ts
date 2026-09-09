@@ -9,19 +9,23 @@
 // like this one and no material model that survives the overlay passes; a second implementation
 // would be a different editor wearing the same buttons.
 
+import { buildFrom, importAny, openAsset, toObject, type AssetRef, type OpenResult } from "./assetOpen";
 import { evalClip, type Clip, type Edits, type Mod, type PartOverride, type V3, type WorldOverride } from "./kit";
-import { applyEdits, makeOps, sceneReport, stableKeys, type Defects, type Ops, type PcSnapshot, type SceneReport } from "./ops";
+import { applyEdits, applyPlaced, makeOps, placedIdOf, sceneReport, stableKeys, type Defects, type Ops, type PcSnapshot, type SceneReport } from "./ops";
 import { buildPcMirror } from "./pcmirror";
 import { cameraOutline, extraIcon, extraKind, lightOutline, type ExtraKind } from "./overlay";
 import {
   THEME, drop, facesMaterial, makeGrid, matcapMaterial, normalLines, normalsMaterial,
-  outlineMaterial, silhouetteMaterial, wireMaterial, type Grid,
+  outlineMaterial, silhouetteMaterial, solidColorMaterial, wireMaterial, type Grid,
 } from "./overlay";
 import { Gizmo, project, type Axis, type DragDelta, type GizmoMode } from "./gizmo";
 import { applyPose, bindParts, bindSkin, buildRig, highlightBone, solveChain, unbind, type Rig, type WeightMethod } from "./rig";
 
 export type Shading = "wire" | "solid" | "material" | "rendered";
 export type SolidLight = "studio" | "matcap" | "flat";
+/** Where Solid gets its colour, which in Blender is a separate axis from the lighting.
+ *  "material" keeps each part's own base colour and colour map; "single" is the one grey. */
+export type SolidColor = "material" | "single";
 export type Mode = "object" | "pose";
 
 export interface Overlays {
@@ -222,7 +226,12 @@ export interface WorldEvents {
   onSelect(keys: string[], active: string): void;
   onEdit(kind: "part" | "pose", key: string, value: any): void;
   onNav(): void;
+  /** The scene gained or lost an object. Not a transform — those already arrive as edits — but a
+   *  change to WHAT IS THERE, which the sidecar and the outliner both have to hear about. */
+  onScene?(): void;
 }
+
+const r4 = (n: number) => Math.round(n * 10000) / 10000;
 
 export class EditWorld {
   readonly T: any;
@@ -237,8 +246,15 @@ export class EditWorld {
   gizmoScene: any;
   rig: Rig | null = null;
 
-  shading: Shading = "solid";
+  // Material preview, not Blender's Solid. Blender opens on Solid because a production scene is
+  // too heavy to shade while you work; these assets are small, and their colour IS the design, so
+  // opening grey hides most of what there is to look at.
+  shading: Shading = "material";
   solidLight: SolidLight = "studio";
+  solidColor: SolidColor = "material";
+  /** One Solid stand-in per real material, kept so a subject of 86 meshes over 13 materials
+   *  builds 13 of them once instead of 86 every frame. Cleared when the subject is replaced. */
+  private solidMats = new Map<any, { lit?: any; flat?: any; line?: any; points?: any }>();
   overlays: Overlays = { ...DEFAULT_OVERLAYS };
   mode: Mode = "object";
   selection = new Set<string>();
@@ -606,6 +622,34 @@ export class EditWorld {
     if (d) this.nav.look(d, name);
   }
 
+  /** Take the angle a forge call rendered from: `az=35,el=12` or `az=35,el=12,zoom=2`.
+   *
+   *  The forge aims with a direction vector — sin(az)cos(el), sin(el), cos(az)cos(el) — and this
+   *  viewport orbits with a polar pair, so the two are the same camera written two ways:
+   *  theta IS the azimuth, and phi is a quarter turn minus the elevation. Converting rather than
+   *  approximating matters, because the whole point is to stand exactly where the agent stood and
+   *  see what it saw before it decided something. */
+  aimSpec(spec: string): boolean {
+    const t = String(spec || "");
+    if (!t.includes("=")) return false;
+    let az = NaN, el = 0, zoom = 1;
+    for (const kv of t.split(/[,;\s]+/)) {
+      const [k, v] = kv.split("=");
+      const n = parseFloat(v);
+      if (!Number.isFinite(n)) continue;
+      const key = (k || "").trim().toLowerCase();
+      if (key === "az" || key === "azimuth") az = n;
+      else if (key === "el" || key === "elev" || key === "elevation") el = n;
+      else if (key === "zoom" || key === "z") zoom = n;
+    }
+    if (!Number.isFinite(az)) return false;
+    const D = Math.PI / 180;
+    this.nav.theta = az * D;
+    this.nav.phi = Math.min(Math.PI - 0.015, Math.max(0.015, Math.PI / 2 - el * D));
+    this.frameAll(1.4 / Math.max(0.2, Math.min(20, zoom)));
+    return true;
+  }
+
   frameAll(margin = 1.4) {
     const b = this.boundsOf(this.subject);
     if (!b) return;
@@ -698,6 +742,42 @@ export class EditWorld {
   /** The names the recorded code destructures, member for member with the forge's own context.
    *  An asset that runs in a contact sheet has to run here unchanged, or the editor is showing
    *  something the sheet never photographed. */
+  /** Where to fetch a glTF loader that shares THIS three. Set by the editor per project. */
+  loaderUrl = "";
+
+  /** Where the game's own code can be fetched from, best first — its dev server, then the
+   *  workspace's. Set by the editor from the games list, because a workspace with three games has
+   *  three servers and only one of them has any given file. */
+  bases: string[] = [];
+  /** The game folder inside the workspace that owns what is open, e.g. `rot-rush`. */
+  assetRoot = "";
+
+  /** One of the game's own assets, in the viewport, as ordinary editable objects. */
+  async openRef(ref: AssetRef): Promise<OpenResult> {
+    return openAsset({ ...ref, root: ref.root || this.assetRoot }, {
+      THREE: this.T, bases: this.bases, device: this.renderer,
+      // Through the Studio, which takes the compression out first — so a Draco creature from a
+      // PlayCanvas game opens here with no decoder configured anywhere.
+      loadModel: (url: string) => this.loadGLB(this.modelUrl ? this.modelUrl(url) : url),
+    });
+  }
+
+  /** How to turn a project-relative model path into a URL this page can fetch. Set by the editor. */
+  modelUrl: ((file: string) => string) | null = null;
+
+  /** A model file, in the viewport, as ordinary editable objects.
+   *
+   *  The loader is fetched rather than bundled, and bound to the project's own three by the
+   *  server, because a second copy of three produces meshes this scene would not recognise —
+   *  they would load, and then not render, and nothing would say why. */
+  async loadGLB(url: string): Promise<any> {
+    const mod: any = await import(/* @vite-ignore */ (this.loaderUrl || "/api/engine/loader"));
+    const L = mod.GLTFLoader || mod.default;
+    if (!L) throw new Error("the loader did not export GLTFLoader");
+    const gltf: any = await new Promise((res, rej) => new L().load(url, res, undefined, rej));
+    return gltf?.scene || (gltf?.scenes || [])[0] || null;
+  }
+
   ctx(params: Record<string, any>): Record<string, any> {
     const log: string[] = [];
     return {
@@ -712,15 +792,43 @@ export class EditWorld {
       root: this.subject,
       params,
       log: (...a: unknown[]) => { try { log.push(a.map(String).join(" ").slice(0, 400)); } catch { /* unprintable */ } },
+      // A model file, in scope, for code that wants to place one. Compression is already gone by
+      // the time the URL is fetched — the Studio takes it out — so this needs no decoder.
+      loadGLB: (url: string) => this.loadGLB(url),
+      // The game's own modules, from whichever of its servers has them. A blob module has no
+      // origin of its own, so a bare `import('/src/x.ts')` asks the STUDIO for the game's file
+      // and gets the Studio's own index.html back.
+      importProject: (rel: string) => importAny(rel, this.bases, this.assetRoot),
+      // One row of the asset index, built. Everything hard about that lives in assetOpen.ts.
+      buildAsset: async (ref: AssetRef) => {
+        const r = await this.openRef(ref);
+        if (!r.object) {
+          throw new Error("nothing was drawn. " + (r.tried.slice(0, 3).join("; ") || "no builder was found"));
+        }
+        return r.object;
+      },
+      /** Box descriptors — the shape half this codebase's assets are — as meshes. */
+      toObject: (v: any) => toObject(v, this.T).object,
+      buildFrom: (m: any, ref: AssetRef, deps: any[] = []) =>
+        buildFrom(m, ref, { THREE: this.T, device: this.renderer }, deps),
       clear: () => { for (const c of this.subject.children.slice()) drop(this.subject, c); },
       add: (thing: any) => {
         const many = Array.isArray(thing) ? thing : [thing];
+        const loose: any[] = [];
         for (const t of many) {
           if (t == null) continue;
           let o = t;
           if (o.isBufferGeometry) o = new this.T.Mesh(o, this.mats.solid.clone());
           else if (o.isMaterial) o = new this.T.Mesh(new this.T.SphereGeometry(1, 48, 32), o);
           if (o.isObject3D) this.subject.add(o);
+          else loose.push(t);
+        }
+        // WHAT THIS GAME'S ASSETS ACTUALLY ARE. Its props and its creatures are `Prop[]` — plain
+        // box descriptors its renderer bakes into merged buckets. Dropping them because they are
+        // not meshes threw the asset away and reported success.
+        if (loose.length) {
+          const got = toObject(loose, this.T);
+          if (got.object) this.subject.add(got.object);
         }
         return thing;
       },
@@ -744,7 +852,8 @@ export class EditWorld {
     for (const c of this.subject.children.slice()) drop(this.subject, c);
     const body = devUrl ? retargetImports(code, devUrl) : code;
     const src = "export default async function __run(__c) {\n"
-      + "const {pc,THREE,engine,app,device,renderer,scene,camera,root,forge,add,clear,log,params} = __c;\n"
+      + "const {pc,THREE,engine,app,device,renderer,scene,camera,root,forge,add,clear,log,params,"
+      + "loadGLB,importProject,buildAsset,toObject,buildFrom} = __c;\n"
       + "return await (async () => {\n" + body + "\n})();\n}\n";
     const url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
     const c = this.ctx(params);
@@ -753,8 +862,13 @@ export class EditWorld {
     try {
       const m = await import(/* @vite-ignore */ url);
       const value = await m.default(c);
-      // Some assets build and return rather than calling add(); take whatever came back.
+      // Some assets build and return rather than calling add(); take whatever came back — and
+      // that is as likely to be descriptors as it is to be a mesh.
       if (value && (value as any).isObject3D && !this.subject.children.includes(value)) this.subject.add(value);
+      else if (value && !this.subject.children.length) {
+        const got = toObject(value, this.T);
+        if (got.object) this.subject.add(got.object);
+      }
       this.afterBuild(value);
       return { value, error: "", ms: performance.now() - t0, log: c.__log };
     } catch (e: any) {
@@ -852,10 +966,107 @@ export class EditWorld {
     if (!this.objs.has(this.active)) this.active = "";
   }
 
+  /** Put the sidecar's placements back into a scene the code has just rebuilt.
+   *
+   *  This runs AFTER the build and after the transform overrides, in that order and for the same
+   *  reason a level editor loads its objects after the terrain: a placement is positioned in the
+   *  world the code made, and a clone can only be made once the thing it copies exists. */
+  async applyPlacedDoc(placed: any[] | undefined,
+                       resolve: (ref: any) => Promise<any>): Promise<{ added: number; errors: string[] }> {
+    const out = await applyPlaced(this.subject, placed as any, this.T, resolve);
+    if (out.added) {
+      this.subject.updateMatrixWorld(true);
+      this.index();
+      this.ev.onScene?.();
+    }
+    return out;
+  }
+
+  /** WHERE A NEW THING GOES WHEN YOU DO NOT SAY.
+   *
+   *  Under the camera's own target, dropped to the ground plane, which is where a person is
+   *  looking and therefore where they mean. Not the world origin: on a big level the origin is
+   *  usually off screen, and an object placed somewhere you are not looking reads as an object
+   *  that failed to appear. */
+  dropPoint(): [number, number, number] {
+    const t = this.nav.target;
+    return [Math.round(t.x * 100) / 100, 0, Math.round(t.z * 100) / 100];
+  }
+
+  /** Put an object into the subject and select it. `placedId` marks it as the editor's own, which
+   *  is what later tells "remove it" apart from "hide what the game built". */
+  addObject(obj: any, name = "", placedId = ""): string {
+    if (!obj) return "";
+    if (name) obj.name = name;
+    if (placedId) obj.userData.studioPlaced = placedId;
+    this.subject.add(obj);
+    this.subject.updateMatrixWorld(true);
+    this.index();
+    const key = this.keys.get(obj) || "";
+    if (key) this.select([key]);
+    this.ev.onScene?.();
+    return key;
+  }
+
+  /** Take one out. Only an object the editor placed can really go: a game builds its own world
+   *  from code every run, so removing one of ITS objects here would last until the next reload
+   *  and no longer. Hiding it is the honest operation, and it is what the sidecar can replay. */
+  removeKey(key: string): { removed: boolean; hidden: boolean } {
+    const o = this.objs.get(key);
+    if (!o) return { removed: false, hidden: false };
+    if (placedIdOf(o)) {
+      const parent = o.parent;
+      if (parent) drop(parent, o);
+      this.selection.delete(key);
+      if (this.active === key) this.active = "";
+      this.index();
+      this.placeGizmo();
+      this.ev.onSelect([...this.selection], this.active);
+      this.ev.onScene?.();
+      return { removed: true, hidden: false };
+    }
+    o.visible = false;
+    this.ev.onEdit("part", key, { hidden: true });
+    this.ev.onScene?.();
+    return { removed: false, hidden: true };
+  }
+
+  /** A copy, offset by a metre so it is not hiding inside the original. Geometry and materials are
+   *  shared by `clone()`, which is what you want: a hundred copies of one rock cost one rock. */
+  duplicateKey(key: string, offset = 1): { key: string; object: any } | null {
+    const o = this.objs.get(key);
+    if (!o || o === this.subject) return null;
+    const copy = o.clone(true);
+    copy.position.x += offset;
+    copy.name = (o.name || "object") + " copy";
+    const id = "p" + Math.random().toString(36).slice(2, 9);
+    copy.userData = { ...copy.userData, studioPlaced: id };
+    const k = this.addObject(copy, copy.name, id);
+    return k ? { key: k, object: copy } : null;
+  }
+
+  /** Every object the editor placed, with the transform it has now — the half of the sidecar that
+   *  describes things the game's own code knows nothing about. */
+  placedNow(): { id: string; name: string; pos: number[]; rot: number[]; scale: number[] }[] {
+    const out: any[] = [];
+    for (const c of this.subject.children) {
+      const id = c.userData?.studioPlaced;
+      if (!id) continue;
+      out.push({
+        id: String(id), name: c.name || String(id),
+        pos: [r4(c.position.x), r4(c.position.y), r4(c.position.z)],
+        rot: [r4(c.rotation.x), r4(c.rotation.y), r4(c.rotation.z)],
+        scale: [r4(c.scale.x), r4(c.scale.y), r4(c.scale.z)],
+      });
+    }
+    return out;
+  }
+
   /** Stable keys, from the same function the runtime applier uses, so a key written here is
    *  always the key a game finds. Then the icons for anything with no surface. */
   private index() {
     this.keys = stableKeys(this.keyRoot());
+    this.dropSolidMats();
     this.objs.clear();
     this.baseXf.clear();
     for (const [o, key] of this.keys) {
@@ -1484,22 +1695,59 @@ export class EditWorld {
     this.scene.add(this.originsObj);
   }
 
-  private subjectMaterialFor(): any | null {
+  /** Every Solid stand-in returned to the driver. Called whenever the subject is re-indexed,
+   *  because the materials the cache is keyed by are gone by then. */
+  private dropSolidMats() {
+    for (const set of this.solidMats.values()) {
+      for (const m of [set.lit, set.flat, set.line, set.points]) m?.dispose?.();
+    }
+    this.solidMats.clear();
+  }
+
+  /** The Solid stand-in for one real material, made once and remembered. */
+  private solidStandIn(src: any, kind: "mesh" | "line" | "points", flat: boolean): any {
+    const slot = kind === "mesh" ? (flat ? "flat" : "lit") : kind;
+    let have = this.solidMats.get(src);
+    if (!have) { have = {}; this.solidMats.set(src, have); }
+    if (!have[slot]) have[slot] = solidColorMaterial(this.T, src, kind, flat);
+    return have[slot];
+  }
+
+  /** The same, for whatever a mesh actually carries — one material or a list of them. */
+  private solidFor(src: any, o: any, flat: boolean): any {
+    const kind = o.isLine ? "line" : o.isPoints ? "points" : "mesh";
+    if (Array.isArray(src)) return src.map((s) => this.solidStandIn(s, kind, flat));
+    return this.solidStandIn(src, kind, flat);
+  }
+
+  /**
+   * The one material every surface is drawn with this frame, or `null` to leave each part with
+   * its own, or a function to derive one PER PART from the one it already has.
+   *
+   * The third case is Solid with "Colour: Material": the part keeps its base colour and its
+   * colour map, and loses everything else. Solid used to be a single grey, which meant the
+   * viewport the editor opens on could not show that an asset had any colour at all.
+   */
+  private subjectMaterialFor(): any | null | ((src: any, o: any) => any) {
     if (this.shading === "material" || this.shading === "rendered") return null;
     if (this.shading === "wire") return this.mats.wire;
     if (this.solidLight === "matcap") return this.mats.matcap;
-    if (this.solidLight === "flat") return this.mats.flat;
-    return this.mats.solid;
+    if (this.solidColor === "single") return this.solidLight === "flat" ? this.mats.flat : this.mats.solid;
+    const flat = this.solidLight === "flat";
+    return (src: any, o: any) => this.solidFor(src, o, flat);
   }
 
-  private swap(mat: any | null, only?: any[]) {
+  private swap(mat: any | null | ((src: any, o: any) => any), only?: any[]) {
     const list = only ?? [this.subject];
+    const derive = typeof mat === "function" ? mat : null;
     for (const root of list) {
       root.traverse((o: any) => {
         if (!o.isMesh && !o.isPoints && !o.isLine) return;
         if (mat) {
           if (o.userData.__mat === undefined) o.userData.__mat = o.material;
-          o.material = mat;
+          // Always derived from the part's OWN material, never from whatever a previous pass
+          // happened to leave on it.
+          o.material = derive ? derive(o.userData.__mat, o) : mat;
         } else if (o.userData.__mat !== undefined) {
           o.material = o.userData.__mat;
           delete o.userData.__mat;
@@ -1674,6 +1922,7 @@ export class EditWorld {
     drop(this.scene, this.extras);
     this.grid.dispose();
     this.gizmo.dispose();
+    this.dropSolidMats();
     for (const m of Object.values(this.mats)) { try { m.dispose?.(); } catch { /* gone */ } }
     try { this.scene.environment?.dispose?.(); } catch { /* gone */ }
     this.renderer.dispose();

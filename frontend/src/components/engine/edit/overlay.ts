@@ -215,6 +215,42 @@ export function silhouetteMaterial(T: any, color = 0x0b0d11): any {
   return new T.MeshBasicMaterial({ color, side: T.DoubleSide, toneMapped: false });
 }
 
+/**
+ * The Solid-view stand-in for one real material: its base colour and its colour map, and nothing
+ * else.
+ *
+ * Metalness, emissive, every other map and any custom shader are dropped on purpose. That is what
+ * makes Solid a working view rather than a second Render, and it is what Blender's own
+ * "Solid + Colour: Material" does.
+ *
+ * Why it exists at all: without it Solid paints the whole subject one grey, and for these assets
+ * the colour IS the design. A chest built from thirteen materials — near-black core, indigo
+ * planks, warm gold, mint gems — opened as a single lump of clay, and there was no way to tell
+ * from the viewport that any of the colour work had happened.
+ */
+export function solidColorMaterial(
+  T: any, src: any, kind: "mesh" | "line" | "points" = "mesh", flat = false,
+): any {
+  const color = src && src.color ? src.color.clone() : new T.Color(0xb9c3d0);
+  const map = (src && src.map) || null;
+  const side = src && src.side !== undefined ? src.side : T.FrontSide;
+  let m: any;
+  if (kind === "line") m = new T.LineBasicMaterial({ color, toneMapped: false });
+  else if (kind === "points") m = new T.PointsMaterial({ color, size: src?.size ?? 4, sizeAttenuation: src?.sizeAttenuation ?? false, toneMapped: false });
+  else if (flat) m = new T.MeshBasicMaterial({ color, map, side, toneMapped: false });
+  else m = new T.MeshStandardMaterial({ color, map, side, roughness: 0.62, metalness: 0.02 });
+  // A part the code made see-through stays see-through. A glass dome drawn opaque hides the very
+  // thing it was put there to show, and the user would read that as a modelling fault.
+  if (src && src.transparent) {
+    m.transparent = true;
+    m.opacity = src.opacity;
+    m.depthWrite = src.depthWrite;
+  }
+  if (src && src.vertexColors) m.vertexColors = true;
+  if (src && src.alphaTest) m.alphaTest = src.alphaTest;
+  return m;
+}
+
 export function wireMaterial(T: any, color = 0x8fa0b8, opacity = 0.35): any {
   return new T.MeshBasicMaterial({
     color, wireframe: true, transparent: opacity < 1, opacity, depthTest: true, toneMapped: false,

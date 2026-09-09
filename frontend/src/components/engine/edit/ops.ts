@@ -1548,6 +1548,155 @@ import {
  * Overrides first, then the stack, in that order for a reason: a merge bakes world transforms,
  * so a modifier that ran before a move would weld the model in the wrong pose.
  */
+// ---------------------------------------------------------------------------
+// PLACING THINGS
+//
+// A viewer shows what the code made. An editor lets you put something there that the code did
+// not. Those are different operations and only the first one existed.
+//
+// The problem a procedural game sets is that there is no scene file to write into: the world is
+// a function, and next reload it runs again and your rock is gone. So a placement is not stored
+// in the scene — it is stored BESIDE it, in the same sidecar that already holds "move this part,
+// hide that one", and it is re-applied after the code has built the world. That is the only shape
+// that survives a game whose level is a program.
+//
+// A reference says WHAT to place, never a live object, because the sidecar is JSON on disk:
+//
+//   {kind:'primitive', shape:'box',  color:'#88aa44'}      nothing needed from the project
+//   {kind:'code',  file:'src/dinos.js', export:'buildDino'} the game's own builder, called
+//   {kind:'model', url:'assets/rock.glb'}                   a file the game ships
+//   {kind:'image', url:'assets/leaf.png'}                   a sprite, upright, alpha kept
+//
+// `resolve` is supplied by the caller and not by this file, because the editor reaches a module
+// through the Studio's own proxy and a running game reaches it relative to itself. Same document,
+// two hosts, one applier.
+// ---------------------------------------------------------------------------
+
+export interface PlacedRef {
+  kind: "primitive" | "code" | "model" | "image" | "clone";
+  shape?: string;
+  color?: string;
+  file?: string;
+  export?: string;
+  url?: string;
+  args?: any[];
+  /** clone: the stable key of an object the game's own code built. The document cannot hold a
+   *  copy of a mesh, but it can hold "another one of THAT", and the applier makes it after the
+   *  game has built the original. */
+  of?: string;
+  /** spec: which game inside the workspace owns the file, which table it came from and which
+   *  entry. The entry is found by its own id at build time, because the table it was declared in
+   *  is very often a module-private const the game never exports. */
+  root?: string;
+  table?: string;
+  key?: string;
+  index?: number;
+  deps?: string[];
+  /** True when this is one entry of a table rather than a whole exported builder. */
+  spec?: boolean;
+}
+
+export interface PlacedItem {
+  id: string;
+  name: string;
+  ref: PlacedRef;
+  pos: [number, number, number];
+  rot: [number, number, number];
+  scale: [number, number, number];
+}
+
+export const PRIMITIVES = ["box", "sphere", "cylinder", "cone", "plane", "torus",
+                           "pointLight", "spotLight", "dirLight"] as const;
+
+/** The shapes an editor can place with nothing but the engine — a cube to block out a level with,
+ *  and the three lights, because a scene you cannot light is a scene you cannot judge. */
+export function makePrimitive(T: any, shape: string, color = "#9aa7b8"): any {
+  const mat = () => new T.MeshStandardMaterial({ color, roughness: 0.7, metalness: 0.05 });
+  switch (shape) {
+    case "sphere": return new T.Mesh(new T.SphereGeometry(0.5, 32, 20), mat());
+    case "cylinder": return new T.Mesh(new T.CylinderGeometry(0.5, 0.5, 1, 28), mat());
+    case "cone": return new T.Mesh(new T.ConeGeometry(0.5, 1, 28), mat());
+    case "plane": {
+      const m = new T.Mesh(new T.PlaneGeometry(1, 1),
+                           new T.MeshStandardMaterial({ color, side: T.DoubleSide, roughness: 0.9 }));
+      m.rotation.x = -Math.PI / 2;
+      return m;
+    }
+    case "torus": return new T.Mesh(new T.TorusGeometry(0.4, 0.16, 16, 40), mat());
+    case "pointLight": { const l = new T.PointLight(color, 2, 0, 2); l.castShadow = true; return l; }
+    case "spotLight": { const l = new T.SpotLight(color, 4, 0, Math.PI / 6, 0.4, 2); l.castShadow = true; return l; }
+    case "dirLight": { const l = new T.DirectionalLight(color, 1.4); l.castShadow = true; return l; }
+    default: return new T.Mesh(new T.BoxGeometry(1, 1, 1), mat());
+  }
+}
+
+/** A picture standing up in the world: one quad, alpha kept, lit flatly so a sprite reads as art
+ *  rather than as a surface. Two-sided, because a flat thing seen from behind should not vanish. */
+export function makeSprite(T: any, url: string): any {
+  const tex = new T.TextureLoader().load(url);
+  tex.colorSpace = (T as any).SRGBColorSpace || tex.colorSpace;
+  const m = new T.Mesh(new T.PlaneGeometry(1, 1),
+                       new T.MeshBasicMaterial({ map: tex, transparent: true, alphaTest: 0.02,
+                                                 side: T.DoubleSide, toneMapped: false }));
+  m.userData.studioSprite = url;
+  return m;
+}
+
+/** Put the placements into the scene. Returns what it managed to place and what it could not.
+ *
+ *  Every placed object is marked, and the mark is what makes the difference between "delete" and
+ *  "hide" later: a thing the editor added can really be removed, and a thing the game's own code
+ *  built can only be hidden, because the code will build it again on the next run. */
+export async function applyPlaced(
+  root: any, placed: PlacedItem[] | undefined, T: any,
+  resolve: (ref: PlacedRef) => Promise<any>,
+): Promise<{ added: number; errors: string[] }> {
+  const out = { added: 0, errors: [] as string[] };
+  if (!root || !Array.isArray(placed) || !placed.length) return out;
+  for (const it of placed) {
+    if (!it || !it.ref) continue;
+    let obj: any = null;
+    try {
+      obj = it.ref.kind === "primitive" ? makePrimitive(T, it.ref.shape || "box", it.ref.color)
+          : it.ref.kind === "image" && it.ref.url ? makeSprite(T, it.ref.url)
+          : it.ref.kind === "clone" ? cloneOf(root, it.ref.of || "")
+          : await resolve(it.ref);
+    } catch (e: any) {
+      out.errors.push(`${it.name || it.id}: ${e?.message || e}`);
+      continue;
+    }
+    if (!obj) { out.errors.push(`${it.name || it.id}: nothing came back`); continue; }
+    obj.name = it.name || obj.name || it.id;
+    if (it.pos) obj.position.set(it.pos[0], it.pos[1], it.pos[2]);
+    if (it.rot) obj.rotation.set(it.rot[0], it.rot[1], it.rot[2]);
+    if (it.scale) obj.scale.set(it.scale[0], it.scale[1], it.scale[2]);
+    obj.userData.studioPlaced = it.id;
+    root.add(obj);
+    out.added++;
+  }
+  return out;
+}
+
+/** Another one of the object the game calls `key`. Geometry and materials are shared by clone(),
+ *  so a hundred copies of one rock cost one rock. */
+function cloneOf(root: any, key: string): any {
+  if (!key) return null;
+  for (const [o, k] of stableKeys(root)) {
+    if (k === key) return o.clone(true);
+  }
+  return null;
+}
+
+/** Was this object put here by the editor, or by the game? The answer decides whether "delete"
+ *  can mean delete. */
+export function placedIdOf(o: any): string {
+  for (let n = o; n; n = n.parent) {
+    const id = n.userData?.studioPlaced;
+    if (id) return String(id);
+  }
+  return "";
+}
+
 export function applyEdits(root: any, edits: any, ops?: Ops, T?: any): AppliedEdits {
   const out: AppliedEdits = { parts: 0, mods: 0, missing: [], errors: [] };
   if (!root?.traverse) return out;

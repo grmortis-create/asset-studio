@@ -113,7 +113,46 @@ export interface Edits {
   mods: Mod[];
   world?: WorldOverride;
   bakes?: Bake[];
+  /** THINGS THE CODE DID NOT MAKE. A procedural game rebuilds its world every run, so an object
+   *  you place cannot live in the scene — it lives here, and is put back after the code has
+   *  finished building. Each entry says what to make and where to put it, never a live object,
+   *  because this document is JSON on disk. */
+  placed?: PlacedItem[];
   updated?: number;
+}
+
+export interface PlacedRef {
+  kind: "primitive" | "code" | "model" | "image" | "clone";
+  /** primitive: which shape, and its colour. */
+  shape?: string;
+  color?: string;
+  /** code: a project-relative file and the export in it that builds something. */
+  file?: string;
+  export?: string;
+  args?: any[];
+  /** model and image: a project-relative path. */
+  url?: string;
+  /** clone: the stable key of an object the game itself built. "Another one of those." */
+  of?: string;
+  /** spec: which game inside the workspace owns the file, which table it came from and which
+   *  entry. The entry is found by its own id at build time, because the table it was declared in
+   *  is very often a module-private const the game never exports. */
+  root?: string;
+  table?: string;
+  key?: string;
+  index?: number;
+  deps?: string[];
+  /** True when this is one entry of a table rather than a whole exported builder. */
+  spec?: boolean;
+}
+
+export interface PlacedItem {
+  id: string;
+  name: string;
+  ref: PlacedRef;
+  pos: [number, number, number];
+  rot: [number, number, number];
+  scale: [number, number, number];
 }
 
 const MOD_OPS = new Set(["weld", "smooth", "subdivide", "mirror", "solidify", "displace", "simplify", "flip", "skin",
@@ -127,11 +166,11 @@ export function emptyEdits(asset = ""): Edits {
 export function isEmpty(e: Edits): boolean {
   return !Object.keys(e.params).length && !Object.keys(e.parts).length
     && !e.bones.length && !Object.keys(e.pose).length && !e.clips.length && !e.mods.length
-    && !worldCount(e.world) && !(e.bakes?.length);
+    && !worldCount(e.world) && !(e.bakes?.length) && !(e.placed?.length);
 }
 
 export function countEdits(e: Edits): number {
-  return Object.keys(e.params).length + Object.keys(e.parts).length
+  return (e.placed?.length || 0) + Object.keys(e.params).length + Object.keys(e.parts).length
     + e.bones.length + Object.keys(e.pose).length + e.clips.length + e.mods.length + worldCount(e.world) + (e.bakes?.length || 0);
 }
 
@@ -176,6 +215,35 @@ export function normaliseEdits(raw: any, asset = ""): Edits {
   }
   const world = normaliseWorld(raw.world);
   if (world) e.world = world;
+  // THE THINGS THE CODE DID NOT MAKE. Validated field by field like everything else here: this
+  // document is read from a file a person or an agent may have written by hand, and one bad entry
+  // must cost that entry, never the scene.
+  if (Array.isArray(raw.placed)) {
+    const placed: PlacedItem[] = [];
+    for (const it of raw.placed) {
+      const ref = it?.ref;
+      if (!it || typeof it.id !== "string" || !ref || typeof ref !== "object") continue;
+      if (!["primitive", "code", "model", "image", "clone"].includes(ref.kind)) continue;
+      placed.push({
+        id: it.id,
+        name: typeof it.name === "string" ? it.name : it.id,
+        ref: {
+          kind: ref.kind,
+          ...(typeof ref.shape === "string" ? { shape: ref.shape } : {}),
+          ...(typeof ref.color === "string" ? { color: ref.color } : {}),
+          ...(typeof ref.file === "string" ? { file: ref.file } : {}),
+          ...(typeof ref.export === "string" ? { export: ref.export } : {}),
+          ...(typeof ref.url === "string" ? { url: ref.url } : {}),
+          ...(typeof ref.of === "string" ? { of: ref.of } : {}),
+          ...(Array.isArray(ref.args) ? { args: ref.args } : {}),
+        },
+        pos: isV3(it.pos) ? (it.pos.slice(0, 3) as V3) : [0, 0, 0],
+        rot: isV3(it.rot) ? (it.rot.slice(0, 3) as V3) : [0, 0, 0],
+        scale: isV3(it.scale) ? (it.scale.slice(0, 3) as V3) : [1, 1, 1],
+      });
+    }
+    if (placed.length) e.placed = placed;
+  }
   if (Array.isArray(raw.bakes)) {
     const bakes: Bake[] = [];
     for (const b of raw.bakes) {
@@ -743,6 +811,10 @@ export function editsAsCode(e: Edits, rootVar = "root"): string {
 }
 
 /** The path the sidecar of an asset takes. Beside the file, so moving the asset moves the edits. */
-export function sidecarFor(assetPath: string): string {
-  return assetPath.replace(/\.(m?[jt]sx?)$/i, "") + ".edits.json";
+export function sidecarFor(assetPath: string, key = ""): string {
+  const base = assetPath.replace(/\.(m?[jt]sx?)$/i, "");
+  // ONE FILE, MANY ASSETS. `proplib.ts` holds fifty-five props; without the key they would all
+  // write to the same sidecar and the last one edited would be the only one kept.
+  const tag = String(key || "").replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+  return base + (tag ? "." + tag : "") + ".edits.json";
 }

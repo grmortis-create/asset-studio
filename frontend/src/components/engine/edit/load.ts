@@ -74,6 +74,56 @@ function rewrite(code: string, threeUrl: string, resolveRel: (rel: string) => st
 const BUILDER = /^(build|make|create|generate)/i;
 
 /**
+ * Is this the body of a forge run rather than a module?
+ *
+ * The forge saves the exact code it ran beside every generation, and that code is not a module.
+ * It has no imports and no exports, and it calls `add()` and `clear()` on names the forge hands
+ * it. Opened as a file it dies on the first line — "clear is not defined" — which is a strange
+ * thing for the Studio to say about a file the Studio itself wrote.
+ *
+ * The test is deliberately narrow: anything that exports is a module and is left alone.
+ */
+export function isForgeScript(code: string): boolean {
+  if (/(^|\n)\s*export\s/.test(code)) return false;
+  if (/(^|\n)\s*import\s+[^(]/.test(code)) return false;
+  return /(^|[^.\w])add\s*\(/.test(code);
+}
+
+/**
+ * The same script, wrapped in the module the editor knows how to open.
+ *
+ * It is given the four names the forge gives it, and whatever it adds becomes the asset. The body
+ * goes inside an async function, so a script that awaits an import still works.
+ */
+export function wrapForgeScript(code: string, threeUrl: string): string {
+  return [
+    "import * as __three from " + JSON.stringify(absolute(threeUrl)) + ";",
+    "export const manifest = { forgeScript: true };",
+    "export async function build(THREE, params) {",
+    // The caller tries several signatures, so THREE may arrive as the params object, as the
+    // PlayCanvas module, or not at all. Anything that cannot make a Group is not three.
+    "  if (!THREE || typeof THREE.Group !== 'function') THREE = __three;",
+    "  const group = new THREE.Group();",
+    "  group.name = 'forge';",
+    "  const add = (o) => { if (o) group.add(o); return o; };",
+    "  const clear = () => { while (group.children.length) group.remove(group.children[0]); };",
+    "  params = params || {};",
+    // EVERY name the forge destructures into a run, so a script that uses one is not a
+    // ReferenceError. The ones with no meaning in the editor are null rather than absent: a
+    // script that reads `scene` gets null and can say so, where a missing binding just throws.
+    "  const log = (...a) => { try { console.log(...a); } catch (e) { /* nothing to log to */ } };",
+    "  const engine = 'three', pc = null, app = null, device = null;",
+    "  const renderer = null, scene = null, camera = null, root = group;",
+    "  const forge = { add, clear, log, params, group, root, THREE, engine };",
+    "  await (async () => {",
+    code,
+    "  })();",
+    "  return group;",
+    "}",
+  ].join("\n");
+}
+
+/**
  * Import the file and find the one function that builds the asset.
  *
  * Nothing here guesses at what a returned value MEANS — the caller checks whether it is an
@@ -81,7 +131,16 @@ const BUILDER = /^(build|make|create|generate)/i;
  * turn a wrong answer into a silently empty viewport.
  */
 export async function loadFileAsset(code: string, threeUrl: string, resolveRel: (rel: string) => string, pcEngine?: PcEngine): Promise<FileAsset> {
-  const src = rewrite(code, threeUrl, resolveRel, pcEngine?.pcUrl || "");
+  // A recorded forge run is not a module. Given the names the forge gives it, it becomes one.
+  //
+  // And when it is one, it is built as a THREE asset whatever else is open: a forge script is
+  // written against `new THREE.Mesh(...)`, so calling it with `(pc, app, params)` first — which
+  // is what happens when a PlayCanvas studio is up beside it — hands it a module that has no
+  // such constructor.
+  const forgeRun = isForgeScript(code);
+  const pc = forgeRun ? undefined : pcEngine;
+  let src = rewrite(code, threeUrl, resolveRel, pc?.pcUrl || "");
+  if (forgeRun) src = wrapForgeScript(src, threeUrl);
   const url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
   let mod: any;
   try {
@@ -121,10 +180,10 @@ export async function loadFileAsset(code: string, threeUrl: string, resolveRel: 
     // broken asset, so it moves on rather than being reported.
     // A PlayCanvas asset needs the app as well as the module: a mesh cannot exist without a
     // graphics device. So its shapes lead with (pc, app, params), the mirror of (THREE, params).
-    const calls: Array<[string, () => any]> = pcEngine
+    const calls: Array<[string, () => any]> = pc
       ? [
-        ["(pc, app, params)", () => fn(pcEngine.pc, pcEngine.app, params)],
-        ["(pc, params)", () => fn(pcEngine.pc, params)],
+        ["(pc, app, params)", () => fn(pc.pc, pc.app, params)],
+        ["(pc, params)", () => fn(pc.pc, params)],
         ["(params)", () => fn(params)],
         ["()", () => fn()],
       ]

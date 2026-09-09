@@ -31,6 +31,9 @@ export interface EnginePrefs {
   // ---- the editor, as it opens
   shading: "wire" | "solid" | "material" | "rendered";
   solid_light: "studio" | "matcap" | "flat";
+  /** Where Solid takes its colour from. Blender keeps this on a separate axis from the lighting,
+   *  and so does this: "material" is each part's own base colour, "single" is one grey. */
+  solid_color: "material" | "single";
   space: "global" | "local";
   weights: "envelope" | "heat";
   bake_size: number;
@@ -56,16 +59,24 @@ export interface EnginePrefs {
   live_sidecar: boolean;
   forge_quality: "draft" | "normal" | "high";
   forge_views: string[];
+  /** How much empty backdrop a forge panel keeps around the subject. 1.0 is edge to edge;
+   *  the old 1.35 spent a third of every panel on nothing, which is a third of the
+   *  resolution the subject could have had. */
+  forge_margin: number;
   browser_idle_min: number;
 }
 
 export const ENGINE_DEFAULTS: EnginePrefs = {
   open_tab: "asset",
-  shading: "solid", solid_light: "studio", space: "global", weights: "envelope",
+  // Material preview, coloured. The editor used to open on Solid with one grey material, so an
+  // asset whose whole design is its colour opened looking like unpainted clay.
+  shading: "material", solid_light: "studio", solid_color: "material",
+  space: "global", weights: "envelope",
   bake_size: 256, bake_rays: 24, rebake_ms: 600, undo_max: 60,
   grid: true, axes: true, outline: true, bones: true, extras: true,
   pixel_ratio: 2, shadows: true, fov: 38, orbit_speed: 1, zoom_speed: 1, invert_orbit: false,
-  live_sidecar: true, forge_quality: "normal", forge_views: ["3q"], browser_idle_min: 10,
+  live_sidecar: true, forge_quality: "normal", forge_views: ["3q"], forge_margin: 1.06,
+  browser_idle_min: 10,
 };
 
 const num = (v: any, d: number, lo: number, hi: number) => {
@@ -83,6 +94,7 @@ export function mergePrefs(raw: any): EnginePrefs {
     open_tab: oneOf(r.open_tab, ["asset", "edit", "game", "library", "last"] as const, D.open_tab),
     shading: oneOf(r.shading, ["wire", "solid", "material", "rendered"] as const, D.shading),
     solid_light: oneOf(r.solid_light, ["studio", "matcap", "flat"] as const, D.solid_light),
+    solid_color: oneOf(r.solid_color, ["material", "single"] as const, D.solid_color),
     space: oneOf(r.space, ["global", "local"] as const, D.space),
     weights: oneOf(r.weights, ["envelope", "heat"] as const, D.weights),
     bake_size: [128, 256, 512, 1024, 2048].includes(r.bake_size) ? r.bake_size : D.bake_size,
@@ -101,6 +113,7 @@ export function mergePrefs(raw: any): EnginePrefs {
     forge_quality: oneOf(r.forge_quality, ["draft", "normal", "high"] as const, D.forge_quality),
     forge_views: Array.isArray(r.forge_views) && r.forge_views.length
       ? r.forge_views.filter((v: any) => typeof v === "string") : D.forge_views,
+    forge_margin: num(r.forge_margin, D.forge_margin, 1, 2.5),
     browser_idle_min: num(r.browser_idle_min, D.browser_idle_min, 1, 24 * 60),
   };
 }

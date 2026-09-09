@@ -7,6 +7,7 @@ a build and a model.
 """
 from __future__ import annotations
 
+from pathlib import Path
 from fastapi import APIRouter
 from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel
@@ -34,6 +35,16 @@ def project(path: str):
     return engine.project_detail(path)
 
 
+@router.get("/games")
+def games(project: str, fresh: bool = False):
+    """EVERY game inside one workspace, each with its own dev server.
+
+    One workspace here holds three games on three ports. Anything that opens one of their files
+    has to know which of the three owns it, because the other two cannot serve it.
+    """
+    return engine.games(project, fresh)
+
+
 @router.get("/history")
 def history(project: str = "", limit: int = 80, kind: str = "", type: str = "", subject: str = "", q: str = ""):
     """Everything made so far, newest first, with counts per project, type and subject."""
@@ -54,12 +65,13 @@ def tag(body: TagBody):
 
 
 @router.get("/assets")
-def assets(project: str, type: str = "", subject: str = "", q: str = "", fresh: bool = False):
+def assets(project: str, type: str = "", subject: str = "", q: str = "", fresh: bool = False,
+           root: str = ""):
     """What the project already HAS: builder functions and spec tables in its code, its model
     files and its images — on the same shelves as the history, so a game's dinos are findable
     whether or not the forge ever drew them."""
     from .. import assets_index
-    return assets_index.list_assets(project, type, subject, q, fresh)
+    return assets_index.list_assets(project, type, subject, q, fresh, root)
 
 
 @router.get("/generation")
@@ -75,6 +87,62 @@ def sheet(path: str):
     if not p:
         return PlainTextResponse("not a sheet", status_code=404)
     return FileResponse(p, media_type="image/png")
+
+
+class ThumbsBody(BaseModel):
+    project: str
+    """The asset ids to render, from GET /api/engine/assets. Only code and spec entries need one:
+    a model or a picture is already a picture."""
+    ids: list = []
+    size: int = 288
+
+
+@router.post("/thumbs")
+def thumbs(body: ThumbsBody):
+    """Render a picture of each named asset, by calling the project's own builders.
+
+    Batched because opening the project's page is the expensive part — forty in one visit cost
+    about what one costs alone — and cached on the source file's mtime, so a builder that changes
+    invalidates its own picture and nothing else has to.
+    """
+    from .. import live
+    return live.thumbs(body.project, body.ids, body.size)
+
+
+@router.get("/loader")
+def loader(project: str, name: str = "GLTFLoader.js"):
+    """A glTF loader that shares the project's own three.
+
+    Not the project's copy: most of these games never install three as a package — they vendor one
+    file — so there are no examples beside it to load. This is the Studio's copy, rewritten to
+    import the project's three, which is the only part that has to match.
+    """
+    got = engine.loader_source(project, name)
+    if not got:
+        return PlainTextResponse("no such loader", status_code=404)
+    text, media = got
+    return PlainTextResponse(text, media_type=media)
+
+
+@router.get("/model")
+def model(project: str, file: str = "", path: str = ""):
+    """A model file with nothing left in it that needs a decoder.
+
+    A game's models are compressed for the game — Draco geometry, meshopt buffers — and every
+    decoder is something the ENGINE has to be configured with at startup. The Studio's viewport is
+    not that game's startup, so a compressed model arrives as a WebAssembly error about a magic
+    word. Decompressing is a property of the file, so it happens once, here, and every renderer on
+    the machine can then open it with nothing at all.
+    """
+    from .. import glb
+    src = glb.resolve(project, file) if file else (Path(path) if path else None)
+    if not src or not src.is_file():
+        return PlainTextResponse("no such model in this project", status_code=404)
+    got = glb.plain(str(src))
+    if not got.get("ok"):
+        return PlainTextResponse(got.get("error") or "could not decode", status_code=422)
+    return FileResponse(got["path"], media_type="model/gltf-binary",
+                        headers={"x-studio-decoded": "1" if got.get("decoded") else "0"})
 
 
 @router.get("/module")

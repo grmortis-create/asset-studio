@@ -17,7 +17,7 @@
 // Vertex editing is deliberately absent. It would fight the medium and lose.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
+import { X, Image as ImageIcon, Boxes, Trash2, CopyPlus, Plus,
   AlertTriangle, Box, Bone as BoneIcon, CircleHelp, Diamond, Eye, EyeOff, FileCode, Focus, Grid3x3, Link2, Loader2,
   Maximize2, Move, MousePointer2, PanelRight, PersonStanding, Radio, RefreshCw, RotateCw, Ruler, Save, Scaling,
   Shapes, Sliders, Sparkles, Sun, Undo2, Video,
@@ -25,15 +25,15 @@ import {
 import { api } from "../../../api/client";
 import { cls, useSticky as useLocal } from "../../ui";
 import { buildStudio, loadEngine, runGeneration, type EngineKind, type Studio } from "../studio";
-import { pcSnapshot } from "./ops";
-import {
+import { placedIdOf, PRIMITIVES, pcSnapshot } from "./ops";
+import { type PlacedRef, type PlacedItem,
   applyParams, countEdits, emptyEdits, insertKey, keyFrames, normaliseEdits, removeKeysAt,
   scanCallParams, scanParams, sidecarFor, type Clip, type Edits, type Mod, type ParamSpec, type ParamValue,
   type PartOverride, type V3, type WorldOverride,
 } from "./kit";
 import { dirOf, joinPath, loadFileAsset, mergeSpecs, type FileAsset, type PcEngine } from "./load";
 import { boneFromObject, uniqueBoneName } from "./rig";
-import { DEFAULT_OVERLAYS, EditWorld, type Mode, type Overlays, type PartInfo, type Shading, type SolidLight, type Stats } from "./world";
+import { DEFAULT_OVERLAYS, EditWorld, type Mode, type Overlays, type PartInfo, type Shading, type SolidColor, type SolidLight, type Stats } from "./world";
 import { ENGINE_DEFAULTS, worldOptions, type EnginePrefs } from "../prefs";
 import type { Axis, GizmoMode } from "./gizmo";
 import {
@@ -45,7 +45,10 @@ import type { Defects } from "./ops";
 export interface EditorSource {
   /** A file can be written back to; a recorded run cannot; a live game is mirrored through the
    *  live link and its edits are pushed back into it and saved as a sidecar at the project root. */
-  kind: "file" | "generation" | "live";
+  /** `asset` is one row of the game's own asset index — a spec in a table, a builder function.
+   *  It is a snippet that CALLS the game's code, not the game's code, so it runs the way a
+   *  recorded run does and saves a sidecar of its own beside the file it came from. */
+  kind: "file" | "generation" | "live" | "asset";
   label: string;
   code: string;
   path: string;
@@ -53,6 +56,13 @@ export interface EditorSource {
   devUrl: string;
   moduleUrls: string[];
   engine: string;
+  /** The asset index row this came from, for `asset` sources: what the sidecar is named after. */
+  assetKey?: string;
+  /** Which GAME inside the workspace this came from — `rot-rush`. Its own server is the only one
+   *  that can serve its files, and a workspace here holds three. */
+  assetRoot?: string;
+  /** Every place the game's own code can be fetched from, best first. */
+  bases?: string[];
 }
 
 interface Props {
@@ -60,20 +70,37 @@ interface Props {
   notice?: string;
   /** The Studio engine settings: how the editor opens, and the viewport's behaviour. */
   prefs?: EnginePrefs;
+  /** The angle a forge call rendered from, e.g. "az=90,el=-5". When set, the viewport opens on
+   *  that angle instead of its own default, so a person watching an agent sees what it saw. */
+  aim?: string;
 }
 
 type Phase = "idle" | "engine" | "build" | "ready" | "error";
 const BACKDROP = "#1a1e26";
 const UNDO_MAX = 60;
 
-export default function Editor({ source, notice, prefs }: Props) {
+export default function Editor({ source, notice, prefs, aim }: Props) {
   const P = prefs || ENGINE_DEFAULTS;
+  // Held in a ref as well as a prop: the scene loads asynchronously and frames itself when it
+  // lands, so the angle has to be re-applied at that moment, not only when the prop changes.
+  const aimRef = useRef<string>("");
+  // The resolver is defined further down and the build path runs above it; a ref keeps the
+  // two in the same order they execute rather than the order they are written.
+  const resolveRefRef = useRef<(ref: any) => Promise<any>>(async () => null);
+  aimRef.current = aim || "";
   // Callbacks made once (undo, bakes) read the settings through this, so they see today's values.
   const prefsRef = useRef(P);
   prefsRef.current = P;
   const host = useRef<HTMLDivElement>(null);
   const canvasBox = useRef<HTMLDivElement>(null);
   const world = useRef<EditWorld | null>(null);
+
+  // The agent moved its camera; move ours. Only when a scene is already up — a fresh load frames
+  // itself and applies the same angle on the way in, so this is the case where the person is
+  // watching one asset and the agent renders it again from somewhere else.
+  useEffect(() => {
+    if (aim && world.current) world.current.aimSpec(aim);
+  }, [aim]);
   const raf = useRef(0);
   const rebuildTimer = useRef(0);
   /** The engine URL the file was imported against, kept so a changed constant can be imported again. */
@@ -93,6 +120,7 @@ export default function Editor({ source, notice, prefs }: Props) {
 
   const [shading, setShading] = useState<Shading>(P.shading);
   const [solidLight, setSolidLight] = useState<SolidLight>(P.solid_light);
+  const [solidColor, setSolidColor] = useState<SolidColor>(P.solid_color);
   const [sceneLights, setSceneLights] = useState(true);
   const [sceneWorld, setSceneWorld] = useState(true);
   const [overlays, setOverlays] = useState<Overlays>({
@@ -143,6 +171,7 @@ export default function Editor({ source, notice, prefs }: Props) {
     if (a === b) return;
     if (a.shading !== b.shading) setShading(b.shading);
     if (a.solid_light !== b.solid_light) setSolidLight(b.solid_light);
+    if (a.solid_color !== b.solid_color) setSolidColor(b.solid_color);
     if (a.space !== b.space) setSpace(b.space);
     if (a.weights !== b.weights) setWeights(b.weights);
     if (a.bake_size !== b.bake_size) setBakeSize(b.bake_size);
@@ -167,7 +196,8 @@ export default function Editor({ source, notice, prefs }: Props) {
   const [rect, setRect] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
 
   const clip: Clip | null = edits.clips[clipIdx] || null;
-  const canWrite = (source?.kind === "file" && !!source.path) || source?.kind === "live";
+  const canWrite = ((source?.kind === "file" || source?.kind === "asset") && !!source.path)
+    || source?.kind === "live";
   const dirtyParams = useMemo(() => new Set(Object.keys(edits.params)), [edits.params]);
   const dirty = useMemo(() => JSON.stringify(edits) !== saved, [edits, saved]);
 
@@ -295,7 +325,15 @@ export default function Editor({ source, notice, prefs }: Props) {
       // A mirrored game opens through its own camera: what the player sees is the view to edit
       // in, not a frame around the whole island that makes every dino a dot. Orbit out of it, or
       // press Numpad 0, and the orbit continues from where the camera stood.
-      if (!(source.kind === "live" && w.lookThroughGameCamera())) w.frameAll();
+      if (!(source.kind === "live" && w.lookThroughGameCamera())) {
+        if (!(aimRef.current && w.aimSpec(aimRef.current))) w.frameAll();
+      }
+    }
+    // The placements go on LAST: they are positioned in the world the code just made, and a
+    // clone can only be made once the thing it copies exists.
+    if (edits.placed?.length) {
+      const put = await w.applyPlacedDoc(edits.placed, resolveRefRef.current);
+      if (put.errors.length) setPlaceNote(put.errors[0]);
     }
     setParts(w.parts());
     setStats(w.stats());
@@ -373,6 +411,16 @@ export default function Editor({ source, notice, prefs }: Props) {
         },
         onNav: () => bump(),
       }, worldOptions(prefsRef.current));
+      // A glTF loader that shares this three, for any code in the editor that wants to place
+      // a model file. The server binds it to the same engine module the viewport loaded.
+      w.loaderUrl = api.engineLoaderUrl(source.project || "");
+      // WHICH SERVER THE GAME'S CODE COMES FROM. Not the workspace's — the OWNING game's. A
+      // workspace here holds rot-haul on 5178 and rot-rush on 5179, and asking 5178 for one of
+      // rot-rush's four hundred files returns a 404 that reads exactly like a missing file.
+      w.bases = (source.bases && source.bases.length ? source.bases
+        : [source.devUrl].filter(Boolean)) as string[];
+      w.assetRoot = source.assetRoot || "";
+      w.modelUrl = (file: string) => api.engineModelUrl(source.project || "", file);
       world.current = w;
       // The live world, reachable from the page: what lets the review harness and an agent on the
       // live link drive the editor — select a part, look through a camera, read the stats —
@@ -433,7 +481,9 @@ export default function Editor({ source, notice, prefs }: Props) {
       else {
         if ("log" in run) setLog((run as { log: string[] }).log.slice(0, 20));
         setModErrors(w.applyMods(edits.mods).errors);
-        if (!(source.kind === "live" && w.lookThroughGameCamera())) w.frameAll();
+        if (!(source.kind === "live" && w.lookThroughGameCamera())) {
+        if (!(aimRef.current && w.aimSpec(aimRef.current))) w.frameAll();
+      }
         setParts(w.parts());
         setStats(w.stats());
         setPhase("ready");
@@ -545,6 +595,7 @@ export default function Editor({ source, notice, prefs }: Props) {
     setSceneWorld(shading === "rendered");
   }, [shading]);
   useEffect(() => { if (world.current) world.current.solidLight = solidLight; }, [solidLight]);
+  useEffect(() => { if (world.current) world.current.solidColor = solidColor; }, [solidColor]);
   useEffect(() => {
     const w = world.current;
     if (!w) return;
@@ -749,6 +800,9 @@ export default function Editor({ source, notice, prefs }: Props) {
     if (k === "s" || k === "S") return modal("scale", "all");
 
     if (k === "Home") { w.frameAll(); return stop(); }
+    if (k === "Delete" || k === "x" || k === "X") { deleteSelected(); return stop(); }
+    if (e.shiftKey && (k === "d" || k === "D")) { duplicateSelected(); return stop(); }
+    if (e.shiftKey && (k === "a" || k === "A")) { setPaletteOpen((v) => !v); return stop(); }
     if (k === "." && e.code === "NumpadDecimal") { w.frameSelected(); return stop(); }
     if (e.code === "Numpad1") { w.setView(e.ctrlKey ? "back" : "front"); return stop(); }
     if (e.code === "Numpad3") { w.setView(e.ctrlKey ? "left" : "right"); return stop(); }
@@ -973,6 +1027,118 @@ export default function Editor({ source, notice, prefs }: Props) {
     world.current?.setFrame(f, edits.pose);
   };
 
+  // ---- placing, duplicating and removing ------------------------------------------------
+  //
+  // This is the half of an editor that a viewer is not, and the reason it did not exist before is
+  // that a procedural game has nowhere to put the answer: the world is a function, it runs again
+  // on the next reload, and anything added to the scene is gone. So a placement lives in the
+  // sidecar beside "move this part, hide that one", and is put back after the code has built.
+  const [placeNote, setPlaceNote] = useState("");
+  const [paletteOpen, setPaletteOpen] = useState(false);
+
+  /** A project-relative path, as a URL this window can actually fetch: through the game's own dev
+   *  server when there is one, and through the Studio's file proxy when there is not. */
+  const projUrl = useCallback((rel: string) => {
+    if (!source) return "";
+    const root = (source.project || "").replace(/\\/g, "/").replace(/\/+$/, "");
+    const dev = (source.devUrl || "").replace(/\/+$/, "");
+    const clean = String(rel || "").replace(/\\/g, "/").replace(/^\/+/, "");
+    return dev ? dev + "/" + clean : api.wsRaw(root + "/" + clean, source.project);
+  }, [source]);
+
+  const resolveRef = useCallback(async (ref: PlacedRef): Promise<any> => {
+    const w = world.current;
+    if (!w) return null;
+    if (ref.kind === "code" && ref.file) {
+      // The game's OWN builder, called in the editor's scene. Not a copy of it — the module the
+      // game loads, so what you place is what will ship. Which server has that module, which
+      // entry in it this is, which function builds it and what that function needs handed to it
+      // are all one question, answered in one place: see assetOpen.ts.
+      const got = await w.openRef({
+        type: ref.spec ? "spec" : "code",
+        file: ref.file, export: ref.export, key: ref.key || "",
+        table: ref.table || "", index: ref.index ?? -1,
+        root: ref.root || "", deps: ref.deps || [],
+      });
+      if (got.object) return got.object;
+      throw new Error(got.tried.slice(0, 3).join("; ") || `${ref.export || "default"} built nothing`);
+    }
+    if (ref.kind === "model" && ref.url) {
+      // Through the Studio, not through the game's own server: the file comes back with its
+      // compression already taken out, and the loader comes back bound to this three. Neither
+      // needs anything of the game, which is the point — a Draco model in a PlayCanvas project
+      // used to be unopenable here, and it is a file like any other.
+      return await w.loadGLB(api.engineModelUrl(source?.project || "", ref.url));
+    }
+    return null;
+  }, [projUrl]);
+
+  resolveRefRef.current = resolveRef;
+
+  const placeRef = useCallback(async (ref: PlacedRef, name: string) => {
+    const w = world.current;
+    if (!w) return;
+    const id = "p" + Math.random().toString(36).slice(2, 9);
+    const item: PlacedItem = { id, name, ref, pos: w.dropPoint(), rot: [0, 0, 0], scale: [1, 1, 1] };
+    const r = await w.applyPlacedDoc([item], resolveRef);
+    if (!r.added) { setPlaceNote(r.errors[0] || "could not place that"); return; }
+    setPlaceNote("");
+    push((e) => ({ ...e, placed: [...(e.placed || []), item] }));
+    setParts(w.parts());
+    setStats(w.stats());
+  }, [resolveRef, push]);
+
+  /** Delete means delete for something the editor put there, and HIDE for something the game's
+   *  own code built — because the code will build it again next run, and a sidecar that claimed
+   *  otherwise would be lying to you every reload. */
+  const deleteSelected = useCallback(() => {
+    const w = world.current;
+    if (!w || !selection.length) return;
+    const gone: string[] = [];
+    const hid: string[] = [];
+    for (const k of selection) {
+      const o = w.objectOf(k);
+      const pid = o ? placedIdOf(o) : "";
+      const r = w.removeKey(k);
+      if (r.removed && pid) gone.push(pid);
+      else if (r.hidden) hid.push(k);
+    }
+    if (!gone.length && !hid.length) return;
+    push((e) => {
+      const parts = { ...e.parts };
+      for (const k of hid) parts[k] = { ...(parts[k] || {}), hidden: true };
+      return { ...e, parts, placed: (e.placed || []).filter((x) => !gone.includes(x.id)) };
+    });
+    setPlaceNote(hid.length ? `${hid.length} hidden — the game builds those, so they cannot be removed, only hidden`
+                            : `${gone.length} removed`);
+    setParts(w.parts());
+  }, [selection, push]);
+
+  const duplicateSelected = useCallback(() => {
+    const w = world.current;
+    if (!w || !active) return;
+    const src = w.objectOf(active);
+    const srcId = src ? placedIdOf(src) : "";
+    const origin = srcId ? (edits.placed || []).find((x) => x.id === srcId) : null;
+    const made = w.duplicateKey(active);
+    if (!made) return;
+    const o = made.object;
+    const item: PlacedItem = {
+      id: String(o.userData.studioPlaced), name: o.name || "copy",
+      // A copy of something the editor placed repeats its recipe. A copy of something the GAME
+      // built cannot — there is no recipe here — so it is stored as "another one of that", and
+      // the applier clones it after the game has built the original.
+      ref: origin ? origin.ref : { kind: "clone", of: active },
+      pos: [o.position.x, o.position.y, o.position.z],
+      rot: [o.rotation.x, o.rotation.y, o.rotation.z],
+      scale: [o.scale.x, o.scale.y, o.scale.z],
+    };
+    push((e) => ({ ...e, placed: [...(e.placed || []), item] }));
+    setPlaceNote("");
+    setParts(w.parts());
+    setStats(w.stats());
+  }, [active, edits.placed, push]);
+
   // ---- saving --------------------------------------------------------------------------
   const save = async () => {
     if (!source || !canWrite) return;
@@ -1037,6 +1203,12 @@ export default function Editor({ source, notice, prefs }: Props) {
     { id: "move", icon: <Move size={14} />, label: "Move", key: "G", active: gizmoOn && gizmoMode === "move", onClick: () => pickTool("move") },
     { id: "rotate", icon: <RotateCw size={14} />, label: "Rotate", key: "R", active: gizmoOn && gizmoMode === "rotate", onClick: () => pickTool("rotate") },
     { id: "scale", icon: <Scaling size={14} />, label: "Scale", key: "S", active: gizmoOn && gizmoMode === "scale", onClick: () => pickTool("scale") },
+    { id: "add", icon: <Plus size={14} />, label: "Add — a shape, a light, or one of this project's own assets",
+      key: "Shift+A", sep: true, active: paletteOpen, onClick: () => setPaletteOpen((v) => !v) },
+    { id: "dup", icon: <CopyPlus size={14} />, label: "Duplicate the selection", key: "Shift+D",
+      disabled: !active, onClick: duplicateSelected },
+    { id: "del", icon: <Trash2 size={14} />, label: "Remove — or hide, when the game's code made it",
+      key: "X", disabled: !selection.length, onClick: deleteSelected },
     { id: "frameSel", icon: <Focus size={14} />, label: "Frame the selection", key: "numpad .", sep: true,
       disabled: !selection.length, onClick: () => w?.frameSelected() },
     { id: "frameAll", icon: <Maximize2 size={14} />, label: "Frame everything", key: "Home", onClick: () => w?.frameAll() },
@@ -1187,8 +1359,18 @@ export default function Editor({ source, notice, prefs }: Props) {
                   options={[
                     { v: "studio" as SolidLight, label: "Studio", hint: "The three-point rig the forge photographs with" },
                     { v: "matcap" as SolidLight, label: "Matcap", hint: "Colour and light stop competing with shape" },
-                    { v: "flat" as SolidLight, label: "Flat", hint: "The silhouette" },
+                    { v: "flat" as SolidLight, label: "Flat", hint: "No shading at all, so only the colour is left" },
                   ]} />
+                {solidLight !== "matcap" && (
+                  <>
+                    <div className="text-[10px] uppercase tracking-wide text-muted/70 px-1.5 pt-1.5">Colour</div>
+                    <Choice value={solidColor} onChange={(v) => setSolidColor(v)}
+                      options={[
+                        { v: "material" as SolidColor, label: "Material", hint: "Each part's own base colour and colour map" },
+                        { v: "single" as SolidColor, label: "Single", hint: "One grey over everything, so only form is left" },
+                      ]} />
+                  </>
+                )}
               </>
             )}
           </Popover>
@@ -1211,6 +1393,11 @@ export default function Editor({ source, notice, prefs }: Props) {
             <div ref={pcHost} aria-hidden className="absolute left-0 top-0 w-16 h-16 opacity-0 pointer-events-none overflow-hidden" />
 
             <Toolbar tools={tools} open={toolsOpen} onOpen={setToolsOpen} />
+
+            {paletteOpen && (
+              <Palette project={source.project} root={source.assetRoot || ""} onClose={() => setPaletteOpen(false)}
+                onPlace={(ref, name) => { void placeRef(ref, name); }} note={placeNote} />
+            )}
 
             {/* box select */}
             {rect && (
@@ -1481,6 +1668,113 @@ export default function Editor({ source, notice, prefs }: Props) {
     push((e) => ({ ...e, parts: { ...e.parts, [active]: { ...(e.parts[active] || {}), ...xf } } }));
     liveApply({ parts: { [active]: xf } });
   }
+}
+
+/** THE PALETTE — what you can put into the scene.
+ *
+ *  Two shelves, and the order is the point. The primitives first, because blocking a level out
+ *  with boxes and getting a light on it is the first thing anyone does and it needs nothing from
+ *  the project at all. Then the project's OWN assets: the builders its code exports, the models it
+ *  ships, the sprites it draws. That list is the game's, not ours — placing from it puts the real
+ *  thing in the scene, built by the same function that will build it at run time.
+ */
+function Palette({ project, root = "", onPlace, onClose, note }: {
+  project: string;
+  /** The game inside the workspace whose assets to offer. A workspace with three games in it
+   *  offers four hundred things otherwise, most of which the open game cannot even load. */
+  root?: string;
+  onPlace: (ref: PlacedRef, name: string) => void;
+  onClose: () => void;
+  note?: string;
+}) {
+  const [q, setQ] = useState("");
+  const [kind, setKind] = useState<"spec" | "code" | "model" | "image">("spec");
+  const [rows, setRows] = useState<any[]>([]);
+  const [counts, setCounts] = useState<Record<string, number>>({});
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!project) return;
+    let dead = false;
+    setBusy(true);
+    api.engineAssets(project, { type: kind, q, root })
+      .then((r: any) => { if (!dead) { setRows(r.items || []); setCounts(r.by_type || {}); } })
+      .catch(() => { if (!dead) setRows([]); })
+      .finally(() => { if (!dead) setBusy(false); });
+    return () => { dead = true; };
+  }, [project, kind, q, root]);
+
+  const shelf = (t: "spec" | "code" | "model" | "image", label: string) => (
+    <button key={t} onClick={() => setKind(t)}
+      className={cls("chip", kind === t ? "text-brand border-brand/50 bg-brand/10" : "hover:text-text")}>
+      {label}{counts[t] ? ` ${counts[t]}` : ""}
+    </button>
+  );
+
+  return (
+    <div className="absolute left-2 top-12 bottom-2 w-72 z-20 flex flex-col rounded-lg border border-line bg-panel/95 backdrop-blur shadow-xl">
+      <div className="h-8 shrink-0 flex items-center gap-1.5 px-2 border-b border-line text-xs">
+        <Plus size={12} className="text-brand" />
+        <span className="text-text">Add</span>
+        <span className="text-muted/70 text-[10px]">click to drop it where you are looking</span>
+        <button onClick={onClose} className="ml-auto p-0.5 rounded hover:bg-panel2 text-muted"><X size={12} /></button>
+      </div>
+
+      <div className="p-2 border-b border-line">
+        <div className="text-[10px] uppercase tracking-wide text-muted/70 mb-1">Shapes and lights</div>
+        <div className="flex flex-wrap gap-1">
+          {PRIMITIVES.map((sh) => (
+            <button key={sh} onClick={() => onPlace({ kind: "primitive", shape: sh }, sh)}
+              className="chip hover:text-text" title={`Place a ${sh}`}>{sh.replace("Light", " light")}</button>
+          ))}
+        </div>
+      </div>
+
+      <div className="p-2 pb-1 flex items-center gap-1">
+        {/* SPECS FIRST. This is where a game actually keeps its content: thirty brainrots in one
+            table, fifty-five props in another. A palette that offered only exported functions
+            offered the scaffolding and hid the game. */}
+        {shelf("spec", "Specs")}
+        {shelf("code", "Builders")}
+        {shelf("model", "Models")}
+        {shelf("image", "Sprites")}
+        {busy && <Loader2 size={11} className="animate-spin text-muted ml-auto" />}
+      </div>
+      <div className="px-2 pb-2">
+        <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="search this project…"
+          className="w-full bg-panel2 border border-line rounded px-2 py-1 text-xs outline-none focus:border-brand/60" />
+      </div>
+
+      <div className="flex-1 min-h-0 overflow-auto px-1 pb-2">
+        {!rows.length && !busy && (
+          <div className="px-2 py-3 text-[11px] text-muted">
+            Nothing of that kind in this project.
+          </div>
+        )}
+        {rows.map((a: any) => (
+          <button key={a.id} title={`${a.file}${a.export ? " · " + a.export : ""}`}
+            onClick={() => onPlace(
+              a.model ? { kind: "model", url: a.model }
+                : a.type === "spec" ? { kind: "code", spec: true, file: a.file, root: a.root || "",
+                                        table: a.table || "", key: a.key || "",
+                                        index: typeof a.index === "number" ? a.index : -1,
+                                        export: a.export, deps: a.deps || [] }
+                  : a.type === "code" ? { kind: "code", file: a.file, root: a.root || "",
+                                          export: a.export, deps: a.deps || [] }
+                    : a.type === "model" ? { kind: "model", url: a.file }
+                      : { kind: "image", url: a.file },
+              a.name)}
+            className="w-full text-left px-2 py-1 rounded hover:bg-panel2 flex items-center gap-2">
+            <span className="text-muted">{a.type === "code" || a.type === "spec" ? <Boxes size={12} /> : a.type === "model" ? <Box size={12} /> : <ImageIcon size={12} />}</span>
+            <span className="truncate text-xs text-text">{a.name}</span>
+            <span className="ml-auto truncate text-[10px] text-muted/70 max-w-[8rem]">{a.file.split("/").slice(-1)[0]}</span>
+          </button>
+        ))}
+      </div>
+
+      {note && <div className="px-2 py-1 text-[10px] text-warn border-t border-line">{note}</div>}
+    </div>
+  );
 }
 
 /** Where the sidecar of a source lives. A file's sits beside it. A live game's sits at the root of

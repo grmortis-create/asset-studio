@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { Image as ImageIcon, Loader2, Search, Sparkles, Triangle, X } from "lucide-react";
+import { Boxes, Image as ImageIcon, Loader2, Search, Sparkles, Triangle, X } from "lucide-react";
 import { api } from "../../api/client";
 import type { EngineGen } from "../../types";
 import { cls } from "../ui";
@@ -175,6 +175,11 @@ export function HistoryStrip({ items, total, selectedKey, onSelect, type, onType
                       {g.sheet
                         ? <img src={api.engineSheetUrl(g.sheet)} loading="lazy" decoding="async" alt=""
                             className={cls("w-full h-full object-cover", !g.replayable && "opacity-75")} />
+                        : g.replayable
+                        ? <span className="flex flex-col items-center gap-0.5 text-muted">
+                            <Boxes size={16} />
+                            <span className="text-[9px] leading-3">measured</span>
+                          </span>
                         : <ImageIcon size={16} className="text-muted" />}
                     </div>
                     {fresh && (
