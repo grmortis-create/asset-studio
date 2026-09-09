@@ -1,6 +1,6 @@
 ---
 name: threejs-asset-forge
-description: Build top-tier 3D models in pure Three.js code — the disciplined img2threejs-style pipeline (inventory → blockout → staged passes with screenshot gates) plus the full geometry/surface trick arsenal (CSG, extrude/lathe, coherent-noise displacement, triplanar, canvas textures, merged-until-destroyed). Use when creating any 3D asset in code from a reference image or description.
+description: "Build a game-ready three.js asset in code: a lit studio, a camera that frames it, and renders to judge it by. Use for procedural props, creatures and set pieces that must ship as JavaScript rather than as a model file."
 category: studio-game
 disable-model-invocation: true
 metadata:

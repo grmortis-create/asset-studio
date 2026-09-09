@@ -1,6 +1,6 @@
 ---
 name: stoneforge
-description: Build weathered, textureless, ONE-draw-call hard-surface 3D assets in pure Three.js code (r150+) — stone, brick, rock, concrete, metal, wood/bark. Parametric block-kit merged to one mesh, UV-free 3D-noise PBR, edge wear, derivative bump, and a shader "overgrowth" layer (moss/snow/rust/sand/lichen — zero extra triangles). Ships stoneforge.js + runnable demo. Use for walls, ruins, castles, dungeons, temples, pillars, columns, arches, bridges, aqueducts, cobblestone, stairs, gravestones, plinths, wells, boulders, cliffs, rubble, girders, containers, crates, beams.
+description: "Build weathered, textureless, ONE-draw-call hard-surface 3D assets in three.js - stone, rock, ruins, masonry, cliffs, statues. Vertex colours and merged geometry, no texture files."
 category: studio-game
 disable-model-invocation: true
 metadata:

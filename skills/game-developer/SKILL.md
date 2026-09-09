@@ -1,6 +1,6 @@
 ---
 name: game-developer
-description: "Use when building game systems, implementing Unity/Unreal Engine features, or optimizing game performance. Invoke to implement ECS architecture, configure physics systems and colliders, set up multiplayer networking with lag compensation, optimize frame rates to 60+ FPS targets, develop shaders, or apply game design patterns such as object pooling and state machines. Trigger keywords: Unity, Unreal Engine, game development, ECS architecture, game physics, multiplayer networking, game optimization, shader programming, game AI."
+description: "Use when building game systems - movement, combat, AI, state machines, save data, spawning, physics, input, camera. Covers Unity, Unreal and web engines, and the loops and patterns that are the same in all of them."
 license: MIT
 metadata:
   author: https://github.com/Jeffallan
