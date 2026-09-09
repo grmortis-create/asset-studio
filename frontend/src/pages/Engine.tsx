@@ -603,7 +603,14 @@ export default function Engine() {
         kind: asset ? "asset" : "file", code: editFile.code, path: editFile.path, project: proj,
         label: asset ? asset.name : editFile.path.replace(/\\/g, "/").split("/").pop() || editFile.path,
         devUrl: owner?.dev_url || detail?.dev_url || "", moduleUrls: urls,
-        engine: pcProject ? "playcanvas" : "three",
+        // A MODEL IS NEITHER ENGINE'S. `loadGLB` returns a three object, and in a PlayCanvas
+        // project this said "playcanvas" for it too - so the editor built it in a hidden
+        // PlayCanvas studio, which cannot run loadGLB at all and cannot hold what it returns.
+        // Every .glb in every PlayCanvas game opened to an empty grid because of this one word.
+        // A file is a file: it loads into the editor's own viewport whatever the game is built
+        // with, and shares nothing with the game by doing so.
+        engine: (asset && (asset.model || asset.type === "model")) ? "three"
+          : pcProject ? "playcanvas" : "three",
         assetRoot, bases: basesFor(assetRoot),
         assetKey: asset ? (asset.key || asset.export || asset.name) : "",
       };

@@ -1912,6 +1912,12 @@ const SNAP_JS_PC = (path: string, studio: string, at: string) => `(async () => {
 
 /** Is this asset PlayCanvas? By the project it lives in, or by what the code plainly calls. */
 function isPcSource(source: EditorSource): boolean {
+  // A MODEL OPEN IS NEVER PLAYCANVAS. `loadGLB` is the Studio's own name — it appears only in a
+  // snippet the Studio itself wrote for a .glb — and what it returns is a three object. Built in
+  // the hidden PlayCanvas studio it cannot even be called, so every model in every PlayCanvas
+  // game opened to an empty grid. Checked before the engine field, because that field describes
+  // the GAME and a file belongs to no engine.
+  if (/loadGLB\s*\(/.test(source.code || "")) return false;
   if (source.engine === "playcanvas") return true;
   return /\bpc\.(create[A-Z]\w*|Entity|StandardMaterial|MeshInstance|Application|Color)\b/.test(source.code);
 }

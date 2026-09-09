@@ -880,13 +880,15 @@ export class EditWorld {
   }
 
   /** Build from a module the project owns, rather than from a recorded snippet. */
-  async runFile(build: (T: any, p: Record<string, any>) => Promise<any>, params: Record<string, any>):
+  async runFile(build: (T: any, p: Record<string, any>, ctx?: any) => Promise<any>, params: Record<string, any>):
     Promise<{ error: string; ms: number }> {
     for (const c of this.subject.children.slice()) drop(this.subject, c);
     const t0 = performance.now();
     this.beforeBuild();
     try {
-      const out = await build(this.T, params);
+      // The SAME context the blob wrapper destructures, so a script says the same things
+      // whichever way the editor happens to run it.
+      const out = await build(this.T, params, this.ctx(params));
       for (const o of Array.isArray(out) ? out : [out]) if (o?.isObject3D) this.subject.add(o);
       this.afterBuild(out);
       return { error: "", ms: performance.now() - t0 };

@@ -99,7 +99,7 @@ export function wrapForgeScript(code: string, threeUrl: string): string {
   return [
     "import * as __three from " + JSON.stringify(absolute(threeUrl)) + ";",
     "export const manifest = { forgeScript: true };",
-    "export async function build(THREE, params) {",
+    "export async function build(THREE, params, __c) {",
     // The caller tries several signatures, so THREE may arrive as the params object, as the
     // PlayCanvas module, or not at all. Anything that cannot make a Group is not three.
     "  if (!THREE || typeof THREE.Group !== 'function') THREE = __three;",
@@ -115,6 +115,22 @@ export function wrapForgeScript(code: string, threeUrl: string): string {
     "  const engine = 'three', pc = null, app = null, device = null;",
     "  const renderer = null, scene = null, camera = null, root = group;",
     "  const forge = { add, clear, log, params, group, root, THREE, engine };",
+    // THE OTHER FIVE. `world.run` destructures these into every snippet it runs, and the snippet
+    // the Studio writes for a model is `await loadGLB(url)` — so leaving them out made the app's
+    // own generated code throw `loadGLB is not defined` the moment it came in by this path
+    // instead of the other. They arrive on the context the editor passes; outside the editor
+    // there is no context, and a name that cannot work says WHICH name and why rather than
+    // failing as a ReferenceError that explains nothing.
+    "  const __rawc = __c, __argn = arguments.length;",
+    "  __c = __c || {};",
+    "  const __need = (n) => async () => {",
+    "    throw new Error(n + '() needs the editor. It was given: ' + (__c && typeof __c === 'object' ? (Object.keys(__c).join(',') || 'an empty object') + ' [args=' + __argn + ' raw=' + (typeof __rawc) + ']' : String(typeof __c)));",
+    "  };",
+    "  const loadGLB = __c.loadGLB || __need('loadGLB');",
+    "  const buildAsset = __c.buildAsset || __need('buildAsset');",
+    "  const buildFrom = __c.buildFrom || __need('buildFrom');",
+    "  const importProject = __c.importProject || ((p) => import(/* @vite-ignore */ p));",
+    "  const toObject = __c.toObject || ((v) => ({ object: (v && v.isObject3D) ? v : null }));",
     "  await (async () => {",
     code,
     "  })();",
@@ -174,23 +190,28 @@ export async function loadFileAsset(code: string, threeUrl: string, resolveRel: 
 
   const specs = specsFromManifest(mod.manifest);
   const tried: string[] = [];
-  const build = async (THREE: any, params: Record<string, ParamValue>) => {
+  const build = async (THREE: any, params: Record<string, ParamValue>, ctx?: any) => {
     // The three signatures an asset in this library actually uses, in the order a person would
     // guess. The first that returns an object wins; a thrown TypeError is a wrong guess, not a
     // broken asset, so it moves on rather than being reported.
     // A PlayCanvas asset needs the app as well as the module: a mesh cannot exist without a
     // graphics device. So its shapes lead with (pc, app, params), the mirror of (THREE, params).
+    //
+    // THE RUN CONTEXT GOES ON THE END OF EVERY SHAPE. The wrapper reads `loadGLB`, `buildAsset`
+    // and the rest off it, and every shape here was written before there was one to pass — so the
+    // Studio's own generated snippet for a model reached the wrapper with `__c` undefined and
+    // refused itself. A builder that does not want it is unaffected: an extra argument is free.
     const calls: Array<[string, () => any]> = pc
       ? [
-        ["(pc, app, params)", () => fn(pc.pc, pc.app, params)],
-        ["(pc, params)", () => fn(pc.pc, params)],
-        ["(params)", () => fn(params)],
-        ["()", () => fn()],
+        ["(pc, app, params)", () => fn(pc.pc, pc.app, params, ctx)],
+        ["(pc, params)", () => fn(pc.pc, params, ctx)],
+        ["(params)", () => fn(params, ctx)],
+        ["()", () => fn(undefined, undefined, ctx)],
       ]
       : [
-        ["(THREE, params)", () => fn(THREE, params)],
-        ["(params)", () => fn(params)],
-        ["()", () => fn()],
+        ["(THREE, params)", () => fn(THREE, params, ctx)],
+        ["(params)", () => fn(params, ctx)],
+        ["()", () => fn(undefined, undefined, ctx)],
       ];
     let lastErr: any = null;
     for (const [shape, call] of calls) {
