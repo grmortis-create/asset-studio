@@ -22,7 +22,7 @@ const FORGE_VIEWS: { key: string; label: string }[] = [
 
 const RESTART = "The backend reads this after its next restart.";
 
-function Row({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
+function Row({ label, hint, children }: { label: string; hint?: string; children?: ReactNode }) {
   return (
     <div className="flex items-start justify-between gap-4 py-1.5 border-b border-line/40 last:border-0">
       <div className="min-w-0">
@@ -65,6 +65,73 @@ function Check({ on, label, disabled, onChange }: { on: boolean; label: string; 
 
 const onOff = (v: boolean) => (v ? "On" : "Off");
 
+/** One capability: what it is, whether it is on, what leaving it on costs, and what stops it. */
+interface Switch {
+  key: string;
+  label: string;
+  on: boolean;
+  why: string;
+  /** Tokens on every turn, when this puts a paragraph in the agent's prompt. 0 = costs nothing. */
+  cost?: number;
+  /** Non-empty when this machine cannot do it — the row says so instead of failing later. */
+  blocked?: string;
+  set: (v: boolean) => void;
+}
+
+/**
+ * WHAT IS ON, IN ONE PLACE.
+ *
+ * The pane used to open on two dropdowns, with the switches scattered three screens down among
+ * the tuning — so the first question anybody has, "is the forge on?", took six sections to
+ * answer. These are the switches themselves, not a summary of them: a summary beside a control
+ * is a second place to be wrong.
+ *
+ * Everything below this section is HOW a capability behaves. This is WHETHER it exists.
+ */
+function Switchboard({ rows }: { rows: Switch[] }) {
+  const on = rows.filter((r) => r.on && !r.blocked).length;
+  const cost = rows.reduce((n, r) => n + (r.on && !r.blocked ? (r.cost || 0) : 0), 0);
+  return (
+    <Section title="What is on"
+      desc="Every capability of the engine, with its own switch. Below this section is how each one behaves; here is whether it exists at all."
+      right={<div className="text-xs text-muted text-right">
+        <div><span className="text-text tabular-nums">{on}</span> of {rows.length} on</div>
+        {cost > 0 && <div className="tabular-nums">~{cost.toLocaleString()} tokens a turn</div>}
+      </div>}>
+      <div className="-mx-1">
+        {rows.map((r) => (
+          <button key={r.key} type="button" disabled={!!r.blocked}
+            onClick={() => r.set(!r.on)}
+            title={r.blocked || (r.on ? "Switch off" : "Switch on")}
+            className={cls("w-full text-left flex items-start gap-3 px-1 py-2 rounded-lg transition-colors",
+              r.blocked ? "opacity-60 cursor-not-allowed" : "hover:bg-panel2/60 cursor-pointer")}>
+            {/* The dot is the answer at a glance: lit means an agent can use this right now. */}
+            <span className={cls("mt-1.5 h-2 w-2 rounded-full shrink-0",
+              r.blocked ? "bg-warn" : r.on ? "bg-ok" : "bg-line")} />
+            <span className="min-w-0 flex-1">
+              <span className="flex items-center gap-2 flex-wrap">
+                <span className={cls("text-sm", !r.on && !r.blocked && "text-muted")}>{r.label}</span>
+                <span className={cls("text-[10px] uppercase tracking-wide tabular-nums",
+                  r.blocked ? "text-warn" : r.on ? "text-ok" : "text-muted/60")}>
+                  {r.blocked ? "unavailable" : r.on ? "on" : "off"}
+                </span>
+                {!!r.cost && !r.blocked && (
+                  <span className="text-[10px] text-muted/60 tabular-nums">~{r.cost} tokens a turn</span>
+                )}
+              </span>
+              <span className="block text-xs text-muted mt-0.5 max-w-2xl">{r.blocked || r.why}</span>
+            </span>
+            <span className={cls("shrink-0 mt-0.5 flex items-center h-5 w-9 rounded-full px-0.5 transition-colors",
+              r.blocked ? "bg-line/50 justify-start" : r.on ? "bg-brand-600 justify-end" : "bg-line justify-start")}>
+              <span className="h-4 w-4 rounded-full bg-white shadow" />
+            </span>
+          </button>
+        ))}
+      </div>
+    </Section>
+  );
+}
+
 export function EnginePane() {
   const [p, setP] = useState<EnginePrefs>(ENGINE_DEFAULTS);
   const [flat, setFlat] = useState<Record<string, any>>({});
@@ -101,8 +168,34 @@ export function EnginePane() {
   };
   const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
+  // EVERY SWITCH IN THE PANE, in the order somebody would ask about them. The token costs are
+  // the measured ones from Planning & review, where the same notes are listed; a capability that
+  // adds nothing to the prompt has no number rather than a zero.
+  const switches: Switch[] = [
+    { key: "cc_live", label: "Live game link", on: flat.cc_live !== false, blocked: liveWhy, cost: 0,
+      why: "Agents question and change the running game — its scene, its console, its frame cost — and the Edit tab mirrors it by name.",
+      set: (v) => setKey("cc_live", v, "Live link " + onOff(v).toLowerCase() + ".") },
+    { key: "cc_forge", label: "The forge", on: flat.cc_forge !== false,
+      why: "Build an asset in code, then look at it and measure it in a lit studio. Off: agents are never told it exists, and the endpoint refuses.",
+      set: (v) => setKey("cc_forge", v, "Forge note " + onOff(v).toLowerCase() + ".") },
+    { key: "cc_ops", label: "Mesh tools", on: flat.cc_ops !== false,
+      why: "The modelling library agents import over HTTP: skin, subsurf, bevel, unwrap, bakes, heat weights, remesh, booleans and check().",
+      set: (v) => setKey("cc_ops", v, "Mesh tools note " + onOff(v).toLowerCase() + ".") },
+    { key: "cc_review", label: "Visual review", on: !!flat.cc_review, blocked: reviewWhy, cost: 687,
+      why: "Contact sheets of the running game on a stepped clock, with findings and metrics, so an effect is judged from the frames it actually has.",
+      set: (v) => setKey("cc_review", v, "Visual review " + onOff(v).toLowerCase() + ".") },
+    { key: "live_sidecar", label: "Apply saved edits when a game opens", on: p.live_sidecar,
+      why: "A project's studio.edits.json, made in the Edit tab, is applied by name to the running game as it opens.",
+      set: (v) => setPref({ live_sidecar: v }, v ? "Saved edits are applied when a game opens." : "Saved edits are not applied at open.", true) },
+    { key: "sweep_browser_windows", label: "Sweep leaked browser windows", on: flat.sweep_browser_windows !== false,
+      why: "A review browser that outlived its backend is closed at boot, rather than holding memory until somebody notices it.",
+      set: (v) => setKey("sweep_browser_windows", v, "Sweep " + onOff(v).toLowerCase() + ".") },
+  ];
+
   return (
     <>
+      <Switchboard rows={switches} />
+
       <Section title="Engine window" desc="The Studio Engine is a window of its own: Asset, Edit and Game tabs over every project.">
         <Row label="Open on" hint="The tab the window shows when it opens. A link from an agent still opens the Edit tab.">
           <Sel value={p.open_tab}
@@ -193,23 +286,13 @@ export function EnginePane() {
       </Section>
 
       <Section title="Live game link" desc="Agents question and change the running game through the shared headless browser; the Edit tab mirrors it by name.">
-        <Row label="Live link" hint={liveWhy || "The same switch as in Planning & review, and the same setting."}>
-          <Check on={flat.cc_live !== false} disabled={!!liveWhy} label={onOff(flat.cc_live !== false)}
-            onChange={(v) => setKey("cc_live", v, "Live link " + onOff(v).toLowerCase() + ".")} />
-        </Row>
-        <Row label="Apply saved edits when a game opens" hint="A project's studio.edits.json, made in the Edit tab, is applied by name to the running game as it opens.">
-          <Check on={p.live_sidecar} label={onOff(p.live_sidecar)}
-            onChange={(v) => setPref({ live_sidecar: v }, v ? "Saved edits are applied when a game opens." : "Saved edits are not applied at open.", true)} />
-        </Row>
+        <Row label="Both switches are at the top of this pane"
+          hint="The live link, and whether a project's saved edits are applied to a game as it opens." />
       </Section>
 
       <Section title="Forge and mesh tools"
         desc="The forge renders asset code in a lit studio and hands back numbers. The mesh tools are the library agents import over HTTP."
         right={<a className="text-xs text-brand inline-flex items-center gap-1 hover:underline" href="/forge-ops.md" target="_blank" rel="noreferrer">the catalogue <ExternalLink size={12} /></a>}>
-        <Row label="Tell agents about the forge" hint="Its own note. Off: agents are never told the forge exists, and the endpoint refuses.">
-          <Check on={flat.cc_forge !== false} label={onOff(flat.cc_forge !== false)}
-            onChange={(v) => setKey("cc_forge", v, "Forge note " + onOff(v).toLowerCase() + ".")} />
-        </Row>
         <Row label="Default quality" hint="Draft is fast; high is for judging craft. A call can still ask for another.">
           <Sel value={p.forge_quality} options={[{ v: "draft", l: "Draft" }, { v: "normal", l: "Normal" }, { v: "high", l: "High" }]}
             onChange={(v) => setPref({ forge_quality: v }, "Forge quality: " + v + ".", true)} />
@@ -223,17 +306,9 @@ export function EnginePane() {
             {FORGE_VIEWS.map((v) => <Check key={v.key} on={p.forge_views.includes(v.key)} label={v.label} onChange={() => toggleView(v.key)} />)}
           </div>
         </Row>
-        <Row label="Tell agents about the mesh tools" hint="skin, subsurf, bevel, unwrap, bakes, heat weights, remesh, booleans and check().">
-          <Check on={flat.cc_ops !== false} label={onOff(flat.cc_ops !== false)}
-            onChange={(v) => setKey("cc_ops", v, "Mesh tools note " + onOff(v).toLowerCase() + ".")} />
-        </Row>
       </Section>
 
       <Section title="Visual review and the headless browser" desc="Contact sheets of the running game, and the one Chrome that the forge, the live link and the review share.">
-        <Row label="Visual review" hint={reviewWhy || "Off by default: the note costs about 700 tokens on every turn."}>
-          <Check on={!!flat.cc_review} disabled={!!reviewWhy} label={onOff(!!flat.cc_review)}
-            onChange={(v) => setKey("cc_review", v, "Visual review " + onOff(v).toLowerCase() + ".")} />
-        </Row>
         {!!flat.cc_review && (
           <Row label="Tell subagents too" hint="About 700 tokens for every agent fanned out.">
             <Check on={!!flat.cc_review_subagents} label={onOff(!!flat.cc_review_subagents)}
@@ -252,10 +327,6 @@ export function EnginePane() {
         <Row label="Close the browser after" hint="A browser nobody has used for this long is closed to free memory. The next call starts it again.">
           <Num value={p.browser_idle_min} min={1} max={1440} step={1} unit="min"
             onChange={(n) => setPref({ browser_idle_min: Math.round(n) }, "The browser closes after " + Math.round(n) + " idle minutes.", true)} />
-        </Row>
-        <Row label="Sweep leaked browser windows" hint="A review browser that outlived its backend is closed at boot.">
-          <Check on={flat.sweep_browser_windows !== false} label={onOff(flat.sweep_browser_windows !== false)}
-            onChange={(v) => setKey("sweep_browser_windows", v, "Sweep " + onOff(v).toLowerCase() + ".")} />
         </Row>
       </Section>
 

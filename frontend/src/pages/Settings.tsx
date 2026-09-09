@@ -22,6 +22,7 @@ import {
   Sparkles,
   SquareTerminal,
   Trash2,
+  Wand2,
   Wrench,
 } from "lucide-react";
 import { api } from "../api/client";
@@ -1663,6 +1664,103 @@ function PlanningPane() {
 
 // A left rail instead of one long scroll: the settings page had nine stacked cards and
 // finding anything meant scrolling past all of them.
+// ---------------------------------------------------------------- skills
+//
+// A skill is a folder under ~/.claude/skills with a SKILL.md in it: instructions Claude loads
+// only when it needs them. Two things about the cost, because they are different and both
+// matter:
+//
+//   * The DESCRIPTION of every installed skill is in context on every turn, whether the skill is
+//     used or not. It is the only thing the model reads when deciding to load one, so it is the
+//     price of the skill EXISTING.
+//   * The BODY costs nothing until the switch below is on. That is what the switch does: it
+//     writes `disable-model-invocation` into the file, so a skill that is off cannot be loaded.
+//
+// A new skill therefore arrives OFF. Nothing installs itself into your prompt.
+
+function SkillsSection() {
+  const [skills, setSkills] = useState<import("../types").Skill[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState("");
+  const [q, setQ] = useState("");
+  const [err, setErr] = useState("");
+
+  const load = () => api.skillsList()
+    .then((r) => { setSkills(r.skills || []); setErr(""); })
+    .catch((e) => setErr(String(e?.message || e)))
+    .finally(() => setLoading(false));
+  useEffect(() => { load(); /* eslint-disable-next-line */ }, []);
+
+  const toggle = async (sk: import("../types").Skill) => {
+    setBusy(sk.id);
+    try {
+      const r = await api.skillToggle(sk.id, !sk.enabled);
+      setSkills((ss) => ss.map((x) => (x.id === sk.id ? { ...x, enabled: r.enabled, state: r.state } : x)));
+    } catch (e: any) { setErr(String(e?.message || e)); } finally { setBusy(""); }
+  };
+
+  const needle = q.trim().toLowerCase();
+  const shown = needle
+    ? skills.filter((s) => (s.name + " " + s.description + " " + (s.category || "")).toLowerCase().includes(needle))
+    : skills;
+  // On first, because "what is switched on" is the question this page answers.
+  const sorted = [...shown].sort((a, b) => (Number(b.enabled) - Number(a.enabled)) || a.name.localeCompare(b.name));
+  const on = skills.filter((s) => s.enabled).length;
+
+  return (
+    <Section title="Skills"
+      desc="Instructions Claude loads only when it needs them. A skill that is off cannot be loaded at all, so it costs nothing but the one line of description below its name."
+      right={<div className="text-xs text-muted text-right">
+        <div><span className="text-text tabular-nums">{on}</span> of {skills.length} on</div>
+        <button className="text-brand hover:underline inline-flex items-center gap-1"
+          onClick={() => { setLoading(true); load(); }}><RefreshCw size={11} /> refresh</button>
+      </div>}>
+      <input className="input w-full text-sm mb-3" value={q} placeholder="filter by name, description or category"
+        onChange={(e) => setQ(e.target.value)} />
+      {err && <div className="text-xs text-danger mb-2">{err}</div>}
+      {loading ? (
+        <div className="text-xs text-muted py-3">loading…</div>
+      ) : sorted.length === 0 ? (
+        <div className="text-xs text-muted/70 py-3">
+          {skills.length === 0
+            ? "No skills installed. They live in ~/.claude/skills/<name>/SKILL.md, and setup.ps1 puts the bundled ones there."
+            : "Nothing matches that."}
+        </div>
+      ) : (
+        <div className="-mx-1">
+          {sorted.map((sk) => (
+            <button key={sk.id} type="button" disabled={busy === sk.id} onClick={() => toggle(sk)}
+              title={sk.enabled ? "Switch off" : "Switch on"}
+              className={cls("w-full text-left flex items-start gap-3 px-1 py-2 rounded-lg transition-colors",
+                busy === sk.id ? "opacity-50" : "hover:bg-panel2/60 cursor-pointer")}>
+              <Wand2 size={13} className={cls("mt-1 shrink-0", sk.enabled ? "text-brand" : "text-muted/50")} />
+              <span className="min-w-0 flex-1">
+                <span className="flex items-center gap-2 flex-wrap">
+                  <span className={cls("text-sm", !sk.enabled && "text-muted")}>{sk.name}</span>
+                  <span className={cls("text-[10px] uppercase tracking-wide",
+                    sk.enabled ? "text-ok" : "text-muted/60")}>{sk.enabled ? "on" : "off"}</span>
+                  {sk.category && <span className="chip text-[9px]">{sk.category}</span>}
+                  <span className="chip text-[9px]">{sk.scope}</span>
+                </span>
+                <span className="block text-xs text-muted mt-0.5 max-w-2xl">{sk.description}</span>
+              </span>
+              <span className={cls("shrink-0 mt-0.5 flex items-center h-5 w-9 rounded-full px-0.5 transition-colors",
+                sk.enabled ? "bg-brand-600 justify-end" : "bg-line justify-start")}>
+                <span className="h-4 w-4 rounded-full bg-white shadow" />
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+      <p className="text-[11px] text-muted/70 mt-3 leading-relaxed">
+        A new skill arrives <span className="text-muted">off</span> — nothing adds itself to your prompt.
+        A change applies to your next message, in every project. The same list is beside your code
+        in the Workspace, behind the wand.
+      </p>
+    </Section>
+  );
+}
+
 const PANES: { id: string; label: string; icon: React.ReactNode; render: () => React.ReactNode }[] = [
   {
     id: "general", label: "General", icon: <SlidersHorizontal size={14} />,
@@ -1675,6 +1773,12 @@ const PANES: { id: string; label: string; icon: React.ReactNode; render: () => R
   {
     id: "plugins", label: "Plugins", icon: <Puzzle size={14} />,
     render: () => <PluginsSection />,
+  },
+  // Beside Plugins, because they are the same kind of thing to a person: something extra that
+  // Claude can use, that you switch on and off.
+  {
+    id: "skills", label: "Skills", icon: <Wand2 size={14} />,
+    render: () => <SkillsSection />,
   },
   {
     id: "generation", label: "Asset engines", icon: <Sparkles size={14} />,
