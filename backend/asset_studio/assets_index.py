@@ -19,8 +19,10 @@ for a short while; the window polls.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
+import struct
 import threading
 import time
 from pathlib import Path
@@ -155,6 +157,25 @@ _ASSET_REF = re.compile(r"\b([A-Za-z_$][\w$]*_(?:glb|gltf))\b")
 _ASSET_LIT = re.compile(r"['\"]([^'\"]+\.(?:glb|gltf))['\"]")
 
 
+# WHICH NODES OF THE FILE AN ENTRY IS. One GLB often holds a character and its four repaints, or
+# three characters: `nodes: ["Labubu_Default", "Labubu_Golden", …]`, the first being the one the
+# game draws, and `parts: [...]` the extras it always shows. Only a list of plain strings counts.
+_ENTRY_LIST = re.compile(r"\b(nodes|parts)\s*:\s*\[([^\[\]]*)\]")
+_STRING = re.compile(r"""['"]([^'"]{1,120})['"]""")
+
+
+def _names_of(entry: str) -> dict:
+    out: dict = {}
+    for key, body in _ENTRY_LIST.findall(entry):
+        if key in out:
+            continue
+        names = _STRING.findall(body)
+        rest = _STRING.sub("", body).replace(",", "").strip()
+        if names and not rest:
+            out[key] = names[:16]
+    return out
+
+
 def _model_of(entry: str, urls: dict, folder: Path, root: Path) -> str:
     """The model file one table entry points at, project-relative, or ''."""
     raw = ""
@@ -169,9 +190,11 @@ def _model_of(entry: str, urls: dict, folder: Path, root: Path) -> str:
     if not raw:
         return ""
     try:
-        p = (folder / raw).resolve() if raw.startswith((".", "..")) else (folder / raw).resolve()
+        # Both sides resolved, for the reason `_deps` gives: a root reached through a short 8.3
+        # name is not a prefix of the long path its files resolve to.
+        p = (folder / raw).resolve()
         if p.is_file():
-            return p.relative_to(root).as_posix()
+            return p.relative_to(root.resolve()).as_posix()
     except Exception:
         pass
     return ""
@@ -318,14 +341,17 @@ def _scan_code(root: Path, p: Path, text: str, items: list[dict]) -> None:
             keyed += 1
             key = km.group(1) if km else ""
             name = nm.group(1) if nm else key
-            items.append({
+            row = {
                 "id": "spec:%s#%s[%s]" % (rel, tname, key or k),
                 "type": "spec", "name": name, "file": rel, "root": owner,
                 "model": _model_of(e, urls, p.parent, root), "path": str(p), "line": line_of(m.start()) + arr.count("\n", 0, arr.find(e)),
                 "export": tname, "table": tname, "key": key, "index": k, "engine": eng, "deps": deps,
                 "subject": _subject(name or key, tname, stem, folder), "tags": [tname.lower()],
                 "size": st.st_size, "mtime": st.st_mtime,
-            })
+            }
+            if row["model"]:
+                row.update(_names_of(e))
+            items.append(row)
             if len(items) >= MAX_ITEMS:
                 return
         if keyed < 2:
@@ -369,6 +395,43 @@ def _scan_code(root: Path, p: Path, text: str, items: list[dict]) -> None:
                 return
 
 
+# WHAT A MODEL FILE HOLDS. A game often ships a clip beside its model — `Labubu_idle.glb` is eleven
+# bones and one animation, with no mesh at all — and a shelf that offered it as a model placed an
+# empty group, which the note then called "placed". The glTF JSON says it for the cost of one small
+# read, so a model row carries its mesh and clip counts, and a file with no mesh is tagged
+# "animation" (or "empty"). Remembered per file by size and time, so a rescan reads nothing again.
+MAX_GLTF_JSON = 16_000_000
+_model_meta_seen: dict[str, tuple[int, float, dict]] = {}
+
+
+def _model_meta(p: Path, st: os.stat_result) -> dict:
+    ext = p.suffix.lower()
+    if ext not in (".glb", ".gltf"):
+        return {}
+    key = str(p)
+    hit = _model_meta_seen.get(key)
+    if hit and hit[0] == st.st_size and hit[1] == st.st_mtime:
+        return hit[2]
+    meta: dict = {}
+    try:
+        doc = None
+        with open(p, "rb") as f:
+            if ext == ".glb":
+                head = f.read(20)
+                if len(head) == 20 and head[:4] == b"glTF":
+                    n, kind = struct.unpack_from("<II", head, 12)
+                    if kind == 0x4E4F534A and 0 < n <= MAX_GLTF_JSON:
+                        doc = json.loads(f.read(n))
+            elif st.st_size <= MAX_GLTF_JSON:
+                doc = json.loads(f.read())
+        if isinstance(doc, dict):
+            meta = {"meshes": len(doc.get("meshes") or []), "anims": len(doc.get("animations") or [])}
+    except (OSError, ValueError, struct.error):
+        meta = {}
+    _model_meta_seen[key] = (st.st_size, st.st_mtime, meta)
+    return meta
+
+
 def _media_type(rel: str, stem: str, ext: str) -> str:
     if ext in MODEL_EXT:
         return "model"
@@ -402,7 +465,11 @@ def scan(project: str) -> dict:
     media: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root):
         rel_depth = len(Path(dirpath).relative_to(root).parts)
-        dirnames[:] = sorted(d for d in dirnames if not _skip_dir(d)) if rel_depth < MAX_DEPTH else []
+        dirnames[:] = sorted(d for d in dirnames if not _skip_dir(d)
+                             # The Studio's own new-game templates: two builders each, which are not
+                             # this project's assets. By path, because a game's "templates" can be real.
+                             and not (d.lower() == "new_game" and Path(dirpath).name.lower() == "templates")
+                             ) if rel_depth < MAX_DEPTH else []
         for fn in sorted(filenames):
             files_seen += 1
             if files_seen > MAX_FILES:
@@ -456,7 +523,7 @@ def scan(project: str) -> dict:
             st = p.stat()
         except OSError:
             continue
-        items.append({
+        row = {
             "id": kind + ":" + rel,
             "type": kind,
             "name": p.stem, "file": rel, "root": _owner(root, p), "path": str(p), "line": 0,
@@ -464,7 +531,14 @@ def scan(project: str) -> dict:
             "index": -1, "engine": "", "subject": _subject(p.stem, " ".join(Path(rel).parts[:-1])),
             "tags": [p.suffix.lower().lstrip(".")],
             "size": st.st_size, "mtime": st.st_mtime,
-        })
+        }
+        if kind == "model":
+            meta = _model_meta(p, st)
+            if meta:
+                row.update(meta)
+                if not meta["meshes"]:
+                    row["tags"].append("animation" if meta["anims"] else "empty")
+        items.append(row)
     for it in items:
         if it["type"] in ("code", "spec"):
             counts[it["type"]] = counts.get(it["type"], 0) + 1
@@ -526,9 +600,11 @@ def list_assets(project: str, type: str = "", subject: str = "", q: str = "", fr
     if subject and subject != "all":
         rows = [r for r in rows if r["subject"] == subject]
     # Specs and code first (they are what a person is usually after), then models, then images;
-    # within a kind, by folder and name.
+    # within a kind, by folder and name — and a model file with no mesh in it after the ones that
+    # have one, because it places nothing you can see.
     order = {"spec": 0, "code": 1, "model": 2, "texture": 3, "audio": 4, "image": 5}
-    rows.sort(key=lambda r: (order.get(r["type"], 9), r["file"].lower(), r.get("index", 0), r["name"].lower()))
+    rows.sort(key=lambda r: (order.get(r["type"], 9), r.get("meshes") == 0, r["file"].lower(),
+                             r.get("index", 0), r["name"].lower()))
     return {"ok": True, "project": res["project"], "total": len(rows), "items": rows[:MAX_ITEMS],
             "by_type": by_type, "by_subject": by_subject, "files_seen": res["files_seen"],
             # Which games this workspace holds, so the window can offer the switch at all.

@@ -95,6 +95,9 @@ class ThumbsBody(BaseModel):
     a model or a picture is already a picture."""
     ids: list = []
     size: int = 288
+    """Most to look at in one call. The body used to have no such field, so the default of 120
+    inside `thumbs` silently discarded everything past the 120th id."""
+    limit: int = 120
 
 
 @router.post("/thumbs")
@@ -106,18 +109,19 @@ def thumbs(body: ThumbsBody):
     invalidates its own picture and nothing else has to.
     """
     from .. import live
-    return live.thumbs(body.project, body.ids, body.size)
+    return live.thumbs(body.project, body.ids, body.size, limit=body.limit)
 
 
 @router.get("/loader")
-def loader(project: str, name: str = "GLTFLoader.js"):
+def loader(project: str, name: str = "GLTFLoader.js", three: str = ""):
     """A glTF loader that shares the project's own three.
 
     Not the project's copy: most of these games never install three as a package — they vendor one
     file — so there are no examples beside it to load. This is the Studio's copy, rewritten to
     import the project's three, which is the only part that has to match.
     """
-    got = engine.loader_source(project, name)
+    # `three`: the module URL the viewport actually loaded. See `engine.loader_source`.
+    got = engine.loader_source(project, name, three)
     if not got:
         return PlainTextResponse("no such loader", status_code=404)
     text, media = got
@@ -145,6 +149,45 @@ def model(project: str, file: str = "", path: str = ""):
                         headers={"x-studio-decoded": "1" if got.get("decoded") else "0"})
 
 
+@router.get("/source")
+def source(project: str = "", path: str = ""):
+    """One of the project's own JavaScript files, as a module the page can import.
+
+    THE LAST RESORT, AND THE ONLY ONE FOR A FILE OUTSIDE EVERY GAME. A dev server mounts one root
+    and answers its SPA fallback for everything else - measured: a builder beside the games came
+    back `200 text/html` from both dev servers and `403` from Vite's own `/@fs/`, which is Vite
+    behaving correctly. Nothing but the Studio can serve it, and the Studio already knows which
+    directory the project is.
+
+    Confined to the project root, and to files that really are JavaScript. TypeScript is refused
+    in words rather than served as broken JavaScript: transpiling is a dev server's job and
+    pretending otherwise produces a syntax error a hundred lines in.
+    """
+    p = Path(path)
+    root = Path(project) if project else None
+    if not path or not p.is_file():
+        return PlainTextResponse("no such file", status_code=404)
+    try:
+        p = p.resolve()
+        if root:
+            root = root.resolve()
+            p.relative_to(root)
+    except (OSError, ValueError):
+        return PlainTextResponse("that file is not inside this project", status_code=403)
+    ext = p.suffix.lower()
+    if ext in (".ts", ".tsx", ".jsx"):
+        return PlainTextResponse(
+            "the Studio serves files, it does not transpile them. %s needs the game's own dev "
+            "server, which strips the types on the way out." % p.name, status_code=415)
+    if ext not in (".js", ".mjs"):
+        return PlainTextResponse("not a JavaScript module: %s" % p.name, status_code=415)
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError as ex:
+        return PlainTextResponse("could not read it: %s" % ex, status_code=404)
+    return PlainTextResponse(text, media_type="text/javascript")
+
+
 @router.get("/module")
 def module(project: str, engine_kind: str = "", file: str = ""):
     """The project's own engine build, so the window renders with what the game renders with.
@@ -160,3 +203,18 @@ def module(project: str, engine_kind: str = "", file: str = ""):
             "no three.js or PlayCanvas build found for this project", status_code=404)
     text, media = got
     return PlainTextResponse(text, media_type=media)
+
+
+@router.get("/asset-sheet")
+def asset_sheet(project: str, root: str = "", type: str = "", q: str = "", ids: str = "",
+                limit: int = 24, size: int = 192, fresh: bool = False):
+    """The project's assets as ONE labelled, numbered grid PNG, instead of one image each.
+
+    Same selection as /assets (`root` one game of a workspace, `type`, `q`) or exact `ids`
+    (comma-separated). Missing thumbnails are rendered through /thumbs's own renderer and cache;
+    an asset that could not be drawn is a tile that says why. The answer maps every tile to its
+    asset: `cells: [{n, id, name, file, row, col, ok, reason?}]`. Like /thumbs, and unlike the rest
+    of this router, this may open the project's page in the headless browser to draw.
+    """
+    from .. import asset_sheet as _asset_sheet
+    return _asset_sheet.sheet(project, root, type, q, ids, limit, size, fresh)

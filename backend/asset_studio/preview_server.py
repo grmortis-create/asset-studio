@@ -30,6 +30,41 @@ class _QuietHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *_a):   # silence per-request stderr spam
         pass
 
+    def log_request(self, code="-", size="-"):
+        # EVERY REQUEST IS USE. `last` moved only when serve_dir() was called, so a page that stayed
+        # open and kept fetching - the forge bench an agent works on for an hour - lost its server
+        # 30 minutes after it was STARTED, and the next call built on a dead origin.
+        _touch(getattr(self, "directory", ""))
+
+
+def _touch(folder: str) -> None:
+    rec = _servers.get(str(folder or ""))
+    if rec is not None:
+        rec["last"] = time.time()
+
+
+def _reap_once(now: float | None = None) -> int:
+    """Stop every server unused for `_REAP_IDLE`; how many were stopped."""
+    now = time.time() if now is None else now
+    stopped = 0
+    with _lock:
+        for folder, rec in list(_servers.items()):
+            if now - rec["last"] > _REAP_IDLE:
+                try:
+                    rec["httpd"].shutdown()
+                except Exception:
+                    pass
+                # AND CLOSE THE SOCKET. shutdown() only ends the serve loop: the socket went on
+                # listening, so a request sat in the backlog and waited forever - a 45 s hang in
+                # the forge. A closed port refuses the connect (Windows takes 2 s to say so).
+                try:
+                    rec["httpd"].server_close()
+                except Exception:
+                    pass
+                _servers.pop(folder, None)
+                stopped += 1
+    return stopped
+
 
 def _ensure_reaper() -> None:
     global _reaper
@@ -39,15 +74,7 @@ def _ensure_reaper() -> None:
     def loop() -> None:
         while True:
             time.sleep(60)
-            now = time.time()
-            with _lock:
-                for folder, rec in list(_servers.items()):
-                    if now - rec["last"] > _REAP_IDLE:
-                        try:
-                            rec["httpd"].shutdown()
-                        except Exception:
-                            pass
-                        _servers.pop(folder, None)
+            _reap_once()
 
     _reaper = threading.Thread(target=loop, name="preview-reaper", daemon=True)
     _reaper.start()

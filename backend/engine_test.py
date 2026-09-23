@@ -101,7 +101,11 @@ try:
     pr = engine.projects(fresh=True)
     check("the project list comes back", pr.get("ok") is True, pr.get("error"))
     games = [p for p in pr["projects"] if p["game"]]
-    check("some of them are games", len(games) >= 1, len(games))
+    if not games:
+        # A new PC has no projects yet: that says something about the desk, not the engine.
+        skipped("some of them are games", "no game projects on this PC yet")
+    else:
+        check("some of them are games", len(games) >= 1, len(games))
     # The commonest layout here: the repo holds the game in a subfolder beside its tools.
     subs = [p for p in games if p["sub"]]
     check("a game in a subfolder is found where it actually lives",
@@ -286,6 +290,47 @@ try:
 finally:
     shutil.rmtree(_proj, ignore_errors=True)
 
+print("\nWhat a model file holds, and which of its nodes an entry is")
+# rot-rush ships a clip beside every model — `Labubu_idle.glb`, eleven bones and one animation —
+# and the Add panel placed one as an empty group it called "placed". And one GLB holds a
+# character and its repaints, so a table entry names the node the game draws.
+import json as _json
+import struct as _struct
+
+
+def _glb(doc: dict) -> bytes:
+    body = _json.dumps(doc).encode()
+    body += b" " * (-len(body) % 4)
+    return b"glTF" + _struct.pack("<II", 2, 20 + len(body)) + _struct.pack("<II", len(body), 0x4E4F534A) + body
+
+
+_m = Path(_tf.mkdtemp(prefix="engine-models-"))
+try:
+    (_m / "src").mkdir()
+    (_m / "assets" / "brainrots").mkdir(parents=True)
+    (_m / "assets" / "brainrots" / "body.glb").write_bytes(_glb({"asset": {"version": "2.0"}, "meshes": [{"primitives": [{"attributes": {}}]}]}))
+    (_m / "assets" / "brainrots" / "body_idle.glb").write_bytes(_glb({"asset": {"version": "2.0"}, "animations": [{"channels": [], "samplers": []}]}))
+    (_m / "assets" / "brainrots" / "broken.glb").write_bytes(b"glTF" + b"\0" * 32)
+    (_m / "src" / "roster.ts").write_text("""
+export const ROSTER = [
+  { key: "Alpha", name: "Alpha", model: '../assets/brainrots/body.glb', nodes: ["Alpha", "Alpha_Rare"], parts: ["Crown"] },
+  { key: "Beta", name: "Beta", model: '../assets/brainrots/body.glb', nodes: ["Beta.001"], parts: [{ x: 1 }] },
+];
+""", encoding="utf-8")
+    mods = _ai.list_assets(str(_m), type="model", fresh=True)["items"]
+    by = {a["name"]: a for a in mods}
+    check("a model file says how many meshes it has", by["body"].get("meshes") == 1 and by["body"].get("anims") == 0, by["body"])
+    check("a clip file says it has none, and is tagged", by["body_idle"].get("meshes") == 0 and "animation" in by["body_idle"]["tags"], by["body_idle"])
+    check("a file with meshes comes before one without", [a["name"] for a in mods].index("body") < [a["name"] for a in mods].index("body_idle"), [a["name"] for a in mods])
+    check("a file that cannot be read is listed, and claims nothing", "meshes" not in by["broken"] and "animation" not in by["broken"]["tags"], by["broken"])
+    specs = {a["name"]: a for a in _ai.list_assets(str(_m), type="spec")["items"]}
+    check("an entry names its nodes, the drawn one first", specs["Alpha"].get("nodes") == ["Alpha", "Alpha_Rare"], specs["Alpha"])
+    check("and the parts it always shows", specs["Alpha"].get("parts") == ["Crown"], specs["Alpha"])
+    check("a node name is kept as the game wrote it", specs["Beta"].get("nodes") == ["Beta.001"], specs["Beta"])
+    check("a list of objects is not a list of names", "parts" not in specs["Beta"], specs["Beta"])
+finally:
+    shutil.rmtree(_m, ignore_errors=True)
+
 print("\nThe index, on a game shaped like the ones it used to get wrong")
 # A classic game: script files wrapped in an IIFE, tables hung off one namespace object, a folder
 # of sprites, and a backup folder whose name starts with an underscore — which sorts first, and
@@ -411,6 +456,33 @@ try:
           "instantiateRenderEntity" in _js and "GLTFLoader" in _js)
 finally:
     shutil.rmtree(_w, ignore_errors=True)
+
+# ---------------------------------------------------------------- one three, by URL
+#
+# The viewport takes the first three that loads; the loader used to pick by a rule of its own.
+# On the Ballerina GLB those were r160 and r183, the r160 renderer threw on r183 materials every
+# frame, and the viewport was blank under a full outliner. Now the loader is handed the URL the
+# viewport imported, and that URL wins.
+print("\nThe loader binds to the three the VIEWPORT loaded")
+_own = "/vendor/three/three.module.js"
+_s, _ = engine.loader_source("C:/nowhere-at-all", "GLTFLoader.js", three=_own)
+check("from 'three' becomes the URL it was handed", ("'%s'" % _own) in _s or ('"%s"' % _own) in _s)
+check("...and no bare 'three' is left", "from 'three'" not in _s and 'from "three"' not in _s)
+check("...and the loader's own helpers carry the same three",
+      "&three=%2Fvendor%2Fthree%2Fthree.module.js" in _s, "the helpers would bind by the old rule")
+_ep = "/api/engine/module?project=C%3A%5CDino%20Smash&engine_kind=three"
+_s, _ = engine.loader_source("C:/nowhere-at-all", "GLTFLoader.js", three=_ep)
+check("this backend's module endpoint is accepted", ("'%s'" % _ep) in _s)
+_dev = "http://127.0.0.1:5179/node_modules/three/build/three.module.js"
+_s, _ = engine.loader_source("C:/nowhere-at-all", "GLTFLoader.js", three=_dev)
+check("a loopback dev server is accepted whole", ("'%s'" % _dev) in _s)
+for _bad in ("https://cdn.example/three.module.js", "//evil.example/three.js", "javascript:alert(1)",
+             "/vendor/three/three.module.js'; import('x", "/etc/passwd", "/api/engine/module?x=1 y"):
+    _s, _ = engine.loader_source("C:/nowhere-at-all", "GLTFLoader.js", three=_bad)
+    check("refused, falls back to the old rule: %r" % _bad[:34],
+          _bad not in _s and engine.STUDIO_THREE in _s and "&three=" not in _s)
+_s, _ = engine.loader_source("C:/nowhere-at-all", "GLTFLoader.js")
+check("nothing given: the old rule, unchanged", engine.STUDIO_THREE in _s and "&three=" not in _s)
 
 print("\n  %d passed, %d failed, %d skipped" % (ok, fail, skip))
 sys.exit(1 if fail else 0)

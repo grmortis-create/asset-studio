@@ -29,6 +29,11 @@ FORGE = r"""
 if (window.__forge) return;
 
 var F = {};
+/* WHICH SCRIPT THIS IS. A tab outlives a backend restart, and `if (window.__forge) return` above
+   kept the OLD script in it for good — so a function added to this file was simply missing from
+   the page that needed it, and the call that wanted it failed. The backend compares this number
+   and replaces a stale script before it builds. */
+F.version = __FORGE_VERSION__;
 try { Object.defineProperty(window, '__forge', { value: F, configurable: true, writable: true }); }
 catch (e) { window.__forge = F; }
 
@@ -71,13 +76,22 @@ F.engineUrls = function (want) {
 var loadEngine = async function (want) {
   var urls = F.engineUrls(want);
   for (var i = 0; i < urls.length; i++) {
-    try {
-      var m = await import(/* @vite-ignore */ urls[i]);
-      var k = kindOf(m) || kindOf(m.default || {});
-      if (k && (!want || k === want)) {
-        return { mod: kindOf(m) ? m : m.default, kind: k, url: urls[i] };
-      }
-    } catch (e) { /* next candidate */ }
+    /* A page remembers a failed import for as long as it lives: the same URL rejects at once,
+       even after the file is there. Measured: a forge that ran before the engine could be served
+       left every later forge on that tab with "no engine", while the same URL with a query loaded.
+       So a failure gets one more try under a fresh query, which is a fresh fetch. The record keeps
+       the plain URL, because a new page has nothing remembered. */
+    var tries = [urls[i], urls[i] + (urls[i].indexOf('?') < 0 ? '?' : '&') + 'forge=' + Date.now()];
+    for (var t = 0; t < tries.length; t++) {
+      try {
+        var m = await import(/* @vite-ignore */ tries[t]);
+        var k = kindOf(m) || kindOf(m.default || {});
+        if (k && (!want || k === want)) {
+          return { mod: kindOf(m) ? m : m.default, kind: k, url: urls[i] };
+        }
+        break;          /* it loaded and it is not the engine: a second copy will not be either */
+      } catch (e) { /* the fresh query, then the next candidate */ }
+    }
   }
   return null;
 };
@@ -143,6 +157,10 @@ var buildThree = function (T, canvas, opts) {
     renderer.outputColorSpace = T.SRGBColorSpace;
   }
   var scene = new T.Scene();
+  /* The Studio's bench, not the game's: the live shim leaves a scene with this mark out of the game's
+     scene list, or it became the root the saved edits were applied to and keyed from. */
+  scene.name = '__studio-forge';
+  scene.userData.__studioForge = true;
   /* From the STRING, not from linear floats. three's colour management reads a hex or CSS string
      as sRGB and converts it to linear itself; handing it 0..1 components skips that step, so the
      output encoding then lightened it — `#1a1e26` was drawn as mid-grey. */
@@ -156,11 +174,13 @@ var buildThree = function (T, canvas, opts) {
   var rim = new T.DirectionalLight(0xffe6c0, 1.6); rim.position.set(-2, 3, -5);
   var amb = new T.HemisphereLight(0xa8c4ff, 0x40332a, 0.7);
   scene.add(key); scene.add(fill); scene.add(rim); scene.add(amb);
+  var envTex = null;
   try {
     var pm = new T.PMREMGenerator(renderer);
     var eq = new T.CanvasTexture(envCanvas());
     eq.mapping = T.EquirectangularReflectionMapping;
-    scene.environment = pm.fromEquirectangular(eq).texture;
+    envTex = pm.fromEquirectangular(eq).texture;
+    scene.environment = envTex;
     eq.dispose();
     pm.dispose();
   } catch (e) { /* an old three without PMREM still gets the three-point rig */ }
@@ -173,7 +193,11 @@ var buildThree = function (T, canvas, opts) {
     scene.add(ground);
   }
   return { kind: 'three', T: T, renderer: renderer, scene: scene, camera: camera,
-           root: root, ground: ground, canvas: canvas };
+           cameraP: camera, root: root, ground: ground, canvas: canvas, envTex: envTex,
+           /* Held so the rig can change per call instead of being fixed for the life of the page:
+              a bench that cannot put its ambient floor near zero cannot judge black cloth. */
+           lights: { key: key, fill: fill, rim: rim, amb: amb },
+           base: { key: 2.6, fill: 0.9, rim: 1.6, amb: 0.7 } };
 };
 
 var buildPc = function (pc, canvas, opts) {
@@ -196,9 +220,9 @@ var buildPc = function (pc, canvas, opts) {
     app.root.addChild(e);
     return e;
   };
-  mkLight('key', new pc.Color(1, 0.98, 0.94), 1.9, [-42, 38, 0]);
-  mkLight('fill', new pc.Color(0.74, 0.82, 1), 0.7, [-14, -60, 0]);
-  mkLight('rim', new pc.Color(1, 0.9, 0.75), 1.4, [-18, 190, 0]);
+  var lKey = mkLight('key', new pc.Color(1, 0.98, 0.94), 1.9, [-42, 38, 0]);
+  var lFill = mkLight('fill', new pc.Color(0.74, 0.82, 1), 0.7, [-14, -60, 0]);
+  var lRim = mkLight('rim', new pc.Color(1, 0.9, 0.75), 1.4, [-18, 190, 0]);
   try {
     var tex = new pc.Texture(app.graphicsDevice, {
       name: 'forge-env', width: 256, height: 128, format: pc.PIXELFORMAT_RGBA8,
@@ -239,7 +263,9 @@ var buildPc = function (pc, canvas, opts) {
   /* Never app.start(): that begins a second animation loop beside the game's. The forge steps
      itself, one frame per view, so an idle forge costs nothing at all. */
   return { kind: 'playcanvas', pc: pc, app: app, camera: cam, root: root, ground: ground,
-           canvas: canvas };
+           canvas: canvas, envAtlas: app.scene.envAtlas || null,
+           lights: { key: lKey, fill: lFill, rim: lRim },
+           base: { key: 1.9, fill: 0.7, rim: 1.4, amb: [0.22, 0.25, 0.30] } };
 };
 
 F.ensure = async function (opts) {
@@ -248,7 +274,9 @@ F.ensure = async function (opts) {
   var h = Math.max(64, Math.min(2048, opts.height || 480));
   var want = opts.engine || '';
   if (S && S.canvas && (S.canvas.width !== w || S.canvas.height !== h)) F.dispose();
-  if (S && (!want || S.kind === want)) return { ok: true, engine: S.kind, reused: true };
+  if (S && (!want || S.kind === want)) {
+    return { ok: true, engine: S.kind, reused: true, look: F.studio(opts) };
+  }
   if (S) F.dispose();
   var got = await loadEngine(want);
   if (!got) {
@@ -262,6 +290,7 @@ F.ensure = async function (opts) {
   S = got.kind === 'three' ? buildThree(got.mod, canvas, o) : buildPc(got.mod, canvas, o);
   S.opts = o;
   S.engineUrl = got.url;
+  F.studio(opts);
   /* Sample the empty studio once. This is the only moment the backdrop is guaranteed to be the
      only thing on screen, and every later "is the subject clipped" check measures against it. */
   try {
@@ -274,7 +303,7 @@ F.ensure = async function (opts) {
     S.bgPixel = [px[0], px[1], px[2]];
   } catch (e) {}
   return { ok: true, engine: S.kind, engine_url: String(got.url).split('/').pop(), reused: false,
-           backdrop: S.bgPixel || null };
+           backdrop: S.bgPixel || null, look: S.look || null };
 };
 
 F.clear = function () {
@@ -294,7 +323,12 @@ F.clear = function () {
 
 F.dispose = function () {
   try {
-    if (S && S.kind === 'three' && S.renderer) S.renderer.dispose();
+    if (S && S.kind === 'three' && S.renderer) {
+      S.renderer.dispose();
+      /* Free the GL context now. dispose() releases buffers, but the context lives until the
+         canvas is collected, and Chrome keeps only about 16 before it drops the oldest. */
+      try { S.renderer.forceContextLoss(); } catch (e2) {}
+    }
     if (S && S.kind === 'playcanvas' && S.app) S.app.destroy();
   } catch (e) {}
   var host = document.getElementById('__forge_host');
@@ -554,6 +588,161 @@ var boxPx = function (r) {
   return pxBox(c, [r.hi[0] - r.lo[0], r.hi[1] - r.lo[1], r.hi[2] - r.lo[2]]);
 };
 
+/* ------------------------------------------------------------------- detail
+   WHERE ONE PART SITS ON SCREEN, in the camera that is set right now, as 0..1 of the frame.
+   `where()` groups meshes by their OWN name, so a container -- `head`, holding the block, the face
+   and the hair -- has no row there at all. This takes exactly what `focus` takes: every match of
+   the name, and everything under each match. */
+F.boxOf = function (q) {
+  if (!S || S.flat || !S.canvas) return null;
+  var only = pick(q);
+  if (!only.length) return null;
+  var b = bounds(only);
+  if (!b) return null;
+  var W = S.canvas.width || 1, H = S.canvas.height || 1;
+  var lo = null, hi = null;
+  for (var i = 0; i < 8; i++) {
+    var pt = toPx(b.c[0] + (i & 1 ? 0.5 : -0.5) * b.size[0],
+                  b.c[1] + (i & 2 ? 0.5 : -0.5) * b.size[1],
+                  b.c[2] + (i & 4 ? 0.5 : -0.5) * b.size[2]);
+    if (!pt) continue;
+    if (!lo) { lo = [pt[0], pt[1]]; hi = [pt[0], pt[1]]; continue; }
+    lo[0] = Math.min(lo[0], pt[0]); lo[1] = Math.min(lo[1], pt[1]);
+    hi[0] = Math.max(hi[0], pt[0]); hi[1] = Math.max(hi[1], pt[1]);
+  }
+  if (!lo) return null;
+  return { box: [r3(lo[0] / W), r3(lo[1] / H), r3(hi[0] / W), r3(hi[1] / H)],
+           px: [Math.round(hi[0] - lo[0]), Math.round(hi[1] - lo[1])], matched: only.length };
+};
+
+/* Which of these names are in the scene at all -- one call instead of one per name. */
+F.present = function (names) {
+  var out = [];
+  (names || []).forEach(function (n) { if (pick(n).length) out.push(n); });
+  return out;
+};
+
+/* ONE PART ALONE. Everything outside the named part is hidden, so the comparison that decides
+   "upside down" sees the part and not what hangs in front of it -- measured on a character whose
+   hair strands crossed its face: 0.29 as built and 0.28 turned over, no signal either way.
+   Hidden per renderable (three: a layer the camera does not draw; PlayCanvas: the mesh instance),
+   never per node, so a part parented under a hidden mesh still draws. F.solo() puts it all back. */
+var soloSaved = null;
+/* The object with EXACTLY this name, groups included. `pick` sees meshes only, by substring -
+   right for "the claw", wrong for a GLB loaded as one Group named '__B': nothing matched, nothing
+   was hidden, and /compare photographed both assets in both panels with identical scores. */
+var byName = function (q) {
+  if (!S || !q) return [];
+  var o = null;
+  try { o = S.kind === 'three' ? S.root.getObjectByName(String(q)) : S.root.findByName(String(q)); }
+  catch (e) { o = null; }
+  return o && o !== S.root ? [o] : [];
+};
+
+F.solo = function (q, invert, exact) {
+  if (soloSaved) {
+    for (var i = 0; i < soloSaved.length; i++) {
+      var s = soloSaved[i];
+      try { if (s.o) s.o.layers.mask = s.mask; else s.mi.visible = s.vis; } catch (e) {}
+    }
+    soloSaved = null;
+  }
+  if (!q || !S || S.flat) return { hidden: 0, kept: 0 };
+  var keep = exact ? byName(q) : pick(q);
+  if (!keep.length) return { hidden: 0, kept: 0 };
+  soloSaved = [];
+  var flip = !!invert;
+  if (S.kind === 'three') {
+    var inKeep = function (o) {
+      for (var p = o; p; p = p.parent) {
+        if (keep.indexOf(p) >= 0) return true;
+        if (p === S.root) break;
+      }
+      return false;
+    };
+    S.root.traverse(function (o) {
+      if (!(o.isMesh || o.isPoints || o.isLine || o.isSprite)) return;
+      if (inKeep(o) !== flip) return;
+      soloSaved.push({ o: o, mask: o.layers.mask });
+      o.layers.set(31);
+    });
+  } else {
+    var walk = function (e, kept) {
+      kept = kept || keep.indexOf(e) >= 0;
+      if (kept === flip) {
+        var mi = (e.render && e.render.meshInstances) || (e.model && e.model.meshInstances) || [];
+        for (var j = 0; j < mi.length; j++) {
+          soloSaved.push({ mi: mi[j], vis: mi[j].visible });
+          mi[j].visible = false;
+        }
+      }
+      var kids = e.children || [];
+      for (var k = 0; k < kids.length; k++) walk(kids[k], kept);
+    };
+    walk(S.root, false);
+  }
+  return { hidden: soloSaved.length, kept: keep.length };
+};
+
+/* THE TEXTURES A PART IS PAINTED WITH, AND WHICH WAY UP EACH IS STORED.
+   Asked only after a close-up has already matched the reference best upside down, so the answer
+   can name the texture instead of saying "something is flipped". The trap it exists for: a
+   PlayCanvas texture defaults to flipY:false, which puts the canvas's TOP row at v=0 -- so a face
+   drawn on a canvas and mapped with three.js's v-up UVs comes out with the mouth above the eyes.
+   Measured on a real character; the render showed it and nothing in the answer said so. */
+F.texFacts = function (q) {
+  var out = [];
+  if (!S || S.flat) return out;
+  var seen = [];
+  var srcKind = function (s) {
+    try {
+      if (!s) return 'none';
+      if (typeof HTMLCanvasElement !== 'undefined' && s instanceof HTMLCanvasElement) return 'canvas';
+      if (typeof OffscreenCanvas !== 'undefined' && s instanceof OffscreenCanvas) return 'canvas';
+      if (typeof HTMLImageElement !== 'undefined' && s instanceof HTMLImageElement) return 'image';
+      if (typeof ImageBitmap !== 'undefined' && s instanceof ImageBitmap) return 'bitmap';
+      if (s.data) return 'data';
+    } catch (e) {}
+    return '?';
+  };
+  var SLOTS = S.kind === 'three'
+    ? ['map', 'emissiveMap', 'alphaMap', 'normalMap']
+    : ['diffuseMap', 'emissiveMap', 'opacityMap', 'normalMap'];
+  var visitMat = function (m) {
+    if (!m) return;
+    for (var i = 0; i < SLOTS.length; i++) {
+      var t = m[SLOTS[i]];
+      if (!t || seen.indexOf(t) >= 0) continue;
+      seen.push(t);
+      var src = null;
+      try { src = S.kind === 'three' ? t.image : (t.getSource ? t.getSource() : null); } catch (e) {}
+      var flip = null;
+      try { flip = !!t.flipY; } catch (e) {}
+      out.push({ material: m.name || '(unnamed)', slot: SLOTS[i], flipY: flip, source: srcKind(src),
+                 size: src && src.width ? [src.width, src.height] : null });
+    }
+  };
+  try {
+    if (S.kind === 'three') {
+      var meshes = [];
+      if (q) meshes = pick(q);
+      else S.root.traverse(function (o) { if (o.isMesh) meshes.push(o); });
+      meshes.forEach(function (o) {
+        (Array.isArray(o.material) ? o.material : [o.material]).forEach(visitMat);
+      });
+    } else {
+      var walk = function (e) {
+        var mi = (e.render && e.render.meshInstances) || (e.model && e.model.meshInstances) || [];
+        for (var k = 0; k < mi.length; k++) visitMat(mi[k].material);
+        var kids = e.children || [];
+        for (var j = 0; j < kids.length; j++) walk(kids[j]);
+      };
+      (q ? pick(q) : [S.root]).forEach(walk);
+    }
+  } catch (e) { /* a fact we could not read is not a fact */ }
+  return out.slice(0, 12);
+};
+
 var median = function (a) {
   if (!a.length) return 0;
   var b = a.slice().sort(function (x, y) { return x - y; });
@@ -658,6 +847,101 @@ F.where = function () {
   return out.slice(0, 60);
 };
 
+F.health = function () {
+  /* What a modelling package says about a mesh and the bench did not: whether it has normals,
+     whether any of its triangles have no area, and how much brightness is painted into its
+     vertex colours. The last is not a defect by itself - it is the number behind "why is my hair
+     one glossy tangle", because a tint is applied before a single lamp is switched on. */
+  var out = [];
+  if (!S || S.flat) return out;
+  var by = {};
+  var row = function (name) {
+    var r = by[name];
+    if (!r) {
+      r = by[name] = { part: name, tris: 0, normals: true, degenerate: 0, vlo: null, vhi: null,
+                       unlit: null };
+      out.push(r);
+    }
+    return r;
+  };
+  var scan = function (r, pos, idx, nrm, col) {
+    if (nrm == null || !nrm.length) r.normals = false;
+    var n = idx && idx.length ? idx.length : (pos ? pos.length / 3 : 0);
+    var tri = 0;
+    for (var i = 0; i + 2 < n && tri < 200000; i += 3, tri++) {
+      var a = (idx && idx.length ? idx[i] : i) * 3;
+      var b = (idx && idx.length ? idx[i + 1] : i + 1) * 3;
+      var c = (idx && idx.length ? idx[i + 2] : i + 2) * 3;
+      var ux = pos[b] - pos[a], uy = pos[b + 1] - pos[a + 1], uz = pos[b + 2] - pos[a + 2];
+      var vx = pos[c] - pos[a], vy = pos[c + 1] - pos[a + 1], vz = pos[c + 2] - pos[a + 2];
+      var cx = uy * vz - uz * vy, cy = uz * vx - ux * vz, cz = ux * vy - uy * vx;
+      if (cx * cx + cy * cy + cz * cz < 1e-16) r.degenerate++;
+    }
+    r.tris += tri;
+    if (col && col.length >= 3) {
+      /* Luma of every vertex colour, so one number says how wide the painted range is. */
+      var st = col.length > 60000 ? 12 : 3;
+      for (var k = 0; k + 2 < col.length; k += st) {
+        var s = (col[k] > 1.5 || col[k + 1] > 1.5 || col[k + 2] > 1.5) ? 1 / 255 : 1;
+        var L = (0.299 * col[k] + 0.587 * col[k + 1] + 0.114 * col[k + 2]) * s;
+        if (r.vlo === null || L < r.vlo) r.vlo = L;
+        if (r.vhi === null || L > r.vhi) r.vhi = L;
+      }
+    }
+  };
+  try {
+    if (S.kind === 'three') {
+      S.root.traverse(function (o) {
+        if (!o.isMesh || !o.geometry) return;
+        var g = o.geometry, at = g.attributes || {};
+        if (!at.position) return;
+        /* UNLIT = the vertex colour IS the picture. A tint on a lit part is light painted in
+           before any lamp (the hair); on MeshBasicMaterial it is the painting itself. */
+        var hr = row(nameOf(o) || '(unnamed)');
+        var hm = Array.isArray(o.material) ? o.material : [o.material];
+        var basic = hm.length > 0;
+        for (var hi = 0; hi < hm.length; hi++) if (!(hm[hi] && hm[hi].isMeshBasicMaterial)) basic = false;
+        hr.unlit = hr.unlit === null ? basic : (hr.unlit && basic);
+        scan(hr, at.position.array,
+             g.index ? g.index.array : null,
+             at.normal ? at.normal.array : null,
+             at.color ? at.color.array : null);
+      });
+    } else {
+      var walk = function (e) {
+        var mis = (e.render && e.render.meshInstances) || (e.model && e.model.meshInstances) || [];
+        for (var i = 0; i < mis.length; i++) {
+          var m = mis[i].mesh;
+          if (!m || !m.getPositions) continue;
+          var pos = [], idx = [], nrm = [], col = [];
+          try { m.getPositions(pos); } catch (e2) { continue; }
+          try { m.getIndices(idx); } catch (e3) { idx = []; }
+          try { m.getNormals(nrm); } catch (e4) { nrm = []; }
+          try { m.getVertexStream(S.pc.SEMANTIC_COLOR, col); } catch (e5) { col = []; }
+          var pr0 = row(e.name || '(unnamed)');
+          var pmat = mis[i].material;
+          var pflat = !!(pmat && pmat.useLighting === false);
+          pr0.unlit = pr0.unlit === null ? pflat : (pr0.unlit && pflat);
+          scan(pr0, pos, idx, nrm, col);
+        }
+        var ch = e.children || [];
+        for (var j = 0; j < ch.length; j++) walk(ch[j]);
+      };
+      walk(S.root);
+    }
+  } catch (e) { /* a measurement must never cost the picture */ }
+  for (var q = 0; q < out.length; q++) {
+    var r2 = out[q];
+    r2.tint = (r2.vlo !== null && r2.vhi !== null && r2.vlo > 0.001)
+      ? Math.round((r2.vhi / r2.vlo) * 100) / 100 : null;
+    delete r2.vlo;
+    delete r2.vhi;
+    if (r2.unlit === null) r2.unlit = false;
+  }
+  out.sort(function (a, b) { return b.tris - a.tris; });
+  return out.slice(0, 40);
+};
+
 F.stance = function () {
   var out = { contacts: [], count: 0, front: 0, rear: 0, meshes_touching: 0 };
   var b = bounds();
@@ -757,8 +1041,9 @@ var touchesBorder = function () {
     /* The MEASURED backdrop, not the nominal one. three.js encodes its output to sRGB, so the
        pixel it draws for `#1a1e26` is not `#1a1e26` — comparing against the hex reported every
        border pixel as the subject and every asset as clipped. Sampled once from an empty studio,
-       this is right whatever the renderer does to colour. */
-    var bg = S.bgPixel || (function () {
+       this is right whatever the renderer does to colour. A pass that paints its own backdrop
+       (the silhouette's near-white) is measured against its own sample - see setPass. */
+    var bg = (passState && passState.bgPixel) || S.bgPixel || (function () {
       var c = hexToRgb(S.opts.background);
       return [c.r * 255, c.g * 255, c.b * 255];
     })();
@@ -772,6 +1057,29 @@ var touchesBorder = function () {
     }
   } catch (e) {}
   return false;
+};
+
+/* The backdrop pixel of the studio as it is drawn NOW, with the subject hidden for one frame. */
+var sampleEmpty = function () {
+  var r = S && S.root, was = null;
+  try {
+    if (r) {
+      if (S.kind === 'three') { was = r.visible; r.visible = false; }
+      else { was = r.enabled; r.enabled = false; }
+    }
+    F.shot();
+    var t = document.createElement('canvas'); t.width = 1; t.height = 1;
+    var xc = t.getContext('2d');
+    xc.drawImage(S.canvas, 2, 2, 1, 1, 0, 0, 1, 1);
+    var px = xc.getImageData(0, 0, 1, 1).data;
+    return [px[0], px[1], px[2]];
+  } catch (e) {
+    return null;
+  } finally {
+    if (r && was !== null) {
+      if (S.kind === 'three') r.visible = was; else r.enabled = was;
+    }
+  }
 };
 
 /* `hold` fixes the distance to a radius the caller chose, instead of fitting this subject.
@@ -792,6 +1100,15 @@ var dirOf = function (name) {
   var s = String(name || '');
   if (s.indexOf('=') < 0) return { d: DIRS[s] || DIRS['3q'], zoom: 1 };
   var az = 0, el = 0, zoom = 1;
+  /* A PRESET WITH MODIFIERS - "top,zoom=2.5". It fell through to az=0,el=0, a front view at the
+     zoom asked for. The preset now sets the starting az and el, and the modifiers change them. */
+  var first = s.split(/[,;\s]+/)[0];
+  if (first && first.indexOf('=') < 0 && DIRS[first]) {
+    var d0 = DIRS[first];
+    var n0 = Math.sqrt(d0[0] * d0[0] + d0[1] * d0[1] + d0[2] * d0[2]) || 1;
+    az = Math.atan2(d0[0], d0[2]) * 180 / Math.PI;
+    el = Math.asin(Math.max(-1, Math.min(1, d0[1] / n0))) * 180 / Math.PI;
+  }
   s.split(/[,;\s]+/).forEach(function (kv) {
     var p = kv.split('=');
     if (p.length !== 2) return;
@@ -807,6 +1124,467 @@ var dirOf = function (name) {
            zoom: zoom > 0 ? Math.max(0.15, Math.min(20, zoom)) : 1 };
 };
 
+/* THE LOOK OF THE STUDIO, PER CALL. The rig was fixed for the life of the page, and a bench
+   whose ambient floor renders pure black as #2c2e30 cannot judge a near-black hoodie against a
+   reference whose hoodie is #1b1b1a. Measured on the roblox-boy A/B: the only way to reach black
+   was to switch the environment off, and that removed every reflection with it. Presets first,
+   then numbers for anyone who wants them. */
+var RIGS = {
+  studio:    { key: 1.00, fill: 1.00, rim: 1.00, amb: 1.00, env: 1.00 },
+  flat:      { key: 0.55, fill: 0.90, rim: 0.35, amb: 1.70, env: 1.30 },
+  reference: { key: 1.15, fill: 0.55, rim: 0.95, amb: 0.10, env: 0.12 },
+  hard:      { key: 1.35, fill: 0.25, rim: 0.60, amb: 0.35, env: 0.45 }
+};
+
+var num = function (v, dflt, lo, hi) {
+  var n = (v === undefined || v === null || v === '') ? dflt : +v;
+  if (!isFinite(n)) n = dflt;
+  return Math.max(lo, Math.min(hi, n));
+};
+
+var orthoCam = function () {
+  if (!S.cameraO) S.cameraO = new S.T.OrthographicCamera(-1, 1, 1, -1, 0.001, 10000);
+  return S.cameraO;
+};
+
+F.studio = function (o) {
+  if (!S || S.flat) return null;
+  o = o || {};
+  var r = RIGS[String(o.light || 'studio')] || RIGS.studio;
+  var envF = num(o.env, 1, 0, 4) * r.env;
+  var ambF = num(o.ambient, 1, 0, 4) * r.amb;
+  var expF = num(o.exposure, 1, 0.05, 6);
+  var mul = o.lights || {};
+  var f = function (k) { return r[k] * num(mul[k], 1, 0, 4); };
+  S.ortho = !!o.ortho;
+  if (o.shadows !== undefined) S.shadows = !!o.shadows;
+  S.shadowProbed = false;
+  S.shadowSeen = null;
+  try {
+    if (S.kind === 'three') {
+      S.lights.key.intensity = S.base.key * f('key');
+      S.lights.fill.intensity = S.base.fill * f('fill');
+      S.lights.rim.intensity = S.base.rim * f('rim');
+      S.lights.amb.intensity = S.base.amb * ambF;
+      S.scene.environment = envF > 0.001 ? (S.envTex || null) : null;
+      if (S.scene.environmentIntensity !== undefined) S.scene.environmentIntensity = envF;
+      if (S.renderer.toneMappingExposure !== undefined) S.renderer.toneMappingExposure = expF;
+      if (o.background) { try { S.scene.background = new S.T.Color(o.background); } catch (e) {} }
+      /* THE SHADOW is applied by F.shadowCast, at DRAW time. Calling it here as well is only so
+         a `look` that never reaches F.view still has a consistent renderer. See shadowCast. */
+      F.shadowCast();
+    } else {
+      S.lights.key.light.intensity = S.base.key * f('key');
+      S.lights.fill.light.intensity = S.base.fill * f('fill');
+      S.lights.rim.light.intensity = S.base.rim * f('rim');
+      var a = S.base.amb;
+      S.app.scene.ambientLight = new S.pc.Color(a[0] * ambF, a[1] * ambF, a[2] * ambF);
+      S.app.scene.envAtlas = envF > 0.001 ? (S.envAtlas || null) : null;
+      S.app.scene.skyboxIntensity = envF;
+      if (S.app.scene.exposure !== undefined) S.app.scene.exposure = expF;
+      if (o.background) {
+        var bgc = hexToRgb(o.background);
+        S.camera.camera.clearColor = new S.pc.Color(bgc.r, bgc.g, bgc.b);
+      }
+      F.shadowCast();
+    }
+  } catch (e) { /* an engine build without one of these still gets the rest */ }
+  S.look = { light: String(o.light || 'studio'), env: r3(envF), ambient: r3(ambF),
+             exposure: r3(expF), ortho: !!S.ortho, shadows: !!S.shadows,
+             /* HOW MANY MESHES WERE ACTUALLY FLAGGED. `shadows: true` with `casters: 0` is the
+                exact state this switch sat in for its whole life, and no other field showed it. */
+             casters: S.casters || 0,
+             key: r3(f('key')), fill: r3(f('fill')), rim: r3(f('rim')) };
+  /* The backdrop sample every clipping check measures against must follow a background change. */
+  if (o.background && S.opts && o.background !== S.opts.background) {
+    S.opts.background = o.background;
+    try {
+      F.shot();
+      var t = document.createElement('canvas'); t.width = 1; t.height = 1;
+      var xc = t.getContext('2d');
+      xc.drawImage(S.canvas, 2, 2, 1, 1, 0, 0, 1, 1);
+      var px = xc.getImageData(0, 0, 1, 1).data;
+      S.bgPixel = [px[0], px[1], px[2]];
+    } catch (e) {}
+  }
+  return S.look;
+};
+
+/* THE DARKEST AND THE BRIGHTEST THING ACTUALLY DRAWN. An agent rendered a swatch strip by hand to
+   learn whether its black could ever be black; this answers it from the frame already taken. */
+F.levels = function () {
+  if (!S || !S.canvas) return null;
+  try {
+    var c = document.createElement('canvas');
+    var w = Math.min(240, S.canvas.width), h = Math.min(180, S.canvas.height);
+    c.width = w; c.height = h;
+    var cx = c.getContext('2d');
+    cx.drawImage(S.canvas, 0, 0, w, h);
+    var d = cx.getImageData(0, 0, w, h).data;
+    var bg = S.bgPixel || [26, 30, 38];
+    var lo = null, hi = null, n = 0, sum = 0;
+    for (var i = 0; i < d.length; i += 4) {
+      var off = Math.abs(d[i] - bg[0]) + Math.abs(d[i + 1] - bg[1]) + Math.abs(d[i + 2] - bg[2]);
+      if (off < 24) continue;                    /* the backdrop, not the subject */
+      var l = 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
+      n++; sum += l;
+      if (!lo || l < lo[3]) lo = [d[i], d[i + 1], d[i + 2], l];
+      if (!hi || l > hi[3]) hi = [d[i], d[i + 1], d[i + 2], l];
+    }
+    if (!n) return null;
+    var hex = function (p) {
+      return '#' + [p[0], p[1], p[2]].map(function (v) {
+        return ('0' + Math.round(v).toString(16)).slice(-2); }).join('');
+    };
+    return { darkest: hex(lo), brightest: hex(hi), mean_luma: Math.round(sum / n),
+             backdrop: hex(bg), pixels: n };
+  } catch (e) { return null; }
+};
+
+/* A GLB ON THE BENCH, AND THE BENCH OUT AS A GLB. An asset that came from somewhere else -
+   Blender, a store, another agent - has to be judgeable with the same camera and the same numbers,
+   or "ours against theirs" is two different pictures again. The loader URL is handed in by the
+   backend, which knows where its own copy of three lives; PlayCanvas needs no loader at all. */
+/* ONE example module (the glTF loader or exporter), bound to the three THIS page built with.
+   First the Studio's vendored copy with `three=` set to the page's own engine URL, so the module
+   and the bench share one copy of the engine; then the file beside a packaged build, but only when
+   the engine really is under build/; then node_modules. A module counts only if it HAS the class.
+   The old loop took whatever imported first: on a page that loads three from its root the
+   "exporter" was three.module.js itself, and the answer was "Ex is not a constructor". */
+F.exampleModule = async function (vendorUrl, sub, cls) {
+  var cands = [], last = '';
+  var href = F.engineHref();
+  if (vendorUrl) cands.push(href ? vendorUrl + '&three=' + encodeURIComponent(href) : vendorUrl);
+  var eng = String(S.engineUrl || '');
+  if (/build\/three[^/]*$/.test(eng)) cands.push(eng.replace(/build\/three[^/]*$/, 'examples/jsm/' + sub));
+  cands.push('/node_modules/three/examples/jsm/' + sub);
+  for (var i = 0; i < cands.length; i++) {
+    try {
+      var mod = await import(/* @vite-ignore */ cands[i]);
+      var C = mod && (mod[cls] || (mod.default && mod.default[cls]));
+      if (typeof C === 'function') return { C: C, url: cands[i] };
+      last = cands[i].split('?')[0] + ' has no ' + cls;
+    } catch (e) { last = String(e && e.message || e).slice(0, 160); }
+  }
+  return { error: 'no ' + cls + ' could be loaded: ' + last };
+};
+
+F.glb = async function (url, name, loaderUrl) {
+  if (!S || S.flat) return { ok: false, error: 'no studio' };
+  try {
+    if (S.kind === 'playcanvas') {
+      var app = S.app;
+      var asset = await new Promise(function (res, rej) {
+        app.assets.loadFromUrl(url, 'container', function (err, a) {
+          if (err) rej(new Error(String(err))); else res(a);
+        });
+      });
+      var ent = asset.resource.instantiateRenderEntity();
+      ent.name = name || 'glb';
+      S.root.addChild(ent);
+      return { ok: true, name: ent.name, engine: 'playcanvas' };
+    }
+    var got = await F.exampleModule(loaderUrl, 'loaders/GLTFLoader.js', 'GLTFLoader');
+    if (!got.C) return { ok: false, error: got.error };
+    var gltf = await new got.C().loadAsync(url);
+    var obj = gltf.scene || (gltf.scenes && gltf.scenes[0]);
+    if (!obj) return { ok: false, error: 'the file held no scene' };
+    obj.name = name || 'glb';
+    S.root.add(obj);
+    return { ok: true, name: obj.name, engine: 'three' };
+  } catch (e) { return { ok: false, error: String(e && e.message || e).slice(0, 300) }; }
+};
+
+F.exportGlb = async function (exporterUrl) {
+  if (!S || S.flat) return { ok: false, error: 'no studio' };
+  var toB64 = function (buf) {
+    var b = new Uint8Array(buf), s = '', CH = 0x8000;
+    for (var i = 0; i < b.length; i += CH) {
+      s += String.fromCharCode.apply(null, b.subarray(i, i + CH));
+    }
+    return btoa(s);
+  };
+  try {
+    /* THE ASSET, NOT THE BENCH. Exporting S.root wrote the forge's own wrapper node
+       ('forge-subject') above the asset, inside a scene three calls 'AuxScene', so a Blender
+       import got an extra empty parent. The asset's own nodes go out instead - only while the
+       wrapper carries no transform, or a turned bench would export turned. */
+    if (S.kind === 'playcanvas') {
+      var pk = S.root.children || [];
+      var one = pk.length === 1 ? pk[0] : S.root;
+      var buf = await new S.pc.GltfExporter().build(one, { maxTextureSize: 2048 });
+      return { ok: true, bytes: buf.byteLength, b64: toB64(buf), root: one.name || '' };
+    }
+    var got = await F.exampleModule(exporterUrl, 'exporters/GLTFExporter.js', 'GLTFExporter');
+    if (!got.C) return { ok: false, error: got.error };
+    var kids = S.root.children.slice();
+    var sc0 = S.root.scale;
+    var plain = S.root.position.lengthSq() < 1e-12 && Math.abs(S.root.quaternion.w) > 0.999999 &&
+                Math.abs(sc0.x - 1) + Math.abs(sc0.y - 1) + Math.abs(sc0.z - 1) < 1e-9;
+    var src = S.root, sc = null;
+    if (kids.length && plain) {
+      sc = new S.T.Scene();
+      sc.name = kids.length === 1 && kids[0].name ? kids[0].name : 'asset';
+      for (var k = 0; k < kids.length; k++) sc.add(kids[k]);
+      src = sc;
+    }
+    var out;
+    try {
+      out = await new Promise(function (res, rej) {
+        new got.C().parse(src, res, rej, { binary: true });
+      });
+    } finally {
+      if (sc) for (var k2 = 0; k2 < kids.length; k2++) S.root.add(kids[k2]);
+    }
+    return { ok: true, bytes: out.byteLength, b64: toB64(out), root: sc ? sc.name : (S.root.name || '') };
+  } catch (e) { return { ok: false, error: String(e && e.message || e).slice(0, 300) }; }
+};
+
+/* THE KEY LIGHT, MOVED. A matte hair and a glossy hair are the same picture under one fixed lamp,
+   which is why three attempts at gloss on this bench changed nothing measurable. Degrees are
+   relative to the camera, so a sweep means the same thing from any angle. */
+F.keyAt = function (deg) {
+  if (!S || S.flat || !S.lights || !S.lights.key) return null;
+  /* Where the rig put it, kept once, so a sweep can always put it back. */
+  try {
+    if (S.keyHome === undefined) {
+      S.keyHome = S.kind === 'three'
+        ? [S.lights.key.position.x, S.lights.key.position.y, S.lights.key.position.z]
+        : [S.lights.key.getLocalEulerAngles().x, S.lights.key.getLocalEulerAngles().y,
+           S.lights.key.getLocalEulerAngles().z];
+    }
+    if (deg === null || deg === undefined || deg === 'home') {
+      if (S.kind === 'three') {
+        S.lights.key.position.set(S.keyHome[0], S.keyHome[1], S.keyHome[2]);
+        S.lights.key.updateMatrixWorld(true);
+      } else {
+        S.lights.key.setLocalEulerAngles(S.keyHome[0], S.keyHome[1], S.keyHome[2]);
+      }
+      return { key_at: 'home' };
+    }
+  } catch (e) { return null; }
+  var aim = dirOf(S.view || '3q');
+  var camAz = Math.atan2(aim.d[0], aim.d[2]);
+  var a = camAz + (Number(deg) || 0) * Math.PI / 180;
+  var el = 35 * Math.PI / 180;
+  var dx = Math.sin(a) * Math.cos(el), dy = Math.sin(el), dz = Math.cos(a) * Math.cos(el);
+  try {
+    if (S.kind === 'three') {
+      S.lights.key.position.set(dx * 10, dy * 10, dz * 10);
+      S.lights.key.updateMatrixWorld(true);
+    } else {
+      S.lights.key.setEulerAngles(-35, Math.atan2(dx, dz) * 180 / Math.PI + 180, 0);
+    }
+  } catch (e) { return null; }
+  return { key_at: Math.round(Number(deg) || 0) };
+};
+
+F.resize = function (w, h) {
+  /* THE SIZE CHANGES, THE SCENE DOES NOT. `F.ensure` disposes on a size change - correct for a
+     rebuild, fatal for `look`, whose whole purpose is to photograph what is already there. So
+     `look` had no width and no height, and a part worth a close-up came back at the size the
+     last build happened to use. */
+  if (!S || !S.canvas) return null;
+  w = Math.max(64, Math.min(2048, Math.round(Number(w) || 0)));
+  h = Math.max(64, Math.min(2048, Math.round(Number(h) || 0)));
+  if (!w || !h || (S.canvas.width === w && S.canvas.height === h)) {
+    return { width: S.canvas.width, height: S.canvas.height, changed: false };
+  }
+  try {
+    S.canvas.width = w;
+    S.canvas.height = h;
+    S.canvas.style.width = w + 'px';
+    S.canvas.style.height = h + 'px';
+    if (S.kind === 'three') {
+      S.renderer.setSize(w, h, false);
+      if (S.cameraP) { S.cameraP.aspect = w / h; S.cameraP.updateProjectionMatrix(); }
+      if (S.cameraO) { S.cameraO = null; }        /* rebuilt by orthoCam at the new aspect */
+    } else {
+      S.app.setCanvasResolution(S.pc.RESOLUTION_FIXED, w, h);
+      S.app.resizeCanvas(w, h);
+    }
+  } catch (e) { return { width: S.canvas.width, height: S.canvas.height, changed: false,
+                         error: String(e && e.message || e).slice(0, 160) }; }
+  return { width: w, height: h, changed: true };
+};
+
+F.shadowCast = function () {
+  /* WHY THIS IS NOT IN F.studio, WHERE IT LIVED AND DID NOTHING.
+
+     `F.ensure` calls `F.studio(opts)` BEFORE the agent's code runs, so this traverse walked an
+     EMPTY root every single time. The light reported castShadows true, the shadow camera was
+     fitted, the map was enabled, and not one mesh in the picture was ever flagged - three.js
+     defaults Mesh.castShadow to false, so everything built after that moment cast nothing and
+     received nothing. Measured: a box over a plate rendered identical to the pixel with the
+     switch on and off.
+
+     Flags go on at DRAW time now, on whatever is in the scene when the shutter opens, and the
+     count comes back so a call can tell the difference between "no shadows" and "no meshes". */
+  if (!S) return 0;
+  var cnt = 0;
+  try {
+    if (S.kind === 'three') {
+      S.renderer.shadowMap.enabled = !!S.shadows;
+      try { if (S.shadows) S.renderer.shadowMap.type = S.T.PCFSoftShadowMap; } catch (e) {}
+      S.lights.key.castShadow = !!S.shadows;
+      try { S.lights.key.shadow.mapSize.set(2048, 2048); } catch (e) {}
+      /* Every mesh both casts and receives, because the shadow that matters here is the one a
+         strand throws on the strand behind it, not the one the figure throws on a floor that is
+         usually not even there. */
+      S.root.traverse(function (n) {
+        if (n && n.isMesh) { n.castShadow = !!S.shadows; n.receiveShadow = !!S.shadows; cnt++; }
+      });
+      if (S.ground) S.ground.receiveShadow = !!S.shadows;
+    } else {
+      var kl = S.lights.key.light;
+      kl.castShadows = !!S.shadows;
+      if (S.shadows) {
+        kl.shadowResolution = 2048;
+        if (S.pc.SHADOW_PCF3 !== undefined) kl.shadowType = S.pc.SHADOW_PCF3;
+        /* A starting bias only. `F.shadowFit` scales it by the subject's radius, because the
+           depth error a shadow texel can hide grows with the world size the map is stretched
+           over, and a constant tuned on a figure puts acne across a wide floor. */
+        kl.normalOffsetBias = 0.05;
+        kl.shadowBias = -0.0006;
+      }
+      /* BOTH COMPONENT KINDS, AND THE MESH INSTANCES. A GLB's meshes arrive under `model`, not
+         `render`, and the component flag does not always reach the instance - measured: the
+         light cast, the walk found zero render components, and the picture was identical with
+         the switch on and off. `MeshInstance.castShadow` is the level the renderer reads. */
+      (function walk(e) {
+        if (!e) return;
+        var comps = [e.render, e.model];
+        for (var c = 0; c < comps.length; c++) {
+          var comp = comps[c];
+          if (!comp) continue;
+          try { comp.castShadows = !!S.shadows; } catch (e1) {}
+          try { comp.receiveShadows = !!S.shadows; } catch (e2) {}
+          var mis = comp.meshInstances || [];
+          for (var i = 0; i < mis.length; i++) {
+            try { mis[i].castShadow = !!S.shadows; cnt++; } catch (e3) {}
+            try { if (mis[i].receiveShadow !== undefined) mis[i].receiveShadow = !!S.shadows; }
+            catch (e4) {}
+          }
+        }
+        var ch = e.children || [];
+        for (var j = 0; j < ch.length; j++) walk(ch[j]);
+      })(S.root);
+      if (S.ground && S.ground.render) {
+        try { S.ground.render.receiveShadows = !!S.shadows; } catch (e5) {}
+      }
+    }
+  } catch (e) {}
+  S.casters = cnt;
+  /* AND THE ANSWER THE CALLER READS. `S.look` is built by F.studio, which runs BEFORE the agent's
+     code, so its caster count was always the previous call's - 0 on the first. Same class of
+     fault as the flags themselves; the count has to be written when the count is taken. */
+  if (S.look) S.look.casters = cnt;
+  return cnt;
+};
+
+F.shadowFit = function (b) {
+  /* A shadow camera that does not hold the subject casts nothing, or casts a band across it. It
+     is sized from the same bounding sphere the view camera is framed on, every shot. */
+  F.shadowCast();
+  if (!S || !S.shadows || !b) return;
+  try {
+    if (S.kind === 'three') {
+      var sh = S.lights.key.shadow;
+      var c = sh && sh.camera;
+      if (!c) return;
+      /* THE LIGHT MOVES, THE DIRECTION DOES NOT. A directional light's shadow camera sits at the
+         light and looks at its target, and the key is pinned at (3, 5, 4) in world space - so a
+         subject built anywhere else falls outside a shadow camera sized from its own radius. It
+         is pushed out along the direction it already points, to a known distance. A directional
+         light shades by direction alone, so the picture's lighting is unchanged; only the shadow
+         camera's near and far get to be tight enough to have any depth precision. Nothing here
+         runs with the switch off, so every render made without shadows is bit-identical. */
+      var kp = S.lights.key.position;
+      var dx = kp.x - b.c[0], dy = kp.y - b.c[1], dz = kp.z - b.c[2];
+      var dl = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      if (!(dl > 1e-6)) { dx = 3; dy = 5; dz = 4; dl = Math.sqrt(50); }
+      var want = b.radius * 4 + 0.01;
+      kp.set(b.c[0] + dx / dl * want, b.c[1] + dy / dl * want, b.c[2] + dz / dl * want);
+      S.lights.key.updateMatrixWorld();
+      var r = b.radius * 1.7;
+      c.left = -r; c.right = r; c.top = r; c.bottom = -r;
+      c.near = Math.max(0.01, want - b.radius * 2.2);
+      c.far = want + b.radius * 2.2;
+      c.updateProjectionMatrix();
+      sh.bias = -0.0005;
+      sh.normalBias = Math.max(0.01, b.radius * 0.01);
+      var t = S.lights.key.target;
+      if (t) { t.position.set(b.c[0], b.c[1], b.c[2]); t.updateMatrixWorld(); }
+    } else {
+      var kl2 = S.lights.key.light;
+      kl2.shadowDistance = b.radius * 12 + 1;
+      /* One shadow texel covers about 2 * radius * 1.7 / 2048 world units, and the bias has to
+         clear the depth slope across one of them. Scaled, not constant. */
+      kl2.normalOffsetBias = Math.min(0.5, Math.max(0.01, b.radius * 0.012));
+      kl2.shadowBias = -Math.min(0.01, Math.max(0.0004, b.radius * 0.00025));
+    }
+  } catch (e) {}
+};
+
+F.shadowProbe = function () {
+  /* THE SWITCH THAT REPORTS ITSELF, AND THE CONTROL THAT DOES NOT LIE.
+
+     `shadows: true` used to be a claim with nothing behind it. Two things kept it that way. The
+     first was that F.studio runs BEFORE the agent's code, so the traverse that flags every mesh
+     walked an empty root - see F.shadowCast. The second was that the obvious way to check, flip
+     `castShadows` and difference the two frames, reports zero even when the shadow is plainly on
+     screen: PlayCanvas does not recompile a material when a light's `castShadows` changes, so the
+     receiving surface goes on sampling the shadow map it was compiled against.
+
+     `shadowIntensity` is a uniform. 1 -> 0 removes the shadow's contribution and nothing else,
+     with no recompile. Measured on a box over a plate: studio 0.0% of the frame at peak 0, flat
+     0.6% at 34, reference 0.6% at 75, hard 0.6% at 164 - one shadow, four amounts of visible. */
+  if (!S || !S.shadows) return null;
+  try {
+    var cv = S.canvas;
+    var t = document.createElement('canvas');
+    t.width = cv.width; t.height = cv.height;
+    var x = t.getContext('2d', { willReadFrequently: true });
+    var grab = function () {
+      x.clearRect(0, 0, t.width, t.height);
+      x.drawImage(cv, 0, 0);
+      return x.getImageData(0, 0, t.width, t.height).data;
+    };
+    var how = '';
+    var set;
+    if (S.kind === 'three') {
+      var sh = S.lights.key.shadow;
+      if (sh && sh.intensity !== undefined) {
+        how = 'intensity';
+        set = function (v) { sh.intensity = v; };
+      } else {
+        /* three DOES recompile on this - it sets needsUpdate across the scene - so the toggle is
+           an honest control there, unlike PlayCanvas. Older three has no shadow.intensity. */
+        how = 'shadowMap';
+        set = function (v) { S.renderer.shadowMap.enabled = v > 0; };
+      }
+    } else {
+      how = 'intensity';
+      set = function (v) { S.lights.key.light.shadowIntensity = v; };
+    }
+    /* Two frames per state. The first after a change is the one the engine spends settling, and a
+       one-frame probe reads the state from before the change every single time. */
+    set(1); F.shot(); F.shot();
+    var on = grab();
+    set(0); F.shot(); F.shot();
+    var off = grab();
+    set(1); F.shot();
+    var n = 0, mx = 0, px = on.length / 4;
+    for (var i = 0; i < on.length; i += 4) {
+      var d = Math.abs(on[i] - off[i]) + Math.abs(on[i + 1] - off[i + 1])
+            + Math.abs(on[i + 2] - off[i + 2]);
+      /* 6, not 0: an 8-bit canvas dithers by a level or two between identical draws. */
+      if (d > 6) n++;
+      if (d > mx) mx = d;
+    }
+    return { share: Math.round(1000 * n / px) / 10, peak: mx, px: n, by: how };
+  } catch (e) { return null; }
+};
 F.view = function (name, margin, hold, focus) {
   if (!S) return '';
   /* WHICH WAY WE ARE LOOKING, kept. Nothing else in the forge stored it, so `look` had no angle
@@ -830,37 +1608,63 @@ F.view = function (name, margin, hold, focus) {
     b = { c: b.c, size: b.size, radius: hold };
   }
   if (b) {
-    var dist = (b.radius / Math.tan(fov / 2)) * m;
+    F.shadowFit(b);
+    /* ORTHOGRAPHIC WHEN ASKED. A turnaround reference is orthographic, and a perspective render
+       of the same model is a different picture - the far leg is smaller, and the silhouette score
+       then compares two projections. Under ortho the distance no longer sets the size, so the fit
+       loops grow the frame instead of backing the camera away. */
+    var ortho = !!S.ortho;
+    var dist = ortho ? b.radius * 4 + 0.001 : (b.radius / Math.tan(fov / 2)) * m;
+    var half = b.radius * m;
+    var grow = function (k) { if (ortho) half *= k; else dist *= k; };
     var place = function () {
       var px = b.c[0] + d[0] / len * dist,
           py = b.c[1] + d[1] / len * dist,
           pz = b.c[2] + d[2] / len * dist;
       if (S.kind === 'three') {
-        S.camera.position.set(px, py, pz);
-        S.camera.lookAt(b.c[0], b.c[1], b.c[2]);
-        S.camera.near = Math.max(0.001, dist - b.radius * 4);
-        S.camera.far = dist + b.radius * 8;
-        S.camera.updateProjectionMatrix();
-        S.camera.updateMatrixWorld(true);
+        var cam = ortho ? orthoCam() : S.cameraP;
+        S.camera = cam;
+        cam.position.set(px, py, pz);
+        cam.lookAt(b.c[0], b.c[1], b.c[2]);
+        if (ortho) {
+          var asp = (S.canvas.width || 1) / (S.canvas.height || 1);
+          cam.left = -half * asp; cam.right = half * asp;
+          cam.top = half; cam.bottom = -half;
+          cam.near = 0.001;
+        } else {
+          cam.near = Math.max(0.001, dist - b.radius * 4);
+        }
+        cam.far = dist + b.radius * 8;
+        cam.updateProjectionMatrix();
+        cam.updateMatrixWorld(true);
         if (S.ground) S.ground.position.y = b.c[1] - b.size[1] / 2;
       } else {
         S.camera.setPosition(px, py, pz);
         S.camera.lookAt(b.c[0], b.c[1], b.c[2]);
-        S.camera.camera.nearClip = Math.max(0.001, dist - b.radius * 4);
-        S.camera.camera.farClip = dist + b.radius * 8;
+        var cc = S.camera.camera;
+        cc.projection = ortho ? S.pc.PROJECTION_ORTHOGRAPHIC : S.pc.PROJECTION_PERSPECTIVE;
+        if (ortho) cc.orthoHeight = half;
+        cc.nearClip = ortho ? 0.001 : Math.max(0.001, dist - b.radius * 4);
+        cc.farClip = dist + b.radius * 8;
         if (S.ground) S.ground.setPosition(b.c[0], b.c[1] - b.size[1] / 2, b.c[2]);
       }
     };
     var SAFE = 0.88;                       /* keep a visible gap, not a hairline */
     place();
     if (only && only.length) {
+      /* THE PART FITS FIRST, THEN THE ZOOM. The fit below refits the part's box, so a zoom put
+         into the distance before it was undone: focus with zoom=2.5 drew the frame zoom=1 draws.
+         So the fit runs at zoom 1, and the zoom is applied to what it found. */
+      var zf = aim.zoom > 1.001 ? aim.zoom : 1;
+      if (zf > 1) { grow(zf); place(); }
       for (var fp = 0; fp < 5; fp++) {
         F.shot();
         var fw = worstNdc(b);
         if (fw <= SAFE) break;
-        dist *= Math.min(4, fw / SAFE) * 1.03;
+        grow(Math.min(4, fw / SAFE) * 1.03);
         place();
       }
+      if (zf > 1) { grow(1 / zf); place(); }
       S.framed = 'focus';
       return F.shot();                     /* the rest of the body SHOULD cross the border */
     }
@@ -875,20 +1679,26 @@ F.view = function (name, margin, hold, focus) {
       F.shot();                            /* the projection needs current matrices */
       var w = worstNdc();
       if (w <= SAFE) break;
-      dist *= Math.min(4, w / SAFE) * 1.03;
+      grow(Math.min(4, w / SAFE) * 1.03);
       place();
     }
     S.framed = 'fit';
     for (var back = 0; back < 3; back++) {
       F.shot();
       if (!touchesBorder()) break;
-      dist *= 1.22;
+      grow(1.22);
       place();
       S.framed = 'widened';
     }
     if (touchesBorder()) S.framed = 'still-clipped';
   }
-  return F.shot();
+  var shot = F.shot();
+  if (S.shadows && !S.shadowProbed) {
+    S.shadowProbed = true;
+    S.shadowSeen = F.shadowProbe();
+    shot = F.shot();
+  }
+  return shot;
 };
 
 /* A flat subject bypasses the 3D pass entirely: a checkerboard, then the image on top at its own
@@ -1082,6 +1892,11 @@ F.setPass = function (name) {
     }
     return false;
   }
+  /* THE BACKDROP THIS PASS DRAWS, measured. The silhouette pass paints the background near-white
+     and the border check went on comparing with the beauty backdrop: every border pixel read as
+     the subject, so every framing under the pass backed off three times (1.8x) and said
+     'still-clipped' - which /export then reported for a sheet that was not clipped. */
+  if (name === 'silhouette' && passState) passState.bgPixel = sampleEmpty();
   return true;
 };
 
@@ -1203,27 +2018,93 @@ F.nodes = function (limit) {
    ancestor. The topmost match wins and its children come with it, which is what selecting a
    parent does in Blender. */
 var pickNodes = function (want) {
+  /* AN EXACT NAME WINS, ALWAYS.
+
+     This matched a case-insensitive SUBSTRING and stopped descending at the topmost hit, so
+     `{"target": "head"}` grabbed `headGroup` - and hiding it took the hair, which lives inside
+     it, with no word about either. A name that is exactly the one asked for cannot be the wrong
+     node, so it is preferred; the substring pass is the fallback it always was, and the names it
+     landed on come back in the answer. */
   var q = String(want || '').toLowerCase().trim();
-  var hits = [];
-  if (!S || !q) return hits;
-  var match = function (o) {
-    if (String(o.name || '').toLowerCase().indexOf(q) >= 0) return true;
+  if (!S || !q) return [];
+  var exact = [], loose = [];
+  var nameHit = function (o) {
+    var n = String(o.name || '').toLowerCase();
+    if (n === q) return 2;
+    if (n.indexOf(q) >= 0) return 1;
     var mats = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [];
     for (var i = 0; i < mats.length; i++) {
-      if (mats[i] && String(mats[i].name || '').toLowerCase().indexOf(q) >= 0) return true;
+      var mn = String((mats[i] && mats[i].name) || '').toLowerCase();
+      if (mn === q) return 2;
+      if (mn.indexOf(q) >= 0) return 1;
     }
-    return false;
+    return 0;
   };
   var walk = function (o, under) {
-    if (o !== S.root && match(o)) {
-      if (!under) hits.push(o);
-      under = true;
-    }
+    var k = o === S.root ? 0 : nameHit(o);
+    if (k === 2) exact.push(o);
+    if (k && !under) loose.push(o);
     var kids = o.children || [];
-    for (var i = 0; i < kids.length; i++) walk(kids[i], under);
+    for (var i = 0; i < kids.length; i++) walk(kids[i], under || !!k);
   };
   walk(S.root, false);
-  return hits;
+  return exact.length ? exact : loose;
+};
+
+var nodeNames = function (list) {
+  var out = [];
+  for (var i = 0; i < (list || []).length && i < 6; i++) out.push(String(list[i].name || '?'));
+  return out;
+};
+
+/* WHAT IT WAS BEFORE THE FIRST EDIT TOUCHED IT. Recorded once per node, so a chain of nudges
+   still reverts to the state the builder produced rather than to the previous nudge. */
+var keepWas = function (o) {
+  if (!o || o.__forgeWas) return;
+  try {
+    if (S.kind === 'three') {
+      o.__forgeWas = { p: [o.position.x, o.position.y, o.position.z],
+                       r: [o.rotation.x, o.rotation.y, o.rotation.z],
+                       s: [o.scale.x, o.scale.y, o.scale.z], v: o.visible };
+    } else {
+      var lp = o.getLocalPosition(), lr = o.getLocalEulerAngles(), ls = o.getLocalScale();
+      o.__forgeWas = { p: [lp.x, lp.y, lp.z], r: [lr.x, lr.y, lr.z], s: [ls.x, ls.y, ls.z],
+                       v: o.enabled };
+    }
+  } catch (e) { o.__forgeWas = null; }
+};
+
+F.revert = function () {
+  /* PUT EVERY EDITED NODE BACK. Edits used to persist for the life of the bench with no way to
+     undo them, so one exploratory `{"target":"wing","rotate":[0,-20,0]}` silently changed every
+     picture and every score after it. */
+  var n = 0;
+  if (!S) return n;
+  var walk = function (o) {
+    var w = o.__forgeWas;
+    if (w) {
+      try {
+        if (S.kind === 'three') {
+          o.position.set(w.p[0], w.p[1], w.p[2]);
+          o.rotation.set(w.r[0], w.r[1], w.r[2]);
+          o.scale.set(w.s[0], w.s[1], w.s[2]);
+          o.visible = w.v;
+          o.updateMatrixWorld(true);
+        } else {
+          o.setLocalPosition(w.p[0], w.p[1], w.p[2]);
+          o.setLocalEulerAngles(w.r[0], w.r[1], w.r[2]);
+          o.setLocalScale(w.s[0], w.s[1], w.s[2]);
+          o.enabled = w.v;
+        }
+        n++;
+      } catch (e) {}
+      try { delete o.__forgeWas; } catch (e2) { o.__forgeWas = null; }
+    }
+    var kids = o.children || [];
+    for (var i = 0; i < kids.length; i++) walk(kids[i]);
+  };
+  walk(S.root);
+  return n;
 };
 
 F.apply = function (edits) {
@@ -1240,6 +2121,7 @@ F.apply = function (edits) {
     if (!hit || !hit.length) { done.push({ target: ed.target || '', found: 0 }); continue; }
     for (var j = 0; j < hit.length; j++) {
       var o = hit[j];
+      keepWas(o);
       try {
         var mv = num3(ed.move || ed.translate, null);
         var pos = num3(ed.position, null);
@@ -1274,7 +2156,10 @@ F.apply = function (edits) {
         }
       } catch (err) { /* one bad edit must not lose the others */ }
     }
-    var o0 = hit[0], row = { target: ed.target || ed.name || '', found: hit.length };
+    var o0 = hit[0], row = { target: ed.target || ed.name || '', found: hit.length,
+                             /* WHICH NODES. `head` matching `headGroup` is a real answer and a
+                                real surprise; naming them costs six words. */
+                             names: nodeNames(hit) };
     try {
       if (S.kind === 'three') {
         row.position = [r3(o0.position.x), r3(o0.position.y), r3(o0.position.z)];
@@ -1321,6 +2206,7 @@ F.stats = function () {
   var out = { engine: S ? S.kind : '', flat: !!(S && S.flat),
               framed: S ? (S.framed || 'unknown') : '' };
   if (!S) return out;
+  if (S.shadows && S.shadowSeen) out.shadow = S.shadowSeen;
   try {
     var b = bounds();
     if (b) {
@@ -1349,8 +2235,20 @@ F.stats = function () {
       if (S.renderer && S.renderer.info) {
         out.draw_calls = S.renderer.info.render.calls;
         out.gpu_triangles = S.renderer.info.render.triangles;
-        out.textures = S.renderer.info.memory.textures;
+        /* Everything on the GPU: the bench's environment map and render targets included. */
+        out.gpu_textures = S.renderer.info.memory.textures;
       }
+      /* THE ASSET'S TEXTURES. `textures` used to be the GPU count above, so one painted atlas
+         read 2, then 3, then 4 as a session went on. Distinct textures on the subject's own
+         materials is the number the question is about. */
+      var texs = [];
+      for (var mt = 0; mt < mats.length; mt++) {
+        for (var tk in mats[mt]) {
+          var tv = mats[mt][tk];
+          if (tk !== 'envMap' && tv && tv.isTexture && texs.indexOf(tv) < 0) texs.push(tv);
+        }
+      }
+      out.textures = texs.length;
     } else {
       var walk = function (e) {
         objs++;
@@ -1365,6 +2263,17 @@ F.stats = function () {
         for (var j = 0; j < kids.length; j++) walk(kids[j]);
       };
       walk(S.root);
+      var PCMAPS = ['diffuseMap', 'opacityMap', 'normalMap', 'emissiveMap', 'specularMap',
+                    'metalnessMap', 'glossMap', 'aoMap', 'lightMap', 'heightMap'];
+      var ptx = [];
+      for (var pm = 0; pm < mats.length; pm++) {
+        for (var pq = 0; pq < PCMAPS.length; pq++) {
+          var t2 = null;
+          try { t2 = mats[pm][PCMAPS[pq]]; } catch (e6) { t2 = null; }
+          if (t2 && ptx.indexOf(t2) < 0) ptx.push(t2);
+        }
+      }
+      out.textures = ptx.length;
     }
     out.objects = objs - 1;
     out.meshes = meshes;
@@ -1381,6 +2290,366 @@ F.stats = function () {
   return out;
 };
 
+/* ---------------------------------------------------------------------------
+   THE TIME AXIS
+
+   ABSOLUTE OR DELTA IS ASKED, NEVER GUESSED. Half the update functions ever written take the
+   time since the last frame; the other half take the time since the start. Passing one to the
+   other does not throw — it produces a plausible, wrong animation, which is the worst kind of
+   failure for a tool whose whole job is to show you what is wrong. So the caller says which, and
+   `delta` steps forward in fixed increments from the previous sampled time, which is why the
+   sampled times have to ascend.
+*/
+F.anim = { how: '', dur: 0, mixer: null, action: null, host: null, call: '',
+           mode: 'absolute', step: 1 / 60, at: 0 };
+
+F.arm = function (opts) {
+  opts = opts || {};
+  var want = opts.drive || 'auto';
+  var out = { how: '', duration: 0, error: '', looked_for: [], clips: [] };
+  F.anim = { how: '', dur: 0, mixer: null, action: null, host: null, call: '',
+             mode: (opts.mode === 'delta' ? 'delta' : 'absolute'),
+             step: (+opts.step > 0 ? +opts.step : 1 / 60), at: 0 };
+  if (!S || !S.root) { out.error = 'nothing is built'; return out; }
+
+  var tryMixer = function () {
+    if (S.kind !== 'three' || !S.T || !S.T.AnimationMixer) return false;
+    var clips = null, holder = null;
+    if (S.root.animations && S.root.animations.length) { clips = S.root.animations; holder = S.root; }
+    if (!clips) {
+      S.root.traverse(function (o) {
+        if (!clips && o.animations && o.animations.length) { clips = o.animations; holder = o; }
+      });
+    }
+    if (!clips || !clips.length) return false;
+    var pick = clips[0];
+    for (var i = 0; i < clips.length; i++) {
+      out.clips.push(clips[i].name || ('clip' + i));
+      if (opts.clip && clips[i].name === opts.clip) pick = clips[i];
+    }
+    if (opts.clip && pick.name !== opts.clip) {
+      out.error = 'no clip called "' + opts.clip + '"; this model has: ' + out.clips.join(', ');
+      return false;
+    }
+    F.anim.mixer = new S.T.AnimationMixer(holder);
+    F.anim.action = F.anim.mixer.clipAction(pick);
+    F.anim.action.play();
+    F.anim.how = 'mixer';
+    F.anim.dur = pick.duration || 0;
+    out.clip = pick.name;
+    return true;
+  };
+
+  var tryCall = function () {
+    var names = ['update', 'tick', 'animate', 'step'];
+    /* The root first, then what was ADDED to it, then one level below that. An agent writes
+       `const g = new THREE.Group(); g.userData.update = ...; add(g);` — so the function lives on
+       a child, and looking only at the root made the ordinary case the unsupported one.
+       Deliberately shallow: traversing the whole tree would eventually find some helper's
+       `update` deep inside a model and drive that instead. */
+    var hosts = [];
+    var push = function (o, as) {
+      if (!o) return;
+      hosts.push({ o: o, as: as });
+      if (o.userData) hosts.push({ o: o.userData, as: as + 'userData.' });
+    };
+    push(S.root, 'root.');
+    var kids = (S.root && S.root.children) || [];
+    for (var i = 0; i < kids.length && i < 12; i++) {
+      var nm = (kids[i] && kids[i].name) || ('child[' + i + ']');
+      push(kids[i], nm + '.');
+      var gk = (kids[i] && kids[i].children) || [];
+      for (var j = 0; j < gk.length && j < 12; j++) {
+        push(gk[j], nm + '.' + ((gk[j] && gk[j].name) || ('child[' + j + ']')) + '.');
+      }
+    }
+    for (var h = 0; h < hosts.length; h++) {
+      for (var n = 0; n < names.length; n++) {
+        if (typeof hosts[h].o[names[n]] === 'function') {
+          F.anim.host = hosts[h].o;
+          F.anim.call = names[n];
+          F.anim.how = 'call';
+          out.calls = hosts[h].as + names[n] + '(' + F.anim.mode + ')';
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  if (want === 'mixer') { if (!tryMixer() && !out.error) out.error = 'no AnimationClip on this model'; }
+  else if (want === 'call') { if (!tryCall()) out.error = 'no update function on the asset'; }
+  else if (want === 'fn') { F.anim.how = 'fn'; }      /* the caller evaluates it, per frame */
+  else if (!tryMixer() && !tryCall() && !out.error) {
+    out.error = 'nothing here advances with time';
+  }
+  if (!F.anim.how && !out.error) out.error = 'could not arm';
+  if (out.error) {
+    /* Name what was looked for. "It does not animate" is not actionable; "I looked for these six
+       things and none of them was there" tells you exactly what to add. */
+    out.looked_for = ['AnimationClips on the model or any child',
+                      'update / tick / animate / step on the root, on anything you add()ed, '
+                      + 'or one level below that',
+                      '...and on the .userData of each of those',
+                      'or pass drive:"fn" with an expression of your own'];
+  }
+  out.how = F.anim.how;
+  out.mode = F.anim.mode;
+  out.duration = r3(+opts.duration > 0 ? +opts.duration : F.anim.dur || 0);
+  F.anim.dur = out.duration;
+  return out;
+};
+
+F.pose = function (t) {
+  t = +t || 0;
+  if (F.anim.how === 'mixer' && F.anim.mixer) {
+    F.anim.mixer.setTime(t);
+    if (S.root.updateMatrixWorld) S.root.updateMatrixWorld(true);
+    F.anim.at = t;
+    return { ok: true, t: r3(t) };
+  }
+  if (F.anim.how === 'call' && F.anim.host) {
+    try {
+      if (F.anim.mode === 'delta') {
+        if (t < F.anim.at - 1e-9) {
+          return { ok: false, error: 'delta mode cannot go backwards; sample times must ascend' };
+        }
+        var left = t - F.anim.at, st = F.anim.step, guard = 0;
+        while (left > 1e-9 && guard++ < 20000) {
+          var d = Math.min(st, left);
+          F.anim.host[F.anim.call](d);
+          left -= d;
+        }
+      } else {
+        F.anim.host[F.anim.call](t);
+      }
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e).slice(0, 300) };
+    }
+    if (S.root.updateMatrixWorld) S.root.updateMatrixWorld(true);
+    F.anim.at = t;
+    return { ok: true, t: r3(t) };
+  }
+  if (F.anim.how === 'fn') { F.anim.at = t; return { ok: true, t: r3(t), by: 'the caller' }; }
+  return { ok: false, error: 'not armed - call arm() first' };
+};
+
+/* Where the named parts are, and how far each is from a ground the CALLER fixed.
+
+   The difference from F.stance() is the whole point: stance() finds the floor by taking the
+   lowest mesh in the model, which is right for judging one pose and wrong for judging a walk.
+   Here the ground is given once and held for every frame, so a foot that leaves it is visible.
+
+   Matched by SUBSTRING, case-insensitive, and the boxes of every match are unioned: a foot is
+   usually several meshes, and asking for exact names would report a foot as missing because the
+   toes are called footL_toe1. */
+F.trackAt = function (names, ground) {
+  var g = (typeof ground === 'number' && isFinite(ground)) ? ground : 0;
+  var rows = meshBoxes();
+  var b = bounds();
+  var tol = Math.max(1e-4, (b && b.size ? b.size[1] : 1) * 0.02);
+  var out = { ground: r3(g), tolerance: r3(tol), parts: {}, missing: [],
+              lowest: null, root: null, meshes: rows.length };
+  if (b) out.root = [r3(b.c[0]), r3(b.c[1]), r3(b.c[2])];
+  var low = 1e9;
+  for (var i = 0; i < rows.length; i++) low = Math.min(low, rows[i].lo[1]);
+  if (rows.length) out.lowest = r3(low);
+
+  var want = (names && names.length) ? names : [];
+  for (var w = 0; w < want.length; w++) {
+    var q = String(want[w]).toLowerCase();
+    var lo = 1e9, lx = 1e9, hx = -1e9, lz = 1e9, hz = -1e9, hit = 0;
+    for (var j = 0; j < rows.length; j++) {
+      if (String(rows[j].name).toLowerCase().indexOf(q) < 0) continue;
+      hit++;
+      if (rows[j].lo[1] < lo) lo = rows[j].lo[1];
+      if (rows[j].lo[0] < lx) lx = rows[j].lo[0];
+      if (rows[j].hi[0] > hx) hx = rows[j].hi[0];
+      if (rows[j].lo[2] < lz) lz = rows[j].lo[2];
+      if (rows[j].hi[2] > hz) hz = rows[j].hi[2];
+    }
+    if (!hit) { out.missing.push(want[w]); continue; }
+    var gap = lo - g;
+    out.parts[want[w]] = {
+      meshes: hit,
+      bottom: r3(lo),
+      /* Positive is floating, negative is sinking through the floor. */
+      gap: r3(gap),
+      down: gap <= tol && gap >= -tol,
+      /* Where it stands on the ground plane. A planted foot's `at` must not move. */
+      at: [r3((lx + hx) / 2), r3((lz + hz) / 2)]
+    };
+  }
+  return out;
+};
+
+/* Pin the camera and the ground, for a sequence.
+
+   Framing each frame on its own re-centres the subject and cancels out exactly the motion being
+   judged -- the same trap the variant sweep hit, one axis over. The caller computes one centre
+   and one radius across every sampled time and passes them here, so the frames are comparable and
+   nothing leaves the frame mid-cycle.
+
+   `groundY` is where the floor really is. `view()` moves the ground under the subject; here it
+   does not move at all, which is what makes a foot's gap visible. */
+F.lock = function (name, margin, center, radius, groundY) {
+  if (!S) return '';
+  S.view = String(name || 'side');
+  S.margin = margin || 1.15;
+  S.focus = null;
+  var aim = dirOf(name);
+  var d = aim.d;
+  var len = Math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) || 1;
+  var fov = 38 * Math.PI / 180;
+  var m = (margin || 1.15) / aim.zoom;
+  var r = Math.max(1e-4, +radius || 1);
+  var c = (center && center.length === 3) ? [+center[0], +center[1], +center[2]] : [0, 0, 0];
+  var gy = (typeof groundY === 'number' && isFinite(groundY)) ? groundY : 0;
+  var dist = (r / Math.tan(fov / 2)) * m;
+  var px = c[0] + d[0] / len * dist,
+      py = c[1] + d[1] / len * dist,
+      pz = c[2] + d[2] / len * dist;
+  if (S.kind === 'three') {
+    S.camera.position.set(px, py, pz);
+    S.camera.lookAt(c[0], c[1], c[2]);
+    S.camera.near = Math.max(0.001, dist - r * 4);
+    S.camera.far = dist + r * 8;
+    S.camera.updateProjectionMatrix();
+    S.camera.updateMatrixWorld(true);
+    if (S.ground) S.ground.position.y = gy;
+  } else {
+    S.camera.setPosition(px, py, pz);
+    S.camera.lookAt(c[0], c[1], c[2]);
+    S.camera.camera.nearClip = Math.max(0.001, dist - r * 4);
+    S.camera.camera.farClip = dist + r * 8;
+    if (S.ground) S.ground.setPosition(c[0], gy, c[2]);
+  }
+  S.framed = 'locked';
+  S.lock = { c: c, r: r3(r), ground: r3(gy) };
+  return F.shot();
+};
+
 F.ready = function () { return { built: !!S, engine: S ? S.kind : '' }; };
+
+/* ------------------------------------------------------------ the import heal
+   A forge tab opened before `index.html` had its import map keeps THAT document, and every
+   `import('./src/assets.js')` whose file says `from 'three'` then fails with `Failed to resolve
+   module specifier "three"` until the tab is reloaded - which nothing used to say. The backend
+   heals it (live.py, `_heal_imports`); these are the page's half of that. */
+
+/* The engine module the forge built with, as an absolute URL - what an import map points the bare
+   name at, so the agent's module and the forge share ONE copy of the engine. */
+F.engineHref = function () {
+  try { return S && S.engineUrl ? new URL(S.engineUrl, location.href).href : ''; }
+  catch (e) { return ''; }
+};
+
+/* Does the page's SERVED html map this specifier, and does the document it is showing? Served
+   yes and document no is a stale tab, and a reload fixes it; neither means a reload cannot help. */
+F.mapState = async function (spec) {
+  var maps = function (txt) {
+    try {
+      var im = (JSON.parse(txt) || {}).imports || {};
+      /* The exact name, or a prefix entry for a subpath: `three` alone does not map
+         `three/addons/x.js`, and saying it did would skip the one step that fixes it. */
+      return Object.keys(im).some(function (k) {
+        return k === spec || (k.charAt(k.length - 1) === '/' && String(spec).indexOf(k) === 0);
+      });
+    } catch (e) { return false; }
+  };
+  var mine = Array.prototype.slice.call(document.querySelectorAll('script[type="importmap"]'))
+    .filter(function (s) { return !s.hasAttribute('data-studio'); })
+    .some(function (s) { return maps(s.textContent || ''); });
+  var served = null;
+  try {
+    var r = await fetch(location.href, { cache: 'no-store' });
+    var html = await r.text();
+    var rx = /<script\b[^>]*\btype\s*=\s*["']?importmap["']?[^>]*>([\s\S]*?)<\/script>/gi, m;
+    served = false;
+    while ((m = rx.exec(html))) { if (maps(m[1])) { served = true; break; } }
+  } catch (e) { served = null; }
+  return { document: mine, served: served, stale: served === true && !mine };
+};
+
+/* An import map added NOW. Chrome before 133 refuses one once any module has loaded - measured on
+   the Chrome 131 this machine runs: added after the forge's own engine import, `import('three')`
+   still failed - so the answer says whether it took, and the backend falls back to a map put in
+   at document start. A newer Chrome merges it and the bench survives. */
+F.lateMap = async function (map, probe) {
+  try {
+    var s = document.createElement('script');
+    s.type = 'importmap';
+    s.setAttribute('data-studio', 'heal');
+    s.textContent = JSON.stringify(map);
+    (document.head || document.documentElement).appendChild(s);
+  } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+  try { await import(/* @vite-ignore */ probe); return { ok: true }; }
+  catch (e) { return { ok: false, error: String(e && e.message || e).slice(0, 300) }; }
+};
 })();
 """
+
+# THE IMPORT MAP AT DOCUMENT START, for the Chrome that will not take one late.
+#
+# Registered for the next document of a tab whose bare `three` still fails after a reload, i.e. a
+# page with no import map at all whose code was written for a bundler. It watches the parser and
+# slips the map in just ahead of the page's first `<script type=module>` - the one moment Chrome
+# 131 cannot refuse it, because no module has been asked for yet. Measured on the throwaway heal
+# page: the page's own `import * as THREE from 'three'` booted (REVISION 183) and so did the
+# forge's `import('three')`. A page that brings its own map is left alone: two maps is an error
+# before Chrome 133, and the page's is the one that is right.
+IMPORT_MAP_AT_START = r"""
+(() => {
+  if (window.__studioImportMap) return;
+  window.__studioImportMap = 'waiting';
+  var MAP = __MAP__;
+  var done = false;
+  var own = function () {
+    return !!document.querySelector('script[type="importmap"]:not([data-studio])');
+  };
+  var put = function (before) {
+    if (done) return;
+    done = true;
+    if (own()) { window.__studioImportMap = 'the page has its own'; return; }
+    try {
+      var s = document.createElement('script');
+      s.type = 'importmap';
+      s.setAttribute('data-studio', 'heal');
+      s.textContent = JSON.stringify(MAP);
+      if (before && before.parentNode) before.parentNode.insertBefore(s, before);
+      else (document.head || document.documentElement).appendChild(s);
+      window.__studioImportMap = 'inserted';
+    } catch (e) { window.__studioImportMap = 'failed: ' + e; }
+  };
+  var mo = new MutationObserver(function (recs) {
+    for (var i = 0; i < recs.length; i++) {
+      var added = recs[i].addedNodes;
+      for (var j = 0; j < added.length; j++) {
+        var n = added[j];
+        if (done) { mo.disconnect(); return; }
+        if (n.nodeName !== 'SCRIPT') continue;
+        var t = String(n.getAttribute('type') || '').toLowerCase();
+        if (t === 'importmap' && !n.hasAttribute('data-studio')) {
+          done = true; window.__studioImportMap = 'the page has its own'; mo.disconnect(); return;
+        }
+        if (t === 'module') { put(n); mo.disconnect(); return; }
+      }
+    }
+  });
+  mo.observe(document, { childList: true, subtree: true });
+  document.addEventListener('DOMContentLoaded', function () { put(null); mo.disconnect(); });
+})();
+"""
+
+# Bump whenever the page script gains or changes a function the backend calls. A tab that outlived
+# a backend restart holds the old script, and `_forge_script` replaces it only when this differs.
+# 2: boxOf, present and texFacts, for the detail review.
+# 15: engineHref, mapState and lateMap, for the import heal.
+# 16: the bench scene carries a mark, so the live shim never takes it for the game's scene.
+# 17: exampleModule, so glb/exportGlb bind to the page's own three and never take three for the
+#     exporter (a page that loads three from its root answered "Ex is not a constructor").
+# 18: solo(q, invert, exact) for compare; export without the bench wrapper; health `unlit`;
+#     stats.textures counts the asset's own textures.
+# 19: dirOf reads a preset with modifiers ("top,zoom=2.5"); dispose() frees the GL context.
+FORGE_VERSION = 20
+FORGE = FORGE.replace("__FORGE_VERSION__", str(FORGE_VERSION))

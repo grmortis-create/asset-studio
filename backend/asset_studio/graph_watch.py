@@ -61,8 +61,12 @@ def active_roots() -> list[str]:
     # 2. a project whose transcript moved recently (between turns, or another tool driving it)
     try:
         from . import mission
-        for p in mission.overview().get("projects", []):
-            if p.get("active") and p.get("path"):
+        # The light index, not the overview. `active` is the same test the overview applies — a
+        # transcript touched within PROJECT_ACTIVE_WINDOW — computed here from the index's own
+        # last_activity, so this watcher no longer starts a full scan on every tick.
+        now = time.time()
+        for p in mission.project_index():
+            if p.get("path") and (now - float(p.get("last_activity") or 0)) < mission.PROJECT_ACTIVE_WINDOW:
                 add(str(p["path"]))
     except Exception:
         pass

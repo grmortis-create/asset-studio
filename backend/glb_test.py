@@ -92,6 +92,19 @@ check("...with no bare `three` left to fail on", not re.search(r"from\s*['\"]thr
 check("...bound to the Studio's own three, not to a 404", engine.STUDIO_THREE in t2)
 
 check("its helpers are served too", bool(engine.loader_source(B, "SkeletonUtils.js")))
+# THE EXPORTER. /api/live/export used to 404 on it and then import three itself as "the exporter"
+# on a page that loads three from its root ("Ex is not a constructor"). Served like the loader,
+# and bound to the exact three the forge page names.
+_ex = engine.loader_source(str(NO3), "GLTFExporter.js", three="http://127.0.0.1:5999/three.module.js")
+check("the glTF exporter is served", bool(_ex) and "class GLTFExporter" in _ex[0])
+check("...bound to the page's own three", bool(_ex) and "'http://127.0.0.1:5999/three.module.js'" in _ex[0]
+      and not re.search(r"from\s*['\"]three['\"]", _ex[0]))
+from asset_studio import live_forge as _lf  # noqa: E402
+check("the forge takes a module only if it has the class",
+      "F.exampleModule = async function" in _lf.FORGE and "typeof C === 'function'" in _lf.FORGE
+      and _lf.FORGE.count("F.exampleModule(") == 2)
+check("...and the engine-relative guess only for a build/ layout",
+      "if (/build\\/three[^/]*$/.test(eng))" in _lf.FORGE)
 check("and nothing else is", engine.loader_source(B, "../../../secrets.js") is None)
 
 print("\nWhat the workspace says a model IS")

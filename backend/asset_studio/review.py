@@ -803,20 +803,43 @@ def sweep_leftovers() -> dict:
 class _Cdp:
     """One request/response pair at a time — a review is a short serial script, not a firehose."""
 
+    # Longer than any legitimate call and far shorter than forever. A render is seconds; a heap
+    # query on a big page is single-digit seconds; nothing here should ever reach this.
+    CALL_TIMEOUT = 45.0
+
     def __init__(self, ws):
         self.ws = ws
         self.n = 0
 
     async def call(self, method: str, params: Optional[dict] = None,
-                   session: str = "") -> dict:
+                   session: str = "", timeout: float = 0.0) -> dict:
+        """One CDP command, with a DEADLINE.
+
+        Without one this loop can wait forever, and it did: an evaluate with `awaitPromise` on a
+        page whose promise never settles gets no reply, and `/api/live/open` never returned —
+        taking the forge, the debugger and animation review with it. A browser that has stopped
+        answering is a thing worth SAYING; forty-five seconds is far longer than any call here
+        legitimately takes, so a wait that reaches it is news rather than impatience.
+        """
         self.n += 1
-        msg: dict[str, Any] = {"id": self.n, "method": method, "params": params or {}}
+        mine = self.n                             # captured, never re-read: `self.n` moves on
+        msg: dict[str, Any] = {"id": mine, "method": method, "params": params or {}}
         if session:
             msg["sessionId"] = session
         await self.ws.send(json.dumps(msg))
+        end = time.monotonic() + (timeout if timeout > 0 else self.CALL_TIMEOUT)
         while True:
-            raw = json.loads(await self.ws.recv())
-            if raw.get("id") != self.n:
+            left = end - time.monotonic()
+            if left <= 0:
+                raise TimeoutError(
+                    "%s: the browser sent no reply in %ds. The page may be waiting on a promise "
+                    "that never settles — check that the URL is really being served."
+                    % (method, int(timeout if timeout > 0 else self.CALL_TIMEOUT)))
+            try:
+                raw = json.loads(await asyncio.wait_for(self.ws.recv(), left))
+            except asyncio.TimeoutError:
+                continue                          # the deadline above owns the verdict
+            if raw.get("id") != mine:
                 continue                          # an event, or another session's reply
             if "error" in raw:
                 raise RuntimeError(f"{method}: {raw['error'].get('message', raw['error'])}")

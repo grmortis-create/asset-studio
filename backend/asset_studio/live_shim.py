@@ -52,6 +52,18 @@ var L = { errors: [], born: Date.now() };
 try { Object.defineProperty(window, '__live', { value: L, configurable: true, writable: true }); }
 catch (e) { window.__live = L; }
 
+/* THE PAGE'S OWN LIST OF WHAT IT LOADED, kept whole. Chrome keeps 250 resource entries and drops
+   the rest, and `stale` (live_view.py) reads this list to tell a file the page runs an old copy of
+   from one it never loaded; a full list cannot tell them apart. Raised at document start. `rtFull`
+   says the list is not whole: it had filled before a shim put in late could raise it, or it filled
+   again. */
+try {
+  L.rtFull = performance.getEntriesByType('resource').length >= 250;
+  performance.setResourceTimingBufferSize(5000);
+  L.rtMax = 5000;
+  performance.addEventListener('resourcetimingbufferfull', function () { L.rtFull = true; });
+} catch (e) {}
+
 var r3 = function (n) { return typeof n === 'number' ? Math.round(n * 1000) / 1000 : n; };
 var ctorName = function (v) {
   try { return (v && v.constructor && v.constructor.name) || ''; } catch (e) { return ''; }
@@ -312,7 +324,22 @@ try {
   }
 } catch (e) {}
 
-var canvases = [];
+/* EVERY CANVAS THE PAGE DRAWS ON - HELD WEAKLY. This list held each canvas strongly, forever:
+   a page that makes a canvas per label, per sprite sheet or per read-back (the forge bench made
+   about eleven a call: 792 after 70 calls) could never free one, and a WebGL canvas kept its
+   context alive after its renderer was disposed. Watching a page must not keep anything alive. */
+var canvasRefs = [];
+var canvasSeen = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
+var canvasesNow = function () {
+  var out = [], keep = [];
+  for (var i = 0; i < canvasRefs.length; i++) {
+    var r = canvasRefs[i];
+    var c = (typeof WeakRef !== 'undefined' && r instanceof WeakRef) ? r.deref() : r;
+    if (c) { out.push(c); keep.push(r); }
+  }
+  canvasRefs = keep;
+  return out;
+};
 try {
   var cg = HTMLCanvasElement.prototype.getContext;
   HTMLCanvasElement.prototype.getContext = function (type) {
@@ -320,7 +347,12 @@ try {
     try {
       if (ctx) {
         this.__liveCtx = String(type);
-        if (canvases.indexOf(this) < 0) canvases.push(this);
+        var fresh = canvasSeen ? !canvasSeen.has(this) : canvasesNow().indexOf(this) < 0;
+        if (fresh) {
+          if (canvasSeen) canvasSeen.add(this);
+          canvasRefs.push(typeof WeakRef !== 'undefined' ? new WeakRef(this) : this);
+          if (canvasRefs.length > 256 && canvasRefs.length % 256 === 1) canvasesNow();
+        }
         if (!L.gpu && ctx.getExtension) {
           var dbg = ctx.getExtension('WEBGL_debug_renderer_info');
           if (dbg) L.gpu = String(ctx.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '');
@@ -433,34 +465,208 @@ var quacksCocos = function (o) {
   catch (e) { return false; }
 };
 
+/* ------------------------------------------------------------ saved edits
+   `<project>/studio.edits.json` is what the Studio's Edit tab and its agents save: part overrides
+   by stable key, the world, and the things placed that the game's code did not make. It is
+   applied here with the module a shipped game imports itself (`/studio-runtime.js`), to a
+   three.js scene and a PlayCanvas app alike, so a game opened live shows its saved edits with no
+   line of code, and a game that has the line shows the same thing.
+
+   This used to import forge-ops.js (285 KB of modelling tools) and call its three.js applier on
+   every scene: never a PlayCanvas app, never the `placed` list.
+
+   Named from outside once live.py knows the file's URL. Applied then, when a scene appears, when
+   an engine is pinned from outside, and after an in-page reload; but once per root per version of
+   the file, because applying the same file again puts back an object the player has since moved.
+   The runtime itself retries what is not there yet (a part the game builds late, a clone of
+   something it spawns late) for a minute. */
+var SC = { url: '', studio: '', project: '', from: '', text: '', root: null, engine: '', busy: false,
+           again: false, watch: 0, until: 0, tries: 0, report: null, error: '', runtime: null };
+L.sidecarUrl = '';
+L.sidecarApplied = 0;
+
+/* The one root the saved edits are keyed from: a PlayCanvas app's root, else the first three.js
+   scene, which is the scene the Edit tab mirrors. Exposed so page-side tools key from the same
+   root the file is applied to. */
+var editTarget = function () {
+  try { var app = pcApp(); if (app && app.root) return { engine: 'playcanvas', target: app, root: app.root }; } catch (e) {}
+  try { var s = threeScenes(); if (s && s.length) return { engine: 'three', target: s[0], root: s[0] }; } catch (e) {}
+  return null;
+};
+L.editRoot = function () { var t = editTarget(); return t ? t.root : null; };
+
+var nameSidecar = function (url) {
+  SC.url = String(url || '');
+  L.sidecarUrl = SC.url;
+  var m = /^(https?:\/\/[^\/?#]+)/.exec(SC.url);
+  SC.studio = m ? m[1] : '';
+  SC.project = '';
+  try {
+    var q = new URL(SC.url).searchParams;
+    /* /api/live/edits/file?project=<folder> names it; the older /api/workspace/file?path=<file>
+       names the file, whose folder it is. */
+    SC.project = String(q.get('project') || '') ||
+      String(q.get('path') || '').replace(/[\\\/][^\\\/]*$/, '');
+  } catch (e) {}
+};
+
+/* The file's text, or null. The Studio first; it answers `{text}`, and only for files inside a
+   project the Studio has open. A game that is not one (a folder on the Desktop, opened by path)
+   is still served by its own server, which is also where a shipped game reads this file. */
+var readSidecar = function () {
+  var read = function (u) {
+    return fetch(u, { cache: 'no-store' }).then(function (r) {
+      if (!r.ok) return null;
+      return r.json().then(function (raw) {
+        if (!raw || typeof raw !== 'object') return null;
+        if (typeof raw.text === 'string') return raw.text;
+        return raw.parts || raw.placed || raw.world || raw.params || raw.mods || raw.verts ||
+          raw.version !== undefined ? JSON.stringify(raw) : null;
+      }, function () { return null; });
+    }, function () { return null; });
+  };
+  return read(SC.url).then(function (t) {
+    if (t != null) { SC.from = 'the Studio'; return t; }
+    var own = '';
+    try { own = new URL('studio.edits.json', location.href).href; } catch (e) {}
+    return own ? read(own).then(function (t2) { if (t2 != null) SC.from = own; return t2; }) : null;
+  });
+};
+
+/* The module the three.js page loaded as `three`: its import map says, else the resources it
+   fetched do (a Vite dev server serves it as /node_modules/.vite/deps/three.js?v=...). */
+var threeModuleUrl = function () {
+  /* Never the copy the FORGE imported into this tab: it matches the same file pattern, and a loader
+     bound to it makes meshes from a second three inside the game's scene. */
+  var forgeHref = '';
+  try { forgeHref = (window.__forge && __forge.engineHref) ? String(__forge.engineHref() || '') : ''; } catch (e) {}
+  var bare = function (u) { return String(u || '').split('?')[0].split('#')[0]; };
+  try {
+    var maps = document.querySelectorAll('script[type="importmap"]');
+    for (var i = 0; i < maps.length; i++) {
+      var j = JSON.parse(maps[i].textContent || '{}');
+      if (j && j.imports && j.imports.three) return new URL(j.imports.three, document.baseURI).href;
+    }
+  } catch (e) {}
+  try {
+    var res = performance.getEntriesByType('resource') || [];
+    for (var k = 0; k < res.length; k++) {
+      var n = String(res[k].name || '');
+      if (forgeHref && bare(n) === bare(forgeHref)) continue;
+      if (/\/\.vite\/deps\/three\.js(\?|$)/.test(n) || /\/three(\.module)?(\.min)?\.m?js(\?|$)/.test(n)) return n;
+    }
+  } catch (e) {}
+  return '';
+};
+
+/* A fresh query for each attempt: a module import that failed once fails for the life of the
+   page under the same URL, and the file may simply not have been built yet the first time. */
+var loadRuntime = function () {
+  if (!SC.runtime) {
+    SC.runtime = import(SC.studio + '/studio-runtime.js?v=' + L.born + '-' + (SC.tries++))
+      .catch(function (e) { SC.runtime = null; throw e; });
+  }
+  return SC.runtime;
+};
+
+var runtimeOpts = function (er, edits) {
+  var o = { retryMs: 60000, onSettle: function (r) {
+    try { if (r && r.errors && r.errors.length) console.warn('[studio] saved edits: ' + r.errors.join('; ')); } catch (e) {}
+  } };
+  if (SC.studio && SC.project) {
+    /* Models through the Studio, which hands a file back with nothing left in it that needs a
+       decoder: Draco and meshopt are set up by a game at its start-up, and this is not that. */
+    o.url = function (p, kind) {
+      return kind === 'model' ? SC.studio + '/api/engine/model?project=' + encodeURIComponent(SC.project) +
+        '&file=' + encodeURIComponent(p) : '';
+    };
+  }
+  var wantsLoader = er.engine === 'three' && (edits.placed || []).some(function (it) {
+    return it && it.ref && it.ref.kind === 'model';
+  });
+  var tu = wantsLoader ? threeModuleUrl() : '';
+  if (!tu || !SC.studio) return Promise.resolve(o);
+  /* The Studio's glTF loader, bound to the page's OWN three by URL: module identity is the URL, and
+     a loader on a second copy of three makes meshes this page's renderer refuses. */
+  return import(SC.studio + '/api/engine/loader?project=' + encodeURIComponent(SC.project) +
+                '&three=' + encodeURIComponent(tu))
+    .then(function (m) { o.GLTFLoader = m.GLTFLoader; return o; }, function () { return o; });
+};
+
+var applySidecar = function () {
+  if (!SC.url) return;
+  if (SC.busy) { SC.again = true; return; }
+  var er = editTarget();
+  if (!er) { watchForRoot(); return; }
+  SC.busy = true;
+  readSidecar().then(function (text) {
+    if (text == null) { SC.error = 'no saved edits could be read from ' + SC.url; return; }
+    if (er.root === SC.root && text === SC.text) return;
+    var edits = JSON.parse(text);
+    return loadRuntime().then(function (R) {
+      return runtimeOpts(er, edits).then(function (o) { return R.applyStudioEdits(er.target, edits, o); });
+    }, function (e) {
+      /* No runtime on this Studio (never built): the three.js parts at least, the old way. */
+      if (er.engine !== 'three') throw e;
+      return import(SC.studio + '/forge-ops.js').then(function (m) {
+        var r = m.applyEdits(er.root, edits);
+        return { parts: r.parts, placed: 0, pending: 0, missing: r.missing, errors: r.errors.concat(
+          ['the Studio has no /studio-runtime.js (npm run build:runtime): parts applied, placements not']) };
+      });
+    }).then(function (rep) {
+      SC.root = er.root; SC.text = text; SC.engine = er.engine; SC.report = rep; SC.error = '';
+      L.sidecarApplied += 1;
+      try {
+        console.info('[studio] saved edits applied to the ' + er.engine + ' scene: ' + rep.parts + ' parts, ' +
+                     rep.placed + ' placed' + (rep.pending ? ', ' + rep.pending + ' waiting' : '') +
+                     (rep.missing && rep.missing.length ? ', not found: ' + rep.missing.slice(0, 8).join(', ') : '') +
+                     (SC.from === 'the Studio' ? '' : ' (read from the game\'s own server: the Studio only serves ' +
+                      'files inside a project it has open)'));
+      } catch (e) {}
+    });
+  }).catch(function (e) {
+    SC.error = String((e && e.message) || e).slice(0, 300);
+  }).then(function () {
+    SC.busy = false;
+    if (SC.again) { SC.again = false; applySidecar(); }
+  });
+};
+
+/* Named before the game has an engine to apply to: look once a second, for a minute. */
+var watchForRoot = function () {
+  if (SC.watch) return;
+  SC.until = Date.now() + 60000;
+  SC.watch = setInterval(function () {
+    if (editTarget()) { clearInterval(SC.watch); SC.watch = 0; applySidecar(); }
+    else if (Date.now() > SC.until) {
+      clearInterval(SC.watch); SC.watch = 0;
+      SC.error = 'no three.js scene or PlayCanvas app appeared within 60 s to apply the saved edits to';
+    }
+  }, 1000);
+};
+
+L.sidecar = function (url) {
+  nameSidecar(url);
+  /* Kept for this tab, so a reload the game does itself (a dev server's full reload) comes back
+     with its edits too, not only a reload the Studio asked for. */
+  try { if (window.top === window) sessionStorage.setItem('__studioSidecar', SC.url); } catch (e) {}
+  applySidecar();
+  return true;
+};
+L.sidecarState = function () {
+  var t = editTarget();
+  return { url: SC.url, read_from: SC.from, project: SC.project, applied: L.sidecarApplied,
+           engine: SC.engine || (t ? t.engine : ''), waiting_for_engine: !!SC.watch, busy: SC.busy,
+           error: SC.error, report: SC.report };
+};
+try {
+  var resumed = window.top === window ? sessionStorage.getItem('__studioSidecar') : '';
+  if (resumed) { nameSidecar(resumed); setTimeout(applySidecar, 0); }
+} catch (e) {}
+
 /* Pinned from outside. The page cannot always find its own engine — Phaser and PixiJS put their
    CLASS on window but not the instance, so nothing here can walk to it. The Python side can, with
    a heap query over the class prototype, and hands the result back through this. */
-/* The editor's sidecar — `<project>/studio.edits.json`, edits made in the Studio's Edit tab and
-   keyed by object NAME — applied to every three.js scene in the page with the same `applyEdits`
-   the editor used. Named from outside once the URL is known; applied now and again whenever a
-   scene appears, so a game that builds late still gets it. The game needs no code for this. */
-L.sidecarUrl = '';
-L.sidecarApplied = 0;
-var applySidecar = function () {
-  try {
-    var url = L.sidecarUrl;
-    if (!url) return;
-    var scenes = threeScenes();
-    if (!scenes.length) return;
-    fetch(url).then(function (r) { return r.ok ? r.json() : null; }).then(function (raw) {
-      if (!raw) return;
-      var edits = raw && typeof raw.text === 'string' ? JSON.parse(raw.text || '{}') : raw;
-      var origin = url.replace(/^(https?:\/\/[^/]+).*$/, '$1');
-      return import(origin + '/forge-ops.js').then(function (m) {
-        scenes.forEach(function (s) { try { m.applyEdits(s, edits); } catch (e) {} });
-        L.sidecarApplied += 1;
-      });
-    }).catch(function () {});
-  } catch (e) {}
-};
-L.sidecar = function (url) { L.sidecarUrl = String(url || ''); applySidecar(); return true; };
-
 L.pin = function (o, kind) {
   try {
     if (!o) return false;
@@ -472,6 +678,8 @@ L.pin = function (o, kind) {
     L.pinned = o;
     L.pinnedKind = kind;
     if (kind === 'three' && found.three.indexOf(o) < 0) found.three.push(o);
+    /* An engine the page could not find alone is one the saved edits could not reach either. */
+    if (SC.url && (kind === 'three' || kind === 'playcanvas')) setTimeout(applySidecar, 0);
     return true;
   } catch (e) { return false; }
 };
@@ -517,6 +725,10 @@ var hunt = function () {
 };
 
 var pcApp = function () {
+  /* Pinned first. The closure hunt and the heap query hand the app in through L.pin, and a scene
+     or find that then went looking on `window.pc` again reported an empty tree beside
+     `reachable: true` — true, and useless. */
+  try { if (L.pinned && L.pinnedKind === 'playcanvas' && quacksPc(L.pinned)) return L.pinned; } catch (e) {}
   try {
     var pc = window.pc;
     if (pc) {
@@ -538,9 +750,17 @@ var pcApp = function () {
   } catch (e) {}
   return hunt().pc;
 };
+/* The forge builds its bench with `new Scene()` in this same page, and three announces EVERY scene
+   it constructs — the announcement fires inside the constructor, before the forge can mark it. Left
+   in, the bench became scenes[0]: the edit root, the scene the saved edits were applied to, and
+   what /api/live/objects listed. So the mark is read here, when the list is asked for. */
+var notForge = function (s) {
+  try { return !(s && s.userData && s.userData.__studioForge); } catch (e) { return true; }
+};
 var threeScenes = function () {
-  if (three.scenes.length) return three.scenes;
-  return hunt().three;
+  var own = three.scenes.filter(notForge);
+  if (own.length) return own;
+  return (hunt().three || []).filter(notForge);
 };
 var babylonScenes = function () {
   try {
@@ -560,8 +780,9 @@ var babylonScenes = function () {
 /* The engine names itself on its own canvas. Detection with zero cooperation. */
 var engineTag = function () {
   try {
-    for (var i = 0; i < canvases.length; i++) {
-      var t = canvases[i].getAttribute && canvases[i].getAttribute('data-engine');
+    var cvs = canvasesNow();
+    for (var i = 0; i < cvs.length; i++) {
+      var t = cvs[i].getAttribute && cvs[i].getAttribute('data-engine');
       if (t) return String(t);
     }
     var c = document.querySelector('canvas[data-engine]');
@@ -675,12 +896,13 @@ L.reach = function () {
   if (ban) return { engine: ban.kind, reachable: false, at: '', tag: ban.tag,
                     hint: ban.tag + ' ' + UNREACHED };
 
-  for (var i = 0; i < canvases.length; i++) {
-    if (String(canvases[i].__liveCtx || '').indexOf('webgl') === 0) {
+  var cvs2 = canvasesNow();
+  for (var i = 0; i < cvs2.length; i++) {
+    if (String(cvs2[i].__liveCtx || '').indexOf('webgl') === 0) {
       return { engine: 'webgl', reachable: false, at: '', tag: '' };
     }
   }
-  return { engine: canvases.length ? 'canvas2d' : 'dom', reachable: false, at: '', tag: '' };
+  return { engine: cvs2.length ? 'canvas2d' : 'dom', reachable: false, at: '', tag: '' };
 };
 L.engine = function () { return L.reach().engine; };
 /* Which class prototypes the Python side should try a heap query on, given what IS on window.
@@ -1019,12 +1241,13 @@ L.scene = function (opts) {
     /* This game creates 45 canvases — it draws its own gradients and sprite sheets into
        offscreen 2D ones. Listing all of them buried the answer, so: the drawing surfaces
        first, then the largest few of the rest, then a count. */
-    var shown = canvases.filter(function (c) {
+    var cvs3 = canvasesNow();
+    var shown = cvs3.filter(function (c) {
       return String(c.__liveCtx || '').indexOf('webgl') === 0;
     });
-    var rest = canvases.filter(function (c) { return shown.indexOf(c) < 0; })
+    var rest = cvs3.filter(function (c) { return shown.indexOf(c) < 0; })
       .sort(function (a, b) { return (b.width * b.height) - (a.width * a.height); }).slice(0, 4);
-    out.canvases = { total: canvases.length, shown: shown.concat(rest).map(function (c) {
+    out.canvases = { total: cvs3.length, shown: shown.concat(rest).map(function (c) {
       return { ctx: c.__liveCtx || '?', w: c.width, h: c.height,
                css: [Math.round(c.clientWidth), Math.round(c.clientHeight)],
                onscreen: c.clientWidth > 0 };
@@ -1267,7 +1490,7 @@ L.cap = function (v, depth, max) {
 L.ready = function () {
   var r = L.reach();
   var out = { engine: r.engine, reachable: r.reachable, url: location.href, title: document.title,
-              canvases: canvases.length, up_ms: Date.now() - L.born, errors: L.errors.length };
+              canvases: canvasesNow().length, up_ms: Date.now() - L.born, errors: L.errors.length };
   if (r.at) out.found_at = r.at;
   if (r.tag) out.engine_version = r.tag;
   if (r.hint) out.hint = r.hint;

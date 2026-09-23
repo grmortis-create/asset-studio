@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from . import perf
 from .config import DATA_DIR, settings
 
 _LIVE_DIR = DATA_DIR / "live"
@@ -758,18 +759,51 @@ def three_url(project: str) -> str:
 
 
 VENDOR = Path(__file__).resolve().parent / "vendor"
-# The three files a glTF loader is: the loader, and the two helpers it imports. Vendored rather
-# than looked for, because half these games do not install three at all — they drop a single
-# `three.module.js` into a `vendor/` folder, and a package that is not there has no examples in it.
-_LOADER_FILES = {"GLTFLoader.js", "BufferGeometryUtils.js", "SkeletonUtils.js"}
+# The three files a glTF loader is (the loader, and the two helpers it imports), plus the exporter
+# the forge writes a bench out with. Vendored rather than looked for, because half these games do
+# not install three at all — they drop a single `three.module.js` into a `vendor/` folder, and a
+# package that is not there has no examples in it.
+_LOADER_FILES = {"GLTFLoader.js", "BufferGeometryUtils.js", "SkeletonUtils.js", "GLTFExporter.js"}
 
 
-def loader_source(project: str, name: str = "GLTFLoader.js") -> Optional[tuple]:
-    """A glTF loader wired to the project's OWN three, so what it builds joins the same scene.
+def _own_three(url: str) -> str:
+    """The viewport's three URL if it is one this machine serves, else "".
 
-    Two rewrites and nothing else. `from 'three'` becomes this project's engine endpoint — the
-    same instance the viewport holds, because a second copy of three would produce meshes the
-    first one does not recognise. And the loader's own two relative imports come back here.
+    It is spliced into JavaScript the server hands back, so it is allowed to be exactly three
+    things: the Studio's vendored three, this backend's module endpoint, or a loopback dev server
+    the viewport has already imported from. Nothing with a quote, a space or a newline in it.
+    """
+    from urllib.parse import urlparse
+    u = str(url or "").strip()
+    if not u or len(u) > 800 or any(c in u for c in "'\"\\\n\r\t <>`"):
+        return ""
+    if u.startswith("/"):
+        if u.startswith("//"):
+            return ""
+        return u if (u.startswith(STUDIO_THREE) or u.startswith("/api/engine/module?")) else ""
+    try:
+        p = urlparse(u)
+    except Exception:
+        return ""
+    if p.scheme in ("http", "https") and (p.hostname or "") in ("127.0.0.1", "localhost", "::1"):
+        return u
+    return ""
+
+
+def loader_source(project: str, name: str = "GLTFLoader.js", three: str = "") -> Optional[tuple]:
+    """A glTF loader wired to the three the VIEWPORT is running, so what it builds joins its scene.
+
+    `three` is the exact module URL the viewport imported, and it wins. The viewport takes the
+    first three that loads from a list that can end on ANOTHER project's build — a .glb in a
+    PlayCanvas workspace opened on Dino Smash's r160 — while this loader used to bind to the
+    owning project's three or the Studio's r183 by a rule of its own. Two rules, two copies: the
+    r160 renderer called `material.onBuild` on r183 materials, threw inside the frame loop, and the
+    viewport went blank under a full outliner and a healthy triangle count. Module identity is by
+    URL string, so the only rule that cannot disagree is "the URL the viewport actually imported".
+    `three_url(project)` remains the answer when none is given.
+
+    Two rewrites and nothing else: `from 'three'` becomes that URL, and the loader's own two
+    relative imports come back here carrying the same URL, so the helpers share it too.
     """
     if name not in _LOADER_FILES:
         return None
@@ -782,14 +816,13 @@ def loader_source(project: str, name: str = "GLTFLoader.js") -> Optional[tuple]:
         return None
     from urllib.parse import quote
     proj = quote(str(project), safe="")
-    # The project's own three when it HAS one — a mesh the loader builds then joins the same scene
-    # the viewport is already showing. The Studio's own when it does not, which is what makes a
-    # .glb open at all in a PlayCanvas, Phaser or Pixi game.
-    three = three_url(project)
-    out = _BARE_THREE.sub(lambda m: "%s%s%s%s" % (m.group(1), m.group(2), three, m.group(2)), text)
+    given = _own_three(three)
+    three_u = given or three_url(project)
+    out = _BARE_THREE.sub(lambda m: "%s%s%s%s" % (m.group(1), m.group(2), three_u, m.group(2)), text)
+    tail = ("&three=%s" % quote(given, safe="")) if given else ""
 
     def sibling(m):
-        base = "/api/engine/loader?project=%s&name=%s" % (proj, quote(Path(m.group(3)).name, safe=""))
+        base = "/api/engine/loader?project=%s&name=%s%s" % (proj, quote(Path(m.group(3)).name, safe=""), tail)
         return "%s%s%s%s" % (m.group(1), m.group(2), base, m.group(2))
 
     out = _REL_IMPORT.sub(sibling, out)
@@ -882,6 +915,33 @@ def _activity() -> list:
         return []
 
 
+_RECORDS_MEMO = perf.Memo(limit=4)
+
+
+def _forge_records() -> list:
+    """(mtime, path) for every forge record, re-listed only when data/live changes.
+
+    The glob walked every project folder and stat-ed every record on EVERY call — and this runs on
+    the engine pill's poll, on a file open and on a workspace switch. Measured at 316-552 ms each
+    time. A new record creates a file inside one of those folders, which moves that folder's own
+    date, so the stamp notices it without touching the records. `recent` is still counted here, on
+    every call, because it depends on the clock rather than on the files.
+    """
+    def build() -> list:
+        out = []
+        try:
+            for jf in _LIVE_DIR.glob("*/forge-*.json"):
+                try:
+                    out.append((jf.stat().st_mtime, jf))
+                except OSError:
+                    continue
+        except Exception:
+            return []
+        return out
+
+    return _RECORDS_MEMO.get("live", perf.dir_stamp(_LIVE_DIR), build)
+
+
 def state() -> dict:
     """One call for the status pill: is the engine in use, and by what."""
     now = time.time()
@@ -894,18 +954,11 @@ def state() -> dict:
     except Exception as e:                               # pragma: no cover - defensive
         why = str(e)
     recent, last = 0, None
-    try:
-        for jf in _LIVE_DIR.glob("*/forge-*.json"):
-            try:
-                mt = jf.stat().st_mtime
-            except OSError:
-                continue
-            if now - mt < _BUSY_WINDOW:
-                recent += 1
-            if last is None or mt > last[0]:
-                last = (mt, jf)
-    except Exception:
-        pass
+    for mt, jf in _forge_records():
+        if now - mt < _BUSY_WINDOW:
+            recent += 1
+        if last is None or mt > last[0]:
+            last = (mt, jf)
     latest = None
     if last:
         rec = _read(last[1]) or {}

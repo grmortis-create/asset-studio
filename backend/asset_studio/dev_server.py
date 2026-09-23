@@ -252,17 +252,39 @@ def start(project: Path, timeout: float = 60.0) -> dict:
             "script": script, "log": log[-25:]}
 
 
+def _kill_tree(proc) -> bool:
+    """Our dev server and everything it started, leaf first. By PID only, never by name.
+
+    On Windows a started dev server is a TREE: cmd.exe (npm.cmd) -> node npm-cli -> cmd.exe ->
+    node serve.mjs. Killing the top cmd.exe alone left the node that holds the port running, so
+    the port stayed taken and the next start moved to port+1 (measured on a new game)."""
+    pid = int(getattr(proc, "pid", 0) or 0)
+    if pid:
+        try:
+            import psutil
+            kids = psutil.Process(pid).children(recursive=True)
+            for k in reversed(kids):
+                try:
+                    k.kill()
+                except Exception:
+                    pass
+            psutil.wait_procs(kids, timeout=3)
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except Exception:
+        return False
+    return True
+
+
 def stop(project: Path) -> bool:
     key = str(Path(project).resolve()).lower()
     with _lock:
         rec = _running.pop(key, None)
     if not rec:
         return False
-    try:
-        rec["proc"].kill()
-    except Exception:
-        return False
-    return True
+    return _kill_tree(rec["proc"])
 
 
 def stop_all() -> int:
@@ -271,9 +293,6 @@ def stop_all() -> int:
         _running.clear()
     n = 0
     for rec in recs:
-        try:
-            rec["proc"].kill()
+        if _kill_tree(rec["proc"]):
             n += 1
-        except Exception:
-            pass
     return n
