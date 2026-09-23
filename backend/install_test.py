@@ -253,6 +253,8 @@ try:
     check("...and keeps the switches and the UI's own preferences",
           sd.get("cc_live") is True and sd.get("ui_prefs") == {"ws-font": "15"})
     check("...and takes the paths out of a list, keeping the rest", sd.get("pinned") == ["rot-rush"], sd.get("pinned"))
+    check("...and marks its UI preferences as the installer's, so they win over first-load defaults",
+          sd.get("ui_prefs_install_seed") is True)
 finally:
     bi.ROOT = _saved_root
 

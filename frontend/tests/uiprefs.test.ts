@@ -33,6 +33,7 @@ function storage(init: Record<string, string> = {}): Storage {
 }
 
 const SEED = {
+  ui_prefs_install_seed: true,               // build_installer.py marks the seed it ships
   ui_prefs: {
     "asset-studio-theme": "black", "asset-studio-skin": "studio", "ws-font": "15",
     "status-items": "[\"cpu\",\"gpu\"]", "cc-model-claude": "claude-opus-5-5", "cc-mode-claude": "bypassPermissions",
@@ -62,6 +63,18 @@ const SEED = {
   n = await seedUiPrefs(async () => SEED, s, () => reloads++);
   ok("a later start leaves the user's own choice alone", s.getItem("asset-studio-theme") === "slate" && n === 0);
   ok("...and does not reload", reloads === 1, String(reloads));
+
+  console.log("\nNot from the installer: a mirror of a window that may have changed since");
+  const { ui_prefs_install_seed: _drop, ...MIRRORED } = SEED;
+  s = storage({ "asset-studio-theme": "slate", "ws-font": "13" });  // this window's own, newer choices
+  reloads = 0;
+  n = await seedUiPrefs(async () => MIRRORED, s, () => reloads++);
+  ok("an existing choice is never taken back by an older mirror",
+     s.getItem("asset-studio-theme") === "slate" && s.getItem("ws-font") === "13",
+     String(s.getItem("asset-studio-theme")) + " / " + String(s.getItem("ws-font")));
+  ok("...while what the window does not have yet is filled in", s.getItem("cc-model-claude") === "claude-opus-5-5"
+     && s.getItem("status-items") === "[\"cpu\",\"gpu\"]" && s.getItem("asset-studio-skin") === "studio"
+     && n === 4 && reloads === 1, "n=" + n);                     // skin, status-items, model, mode
 
   console.log("\nNothing carried");
   s = storage();

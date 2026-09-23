@@ -160,6 +160,10 @@ def seed_settings() -> tuple[dict, list]:
         return obj
 
     seed = clean(data)
+    if isinstance(seed.get("ui_prefs"), dict) and seed["ui_prefs"]:
+        # Tells the new PC's window that these preferences come from the installer, so they win
+        # over the defaults its first load wrote (see seedUiPrefs in frontend/src/uiPrefs.ts).
+        seed["ui_prefs_install_seed"] = True
     return seed, dropped
 
 

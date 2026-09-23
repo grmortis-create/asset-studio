@@ -44,12 +44,14 @@ function snapshot(): Record<string, string> {
 
 /** First start on a PC: take the preferences the settings brought with them. Once.
  *
- *  THE SEED WINS OVER WHAT THIS FIRST LOAD WROTE. initTheme() and initSkin() store the default
- *  ("midnight", "studio") before this answer arrives, so "only fill what is missing" kept the
- *  default theme on a new PC - found by installing the .exe into an empty profile: the fonts and
- *  the status bar came across, the theme did not. Nothing else can be in this storage yet: a
- *  window that already had preferences set SEEDED on its first run, before its mirror ever wrote
- *  a ui_prefs for a seed to come from. Returns how many values it changed. */
+ *  FROM THE INSTALLER, THE SEED WINS OVER WHAT THIS FIRST LOAD WROTE. initTheme() and initSkin()
+ *  store the default ("midnight", "studio") before this answer arrives, so "only fill what is
+ *  missing" kept the default theme on a new PC - found by installing the .exe into an empty
+ *  profile: the fonts and the status bar came across, the theme did not.
+ *  ONLY from the installer (its seed carries ui_prefs_install_seed): anywhere else ui_prefs was
+ *  mirrored from a window that may have changed since, and overwriting would take back a choice
+ *  the user made after the last mirror. There it only fills what is missing.
+ *  Returns how many values it changed. */
 export async function seedUiPrefs(
   load: () => Promise<any> = () => api.settings(),
   store: Storage = localStorage,
@@ -61,9 +63,12 @@ export async function seedUiPrefs(
     store.setItem(SEEDED, "1");
     const seed = st && typeof st.ui_prefs === "object" ? st.ui_prefs : null;
     if (!seed) return 0;
+    const fromInstaller = !!st.ui_prefs_install_seed;
     let wrote = 0;
     for (const [k, v] of Object.entries(seed)) {
-      if (!isUiPref(k) || typeof v !== "string" || store.getItem(k) === v) continue;
+      if (!isUiPref(k) || typeof v !== "string") continue;
+      const cur = store.getItem(k);
+      if (cur === v || (cur !== null && !fromInstaller)) continue;
       store.setItem(k, v);
       wrote++;
     }
