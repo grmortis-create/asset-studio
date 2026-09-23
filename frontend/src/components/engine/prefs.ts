@@ -45,6 +45,15 @@ export interface EnginePrefs {
   outline: boolean;
   bones: boolean;
   extras: boolean;
+  /** Terrain mode in the Edit tab: the heightfield, the nine brushes, the layer palette
+   *  and the scatter. Off, the mode is not offered and no `.terrain.json` is looked for. */
+  terrain: boolean;
+  /** Chunked ground in the viewport: one mesh per square of the field, each with its own
+   *  bounding sphere and its own detail level. "auto" turns it on above the threshold in
+   *  `chunkAbove` and leaves smaller fields as one mesh, where chunking is pure overhead. */
+  terrain_chunks: "auto" | "on" | "off";
+  /** Scattered items drawn as one instanced draw call per asset instead of one clone each. */
+  terrain_instances: boolean;
 
   // ---- the viewport
   /** Device pixels per CSS pixel, at most. 0 means the screen's own ratio with no cap. */
@@ -54,6 +63,12 @@ export interface EnginePrefs {
   orbit_speed: number;
   zoom_speed: number;
   invert_orbit: boolean;
+  /** Which hand the mouse is laid out for. "blender" is Blender's and Godot's (middle drag
+   *  orbits, Shift+middle pans); "unity" is Unity's (Alt+left orbits, middle drag pans, Alt+right
+   *  dollies). Holding the right button flies with W A S D in both. */
+  nav_scheme: "blender" | "unity";
+  /** The wheel zooms toward the point under the cursor rather than the centre of the view. */
+  zoom_to_cursor: boolean;
 
   // ---- the live link, the forge and the headless browser (read by the backend)
   live_sidecar: boolean;
@@ -63,6 +78,21 @@ export interface EnginePrefs {
    *  the old 1.35 spent a third of every panel on nothing, which is a third of the
    *  resolution the subject could have had. */
   forge_margin: number;
+  /** Detail review: a character's face, head, hair and torso photographed close up from four
+   *  sides beside the same crop of the reference, with an upside-down and mirrored check. */
+  forge_detail: boolean;
+  /** Colour and size per part, against the reference: what the part's own colour is, what the
+   *  reference's is in the same place, and how tall and wide it is as a share of the figure.
+   *  This is the swatch strip and the ratio ladder an agent used to write its own scripts for. */
+  forge_colours: boolean;
+  /** A picture with every scene change: an agent's edit or place answers with before beside after,
+   *  framed on the object, so it SEES the move instead of reading numbers about it. */
+  scene_look: boolean;
+  /** The live view of the agent's own game tab in the Game tab: frames a second, JPEG quality and
+   *  width. Only spent while someone is watching. */
+  live_watch_fps: number;
+  live_watch_quality: number;
+  live_watch_width: number;
   browser_idle_min: number;
 }
 
@@ -74,8 +104,14 @@ export const ENGINE_DEFAULTS: EnginePrefs = {
   space: "global", weights: "envelope",
   bake_size: 256, bake_rays: 24, rebake_ms: 600, undo_max: 60,
   grid: true, axes: true, outline: true, bones: true, extras: true,
+  terrain: true, terrain_chunks: "auto", terrain_instances: true,
   pixel_ratio: 2, shadows: true, fov: 38, orbit_speed: 1, zoom_speed: 1, invert_orbit: false,
+  nav_scheme: "blender", zoom_to_cursor: true,
   live_sidecar: true, forge_quality: "normal", forge_views: ["3q"], forge_margin: 1.06,
+  forge_detail: true,
+  forge_colours: true,
+  scene_look: true,
+  live_watch_fps: 8, live_watch_quality: 70, live_watch_width: 1280,
   browser_idle_min: 10,
 };
 
@@ -103,17 +139,28 @@ export function mergePrefs(raw: any): EnginePrefs {
     undo_max: Math.round(num(r.undo_max, D.undo_max, 1, 1000)),
     grid: bool(r.grid, D.grid), axes: bool(r.axes, D.axes), outline: bool(r.outline, D.outline),
     bones: bool(r.bones, D.bones), extras: bool(r.extras, D.extras),
+    terrain: bool(r.terrain, D.terrain),
+    terrain_chunks: oneOf(r.terrain_chunks, ["auto", "on", "off"] as const, D.terrain_chunks),
+    terrain_instances: bool(r.terrain_instances, D.terrain_instances),
     pixel_ratio: num(r.pixel_ratio, D.pixel_ratio, 0, 4),
     shadows: bool(r.shadows, D.shadows),
     fov: num(r.fov, D.fov, 10, 120),
     orbit_speed: num(r.orbit_speed, D.orbit_speed, 0.1, 5),
     zoom_speed: num(r.zoom_speed, D.zoom_speed, 0.1, 5),
     invert_orbit: bool(r.invert_orbit, D.invert_orbit),
+    nav_scheme: oneOf(r.nav_scheme, ["blender", "unity"] as const, D.nav_scheme),
+    zoom_to_cursor: bool(r.zoom_to_cursor, D.zoom_to_cursor),
     live_sidecar: bool(r.live_sidecar, D.live_sidecar),
     forge_quality: oneOf(r.forge_quality, ["draft", "normal", "high"] as const, D.forge_quality),
     forge_views: Array.isArray(r.forge_views) && r.forge_views.length
       ? r.forge_views.filter((v: any) => typeof v === "string") : D.forge_views,
     forge_margin: num(r.forge_margin, D.forge_margin, 1, 2.5),
+    forge_detail: bool(r.forge_detail, D.forge_detail),
+    forge_colours: bool(r.forge_colours, D.forge_colours),
+    scene_look: bool(r.scene_look, D.scene_look),
+    live_watch_fps: num(r.live_watch_fps, D.live_watch_fps, 1, 30),
+    live_watch_quality: num(r.live_watch_quality, D.live_watch_quality, 30, 95),
+    live_watch_width: num(r.live_watch_width, D.live_watch_width, 320, 1920),
     browser_idle_min: num(r.browser_idle_min, D.browser_idle_min, 1, 24 * 60),
   };
 }
@@ -123,6 +170,7 @@ export function worldOptions(p: EnginePrefs): WorldOptions {
   return {
     pixelRatio: p.pixel_ratio, shadows: p.shadows, fov: p.fov,
     orbitSpeed: p.orbit_speed, zoomSpeed: p.zoom_speed, invertOrbit: p.invert_orbit,
+    navScheme: p.nav_scheme, zoomToCursor: p.zoom_to_cursor,
   };
 }
 

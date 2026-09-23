@@ -207,3 +207,49 @@ export function Empty({ icon, label }: { icon?: React.ReactNode; label: string }
     </div>
   );
 }
+
+// ---------------------------------------------------------------------------------- one setting
+
+/** The whole settings object, fetched at most once every 30 s for the entire page. */
+let _settings: { at: number; data: Record<string, unknown> } | null = null;
+let _settingsInflight: Promise<Record<string, unknown>> | null = null;
+
+async function readSettings(): Promise<Record<string, unknown>> {
+  if (_settings && Date.now() - _settings.at < 30_000) return _settings.data;
+  if (!_settingsInflight) {
+    const { api } = await import("../api/client");
+    _settingsInflight = api.settings()
+      .then((d: Record<string, unknown>) => { _settings = { at: Date.now(), data: d || {} }; return _settings.data; })
+      .catch(() => _settings?.data || {})
+      .finally(() => { _settingsInflight = null; });
+  }
+  return _settingsInflight;
+}
+
+/** One switch out of Settings, shared across every component that asks for it.
+ *
+ *  Written because the first consumer is a DIFF LINE: a feed can hold hundreds of them, and the
+ *  house pattern of `api.settings().then(...)` per component would be hundreds of requests for
+ *  one boolean. One fetch is shared by the page and re-read when the window regains focus, so a
+ *  switch changed in Settings takes effect on coming back rather than needing a reload.
+ */
+export function useSetting<T>(key: string, fallback: T): T {
+  const [v, setV] = React.useState<T>(() => {
+    const cached = _settings?.data;
+    return cached && key in cached ? (cached[key] as T) : fallback;
+  });
+  React.useEffect(() => {
+    let alive = true;
+    const read = () => readSettings().then((d) => {
+      if (!alive) return;
+      setV(key in d ? (d[key] as T) : fallback);
+    });
+    read();
+    const again = () => { _settings = null; read(); };
+    window.addEventListener("focus", again);
+    return () => { alive = false; window.removeEventListener("focus", again); };
+    // `fallback` is a literal at every call site; listing it would re-run this on each render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+  return v;
+}

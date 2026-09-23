@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AtSign,
   Bot,
@@ -13,6 +13,7 @@ import {
   Hash,
   Languages,
   Loader2,
+  MessageSquarePlus,
   Network,
   Paperclip,
   Send,
@@ -24,6 +25,7 @@ import {
   Zap, Globe,} from "lucide-react";
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
+import { notesToPrompt } from "./diffNotes";
 import { FEED_DETAILS, detailSummary } from "./feedDetail";
 import type { AgentInfo, ScheduledJob, SearchEntry, SlashCommand, WorkspaceRoot } from "../types";
 import { cls, pollWhileVisible } from "./ui";
@@ -39,7 +41,11 @@ import { VoiceButton } from "./VoiceButton";
 // Fable 5.1 arrived with CLI 2.1.257 (1M native, June 2026 cutoff, cache reads at a quarter of
 // Fable 5's). It is rolling out per account, so a pick can still be refused — the backend records
 // that from the turn and the option below says so instead of the pick costing a message.
-const MODELS: [string, string][] = [["default", "Default"], ["claude-opus-5", "Opus 5"], ["claude-opus-4-8", "Opus 4.8"], ["opus", "Opus (auto)"], ["claude-fable-5-1", "Fable 5.1"], ["claude-fable-5", "Fable 5"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]];
+// Opus 5.5 arrived with CLI 2.1.280, and its catalog entry (read out of the binary, not recalled)
+// says: 1M native, June 2026 cutoff, 128k max output where Opus 5 defaults to 64k, every effort
+// level, fast mode, and $4/$20 per million with cache reads at $0.20 — against Opus 5's $5/$25 and
+// $0.50. Its own default effort is medium, not high. Opus 5 stays on the list beside it.
+const MODELS: [string, string][] = [["default", "Default"], ["claude-opus-5-5", "Opus 5.5"], ["claude-opus-5", "Opus 5"], ["claude-opus-4-8", "Opus 4.8"], ["opus", "Opus (auto)"], ["claude-fable-5-1", "Fable 5.1"], ["claude-fable-5", "Fable 5"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]];
 // Kimi runs through the same Claude Code engine (Moonshot endpoint) — model rides the spawn env
 const KIMI_MODELS: [string, string][] = [["default", "Kimi K3"], ["kimi-k3", "Kimi K3 (pinned)"], ["kimi-k2-turbo-preview", "Kimi K2 Turbo"]];
 // Qwen rides the SAME Claude Code engine (DashScope's Anthropic-compatible endpoint), so the model
@@ -50,7 +56,8 @@ const EFFORTS: [string, string][] = [["default", "Default"], ["low", "Low"], ["m
 const MODES = ["default", "plan", "acceptEdits", "bypassPermissions"];
 // Models where fast mode actually engages. Checked against the CLI: opus-5, opus-5[1m] and
 // opus-4-8 report fast_mode_state "on"; the Fable models, sonnet and haiku stay "off" —
-// and the 2.1.257 catalog agrees, listing `fast_mode` as an Opus-only capability.
+// and the catalog agrees, listing `fast_mode` as an Opus-only capability. Opus 5.5 carries it
+// too (2.1.280 catalog), and the pattern below already covers every `claude-opus-` id.
 const FAST_MODELS = /^(claude-)?opus(-|$)|^claude-opus-|^opus$/i;
 // An engine the user added in Settings → Models. It runs the same Claude Code loop, so it gets the
 // same effort / mode / thinking controls; only the model list comes from the provider.
@@ -107,7 +114,8 @@ const modeFallback = (a: string) => (a === "codex" ? "full-auto" : "acceptEdits"
 // effort is a property of the model, not of the person: Opus 5 multiplies its cost 1.6x from high
 // to max, Fable 1.91x, Sonnet 5.59x — so a level carried over from the last model is the wrong
 // level. The plain per-agent key stays as the fallback, so your existing choice is inherited by
-// the first model you use it on instead of being reset.
+// the first model you use it on instead of being reset. Opus 5.5 publishes NO cost index at all
+// and asks for medium by default, so its levels are its own; keeping them per model is the point.
 const effortKey = (pid: string, a: string, m: string) => `cc-effort:${pid}:${a}:${m || "default"}`;
 const readEffort = (pid: string, a: string, m: string) =>
   (pid && localStorage.getItem(effortKey(pid, a, m))) || readPref("effort", pid, a, "default");
@@ -130,6 +138,9 @@ function readDraft(projectId: string): { msg: string; files: string[]; images: s
   } catch { /* ignore */ }
   return out;
 }
+
+/** The highest `composerInsert` nonce any composer on this page has already taken. */
+let takenInsert = 0;
 
 export function ChatComposer({
   projectId, rootPath, rootName, variant = "panel", disabled, onSendingChange,
@@ -240,6 +251,34 @@ export function ChatComposer({
   const dropInflight = useStore((s) => s.dropInflight);
   const clearInflight = useStore((s) => s.clearInflight);
   const ta = useRef<HTMLTextAreaElement>(null);
+
+  // TEXT THE USER ASSEMBLED BY POINTING: a clicked page element, a batch of diff comments. It
+  // arrives in the box rather than being sent, so it can still be read and added to.
+  //
+  // `takenInsert` is a MODULE variable, not store state, and that is the whole trick. Two panes
+  // on the same project have two composers; clearing a store field from inside one effect does
+  // not stop the sibling's effect for the same commit, so both would append. A module variable
+  // is written synchronously and read by whichever effect runs second.
+  const composerInsert = useStore((s) => s.composerInsert);
+  const insertIntoComposer = useStore((s) => s.insertIntoComposer);
+  const clearDiffNotes = useStore((s) => s.clearDiffNotes);
+  const allNotes = useStore((s) => s.diffNotes);
+  const myNotes = useMemo(() => allNotes.filter((n) => n.projectId === projectId), [allNotes, projectId]);
+  useEffect(() => {
+    const ins = composerInsert;
+    if (!ins || ins.projectId !== projectId || ins.nonce <= takenInsert) return;
+    takenInsert = ins.nonce;
+    setMsg((m) => (m.trim() ? m.replace(/\s*$/, "\n\n") : "") + ins.text + "\n\n");
+    // The caret goes to the end, so what the user types next follows what was pasted in.
+    requestAnimationFrame(() => {
+      const el = ta.current;
+      if (!el) return;
+      el.focus();
+      el.selectionStart = el.selectionEnd = el.value.length;
+      el.scrollTop = el.scrollHeight;
+    });
+  }, [composerInsert, projectId]);
+
   const poll = useRef<number | null>(null);
   const searchTimer = useRef<number | null>(null);
   const lastSend = useRef(0);
@@ -810,6 +849,25 @@ export function ChatComposer({
         </div>
       )}
 
+      {/* COMMENTS WAITING ON A DIFF. They are written on the lines, up in the feed, and collected
+          here — one batch, one message, instead of one interruption per remark. "Send" puts them
+          in the box rather than firing them, so a sentence can still be added on top. */}
+      {myNotes.length > 0 && (
+        <div className="mb-1.5 flex items-center gap-2 rounded border border-brand/40 bg-brand/5 px-2 py-1 text-[11px]">
+          <MessageSquarePlus size={12} className="text-brand shrink-0" />
+          <span className="text-text/85 tabular-nums shrink-0">
+            {myNotes.length} comment{myNotes.length === 1 ? "" : "s"} on the diff
+          </span>
+          <span className="text-muted truncate min-w-0">{myNotes[myNotes.length - 1].note}</span>
+          <button className="ml-auto chip shrink-0 hover:border-brand hover:text-brand"
+            onClick={() => { insertIntoComposer(projectId, notesToPrompt(myNotes)); clearDiffNotes(projectId); }}>
+            Put in the message
+          </button>
+          <button className="chip shrink-0 hover:text-text" title="Throw the comments away"
+            onClick={() => clearDiffNotes(projectId)}><X size={11} /></button>
+        </div>
+      )}
+
       {/* autocomplete menu */}
       {menuOpen && (
         <div className="absolute bottom-12 left-2 right-2 z-50 card p-1 max-h-56 overflow-auto shadow-card">
@@ -950,7 +1008,7 @@ export function ChatComposer({
             <button className="w-full flex items-center gap-2 rounded-md border border-line bg-panel2/40 px-2 py-1.5 hover:bg-panel2"
               onClick={toggleFastMode}
               title={"Fast mode runs Claude Opus with faster output — it does NOT swap to a smaller model.\n"
-                + "Applies to: Opus 5, Opus 5 [1m], Opus 4.8.\n"
+                + "Applies to: Opus 5.5, Opus 5, Opus 5 [1m], Opus 4.8.\n"
                 + "Fable, Sonnet and Haiku ignore it (verified against the CLI)."}>
               <Zap size={14} className={cls("shrink-0", fastMode ? "text-brand" : "text-muted/60")} />
               <span className="text-left min-w-0">

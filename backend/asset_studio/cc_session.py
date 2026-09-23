@@ -24,7 +24,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
-from .config import DATA_DIR, settings
+from .config import DATA_DIR, claude_home, settings
+from . import perf
 from . import mission
 from . import plugins
 from . import claude_auth
@@ -123,10 +124,13 @@ class _Live:
         self.msg_done = False        # a message completed since the last publish → push NOW
         self.btw_pending = False     # a /btw note awaits the mid-turn hook (or turn-end fallback)
 
-# Pinned ids first, then the aliases. `claude-fable-5-1` arrived with CLI 2.1.257 and is rolling
-# out per account, so it can be listed here and still be refused — model_access learns that from
-# the turn and the picker greys it, rather than the pick silently costing a turn.
-MODELS = ["default", "claude-opus-5", "claude-opus-4-8", "opus",
+# Pinned ids first, then the aliases. `claude-fable-5-1` arrived with CLI 2.1.257 and
+# `claude-opus-5-5` with 2.1.280; both roll out per account, so either can be listed here and still
+# be refused — model_access learns that from the turn and the picker greys it, rather than the pick
+# silently costing a turn. Opus 5.5 needs nothing else from this file: `_apply_1m` gives any id
+# holding "opus" the [1m] suffix (its catalog entry sets supports_1m_suffix), fast mode is a config
+# flag rather than a per-model argument, and --effort takes the same five levels.
+MODELS = ["default", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "opus",
           "claude-fable-5-1", "claude-fable-5", "sonnet", "haiku"]
 PERMISSION_MODES = ["default", "plan", "acceptEdits", "bypassPermissions"]
 
@@ -134,6 +138,9 @@ PERMISSION_MODES = ["default", "plan", "acceptEdits", "bypassPermissions"]
 @lru_cache(maxsize=1)
 def _ext_root() -> Path:
     return Path.home() / ".vscode" / "extensions"
+
+
+_CLAUDE_TTL = perf.Ttl(30.0, limit=8)
 
 
 def find_claude() -> Optional[str]:
@@ -149,12 +156,30 @@ def find_claude() -> Optional[str]:
     it goes first. The extension stays as the fallback for a machine with the editor but no CLI
     on PATH. `tools.claude_path` still overrides both, for pinning a version on purpose.
     """
+    # Remembered for 30 seconds, keyed on the override setting, because this runs on several polls
+    # and each call is a PATH search plus a walk of the extension folder. `invalidate_claude()`
+    # forgets it the moment the Studio installs or updates the CLI.
     override = settings.get("tools", {}).get("claude_path")
+    return _CLAUDE_TTL.get(str(override or ""), lambda: _find_claude_build(override))
+
+
+def invalidate_claude() -> None:
+    """Forget the resolved binary — after an install, an update or a change of the pinned path."""
+    _CLAUDE_TTL.drop()
+
+
+def _find_claude_build(override: Optional[str]) -> Optional[str]:
     if override and Path(override).exists():
         return override
     on_path = shutil.which("claude")
     if on_path:
         return on_path
+    # Claude Code's own installer puts the binary in ~/.local/bin and, on Windows, does NOT put
+    # that folder on PATH - it tells the user to do it by hand. A Studio started before that (or
+    # from an Explorer that has not seen the change) then found no claude at all on a fresh PC.
+    native = Path.home() / ".local" / "bin" / ("claude.exe" if os.name == "nt" else "claude")
+    if native.is_file():
+        return str(native)
     best: tuple[tuple[int, int, int], str] | None = None
     root = _ext_root()
     if root.exists():
@@ -604,55 +629,75 @@ def _forge_note() -> str:
         host = "127.0.0.1"
     base = f"http://{host}:{settings.get('port') or 8777}"
     return (
-        "FORGE — build an asset in code, then look at it, move it and measure it in a lit studio."
-        " Blender's loop, for assets that are written instead of modelled.\n"
+        "FORGE — build an asset in code, then look at it, move it and measure it in a lit"
+        " studio. Blender's loop, for assets that are written instead of modelled.\n"
         f"  curl -s -X POST {base}/api/live/forge -H 'content-type: application/json'"
         " -d '{\"project\":\"<absolute project path>\",\"js\":\"…add(thing)…\",\"views\":[\"3q\"]}'"
         " — `import()` works inside js, so preview the game's real buildX(), not a copy."
         " three.js and PlayCanvas.\n"
-        "  1. AIM. POST /api/live/aim, same project and js: 36 angles swept, every silhouette"
+        "  1. AIM. POST /api/live/aim, no js once it is built: 36 angles swept, every silhouette"
         " scored against your reference, the best angle and where your proportions differ returned"
-        " AS NUMBERS — no image, no image tokens. Set the target once with \"ref\":\"<image"
-        " path>\"; it is remembered. Never judge a render against a picture taken from another"
-        " angle.\n"
+        " AS NUMBERS, no image. Set the target once with \"ref\":\"<image path>\"; it is"
+        " remembered; \"ref\":\"none\" leaves it out of ONE call, for a picture it has nothing"
+        " to say about. A SHEET of figures needs \"ref_crop\":\"x0,y0,x1,y1\" (0..1, or pixels)"
+        " so one is scored; clothes the colour of the backdrop take \"ref_mask\":\"<png>\".\n"
         "  2. MEASURE. \"numbers\":true on /forge — findings, every part's size in pixels, what"
         " touches the ground, how many surfaces the body is, the nodes you can move, and no sheet."
         " Hundreds of tokens instead of thousands. Do it after every edit. With a \"ref\" you also"
-        " get, free, at the top of `findings`: `score.overlap` (how much of the reference's OUTLINE"
-        " you cover), `placement.parts` (where each named part landed, 0..1 with y down — the"
-        " reference panel is ruled the same, so read the target off it and subtract), and SINCE"
-        " YOUR LAST SHOT, which names what moved or vanished under the same \"label\". An outline"
-        " cannot see inside itself, so that last line is the only one that catches a detail you"
-        " broke by accident.\n"
-        "  3. LOOK when the numbers stop moving. \"views\" takes a preset (3q front back side"
+        " get `score.overlap`, `placement.parts` (0..1, y down), SINCE YOUR LAST SHOT — and, for a"
+        " character, per part: COLOUR, SIZE, TONE (never gets dark = separate strands merge into"
+        " one mass), BUSY / PLAIN (a seam the reference has not; a pocket it has), OFFSET (how far"
+        " from where the reference puts it, in its own pixels), FEATURES (the eyes and mouth"
+        " printed on a face), MESH (no normals, no-area faces, a vertex tint painted on before any"
+        " lamp), UPSIDE DOWN / MIRRORED / COVERED.\n"
+        "  3. THE STUDIO IS YOURS. \"ortho\":true for a turnaround reference — a perspective"
+        " render is a different picture and scores against a different projection."
+        " \"light\":\"studio\"|\"flat\"|\"reference\"|\"hard\", plus \"env\","
+        " \"ambient\" and \"exposure\" as numbers and \"lights\":{\"key\":1,\"fill\":0.4,"
+        "\"rim\":1.2}. Near-black cloth needs \"light\":\"reference\": the default rig renders"
+        " pure black as #2c2e30. \"sweep\":3 on /look moves the key light three times, which is"
+        " the only way a gloss shows. What you leave out stays as you set it, backdrop and size"
+        " included.\n"
+        "  4. LOOK when the numbers stop moving. \"views\" takes a preset (3q front back side"
         " left top bottom low hero back3q) or any angle of your own — \"az=35,el=12\", with"
-        " \"zoom=2\" to fill twice the panel. \"focus\":[\"claw\"] frames ONE part, so a 12px"
-        " detail becomes 500. Also \"passes\":[\"silhouette\",\"wireframe\",\"faces\"],"
-        " \"turntable\":8, \"variants\":[{…}].\n"
-        # THE HABIT THIS EXISTS TO BREAK: judging a whole asset from one angle, because a second
-        # angle used to cost a second build. It costs 0.34s now, and an agent will only take the
-        # other angles if it is told they are nearly free.
-        "  3b. WALK ROUND IT. What you built STAYS on the bench: POST /api/live/look takes the"
-        " same \"views\"/\"focus\"/\"turntable\"/\"edits\"/\"ref\" with no js and no rebuild."
-        " Measured on one chest — build 3.0s, four more angles 0.6s, an orbit 0.34s, one part"
-        " framed 0.19s. \"orbit\":[40,15] turns 40 further round and lifts 15 from where you are;"
-        " every answer carries \"at\". Judging a whole asset from one angle now costs MORE than"
-        " not.\n"
-        "  4. MOVE IT, no rebuild: \"edits\":[{\"target\":\"wing\",\"rotate\":[0,-20,0]},"
+        " \"zoom=2\". \"focus\":[\"claw\"] frames ONE part. \"detail\":[\"face\",\"hair\"]"
+        " shoots each part from four sides AND alone, beside the same crop of your reference; a"
+        " character with a reference gets it unasked — read `detail_sheet`. Also \"passes\","
+        " \"turntable\":8, \"variants\":[{…}] (your js gets `params`).\n"
+        "  4b. WALK ROUND IT: POST /api/live/look, the same words, no js and no rebuild."
+        " \"orbit\":[40,15] turns from where you are.\n"
+        "  5. MOVE IT, no rebuild: \"edits\":[{\"target\":\"wing\",\"rotate\":[0,-20,0]},"
         "{\"target\":\"head\",\"move\":[0,0.1,0]},{\"target\":\"tail\",\"scale\":1.2},"
-        "{\"target\":\"backSpike\",\"visible\":false}] — grabbed by name, children come with"
-        " it. The transforms come back; write the ones you keep into your builder, because nothing"
-        " is saved for you.\n"
+        "{\"target\":\"backSpike\",\"visible\":false}] — grabbed by name, exact first,"
+        " children come with it; \"edits\":\"reset\" puts every one of them back. Write the"
+        " transforms you keep into your builder; nothing is saved for you.\n"
+        "  6. SOMEBODY ELSE'S ASSET: POST /api/live/glb {\"path\":\"x.glb\"} puts a GLB on the"
+        " bench, so Blender's output is judged by the same camera and the same numbers;"
+        " /api/live/compare {\"a\":\"ours.glb\",\"b\":\"theirs.glb\",\"ref\":\"<image>\"}"
+        " shoots both with ONE camera and scores both; /api/live/export {\"path\":\"out.glb\"}"
+        " writes what the bench holds.\n"
+        # Terrain is the one thing on this bench a person cannot do faster by hand, and the
+        # one thing Unity, Blender and Godot cannot be asked for from a command line at all.
+        # Two lines, because the endpoint prints its own shapes: a wrong action answers with
+        # the table, so the note never has to carry twelve action bodies.
+        "  7. GROUND: POST /api/live/terrain — make, brush a LIST of strokes per call,"
+        " layers, scatter, look, glb, code. plan searches strokes against a goal (walkable, relief, coverage); a \"flow\" view shows drainage. `report` is the default: numbers, no picture. A"
+        " wrong action prints the shapes.\n"
         "  READ `findings` FIRST. NOT CHECKED names the parts too small to have been judged."
         " BUILD counts your surfaces and the ones that interpenetrate — nothing is forbidden, but"
-        " one soft skin is usually one implicit surface or a weld, and that is decided early or"
-        " patched seam by seam.\n"
+        " one soft skin is usually one implicit surface or a weld.\n"
         "  \"clear\":false ADDS to the bench instead of replacing it, so an asset can be built a"
         " part at a time and looked at as it grows — and the Engine window follows the bench live,"
-        " so a person watches it happen instead of seeing it arrive finished.\n"
-        "  Label every run, and \"tags\" its subject (character, creature, building, prop,"
-        " vehicle, environment, weapon, ui, effect), so the Engine window shelves it where a"
-        " person will look. One shared headless Chrome — never start your own."
+        " so a person watches it happen.\n"
+        "  Label every run, and \"tags\" its subject (character, creature, prop, building, …),"
+        " so the Engine window shelves it where a person will look. One shared headless Chrome"
+        " — never start your own.\n"
+        "  `POST %s/api/live/batch {calls:[…]}` runs several of these in ONE request; build,"
+        " measure, nudge, look is otherwise four round trips through you.\n"
+        "  `curl %s/api/live/api` says what the library exports; `?name=Ops` is the exact"
+        " contract of makeOps(THREE), `?name=bodies` every field of every call here with its"
+        " default. A throw returns a real stack and console, errors first."
+        % (base, base)
     )
 
 
@@ -689,7 +734,231 @@ def _ops_note() -> str:
         " (Catmull-Clark, crease angle), bevel, unwrap, bakeAO/bakeNormalMap, heatWeights, remesh,"
         " relax, boolean, hull, blobs, weld, mirror, solidify. `check(object)` returns the defects"
         f" as NUMBERS. Which to use when: `curl {base}/forge-ops.md`."
+        f"\n  No browser needed: `{base}/api/tools/sidecar` reads a saved document,"
+        f" `/sidecar/apply` puts it on a fresh build in node and says what bound."
     )
+
+
+def _base_url() -> str:
+    """This Studio's origin. Four notes were each rebuilding it; now there is one of it."""
+    host = str(settings.get("host") or "127.0.0.1")
+    if host in ("0.0.0.0", "::"):
+        host = "127.0.0.1"
+    return "http://%s:%s" % (host, settings.get("port") or 8777)
+
+
+def _animate_note(cwd: str = "") -> str:
+    """The time axis. Short, because the whole idea is one paragraph."""
+    base = _base_url()
+    return (
+        "ANIMATION REVIEW — a gait bug is invisible in a still.\n"
+        "`POST %s/api/live/animate {project, js, view:\"side\", frames:8, ground:0,"
+        " track:[\"footL\",\"footR\"]}`. It runs the cycle, photographs every frame on ONE fixed"
+        " camera framed over the whole sequence, and reports the feet as NUMBERS first: which one"
+        " floats and by how much, which one slides while planted and between which two times,"
+        " which frames have nothing touching the ground.\n"
+        "  Why it is not just a screenshot loop: `view` re-frames on the current bounds and slides"
+        " the ground plane under whatever it framed, so frame-by-frame the subject re-centres and"
+        " the floor follows the feet — the fault cancels itself out. Here both are pinned.\n"
+        "  DRIVING IT: `drive:\"auto\"` finds an AnimationMixer clip or root.update/tick/animate."
+        " `drive:\"fn\"` with `fn:\"root.pose(t)\"` runs your own expression with `t` in scope."
+        " Say `mode:\"delta\"` if your update takes the time since the LAST frame rather than"
+        " since the start — passing one to the other does not throw, it just animates wrongly.\n"
+        "  `numbers:true` gives the report with no sheet at all." % base
+    )
+
+
+def _animate_on(cwd: str = "") -> bool:
+    return bool(settings.get("cc_animate", False)) and _has_renderable(cwd)
+
+
+def _navigate_note(cwd: str = "") -> str:
+    """Go to the place, then look. One paragraph, because the endpoints answer the rest."""
+    base = _base_url()
+    return (
+        "NAVIGATE — go to the place in the RUNNING game, then look at it larger than any screenshot.\n"
+        "`POST %s/api/live/goto {project, name:\"treadmill\"}` — or `at:[x,y,z]`, `look_at:[x,y,z]`,"
+        " `yaw`, `pitch`, `distance`, `step:[dx,dy,dz]`, `orbit:[dYaw,dPitch]`, `pose:\"last\"|\"game\"`."
+        " It puts a camera the STUDIO owns where you ask, so the game's follow-camera cannot fight it,"
+        " and answers with `shot` (a picture), `pose`, and `in_view`: the named things on screen with"
+        " their distance and screen position. A target the game has switched off — a platform the"
+        " player has not reached — is switched on while you look (`revealed_now` says so) and put"
+        " back by `release:true`, which also hands the view back to the game.\n"
+        "`GET %s/api/live/where?project=…` — the same answer without moving.\n"
+        "`POST %s/api/live/locate {project, image:\"<path the user pasted>\", hint:\"platform 8 treadmills\"}`"
+        " — candidate views are rendered and scored against that screenshot; the best is taken and"
+        " the top three come back with scores and pictures. START THE GAME FIRST (`/api/live/input`,"
+        " a tap or Space): a title card scores as itself. A score under 0.5 is a guess: say so.\n"
+        "  After you change code and the dev server reloads, `goto {pose:\"last\"}` returns to the"
+        " same view and reports `changed_pct` against the previous picture — a correction is proved"
+        " that way, not by eye. It reaches the app in a bundled game by itself; if it still says"
+        " unreachable, the one dev line `window.__game = { app }` where the game is made fixes it."
+        % (base, base, base)
+    )
+
+
+def _navigate_on(cwd: str = "") -> bool:
+    return bool(settings.get("cc_navigate", False))
+
+
+def _scene_note(cwd: str = "") -> str:
+    """The game's own objects as an agent's tools.
+
+    Written after building a new game with only what an agent is told: `find` gave a name and a
+    LOCAL position, and moving `pillar-2` took an `eval` the agent wrote itself — gone at the next
+    reload, with no word about which line of code had made the pillar. The last new game built
+    before this had sixty ad-hoc screenshots in its root. Everything below answers one of those."""
+    base = _base_url()
+    proj = (cwd or "<the workspace folder>").replace("\\", "/")
+    return (
+        "SCENE EDIT — the running game's objects as YOUR tools: see them, move them, place the game's"
+        " own assets, keep a change. No eval of your own. three.js and PlayCanvas; open the game with"
+        " /api/live/open first.\n"
+        f"  curl -s --get {base}/api/live/objects --data-urlencode 'project={proj}' -d q=pillar"
+        " -d in_view=1 -d code=1 — rows of KEY (what saved edits use; a shared name reads name.000),"
+        " world min/max, in_view, screen 0..1, src (its model file), code (the line that named it)."
+        " pick=0.5,0.5 names what is under that point; near=<key>&radius=2 what is around it.\n"
+        f"  POST {base}/api/live/edit {{project, target:\"<key>\", move:[x,y,z] (world m) | pos |"
+        " rotate:[0,45,0] | rot (DEGREES) | scale | visible | drop:true} — applied at once; the answer"
+        " has before/after, ground {support, gap: + floats, - sinks} and overlaps [{key, share}]."
+        " Look, then repeat with save:true to keep it in <project>/studio.edits.json. {undo:true} takes"
+        " the last call back, live and on disk; {edits:[…]} does several as one; {clear:[keys]|\"all\"}"
+        f" takes saved entries out. GET {base}/api/live/edits?project=… is what is saved.\n"
+        f"  POST {base}/api/live/place {{project, asset, near:\"<key>\" | at:[x,y,z], rot, scale, drop,"
+        " save} — asset: {\"builder\":\"src/assets.js#buildX\",\"args\":[{…}]} | {\"model\":\"<.glb>\"}"
+        " | {\"clone\":\"<key>\"} | {\"primitive\":\"box\",\"color\":\"#ff8800\"} | {\"id\":\"<asset"
+        " id>\"}. Without save it is a try the next reload removes; {remove:\"<id>\"} takes one out."
+        f" {base}/api/live/batch runs objects/edit/place/shot/watch in one call.\n"
+        "  SEE IT. Every edit and place answers with `look`: a before|after sheet (amber before, green"
+        " after) from ONE Studio camera framed on what changed — read look.sheet, not only the"
+        " numbers. look:\"front\"|\"side\"|\"back\"|\"top\"|\"player\"|false (default \"3q\"; a batch"
+        " takes one only when asked). look.drift = the game's own code put it straight back: change"
+        f" that code. POST {base}/api/live/shot {{project, target, angle}} frames one thing now; POST"
+        f" {base}/api/live/watch {{project, seconds, frames, input:[events], at_ms, target}} is real time:"
+        " frames plus findings (STILL, NO RESPONSE, moved in box …). `stale` on any answer = the page"
+        " runs older code than your files: POST /api/live/open {reload:true}. The person can watch your"
+        " tab live in the Engine window (Game tab → Agent's view).\n"
+        "  A saved edit applies in the Studio's tab. For the SHIPPED game, change the line `code`"
+        f" names, or copy {base}/studio-runtime.js beside it and run `await applyStudioEdits(sceneOrApp,"
+        " await loadStudioEdits())` after the world is built.\n"
+        f"  {base}/api/engine/assets?project=… lists the builders, table entries and model files;"
+        f" {base}/api/engine/asset-sheet?project=…&q=…&limit=12 draws them as ONE numbered picture,"
+        " a failed tile saying why."
+    )
+
+
+def _scene_on(cwd: str = "") -> bool:
+    """Wanted, and the live link it rides on is on and has a game to open."""
+    return bool(settings.get("cc_scene_edit", True)) and _live_on(cwd)
+
+
+def _new_game_note(cwd: str = "") -> str:
+    """A game started from an empty folder, wired for the Studio before its first line."""
+    base = _base_url()
+    parent = str(Path(cwd).parent).replace("\\", "/") if cwd else "<a folder>"
+    return (
+        "NEW GAME — this folder has no game yet. Start one that every Studio tool works on from the"
+        f" first minute: POST {base}/api/workspace/new-game {{\"name\":\"…\",\"engine\":\"three\"|"
+        f"\"playcanvas\",\"parent\":\"{parent}\"}} → {{path, files, dev, next}}. npm install runs in"
+        f" the background: poll GET {base}/api/workspace/new-game/status?path=<path> until done. It has"
+        " window.__game, saved edits applied before the first frame (src/studio-runtime.js), a review"
+        " action and targets, and serve.mjs; /api/live/open starts it. Build in src/assets.js: export"
+        " buildThing() returning a named group whose lowest point is y = 0; give every object a unique"
+        " name. A code edit reloads the open page by itself, so save:true the tries you keep first."
+        " Read its README.md."
+    )
+
+
+def _new_game_on(cwd: str = "") -> bool:
+    """Only where a game is likely to be started: a folder with no page and little else in it.
+
+    A research repo or an automation project has no page either, and has no use for the note; a
+    new project folder has a handful of files at most."""
+    if not settings.get("cc_new_game", True) or not cwd:
+        return False
+    try:
+        entries = [e for e in Path(cwd).iterdir() if not e.name.startswith(".")]
+    except OSError:
+        return False
+    return len(entries) <= 12 and not _has_renderable(cwd)
+
+
+def _code_tools_note() -> str:
+    """The code half: know a file is unchanged, check it, change it narrowly, run the suites."""
+    base = _base_url()
+    return (
+        "CODE TOOLS — check before you look, and before you trust.\n"
+        "  `curl '%s/api/tools/sha?path=<f>'` a file's sha256, size and line count WITHOUT its"
+        " contents: the cheap way to confirm what you read is still there.\n"
+        "  `curl '%s/api/tools/validate?path=<f>'` does it still hold together — Python by parse,"
+        " TypeScript by the project's own `tsc --noEmit -p tsconfig.json`.\n"
+        "  `POST %s/api/tools/edit {path, old, new, expect_sha}` replaces ONE exact unique span and"
+        " says at once whether it still parses. It refuses an anchor that appears twice or none,"
+        " refuses when the sha has moved under you, and rolls back a change that broke the parse.\n"
+        "  `POST %s/api/tools/tests {\"which\":\"all\"|\"frontend\"|\"backend\"|\"test:verts\"}`"
+        " runs the suites as a JOB and hands back an id; poll `/api/tools/job/<id>`. You get pass"
+        " and fail counts and the failing lines, never the whole log. `GET /api/tools/suites`"
+        " lists them." % (base, base, base, base)
+    )
+
+
+def _code_tools_on(cwd: str = "") -> bool:
+    return bool(settings.get("cc_code_tools", False))
+
+
+def _debugger_note(cwd: str = "") -> str:
+    """The one thing the Blender and Unity integrations structurally cannot offer."""
+    base = _base_url()
+    return (
+        "DEBUGGER — stop where it went wrong and read the variables.\n"
+        "`POST %s/api/live/debug {project, js, pause_on, lines, steps, depth}`. `pause_on`:"
+        " \"uncaught\" (default), \"all\", or \"none\" for breakpoints only. `lines` are 1-based"
+        " line numbers in YOUR OWN code. `steps` steps over that many statements after the first"
+        " stop, reporting each. You get the stack with real line numbers and, for the frame that"
+        " stopped, every LOCAL variable and its value — which is the answer to \"why is this vertex"
+        " NaN\" without adding a single log line and running again. The whole stop-and-inspect"
+        " happens inside the one request and the page is always resumed." % base
+    )
+
+
+def _debugger_on(cwd: str = "") -> bool:
+    return bool(settings.get("cc_debugger", False)) and _has_renderable(cwd)
+
+
+def _vertedit_note(cwd: str = "") -> str:
+    """The one thing Blender cannot do: a hand-moved vertex that survives the code re-running.
+
+    Short on purpose. The whole idea is one paragraph, and the detail is in forge-ops.md where it
+    costs nothing until an agent asks for it.
+    """
+    host = str(settings.get("host") or "127.0.0.1")
+    if host in ("0.0.0.0", "::"):
+        host = "127.0.0.1"
+    base = f"http://{host}:{settings.get('port') or 8777}"
+    return (
+        "EDIT MODE — move the VERTICES, and keep the move when the code runs again.\n"
+        "The Edit tab has a third mode beside Object and Pose: press Tab. Pick vertices, edges or"
+        " faces (1/2/3), drag with the gizmo. Moves are saved in the sidecar under TWO keys, never"
+        " an index: where the code put the vertex, and which corner it was plus a corners:faces"
+        " signature. A change elsewhere matches the place and restores it exactly; a change that"
+        " re-displaces that very vertex matches the signature instead and carries your offset onto"
+        " the code's new position; a change that alters the mesh's shape orphans the edit and says"
+        " so. Blender cannot do any of this — its mesh is stored, so it has nothing to rebuild"
+        " against.\n"
+        "  In code: `import('%s/forge-ops.js')` gives `applyVerts(root, edits.verts, report)`, plus"
+        " `vertKey`, `groupVerts`, `topoSig` and `restBuffer` to write moves yourself. Run it"
+        " BEFORE the modifier stack — hand-moved vertices are the base mesh, and a subdivide over"
+        " them is Blender's order too.\n"
+        "  A corner is not a vertex. Generated geometry duplicates: a box is 24 vertices for 8"
+        " corners, and moving one of three tears the surface. Everything within %s of a place"
+        " moves together, which is what `groupVerts` does for you. Detail: `curl %s/forge-ops.md`."
+        % (base, "1e-3", base)
+    )
+
+
+def _vertedit_on(cwd: str = "") -> bool:
+    """Wanted, and this project has something with a mesh in it."""
+    return bool(settings.get("cc_vertedit", False)) and _has_renderable(cwd)
 
 
 def _ops_on(cwd: str = "") -> bool:
@@ -744,6 +1013,26 @@ def agent_notes_catalog(cwd: str = "") -> dict:
         {"key": "cc_forge", "label": "Forge", "group": "forge", "default": dflt("cc_forge", True),
          "tokens": size(_forge_note), "why": "Render asset code in a lit studio with numbers and a reference. Its own note: off, and the agent is never told it exists; the endpoint refuses too.",
          "needs": "a browser, and a page to build for"},
+        {"key": "cc_animate", "label": "Animation review", "group": "forge", "default": dflt("cc_animate", False),
+         "tokens": size(lambda: _animate_note(cwd)), "why": "Run a cycle and photograph every frame on one fixed camera, with the feet measured against a ground that does not move. Says which foot floats or slides while planted, and when. Nothing else has this: Blender, Unity and Godot all hand back a screenshot and leave the judging to your eyes.",
+         "needs": "a page a browser can open"},
+        {"key": "cc_scene_edit", "label": "Scene edit for agents", "group": "forge", "default": dflt("cc_scene_edit", True),
+         "tokens": size(lambda: _scene_note(cwd)), "why": "The running game's objects as an agent's own tools: each object's key, world size and the code line that named it; move, turn, scale, hide and place the game's own assets, undo, and save a change to studio.edits.json. With the answer: does it float, sink or overlap. Without it an agent writes its own eval, and the move is gone at the next reload.",
+         "needs": "the live link, and a game a browser can open"},
+        {"key": "cc_new_game", "label": "New game template", "group": "forge", "default": dflt("cc_new_game", True),
+         "tokens": size(lambda: _new_game_note(cwd or "C:/x/new")), "why": "In a folder with no game yet, tells the agent it can start one that is Studio-ready from the first minute, instead of wiring its own screenshots and test pages.",
+         "needs": "a folder with no game in it yet"},
+        {"key": "cc_navigate", "label": "Navigate the running game", "group": "forge", "default": dflt("cc_navigate", False),
+         "tokens": size(lambda: _navigate_note(cwd)), "why": "Go to a place in the running game and look at it: a camera the Studio owns that the game's follow-camera cannot fight, the named things in view with distances, and locate — a screenshot the user pasted turned into a camera pose by rendering candidate views and scoring them. Blender, Unity and Godot have a free camera in their editor; none can be told 'go where this picture was taken'.",
+         "needs": "a game a browser can open"},
+        {"key": "cc_debugger", "label": "Debugger", "group": "forge", "default": dflt("cc_debugger", False),
+         "tokens": size(lambda: _debugger_note(cwd)), "why": "Stop asset code where it threw and read every local variable, with the real line numbers. Godot's MCP is the only other one with a debugger and it needs the Godot editor open; Blender's and Unity's cannot have one at all.",
+         "needs": "a page a browser can open"},
+        {"key": "cc_code_tools", "label": "Code tools and tests", "group": "studio", "default": dflt("cc_code_tools", False),
+         "tokens": size(_code_tools_note), "why": "A file's sha without reading it, a typecheck, a narrow edit that refuses when the file moved under you, and the test suites as a job with pass and fail counts."},
+        {"key": "cc_vertedit", "label": "Edit mode: the vertices", "group": "forge", "default": dflt("cc_vertedit", False),
+         "tokens": size(lambda: _vertedit_note(cwd)), "why": "Move vertices, edges and faces by hand, and keep the move when the code runs again. Blender cannot do this: its mesh is stored, so it has nothing to rebuild against.",
+         "needs": "a project with a mesh in it"},
         {"key": "cc_ops", "label": "Mesh ops and modelling tools", "group": "forge", "default": dflt("cc_ops", True),
          "tokens": size(_ops_note), "why": "The library: skin, subsurf, bevel, unwrap, bakes, heat weights, remesh, booleans, check()."},
     ]
@@ -941,7 +1230,7 @@ _kiln_cache: tuple = (0.0, [])
 def _kiln_skill() -> bool:
     """Is the kiln skill on this PC? It is a separate download, not part of the Studio."""
     try:
-        return (Path.home() / ".claude" / "skills" / "blender-kiln" / "SKILL.md").is_file()
+        return (claude_home() / "skills" / "blender-kiln" / "SKILL.md").is_file()
     except OSError:
         return False
 
@@ -1297,6 +1586,127 @@ def _context_window_note(model: str) -> str:
     )
 
 
+# ---------------------------------------------------------------------------
+# THE COMMAND LINE HAS A CEILING, AND THE NOTES REACHED IT.
+#
+# Windows starts a process with ONE command-line string of at most 32,767 characters, and every
+# agent note rides in it: `--append-system-prompt` and `--append-subagent-system-prompt` carry the
+# text itself. On 2026-09-23 two new notes took the line to 34,210 characters, and every workspace
+# that needed a NEW process got "[WinError 206] The filename or extension is too long". Nothing
+# could be sent there at all; the brainrot workspace was the first to find it.
+#
+# The CLI also reads either prompt from a file (`--append-system-prompt-file`,
+# `--append-subagent-system-prompt-file`, each read once at startup, 2.1.280). The two are NOT
+# equal, and the difference is in the binary: a session whose MAIN prompt came from a file is
+# marked fork-restricted, so `/fork`, a renderer switch and a self-restart in the terminal refuse
+# — a fork replays the prompt TEXT and cannot replay a file. The subagent file carries no mark.
+# So:
+#   - under the ceiling, nothing changes: both texts stay on the line, exactly as before;
+#   - over it, the SUBAGENT text moves to a file first (11,700 characters today, and free);
+#   - only if the line is still too long does the main text move too. A session that starts
+#     without /fork beats a session that does not start.
+# A batch-file shim (npm's claude.cmd) runs through cmd.exe, whose ceiling is 8,191.
+_CMDLINE_MAX = 30_000          # the hard limit is 32,767; the margin absorbs a note that grows
+_CMDLINE_MAX_CMD = 8_000       # cmd.exe, for a .cmd / .bat shim
+_CMDLINE_HARD = 32_766
+_CMDLINE_HARD_CMD = 8_191
+_PROMPT_DIR = DATA_DIR / "prompts"
+_PROMPT_KEEP = 7 * 24 * 3600.0  # the CLI reads its file once, at startup; a week is generous
+_PROMPT_FILE_FLAGS = (("--append-subagent-system-prompt", "--append-subagent-system-prompt-file"),
+                      ("--append-system-prompt", "--append-system-prompt-file"))
+_prompt_swept = [0.0]
+
+
+def _is_batch_shim(args: list) -> bool:
+    return bool(args) and str(args[0]).lower().endswith((".cmd", ".bat"))
+
+
+def _cmdline_len(args: list) -> int:
+    """The length of the ONE string Windows is handed for these args — what Popen builds."""
+    return len(subprocess.list2cmdline([str(a) for a in args]))
+
+
+def _prompt_file(text: str) -> Path:
+    """The prompt in a file named by its content, written once.
+
+    Named by a hash and not by project, so two launches never race over one file: the same notes
+    are the same file, and a changed note is a NEW file rather than an edit under a process that
+    may be reading the old one. Bytes, not text mode — text mode on Windows would turn every
+    newline into CRLF and hand the agent a different prompt from the one on the line."""
+    import hashlib
+    data = text.encode("utf-8")
+    _PROMPT_DIR.mkdir(parents=True, exist_ok=True)
+    path = _PROMPT_DIR / (hashlib.sha256(data).hexdigest()[:24] + ".md")
+    try:
+        if path.is_file() and path.stat().st_size == len(data):
+            os.utime(path)                     # in use again: keep it out of the sweep
+            return path
+    except OSError:
+        pass
+    tmp = path.with_name("%s.%d.tmp" % (path.name, os.getpid()))
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+    _sweep_prompt_files()
+    return path
+
+
+def _sweep_prompt_files() -> None:
+    """Remove prompt files nobody has used for a week. At most once an hour."""
+    now = time.time()
+    if now - _prompt_swept[0] < 3600:
+        return
+    _prompt_swept[0] = now
+    try:
+        for f in _PROMPT_DIR.iterdir():
+            try:
+                if now - f.stat().st_mtime > _PROMPT_KEEP:
+                    f.unlink()
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+
+def _fit_command_line(args: list) -> list:
+    """These args with prompt text moved into files until the command line fits.
+
+    Unchanged when it already fits, so a session that started before starts the same way now."""
+    limit = _CMDLINE_MAX_CMD if _is_batch_shim(args) else _CMDLINE_MAX
+    if os.name != "nt" or _cmdline_len(args) <= limit:
+        return args
+    out = list(args)
+    for flag, file_flag in _PROMPT_FILE_FLAGS:
+        if _cmdline_len(out) <= limit:
+            break
+        if flag not in out:
+            continue
+        i = out.index(flag)
+        if i + 1 >= len(out):
+            continue
+        try:
+            path = _prompt_file(str(out[i + 1]))
+        except OSError:
+            continue                           # _launch_problem reports what is left
+        out[i:i + 2] = [file_flag, str(path)]
+    return out
+
+
+def _launch_problem(args: list) -> str:
+    """Why this launch cannot succeed, found BEFORE anything is stopped; "" when it can.
+
+    The old process used to be killed first and the new one launched second, so a launch that
+    was bound to fail took the working session down with it and left the workspace with no
+    process at all — every later send failed the same way."""
+    if os.name != "nt":
+        return ""
+    n = _cmdline_len(args)
+    hard = _CMDLINE_HARD_CMD if _is_batch_shim(args) else _CMDLINE_HARD
+    if n > hard:
+        return ("The agent notes do not fit the Windows command line (%d characters; the limit is "
+                "%d). Turn some notes off in Settings, then send again." % (n, hard))
+    return ""
+
+
 def _claude_args(exe: str, message: str, session_id: Optional[str], model: str,
                  permission_mode: str, fork: bool, effort: str) -> list[str]:
     args: list[str] = [exe, "-p", message, "--output-format", "text"]
@@ -1348,7 +1758,7 @@ def _claude_args(exe: str, message: str, session_id: Optional[str], model: str,
         args += ["--append-system-prompt", "\n\n".join(notes)]
     # One-shot send: it has no project of its own, so the fingerprint lives under a shared key.
     args += _snapshot_flag("", notes, bool(session_id))
-    return args
+    return _fit_command_line(args)
 
 
 def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
@@ -1413,6 +1823,20 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
     # The toolbox stands apart from the live link: it needs no browser, only asset code to write.
     if _ops_on(cwd):
         notes.append(_ops_note())
+    if _vertedit_on(cwd):
+        notes.append(_vertedit_note(cwd))
+    if _debugger_on(cwd):
+        notes.append(_debugger_note(cwd))
+    if _animate_on(cwd):
+        notes.append(_animate_note(cwd))
+    if _navigate_on(cwd):
+        notes.append(_navigate_note(cwd))
+    if _scene_on(cwd):
+        notes.append(_scene_note(cwd))
+    if _new_game_on(cwd):
+        notes.append(_new_game_note(cwd))
+    if _code_tools_on(cwd):
+        notes.append(_code_tools_note())
     if permission_mode == "plan":
         notes.append(_plan_note())
     if not settings.get("cc_memory", True):
@@ -1468,12 +1892,26 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
         sub_notes.append(_forge_note())
     if _ops_on(cwd):
         sub_notes.append(_ops_note())
+    if _vertedit_on(cwd):
+        sub_notes.append(_vertedit_note(cwd))
+    if _debugger_on(cwd):
+        sub_notes.append(_debugger_note(cwd))
+    if _animate_on(cwd):
+        sub_notes.append(_animate_note(cwd))
+    if _navigate_on(cwd):
+        sub_notes.append(_navigate_note(cwd))
+    # A subagent sent to lay out a level is exactly the one that must not write its own eval.
+    if _scene_on(cwd):
+        sub_notes.append(_scene_note(cwd))
+    if _code_tools_on(cwd):
+        sub_notes.append(_code_tools_note())
     if sub_notes:
         args += ["--append-subagent-system-prompt", "\n\n".join(sub_notes)]
     if notes:
         args += ["--append-system-prompt", "\n\n".join(notes)]
     args += _snapshot_flag(project_id, notes, bool(session_id))
-    return args
+    # Every note above rides on ONE command line, and Windows caps it. See _fit_command_line.
+    return _fit_command_line(args)
 
 
 # --- persistent streaming session machinery --------------------------------
@@ -3175,6 +3613,12 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
                 resume = live.session_id
             else:
                 resume = newest_session
+            # BUILT AND CHECKED BEFORE THE OLD PROCESS IS STOPPED. A launch that cannot succeed
+            # must not cost the session it was going to replace; see _launch_problem.
+            args = _claude_stream_args(exe, resume, model, permission_mode, fork, effort, project_id, cwd)
+            problem = _launch_problem(args)
+            if problem:
+                return {"ok": False, "error": problem}
             if live is not None:
                 _kill_live(live)
                 _live.pop(project_id, None)
@@ -3187,7 +3631,6 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
                 _term.close_for_project(project_id)
             except Exception:
                 pass
-            args = _claude_stream_args(exe, resume, model, permission_mode, fork, effort, project_id, cwd)
             try:
                 live = _spawn_live(project_id, args, cwd, want_sig)
             except Exception as e:
@@ -3250,6 +3693,11 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
             if blocked:
                 return {"ok": False, "error": blocked}
         old_sid = live.session_id
+        resume2 = session or old_sid or newest_session
+        r_args = _claude_stream_args(exe, resume2, model, permission_mode, fork, effort, project_id, cwd)
+        problem = _launch_problem(r_args)
+        if problem and alive_now:
+            return {"ok": False, "error": problem}     # a live process is kept, not traded for nothing
         if not alive_now:
             _force_kill_tree(getattr(live.proc, "pid", 0))   # make sure a dying one cannot linger
         else:
@@ -3257,8 +3705,6 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
         with _live_lock:
             if _live.get(project_id) is live:
                 _live.pop(project_id, None)
-            resume2 = session or old_sid or newest_session
-            r_args = _claude_stream_args(exe, resume2, model, permission_mode, fork, effort, project_id, cwd)
             try:
                 live = _spawn_live(project_id, r_args, cwd, want_sig)
             except Exception as e:

@@ -1,6 +1,6 @@
 import { createContext, Fragment, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, Bot, Brain, ChevronDown, ChevronRight, ChevronUp, Clock, Copy, CornerDownRight, FileText, Network as NetworkIcon, FolderOpen, Globe, HelpCircle, Image as ImageIcon, ListChecks, Loader2, Pencil, Play, RotateCcw, Search, Terminal, Wrench, X } from "lucide-react";
+import { AlertTriangle, Bot, Brain, Check, ChevronDown, ChevronRight, ChevronUp, Clock, Copy, CornerDownRight, FileText, MessageSquarePlus, Network as NetworkIcon, FolderOpen, Globe, HelpCircle, Image as ImageIcon, ListChecks, Loader2, Pencil, Play, RotateCcw, Search, Terminal, Wrench, X } from "lucide-react";
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
 import { SubAgentCard } from "./SubAgentCard";
@@ -26,7 +26,7 @@ function highlightCode(code: string, lang: string): string | null {
   const g = Prism.languages[LANG_ALIAS[(lang || "").toLowerCase()] || ""];
   try { return g ? Prism.highlight(code, g, lang) : null; } catch { return null; }
 }
-import { ccClaudePref, cls } from "./ui";
+import { ccClaudePref, cls, useSetting } from "./ui";
 import { atBottom, haveEverything, nextScrollTop, offerEarlier, widen, NOTHING_ASKED }
   from "./feedScroll";
 import { WorkingPulse } from "./WorkingPulse";
@@ -61,9 +61,24 @@ function _answerLanded(eventText: string, live: string): boolean {
   return e.startsWith(key) || e.includes(key);
 }
 
+// THE LAST ANSWER FOR EACH CONVERSATION, KEPT IN THE WINDOW.
+//
+// Switching workspace blanked the feed until the new fetch landed — measured at 430 ms for this
+// project, and longer while the backend is busy. The wipe itself is deliberate and stays (see the
+// chat-bleed fix below): the previous project's messages must never sit under another project's
+// name. Keeping the last answer PER CONVERSATION gives both things at once: the conversation you
+// are opening paints immediately from its own last answer, and the fresh response replaces it a
+// moment later.
+//
+// Nothing is merged and nothing is invented: the worst case is that you see, for a few hundred
+// milliseconds, exactly what this same conversation showed you last time. If the fetch fails you
+// keep that instead of an empty pane, with the error banner over it — which is the honest state.
+const lastFeed = new Map<string, FeedEvent[]>();
+const LAST_FEED_KEEP = 6;          // a handful of conversations; each is a reference, not a copy
+
 // Live Claude Code conversation timeline (thinking, messages, edits w/ diffs,
 // commands, todos, results, questions). Shared by Mission Control + Workspace.
-export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, className, session = "", fresh = false, font: fontProp, cliLook, onOpenAgent }: {
+export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, className, session = "", fresh = false, font: fontProp, cliLook, onOpenAgent, notesProjectId = "" }: {
   // `rootPath` is this project's folder on disk. It scopes every file link in the feed to its own
   // project, which is what stops a bare name resolving to a same-named file in another workspace.
   id: string; rootPath?: string; active?: boolean; fast?: boolean; onAnswer?: (t: string) => void; className?: string;
@@ -74,6 +89,11 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
   cliLook?: boolean;
   /** Show one subagent in a pane of its own. Absent, the card still opens in place. */
   onOpenAgent?: (agentId: string) => void;
+  /** The key a diff comment is filed under, and the composer it is sent to. Deliberately NOT
+   *  `id`: the feed id can carry an agent prefix ("kimi--…") while the composer beside it is
+   *  keyed on the plain project id, and a comment filed under the wrong one goes nowhere.
+   *  Left out, the diff shows no comment buttons at all. */
+  notesProjectId?: string;
 }) {
   const [events, setEvents] = useState<FeedEvent[]>([]);
   const [working, setWorking] = useState(false);
@@ -256,7 +276,10 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
   // workspaces" bug. Keyed ONLY on id/session: the loader effect re-runs on working/limit/…
   // too, and clearing there would blank the feed mid-turn.
   useEffect(() => {
-    setEvents([]); setWorking(false); setAgents(0); setAgentOut(""); setCompanions({}); setLiveText("");
+    // Seeded from THIS conversation's own last answer when there is one (see `lastFeed` above),
+    // empty otherwise. Either way the previous project's messages are gone in the same frame.
+    setEvents(lastFeed.get(`${id}|${session}`) || []);
+    setWorking(false); setAgents(0); setAgentOut(""); setCompanions({}); setLiveText("");
   }, [id, session]);
 
   // THE WINDOW IS RESET WHEN THE CONVERSATION CHANGES — AND ONLY THEN.
@@ -338,6 +361,11 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
         if (key !== convKey.current || rewinding.current) return;
         const lines = r.lines || [];
         setEvents(lines);
+        if (lines.length) {         // remembered so that coming back to this chat paints at once
+          lastFeed.delete(key);
+          lastFeed.set(key, lines);
+          while (lastFeed.size > LAST_FEED_KEEP) lastFeed.delete(lastFeed.keys().next().value as string);
+        }
         setGotAll(haveEverything(widest.current, asked, lines.length));
         widest.current = widen(widest.current, asked, lines.length);
         setWorking(!!r.working);
@@ -536,7 +564,7 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
   // it isn't a prefix of the last saved answer.)
   const showLive = !!liveText && !_answerLanded(lastAnswer, liveText);
   // stable object — a fresh literal each render would re-render every FileLink in the feed
-  const feedCtx = useMemo(() => ({ id, path: rootPath }), [id, rootPath]);
+  const feedCtx = useMemo(() => ({ id, path: rootPath, notes: notesProjectId }), [id, rootPath, notesProjectId]);
 
   if (!id)
     return <div className="flex-1 flex items-center justify-center text-muted/60 text-sm">No Claude Code session for this folder yet.</div>;
@@ -757,7 +785,18 @@ function UrlAnchor({ url, label }: { url: string; label?: string }) {
 // often a bare name ("final.png"), and without the owning project the backend resolved it against
 // whichever open project came first and had that name — showing an unrelated image under a
 // correct label. Menu actions already scoped themselves this way; now the thumbnail does too.
-const FeedProject = createContext<{ id: string; path: string }>({ id: "", path: "" });
+const FeedProject = createContext<{ id: string; path: string; notes: string }>(
+  { id: "", path: "", notes: "" });
+
+/** The Edit/Write card's diff, with the file and the comment key taken from the feed's own
+ *  context. A card is drawn deep inside the feed and passing two more props down every
+ *  level of it would be two more places to forget one. */
+function FeedDiff({ e }: { e: FeedEvent }) {
+  const { notes } = useContext(FeedProject);
+  if (!e.diff || !e.diff.hunks || e.diff.hunks.length === 0) return null;
+  return <DiffView hunks={e.diff.hunks} total={e.diff.added + e.diff.removed}
+                   file={e.subtitle || ""} projectId={notes} />;
+}
 
 // path-looking tokens with a known file extension (".studio-uploads/x.png", "src/App.tsx",
 // "C:\proj\file.md", bare "package.json") become clickable → open in the Workspace editor
@@ -1361,7 +1400,7 @@ function CliTool({ e }: { e: FeedEvent }) {
               <button onClick={(ev) => { ev.stopPropagation(); setShowCmd(true); }} title={e.command}
                 className="text-[0.85em] text-muted/70 hover:text-text">show the full command</button>
             ))}
-            {e.diff && e.diff.hunks && e.diff.hunks.length > 0 && <DiffView hunks={e.diff.hunks} total={e.diff.added + e.diff.removed} />}
+            <FeedDiff e={e} />
             {e.todos && e.todos.length > 0 && <TodoView todos={e.todos} />}
           </div>
         </div>
@@ -1734,7 +1773,7 @@ function ToolEvent({ e }: { e: FeedEvent }) {
           <ChevronDown size={10} /> show command
         </button>
       ))}
-      {e.diff && e.diff.hunks && e.diff.hunks.length > 0 && <DiffView hunks={e.diff.hunks} total={e.diff.added + e.diff.removed} />}
+      <FeedDiff e={e} />
       {e.todos && e.todos.length > 0 && <TodoView todos={e.todos} />}
     </div>
   );
@@ -1819,8 +1858,30 @@ function splitChange(a: string, b: string): [string, string, string] | null {
   return [a.slice(0, s), a.slice(s, a.length - e), a.slice(a.length - e)];
 }
 
-function DiffView({ hunks, total }: { hunks: FeedDiffLine[]; total: number }) {
+// A DIFF YOU CAN WRITE ON.
+//
+// The correction a person actually wants to make is "not that line, this one" — and today that
+// means scrolling back up, finding the line, retyping it into the composer and hoping the agent
+// matches it to the right place. Here the line is clicked, the note is typed beside it, and the
+// batch goes down to the composer with the code quoted.
+//
+// THE LINE NUMBER IS NOT ALWAYS A FILE LINE, and that is why the code is quoted rather than the
+// number cited. A feed card for an `Edit` shows the diff of two STRINGS — `old_string` against
+// `new_string` — so its numbers count from the start of the edit. A checkpoint diff compares
+// whole files, so its numbers are real. `lineIsFile` is what tells the two apart, and only the
+// second kind ever puts a number in front of the agent.
+export function DiffView({ hunks, total, file = "", projectId = "", lineIsFile = false }: {
+  hunks: FeedDiffLine[];
+  total: number;
+  file?: string;
+  projectId?: string;
+  lineIsFile?: boolean;
+}) {
   const [open, setOpen] = useState(false);
+  const [writing, setWriting] = useState(-1);
+  const canNote = useSetting("diff_notes", true) && !!projectId && !!file;
+  const addNote = useStore((s) => s.addDiffNote);
+  const notes = useStore((s) => s.diffNotes);
   const shown = open ? hunks : hunks.slice(0, DIFF_PREVIEW);
   const moreLoaded = hunks.length - shown.length;          // sent but hidden in preview
   const truncated = Math.max(0, total - hunks.length);     // beyond what the backend sent
@@ -1835,16 +1896,40 @@ function DiffView({ hunks, total }: { hunks: FeedDiffLine[]; total: number }) {
         const partner = h.t === "del" ? shown[i + 1] : h.t === "add" ? shown[i - 1] : undefined;
         const paired = partner && partner.t !== h.t && (partner.t === "add" || partner.t === "del");
         const seg = paired ? splitChange(h.s || "", partner!.s || "") : null;
+        const mine = canNote ? notes.filter((n) => n.projectId === projectId && n.file === file && n.code === (h.s || "")) : [];
         return (
-          <div key={i} className={cls("flex px-1 whitespace-pre-wrap break-words",
-            h.t === "add" ? "bg-ok/10 text-ok" : h.t === "del" ? "bg-danger/10 text-danger" : "text-muted/70")}>
-            <span className="select-none opacity-40 w-9 shrink-0 text-right pr-1.5 tabular-nums">{num ?? ""}</span>
-            <span className="select-none opacity-60 w-3 shrink-0">{h.t === "add" ? "+" : h.t === "del" ? "−" : " "}</span>
-            <span className="flex-1 min-w-0">
-              {seg
-                ? <><span className="opacity-45">{seg[0]}</span><span className={cls("rounded px-0.5", h.t === "add" ? "bg-ok/25" : "bg-danger/25")}>{seg[1]}</span><span className="opacity-45">{seg[2]}</span></>
-                : (h.s || " ")}
-            </span>
+          <div key={i}>
+            <div className={cls("group flex px-1 whitespace-pre-wrap break-words",
+              h.t === "add" ? "bg-ok/10 text-ok" : h.t === "del" ? "bg-danger/10 text-danger" : "text-muted/70")}>
+              <span className="select-none opacity-40 w-9 shrink-0 text-right pr-1.5 tabular-nums">{num ?? ""}</span>
+              <span className="select-none opacity-60 w-3 shrink-0">{h.t === "add" ? "+" : h.t === "del" ? "−" : " "}</span>
+              <span className="flex-1 min-w-0">
+                {seg
+                  ? <><span className="opacity-45">{seg[0]}</span><span className={cls("rounded px-0.5", h.t === "add" ? "bg-ok/25" : "bg-danger/25")}>{seg[1]}</span><span className="opacity-45">{seg[2]}</span></>
+                  : (h.s || " ")}
+              </span>
+              {canNote && (
+                <button type="button" title="Comment on this line — it goes to the agent with the code quoted"
+                  onClick={(ev) => { ev.stopPropagation(); setWriting(writing === i ? -1 : i); }}
+                  className={cls("shrink-0 self-start ml-1 px-1 rounded text-muted/50 hover:text-brand",
+                    writing === i || mine.length ? "opacity-100 text-brand" : "opacity-0 group-hover:opacity-100")}>
+                  <MessageSquarePlus size={11} />
+                </button>
+              )}
+            </div>
+            {mine.map((n) => (
+              <div key={n.id} className="flex gap-1.5 px-2 py-0.5 bg-brand/5 border-l-2 border-brand/50 text-text/80 font-sans">
+                <MessageSquarePlus size={11} className="mt-0.5 shrink-0 text-brand/70" />
+                <span className="flex-1 min-w-0 break-words">{n.note}</span>
+              </div>
+            ))}
+            {writing === i && (
+              <NoteBox onCancel={() => setWriting(-1)} onSave={(text) => {
+                addNote({ projectId, file, code: h.s || "", side: h.t === "gap" ? "ctx" : h.t,
+                          line: num, lineIsFile, note: text });
+                setWriting(-1);
+              }} />
+            )}
           </div>
         );
       })}
@@ -1859,6 +1944,29 @@ function DiffView({ hunks, total }: { hunks: FeedDiffLine[]; total: number }) {
           onClick={(e) => { e.stopPropagation(); setOpen(false); }}>collapse</button>
       )}
       {open && truncated > 0 && <div className="px-2 py-0.5 text-muted/60 bg-panel2">… {truncated} more lines (truncated)</div>}
+    </div>
+  );
+}
+
+/** One comment being written. Enter saves, Escape abandons — the same keys as the composer. */
+function NoteBox({ onSave, onCancel }: { onSave: (text: string) => void; onCancel: () => void }) {
+  const [text, setText] = useState("");
+  const ref = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => { ref.current?.focus(); }, []);
+  const save = () => { const t = text.trim(); if (t) onSave(t); else onCancel(); };
+  return (
+    <div className="flex gap-1.5 px-2 py-1 bg-panel2/60 border-l-2 border-brand font-sans">
+      <textarea ref={ref} rows={2} value={text} onChange={(e) => setText(e.target.value)}
+        placeholder="What is wrong with this line?"
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); save(); }
+          if (e.key === "Escape") { e.preventDefault(); onCancel(); }
+        }}
+        className="input flex-1 min-w-0 !py-1 !text-[12px] resize-none" />
+      <div className="flex flex-col gap-1">
+        <button className="chip hover:text-brand" title="Save (Enter)" onClick={save}><Check size={11} /></button>
+        <button className="chip hover:text-text" title="Cancel (Esc)" onClick={onCancel}><X size={11} /></button>
+      </div>
     </div>
   );
 }

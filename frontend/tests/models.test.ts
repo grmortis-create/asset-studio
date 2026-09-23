@@ -1,0 +1,45 @@
+// One name per model id, and the trap that made this file: the rules are substring rules in
+// order, so `opus-5` also matches `claude-opus-5-5`. Every id the picker can send is walked here,
+// bare and with the `[1m]` suffix the backend adds to any Opus pick.
+//
+// Run: npm run test:models
+import { friendlyModel } from "../src/components/modelLabel";
+
+let pass = 0;
+const fails: string[] = [];
+function eq(name: string, got: unknown, want: unknown) {
+  const a = JSON.stringify(got), b = JSON.stringify(want);
+  if (a === b) { pass++; return; }
+  fails.push(name + "  <- got " + a + ", want " + b);
+}
+const section = (t: string) => console.log("\n" + t);
+
+section("the Opus family, newest first");
+eq("Opus 5.5", friendlyModel("claude-opus-5-5"), "Opus 5.5");
+eq("Opus 5.5 with the 1M suffix", friendlyModel("claude-opus-5-5[1m]"), "Opus 5.5");
+eq("Opus 5.5 with a date", friendlyModel("claude-opus-5-5-20260601"), "Opus 5.5");
+eq("Opus 5.5 on Bedrock", friendlyModel("us.anthropic.claude-opus-5-5"), "Opus 5.5");
+eq("Opus 5.5 written with a dot", friendlyModel("claude-opus-5.5"), "Opus 5.5");
+eq("Opus 5 is still Opus 5", friendlyModel("claude-opus-5"), "Opus 5");
+eq("Opus 5 with the 1M suffix", friendlyModel("claude-opus-5[1m]"), "Opus 5");
+eq("Opus 4.8", friendlyModel("claude-opus-4-8"), "Opus 4.8");
+eq("the moving alias", friendlyModel("opus"), "Opus");
+
+section("nothing else moved");
+eq("Sonnet 5", friendlyModel("claude-sonnet-5"), "Sonnet 5");
+eq("Sonnet 4.6", friendlyModel("claude-sonnet-4-6"), "Sonnet 4.6");
+eq("the Sonnet alias", friendlyModel("sonnet"), "Sonnet");
+eq("Haiku", friendlyModel("claude-haiku-4-5-20251001"), "Haiku");
+eq("Fable 5.1", friendlyModel("claude-fable-5-1"), "Fable 5.1");
+eq("Fable 5", friendlyModel("claude-fable-5"), "Fable 5");
+eq("Mythos 5.1", friendlyModel("claude-mythos-5-1"), "Mythos 5.1");
+eq("Mythos 5", friendlyModel("claude-mythos-5"), "Mythos 5");
+eq("Kimi K3", friendlyModel("kimi-k3"), "Kimi K3");
+eq("nothing at all", friendlyModel(""), "");
+eq("an id nobody listed", friendlyModel("claude-zephyr-9"), "zephyr 9");
+
+console.log("\n" + pass + " passed, " + fails.length + " failed");
+if (fails.length) {
+  for (const f of fails) console.log("  FAIL " + f);
+  process.exit(1);
+}

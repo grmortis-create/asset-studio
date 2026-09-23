@@ -180,6 +180,20 @@ def send_message(project_id: str, body: SendBody):
                            companions=body.companions)
 
 
+@router.get("/attention")
+def attention():
+    """Who needs you, across every project — the one line at the top of the workspace.
+
+    Off by the switch means an EMPTY answer, not a 404: the bar draws nothing and stops polling,
+    and a backend that predates the switch is told apart from one that has it turned off.
+    """
+    from ..config import settings
+    if settings.get("needs_you", True) is False:
+        return {"ok": True, "off": True, "at": 0.0, "rows": [],
+                "counts": {"blocked": 0, "working": 0, "idle": 0, "agents": 0}}
+    return mission.attention()
+
+
 @router.get("/live-status")
 def live_status():
     """Busy state for every live streaming session — drives per-project working indicators."""

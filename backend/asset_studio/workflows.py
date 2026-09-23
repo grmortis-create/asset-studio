@@ -118,17 +118,28 @@ def _find_journal(pdir: Path, run_id: str) -> Optional[Path]:
     return None
 
 
-def _scripts_name(pdir: Path, run_id: str) -> str:
-    """Workflow name from <session>/workflows/scripts/<name>-wf_<id>.js (live runs have no journal)."""
+def _scripts_name(pdir: Path, run_id: str, session: str = "") -> str:
+    """Workflow name from <session>/workflows/scripts/<name>-wf_<id>.js (live runs have no journal).
+
+    The script is saved under the project folder of the directory the CLI was IN when it called
+    the tool, and the agents under the folder of the session's project. Those differ whenever the
+    shell had moved into a subfolder: a run launched from backend/ put its script under
+    `...-STUDIO-backend` and its agents under `...-STUDIO`, and the tab named it "workflow". The
+    session id is the same in both places, so the second look is by session."""
     safe = "".join(c for c in run_id if c.isalnum() or c in "-_")
-    try:
-        for sp in pdir.glob(f"*/workflows/scripts/*{safe}*.js"):
-            nm = sp.stem
-            cut = nm.rfind("-wf_")
-            nm = nm[:cut] if cut > 0 else nm
-            return nm.strip() or "workflow"
-    except OSError:
-        pass
+    globs = [(pdir, f"*/workflows/scripts/*{safe}*.js")]
+    sess = "".join(c for c in session if c.isalnum() or c in "-_")
+    if sess:
+        globs.append((_projects_root(), f"*/{sess}/workflows/scripts/*{safe}*.js"))
+    for base, pat in globs:
+        try:
+            for sp in base.glob(pat):
+                nm = sp.stem
+                cut = nm.rfind("-wf_")
+                nm = nm[:cut] if cut > 0 else nm
+                return nm.strip() or "workflow"
+        except OSError:
+            continue
     return "workflow"
 
 
@@ -356,10 +367,42 @@ def _first_prompt(raw: bytes) -> str:
     return ""
 
 
+def _journal_of(ad: Path) -> Optional[dict]:
+    """The run's own journal, for a Workflow run; None for a loose batch of Task agents."""
+    if not ad.name.startswith("wf_"):
+        return None
+    try:
+        from . import subagents
+        return subagents.wf_journal(ad)
+    except Exception:
+        return None
+
+
+def _agent_live(af: Path, mt: float, now: float, jr: Optional[dict]) -> bool:
+    """Is this agent still working?
+
+    "Written within LIVE_WINDOW" was the only test, and for a Workflow agent it is wrong in both
+    directions. One thinking through a long turn writes nothing for minutes, so it was shown DONE
+    while it worked — the tab read "running 3, done 1" with none of the four finished. The run's
+    journal knows better: a "result" line means done, and no result means it is still owed one,
+    for as long as the rail and the bottom bar say so too (the subagents module's open window)."""
+    if jr is None:
+        return (now - mt) < LIVE_WINDOW
+    if af.stem[len("agent-"):] in jr["done"]:
+        return False
+    try:
+        from . import subagents
+        window = subagents.OPEN_WINDOW
+    except Exception:
+        window = LIVE_WINDOW
+    return (now - mt) < window
+
+
 def _dir_liveness(ad: Optional[Path], now: float) -> tuple[bool, int, float]:
     """(is_live, running_count, newest_mtime) from a run's agent transcripts (mtime = activity)."""
     if not ad:
         return (False, 0, 0.0)
+    jr = _journal_of(ad)
     newest = 0.0
     running = 0
     try:
@@ -369,7 +412,7 @@ def _dir_liveness(ad: Optional[Path], now: float) -> tuple[bool, int, float]:
             except OSError:
                 continue
             newest = max(newest, mt)
-            if (now - mt) < LIVE_WINDOW:
+            if _agent_live(af, mt, now, jr):
                 running += 1
     except OSError:
         pass
@@ -386,6 +429,11 @@ def _agents_from_dir(ad: Path, now: float, since: float = 0.0,
         files = sorted(ad.glob("agent-*.jsonl"))
     except OSError:
         files = []
+    # A Workflow run names its agents and their phases in its journal and in each agent's
+    # .meta.json. Without them every card was titled with the harness preamble its prompt
+    # starts with, and every agent sat in one phase called "Run".
+    jr = _journal_of(ad)
+    phases = list(jr["phases"]) if jr is not None else []   # a copy: the journal dict is cached
     for af in files:
         try:
             mt = af.stat().st_mtime
@@ -395,14 +443,30 @@ def _agents_from_dir(ad: Path, now: float, since: float = 0.0,
             continue
         if until and mt > until:
             continue
-        running = (now - mt) < LIVE_WINDOW
-        label = _agent_label(af)
+        running = _agent_live(af, mt, now, jr)
+        label = ""
+        phase_title = ""
+        phase_index = 0
+        if jr is not None:
+            aid = af.stem[len("agent-"):]
+            try:
+                from . import subagents
+                meta = subagents.agent_meta(af)
+            except Exception:
+                meta = {}
+            label = jr["label"].get(aid) or str(meta.get("description") or "")
+            phase_title = jr["phase"].get(aid) or str(meta.get("workflowPhase") or "")
+            if phase_title:
+                if phase_title not in phases:
+                    phases.append(phase_title)
+                phase_index = phases.index(phase_title) + 1
+        label = label[:140] or _agent_label(af)
         # real figures from the transcript — the journal that normally carries them does not
         # exist until the run finishes, which is why a live run used to show 0 tokens per agent
         tokens, tools, prompt, model, tool_counts, files, first_ts, last_ts = _agent_usage(af)
         agents.append({
             "index": len(agents), "agentId": af.stem.replace("agent-", ""), "label": label,
-            "phaseIndex": 0, "phaseTitle": "", "model": model,
+            "phaseIndex": phase_index, "phaseTitle": phase_title, "model": model,
             "state": "running" if running else "done",
             "rawState": "running" if running else "done",
             "tokens": tokens, "toolCalls": tools,
@@ -514,7 +578,7 @@ def _summarize_dir(pid: str, pdir: Path, run_id: str, ad: Path, full: bool = Fal
         "runId": run_id,
         "project_id": pid,
         "project_name": _project_name(pid, pdir),
-        "name": _scripts_name(pdir, run_id),
+        "name": _scripts_name(pdir, run_id, ad.parent.parent.parent.name),
         "task": "",
         "description": "",
         "status": "running" if is_live else "done",

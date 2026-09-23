@@ -18,6 +18,7 @@ import Editor, { type EditorSource } from "../components/engine/edit/Editor";
 import { FilePicker, type Picked } from "../components/engine/edit/FilePicker";
 import { cachePrefs, mergePrefs, readCachedPrefs, watchPrefs, type EnginePrefs } from "../components/engine/prefs";
 import { Library } from "../components/engine/Library";
+import { editEngineFor } from "../components/engine/edit/assetOpen";
 
 // The Studio Engine window: a viewer over what the agents are making, in its own native window.
 //
@@ -37,7 +38,13 @@ interface BenchState {
   view: string;
   tris: number;
   meshes: number;
+  /** The engine that built it — "" from a backend older than the field. */
+  engine: string;
 }
+
+/** PlayCanvas code, by what only PlayCanvas code calls. The fallback when a bench carries no
+ *  engine field; the same test the editor itself uses. */
+const PC_CODE = /\bpc\.(create[A-Z]\w*|Entity|StandardMaterial|MeshInstance|Application|Color|Mesh|Texture)\b/;
 
 const RESTART = "Restart the backend to use this — the engine endpoints are newer than the running process.";
 
@@ -164,6 +171,10 @@ export default function Engine() {
     // after it has opened the game on the live link.
     const lp = q.get("live");
     if (lp) { setLiveProject(lp); setSelProject(lp); setMode("edit"); return; }
+    // `/engine?game=<project>` opens that game's Game tab — Play, or the agent's live view if that
+    // is what the person chose for it last time.
+    const gp = q.get("game");
+    if (gp) { setSelProject(gp); setMode("game"); return; }
     const p = q.get("edit");
     if (!p) return;
     const proj = q.get("project");
@@ -471,9 +482,12 @@ export default function Engine() {
         if (dead) return;
         if (!b?.ok || !b.open || !b.code) { setBench(null); return; }
         setBench({
-          project: proj, sig: b.sig || "", code: b.code, label: b.label || "on the bench",
+          // The bench's OWN project. On "All projects" `proj` is empty, and an empty project
+          // gave the editor nowhere to look for the engine that built it.
+          project: b.project || proj, sig: b.sig || "", code: b.code, label: b.label || "on the bench",
           view: b.at?.view || "",
           tris: b.stats?.triangles || 0, meshes: b.stats?.meshes || 0,
+          engine: b.engine || "",
         });
       })
       .catch(() => { /* the tab may have been reaped; the next poll will say so */ });
@@ -590,8 +604,38 @@ export default function Engine() {
     // Vite rewrites three's `./three.core.js` to a URL on its own origin, which is why a running
     // dev server can serve a split build that the backend endpoint cannot.
     if (genDev && k) urls.push(`${genDev.replace(/\/+$/, "")}/node_modules/${MODULE_FILES[k]}`);
-    return k === "playcanvas" ? urls : withStudioThree(urls);
+    // THE STUDIO'S THREE ON EVERY LIST, PLAYCANVAS INCLUDED. The editor's viewport is three
+    // whatever built the asset; a PlayCanvas asset is built in a hidden PlayCanvas app and
+    // mirrored into it. Leaving three off this list for PlayCanvas runs meant the viewport found
+    // nothing to draw with, and every PlayCanvas asset in the Edit tab read "the asset did not
+    // build ... loaded, but it is not three".
+    return withStudioThree(urls);
   }, [gen, projects, genDev]);
+
+  // The bench's own engine list. The bench can belong to another project than the selected run,
+  // so it cannot borrow `moduleUrls`: a PlayCanvas bench beside a three.js run found no
+  // PlayCanvas to build with.
+  const benchEngine: EngineKind = bench?.engine === "playcanvas" || bench?.engine === "three"
+    ? bench.engine : (bench?.code && PC_CODE.test(bench.code) ? "playcanvas" : "three");
+  const benchUrls = useMemo(() => {
+    if (!bench?.project) return moduleUrls;
+    const urls: string[] = [];
+    const push = (p?: string) => {
+      if (!p) return;
+      const u = api.engineModuleUrl(p, benchEngine);
+      if (!urls.includes(u)) urls.push(u);
+    };
+    push(bench.project);
+    const p = projectOf({ project: bench.project, project_name: "" }, projects);
+    push(p?.root);
+    push(p?.path);
+    // Any project that has this engine at all, last: a bench in a folder with no node_modules
+    // of its own still has to be built with SOMETHING of the right kind.
+    for (const q of projects) {
+      if (q.module === benchEngine || new RegExp(benchEngine, "i").test(q.engine)) { push(q.path); break; }
+    }
+    return withStudioThree(urls);
+  }, [bench?.project, benchEngine, projects, moduleUrls]);
 
   // What the Edit tab is pointed at. A source FILE wins over the last recorded run, because only
   // a file can be written back to — and the two can come from different projects, so the engine
@@ -665,8 +709,11 @@ export default function Engine() {
         // Every .glb in every PlayCanvas game opened to an empty grid because of this one word.
         // A file is a file: it loads into the editor's own viewport whatever the game is built
         // with, and shares nothing with the game by doing so.
-        engine: (asset && (asset.model || asset.type === "model")) ? "three"
-          : pcProject ? "playcanvas" : "three",
+        // EVERY LIBRARY ENTRY IS THREE'S, not only models. See `editEngineFor`: this line said
+        // "playcanvas" for a spec or code row of a PlayCanvas game, and the Library's snippet then
+        // ran in a studio with no `buildAsset` - an empty Edit tab with no error, for every
+        // procedural asset of every PlayCanvas game.
+        engine: editEngineFor(asset, !!pcProject),
         assetRoot, bases: basesFor(assetRoot),
         assetKey: asset ? (asset.key || asset.export || asset.name) : "",
       };
@@ -676,7 +723,10 @@ export default function Engine() {
     if (bench?.code) {
       return {
         kind: "generation", code: bench.code, path: "", project: bench.project,
-        label: bench.label + " · live", devUrl: genDev || "", moduleUrls, engine: "three",
+        label: bench.label + " · live", devUrl: genDev || "", moduleUrls: benchUrls,
+        // The engine that BUILT it, not a guess. "three" was hard-coded here, so every
+        // PlayCanvas bench asked the viewport for a three module and was refused.
+        engine: benchEngine,
       };
     }
     if (gen?.code) {
@@ -687,7 +737,7 @@ export default function Engine() {
     }
     return null;
   }, [editFile, gen, genDev, moduleUrls, selP, detail, projects, liveProject, workGames, basesFor,
-      bench?.sig, bench?.code, bench?.project, bench?.label]);
+      bench?.sig, bench?.code, bench?.project, bench?.label, benchEngine, benchUrls]);
 
   // The Game tab into the Edit tab: open the game in the shared live tab, and if it is a three.js
   // game whose scene the shim can reach, mirror that scene in the editor.

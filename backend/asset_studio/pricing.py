@@ -4,7 +4,7 @@ The token counts the Studio already shows are not a quantity anyone has intuitio
 tokens across 15 agents" says nothing about whether that fan-out was worth running; "$312" does.
 
 The rates are lifted verbatim from the model catalog baked into the Claude Code binary
-(2.1.257) — the same table the CLI bills `/cost` from — so a number here and a number in the CLI
+(2.1.280) — the same table the CLI bills `/cost` from — so a number here and a number in the CLI
 cannot drift apart by guesswork. See the `claude-cli-model-catalog` memory for how to re-read it
 when a model is added.
 
@@ -25,6 +25,9 @@ TIERS: dict[str, dict[str, float]] = {
     # Fable 5.1 and Mythos 5.1 read from cache at a QUARTER of what Fable 5 charges. On a long
     # agent, which is nearly all cache read, that is the difference between the two models.
     "tier_10_50_cr025": {"input": 10.0, "output": 50.0, "cw5m": 12.5, "cw1h": 20.0, "read": 0.25},
+    # Opus 5.5 (2.1.280, `tier_4_20_cache_read_0_20`): cheaper than Opus 5 on every line, and less
+    # than half on cache reads — the line a long agent spends most of its money on.
+    "tier_4_20_cr020": {"input": 4.0, "output": 20.0, "cw5m": 5.0, "cw1h": 8.0, "read": 0.2},
     "haiku_35":   {"input": 0.8,  "output": 4.0,  "cw5m": 1.0,   "cw1h": 1.6,  "read": 0.08},
     "haiku_45":   {"input": 1.0,  "output": 5.0,  "cw5m": 1.25,  "cw1h": 2.0,  "read": 0.1},
 }
@@ -37,6 +40,7 @@ _MODEL_TIER: list[tuple[str, str]] = [
     ("claude-mythos-5-1", "tier_10_50_cr025"),
     ("claude-fable-5", "tier_10_50"),
     ("claude-mythos-5", "tier_10_50"),
+    ("claude-opus-5-5", "tier_4_20_cr020"),
     ("claude-opus-5", "tier_5_25"),
     ("claude-opus-4-8", "tier_5_25"),
     ("claude-opus-4-7", "tier_5_25"),

@@ -287,8 +287,12 @@ export const api = {
           errors?: Record<string, string> }>(
       "/api/engine/thumbs", { method: "POST", body: JSON.stringify({ project, ids, size }) }),
   /** A glTF loader bound to the project's own three, for projects that vendor three as one file. */
-  engineLoaderUrl: (project: string) =>
-    `/api/engine/loader?project=${encodeURIComponent(project)}&name=GLTFLoader.js`,
+  /** Given `three` — the module URL the viewport actually loaded — the loader is bound to THAT,
+   *  which is the only rule that cannot disagree with the scene. Without it, to the project's own
+   *  three or the Studio's. */
+  engineLoaderUrl: (project: string, three = "") =>
+    `/api/engine/loader?project=${encodeURIComponent(project)}&name=GLTFLoader.js`
+    + (three ? `&three=${encodeURIComponent(three)}` : ""),
   /** A model file with its compression already taken out, so anything can open it. */
   engineModelUrl: (project: string, file: string) =>
     `/api/engine/model?project=${encodeURIComponent(project)}&file=${encodeURIComponent(file)}`,
@@ -319,14 +323,23 @@ export const api = {
   liveBench: (project = "") =>
     req<{
       ok: boolean; open: boolean; sig: string; code: string; label?: string; ts?: number;
+      project?: string; engine?: string;
       at?: { view?: string; az?: number; el?: number; zoom?: number; framed?: string };
       stats?: { triangles?: number; meshes?: number; materials?: number };
       error?: string;
     }>("/api/live/bench?project=" + encodeURIComponent(project)),
+  /** One frame of the live page, written to disk. `path` is what `fileUrl` then serves. */
+  liveShot: (project: string) =>
+    req<{ ok: boolean; path?: string; bytes?: number; error?: string }>(
+      "/api/live/shot", { method: "POST", body: JSON.stringify({ project }), timeoutMs: 30_000 }),
   /** Run JavaScript in the live game and bring the value back, flattened. */
   liveEval: (project: string, js: string, depth = 6) =>
     req<{ ok: boolean; value?: any; error?: string; note?: string; form?: string }>(
       "/api/live/eval", { method: "POST", body: JSON.stringify({ project, js, depth }) }),
+  /** Keys, clicks, taps and waits into the live game, in order. `nx`/`ny` are 0..1 of the view. */
+  liveInput: (project: string, events: Array<Record<string, unknown>>) =>
+    req<{ ok: boolean; sent?: number; error?: string }>(
+      "/api/live/input", { method: "POST", body: JSON.stringify({ project, events }), timeoutMs: 30_000 }),
   subagents: (projectId: string, files = false) =>
     req<{ agents: SubAgent[]; running: number; open: number; tokens: number }>(
       `/api/mission/projects/${encodeURIComponent(projectId)}/subagents${files ? "?files=true" : ""}`),
@@ -596,6 +609,25 @@ export const api = {
     /** the honest total — the map above is keyed by both the prefixed and the bare id */
     running_agents_total?: number }>("/api/mission/live-status", { timeoutMs: 12_000 }),
 
+  /** Who is blocked on a question, who is working, how many are quiet — across every project. */
+  missionAttention: () =>
+    req<{ ok: boolean; off?: boolean; at: number;
+      counts: { blocked: number; working: number; idle: number; agents: number };
+      rows: { id: string; path: string; name: string; state: "blocked" | "working" | "idle";
+              agents: number; since: number; why: string; todo: string }[] }>(
+      "/api/mission/attention", { timeoutMs: 12_000 }),
+
+  /** What is under that fraction of the live page: the element, its CSS, and a crop of it. */
+  livePick: (body: { project: string; x: number; y: number; pad?: number; shot?: boolean }) =>
+    req<{ ok: boolean; error?: string; tag?: string; id?: string; classes?: string[];
+      selector?: string; parent?: string; text?: string; children?: number;
+      attrs?: Record<string, string>; css?: Record<string, string>; html?: string;
+      canvas?: { width: number; height: number; x: number; y: number } | null;
+      at?: { x: number; y: number; w: number; h: number };
+      box?: { x: number; y: number; w: number; h: number };
+      title?: string; url?: string; crop?: string; prompt?: string }>(
+      "/api/live/pick", { method: "POST", body: JSON.stringify(body), timeoutMs: 30_000 }),
+
   // scheduled (delayed) messages
   scheduledList: () => req<{ jobs: import("../types").ScheduledJob[] }>("/api/mission/scheduled"),
   scheduleCreate: (body: { project_id: string; path?: string; root_name?: string; message: string; send_at: number; model?: string; permission_mode?: string; effort?: string; fork?: boolean; thinking?: boolean; agent?: string; new_session?: boolean; session?: string; images?: string[]; repeat_weekdays?: number[]; repeat_time?: string }) =>
@@ -667,4 +699,140 @@ export const api = {
     req<{ ok: boolean; needs_login: boolean; logged_in: boolean; reason: string }>("/api/auth/claude/recheck", { method: "POST" }),
   compare: (body: any) =>
     req<AgentRun>("/api/agent/compare", { method: "POST", body: JSON.stringify(body) }),
+
+  // --- A new game, Studio-ready from the first minute (backend/asset_studio/game_scaffold.py) ---
+  /** Make the game; the engine install runs in the background and `wsNewGameStatus` follows it. */
+  wsNewGame: (body: NewGameBody) =>
+    req<NewGameResult>("/api/workspace/new-game", { method: "POST", body: JSON.stringify(body), timeoutMs: 60_000 }),
+  wsNewGameStatus: (path: string) =>
+    req<NewGameStatus>(`/api/workspace/new-game/status?path=${encodeURIComponent(path)}`),
+  /** Folder, engine and install switch the dialog starts from, and whether npm is on this PC. */
+  wsNewGameDefaults: (beside = "") =>
+    req<NewGameDefaults>(`/api/workspace/new-game/defaults?beside=${encodeURIComponent(beside)}`),
 };
+
+export type NewGameEngine = "three" | "playcanvas";
+
+export interface NewGameBody {
+  name: string;
+  parent?: string;
+  engine?: NewGameEngine;
+  install?: boolean;
+  open?: boolean;
+  /** The project the caller is in: with no parent, the game is made next to it. */
+  beside?: string;
+}
+
+export interface NewGameResult {
+  ok: boolean;
+  path: string;
+  name: string;
+  title: string;
+  engine: NewGameEngine;
+  files: string[];
+  install: { state: "running" | "skipped" | "failed"; pid?: number; log?: string; error?: string };
+  dev: { script: string; command: string; port: number; url: string; note?: string };
+  runtime: { file: string; source: "studio" | "stub"; bytes: number; sha1?: string; why?: string };
+  root: (import("../types").WorkspaceRoot & { ok?: boolean }) | null;
+  root_error?: string;
+  next: string[];
+}
+
+export interface NewGameStatus {
+  ok: boolean;
+  installing: boolean;
+  done: boolean;
+  state: string;
+  code: number | null;
+  tail: string;
+  log: string;
+  node_modules: boolean;
+  timed_out?: boolean;
+  seconds: number | null;
+}
+
+export interface NewGameDefaults {
+  ok: boolean;
+  parent: string;
+  parent_from: "setting" | "beside" | "home";
+  engine: NewGameEngine;
+  install: boolean;
+  engines: { id: NewGameEngine; label: string; dependencies: Record<string, string>; handle: string }[];
+  runtime: { ready: boolean; path: string; bytes: number; why?: string; missing?: string[] };
+  npm: { found: boolean; path: string };
+  node: { found: boolean; path: string };
+}
+
+// ---------------------------------------------------------------------------
+// THE AGENT'S OWN TAB, LIVE.
+//
+// The Game tab's iframe plays a SECOND copy of the game; the agent's moves happen in the headless
+// tab the live link keeps open. These two watch THAT tab: an MJPEG stream an <img> plays, and a
+// status the Game tab polls. Read-only by design — nothing here can send the agent's tab a click
+// or a key, and the stream never opens a tab: with no agent in the game it answers 404.
+
+export interface LiveStreamStatus {
+  ok?: boolean;
+  /** An agent's tab for this game exists in the browser right now. */
+  live: boolean;
+  url: string;
+  engine?: string;
+  /** A screencast is running — somebody is watching. */
+  streaming: boolean;
+  viewers: number;
+  /** Frames a second that CHANGED, over the last few seconds. ~0 means nothing moved. */
+  fps_measured: number;
+  /** Frames a second the browser sent, changed or not (paced to the stream's fps). */
+  fps_source?: number;
+  last_frame_ms_ago: number | null;
+  /** An agent call touched the tab in the last 20 s. */
+  agent_active: boolean;
+  agent_idle_s?: number | null;
+  /** The live link's own switch (cc_live). */
+  enabled?: boolean;
+  /** The folder the agent opened — a sub-folder or a parent when `match` is not "exact". */
+  project?: string;
+  match?: "exact" | "inside" | "contains" | "";
+  title?: string;
+  /** What a new stream would use: Settings → Studio engine, clamped. */
+  settings?: { fps: number; quality: number; max_w: number };
+  stream?: { fps: number; quality: number; max_w: number; size: [number, number] | null;
+             attached: boolean; received: number; published: number; acked: number;
+             refreshes: number; switches: number; since_s: number; error?: string };
+  /** Why the last screencast stopped, while none runs: "idle", "nobody is watching", … */
+  stopped?: { why: string; ago_s: number };
+  /** The sentence to show when it is not live. */
+  why?: string;
+}
+
+export interface LiveStreamOpts {
+  fps?: number;
+  quality?: number;
+  max_w?: number;
+  /** A new number is a new connection: how a view that ended is started again. */
+  n?: number;
+}
+
+/** The URL an <img> plays: MJPEG of the agent's tab. Absent or 0 means the Settings default. */
+export function liveStreamUrl(project: string, opts: LiveStreamOpts = {}): string {
+  const q = new URLSearchParams({ project });
+  if (opts.fps) q.set("fps", String(Math.round(opts.fps)));
+  if (opts.quality) q.set("quality", String(Math.round(opts.quality)));
+  if (opts.max_w) q.set("max_w", String(Math.round(opts.max_w)));
+  if (opts.n) q.set("n", String(opts.n));
+  return `/api/live/stream?${q.toString()}`;
+}
+
+/** The same frames over a WebSocket, one binary message per JPEG — what the Game tab plays. The
+ *  MJPEG response never ends, so in this page it held one of the browser's six connections to the
+ *  Studio for as long as the view was open; a WebSocket is not in that pool. */
+export function liveStreamWsUrl(project: string, opts: LiveStreamOpts = {}): string {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  return `${proto}://${location.host}${liveStreamUrl(project, opts).replace("/api/live/stream?", "/api/live/stream/ws?")}`;
+}
+
+/** Is an agent's tab open for this game, and is anybody watching it? Touches no page. */
+export function liveStreamStatus(project: string): Promise<LiveStreamStatus> {
+  return req<LiveStreamStatus>(`/api/live/stream/status?project=${encodeURIComponent(project)}`,
+    { timeoutMs: 10_000 });
+}

@@ -116,8 +116,62 @@ check("the owning game's server is asked first, with its own folder taken off",
   cands[0] === "http://127.0.0.1:5179/src/render/proplib.ts", cands[0]);
 check("...and the whole path is still tried, for a server rooted at the workspace",
   cands.includes("http://127.0.0.1:5179/rot-rush/src/render/proplib.ts"));
+// WHICH ENGINE THE EDIT TAB BUILDS IN. Wrong twice the same way: a .glb of a PlayCanvas game
+// opened to an empty grid (fixed for models only), then every spec and code row of those games did
+// too, sent to a PlayCanvas studio with no `buildAsset`. Reproduced on the running Studio as
+// "Candy tree": 0 triangles, one mirrored empty root, no error on screen.
+check("every Library entry opens in three, whatever the game ships with",
+  A.editEngineFor({ type: "spec" }, true) === "three"
+  && A.editEngineFor({ type: "code" }, true) === "three"
+  && A.editEngineFor({ type: "model" }, true) === "three");
+check("...and a plain source file of a PlayCanvas game still gets the PlayCanvas studio",
+  A.editEngineFor(null, true) === "playcanvas" && A.editEngineFor(undefined, false) === "three");
+
+// A CLASS IS NEVER GUESSED, AND A MISSING EXPORT IS SAID FIRST. Opening rot-haul's `boxMesh` - a
+// private helper, never exported - showed "Actors() threw: Class constructor Actors cannot be
+// invoked without 'new'", naming a class the asset has nothing to do with.
+{
+  class Actors { constructor() { this.x = 1; } }
+  function helper() { return null; }
+  const mod = { Actors, helper };
+  check("a class is never guessed as a builder", A.isClass(Actors) && !A.isClass(helper)
+    && !A.findBuilders(mod, { type: "code", export: "boxMesh", file: "a.ts" }, null).some((b) => b.name === "Actors"));
+  const r = A.buildFrom(mod, { type: "code", export: "boxMesh", file: "actors.ts" },
+    { THREE: { Group: function () {}, Mesh: function () {}, BoxGeometry: function () {},
+               MeshStandardMaterial: function () {}, Color: function () {} } });
+  check("...and an export the module does not have is the first reason given",
+    (r.tried[0] || "").indexOf("boxMesh is not exported by actors.ts") === 0, r.tried[0]);
+}
+
 check("two servers give two ladders",
   A.importCandidates("a/b.ts", ["http://x", "http://y"], "a").length === 4);
+
+// A FILE NO DEV SERVER OWNS. Measured on the real workspace: `character-ab/studio/builder.js` is
+// a sibling of the games, not inside one, so both dev servers answered `200 text/html` for it —
+// their SPA fallback — and Vite's own `/@fs/` answered 403, which is Vite being correct. Ten
+// assets could never draw. The Studio serves it, LAST, so a file a game really owns still comes
+// from that game with that game's transpiling.
+const out = A.importCandidates("character-ab/studio/builder.js", ["http://127.0.0.1:5179"], "",
+  "c:/w/character-ab/studio/builder.js", "http://127.0.0.1:8777");
+check("the Studio is the last candidate, never the first",
+  out[out.length - 1].startsWith("http://127.0.0.1:8777/api/engine/source?path="), out[out.length - 1]);
+check("...and the game's own server is still asked before it",
+  out[0].startsWith("http://127.0.0.1:5179"), out[0]);
+check("...it is not offered for TypeScript, which it cannot transpile",
+  !A.importCandidates("a/b.ts", [""], "", "c:/w/a/b.ts", "http://s")
+    .some((u) => u.includes("/api/engine/source")));
+check("...nor when the index never knew the absolute path",
+  !A.importCandidates("a/b.js", [""], "", "", "http://s")
+    .some((u) => u.includes("/api/engine/source")));
+
+// A GAME AT THE PROJECT ROOT — every game the new-game scaffold makes. With no folder to strip,
+// `head` was 0, `if (head)` pushed nothing, and the loop skipped index 0 as well: the full path was
+// never asked of the game's own server.
+const rootGame = A.importCandidates("src/assets.js", ["http://127.0.0.1:5438"], "");
+check("a game at the project root asks its own server for the full path first",
+  rootGame[0] === "http://127.0.0.1:5438/src/assets.js", rootGame);
+check("...and still tries the shorter ones after it",
+  rootGame.includes("http://127.0.0.1:5438/assets.js"), rootGame);
 
 // =========================================================================== the real game
 const GAME = process.env.STUDIO_TEST_GAME

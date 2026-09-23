@@ -11,6 +11,7 @@ import subprocess
 import time
 from functools import lru_cache
 
+from . import perf
 from .config import DATA_DIR
 from .models import DiskStat, GPUStat, SystemStats
 
@@ -80,6 +81,9 @@ def _gpu_stats() -> list[GPUStat]:
 
 _CACHE: dict = {"at": 0.0, "val": None}
 _CACHE_TTL = 1.5      # the WS broadcaster ticks every 2s; the HTTP endpoint rides the same result
+# The browser count on its own, for longer: a headless browser does not come and go every second,
+# and finding one means a walk of every process on the machine.
+_BROWSERS_TTL = perf.Ttl(10.0, limit=2)
 
 
 def collect() -> SystemStats:
@@ -125,6 +129,10 @@ def _headless_browsers() -> int:
     many children)."""
     if not psutil:
         return 0
+    return _BROWSERS_TTL.get("n", _headless_browsers_build)
+
+
+def _headless_browsers_build() -> int:
     n = 0
     try:
         browser_pids = set()
@@ -133,7 +141,12 @@ def _headless_browsers() -> int:
         # Requesting it for everything costs a per-process Windows API call: measured 1,258 ms
         # across 316 processes versus 25 ms without — and this runs every 2 seconds, so it kept a
         # worker thread busy most of the time for a number that barely changes.
-        for p in psutil.process_iter(["pid", "ppid", "name"]):
+        #
+        # The PARENT id is now asked for the same few, for the same reason. `process_iter` fills
+        # every field you name for every process on the machine, and ppid was in that list: about
+        # 300 extra Windows calls per pass, measured at 8.3% of the whole backend's CPU. The name
+        # comes free with the listing; the parent does not.
+        for p in psutil.process_iter(["pid", "name"]):
             try:
                 name = (p.info.get("name") or "").lower()
                 if not (name.startswith(("chrome", "chromium", "msedge")) or "headless" in name):
@@ -146,7 +159,7 @@ def _headless_browsers() -> int:
                 if "--headless" not in cl and "headless" not in name and "ms-playwright" not in cl:
                     continue
                 browser_pids.add(p.info["pid"])
-                roots.append((p.info["pid"], p.info.get("ppid")))
+                roots.append((p.info["pid"], p.ppid()))
             except Exception:
                 continue
         n = sum(1 for _pid, ppid in roots if ppid not in browser_pids)

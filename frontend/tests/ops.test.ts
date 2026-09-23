@@ -710,6 +710,353 @@ import { buildPcMirror } from "../src/components/engine/edit/pcmirror";
   near("the XYZ euler survives the round trip", probe.rotation.y, Math.PI / 2, 1e-9);
 }
 
+// ---- modular kits: the bay rule, facades, the perimeter, the kit, instancing -----------------
+//
+// The rule a configurator building lives by — bays are repeated, never stretched — is arithmetic,
+// and arithmetic that is one bay out renders perfectly. So it is checked on the lengths people
+// type, which are exactly the ones floating point gets wrong: 4.8 / 1.6 is 2.9999999999999996, and
+// a floor() with no slack builds two shop stalls where three fit.
+import {
+  bayLayout, facadePlan, facadeSlots, makeOpsPc, mat4Decompose, mat4Mul, perimeterSlots, placementMatrix,
+  type BaySpread,
+} from "../src/components/engine/edit/ops";
+{
+  // Each of these was measured in node before it was written here: a bare floor gets all five wrong.
+  const hard: Array<[number, number, number]> = [[4.8, 1.6, 3], [9.6, 1.6, 6], [0.6, 0.2, 3], [1.4 * 3, 1.4, 3], [0.7 * 3, 0.7, 3]];
+  for (const [L, b, want] of hard) eq(L + " m of " + b + " m bays is " + want, bayLayout(L, b).count, want);
+  ok("the trap is real: a bare floor gets 4.8 / 1.6 wrong", Math.floor(4.8 / 1.6) === 2);
+  eq("a hair short is still short: 9.59 m holds seven 1.2 m bays", bayLayout(9.59, 1.2).count, 7);
+  const a = bayLayout(4.8, 1.6);
+  ok("an exact fit leaves nothing over, and fits", Math.abs(a.leftover) < 1e-9 && a.fits, JSON.stringify(a));
+  near("and its bays touch", a.gap, 0, 1e-9);
+}
+{
+  // A thousand random runs over every spread: the count is the most that fit, the bay is never
+  // stretched, and margins, bays and gaps add back up to the length exactly.
+  const r = rng(2026);
+  const spreads: BaySpread[] = ["even", "around", "between", "centre"];
+  let notMax = 0, stretched = 0, uneven = 0, outside = 0, worstSum = 0, worstSpace = 0;
+  for (let i = 0; i < 1000; i++) {
+    const L = 0.5 + r() * 20, b = 0.2 + r() * 3;
+    const m = r() < 0.5 ? 0 : r() * 0.8, g = r() < 0.5 ? 0 : r() * 0.5;
+    const lay = bayLayout(L, b, { margin: m, gap: g, spread: spreads[i % 4] });
+    const n = lay.count;
+    const fitsN = (k: number) => k === 0 || k * b + (k - 1) * g + 2 * m <= L + 1e-9;
+    if (!fitsN(n) || fitsN(n + 1)) notMax++;
+    if (lay.bay !== b) stretched++;
+    if (!n) continue;
+    worstSum = Math.max(worstSum, Math.abs(2 * lay.end + n * b + (n - 1) * lay.gap - L));
+    for (let k = 1; k < n; k++) if (Math.abs(lay.centres[k] - lay.centres[k - 1] - lay.pitch) > 1e-9) uneven++;
+    if (lay.centres[0] - b / 2 < lay.from + m - 1e-9 || lay.centres[n - 1] + b / 2 > lay.from + L - m + 1e-9) outside++;
+    const sp = lay.spaces.reduce((acc, s) => acc + s.width, 0);
+    worstSpace = Math.max(worstSpace, Math.abs(sp + n * b - (L - 2 * m)));
+  }
+  eq("the count is always the most whole bays that fit", notMax, 0);
+  eq("and a bay is never stretched", stretched, 0);
+  ok("margins, bays and gaps add back up to the length", worstSum < 1e-9, String(worstSum));
+  eq("the pitch is even", uneven, 0);
+  eq("no bay crosses a margin", outside, 0);
+  ok("the spaces are exactly what the bays leave", worstSpace < 1e-9, String(worstSpace));
+}
+{
+  const even = bayLayout(5.8, 1.2);
+  eq("5.8 m of 1.2 m bays: four", even.count, 4);
+  near("even: the leftover 1.0 is five gaps of 0.2", even.gap, 0.2);
+  near("...and each end gets the same", even.end, 0.2);
+  eq("...so the bays sit symmetric about the middle", even.centres.map((c) => +c.toFixed(9)), [-2.1, -0.7, 0.7, 2.1]);
+  const around = bayLayout(5.8, 1.2, { spread: "around" });
+  near("around: each bay centred in a slot of 5.8 / 4", around.pitch, 1.45);
+  near("...so an end gets half a gap", around.end, 0.125);
+  const between = bayLayout(5.8, 1.2, { spread: "between" });
+  near("between: the ends flush", between.end, 0);
+  near("...and a third of the leftover between each pair", between.gap, 1 / 3);
+  const centre = bayLayout(5.8, 1.2, { spread: "centre" });
+  near("centre: packed", centre.gap, 0);
+  near("...with the leftover split at the two ends", centre.end, 0.5);
+  eq("a single bay 'between' is centred", bayLayout(2, 1.2, { spread: "between" }).centres, [0]);
+  eq("origin 'start' measures from 0", bayLayout(4.8, 1.6, { origin: "start" }).centres.map((c) => +c.toFixed(9)), [0.8, 2.4, 4]);
+  const kept = bayLayout(5.8, 1.2, { margin: 0.4, gap: 0.1 });
+  eq("margins and a minimum gap: (5.8 - 0.8 + 0.1) / 1.3 is 3.9, so three", kept.count, 3);
+  eq("the spaces are two ends and two gaps, the margins not in them", kept.spaces.map((s) => +s.width.toFixed(9)), [0.3, 0.4, 0.4, 0.3]);
+}
+{
+  // The configurator's width slider, 5.8 m to 9.8 m: it adds bays and never changes one.
+  let prev = 0, grew = 0, shrank = 0, changed = 0;
+  const counts: number[] = [];
+  for (let k = 58; k <= 98; k++) {
+    const lay = bayLayout(k / 10, 1.4, { margin: 0.35 });
+    if (lay.bay !== 1.4) changed++;
+    if (lay.count < prev) shrank++;
+    if (prev && lay.count > prev) grew++;
+    prev = lay.count;
+    counts.push(lay.count);
+  }
+  eq("widening never removes a bay", shrank, 0);
+  eq("and never changes the bay", changed, 0);
+  eq("5.8 m holds three window bays and 9.8 m six", [counts[0], counts[counts.length - 1]], [3, 6]);
+  eq("so three were added on the way", grew, 3);
+}
+{
+  const forced = bayLayout(2, 1.2, { min: 2 });
+  eq("min wins over fitting", forced.count, 2);
+  ok("and says the bays do not fit", !forced.fits && forced.leftover < 0, JSON.stringify(forced));
+  eq("they overlap evenly inside the run rather than shrink", [forced.bay, forced.centres.map((c) => +c.toFixed(9))], [1.2, [-0.4, 0.4]]);
+  eq("max caps a ribbon window", bayLayout(20, 0.75, { max: 8, spread: "centre" }).count, 8);
+  eq("max 0 is none", bayLayout(20, 1, { max: 0 }).count, 0);
+  const eaten = bayLayout(1, 0.2, { margin: 0.6 });
+  eq("margins that eat the run leave no bays, and nothing overlaps", [eaten.count, eaten.fits], [0, true]);
+  eq("nothing silly throws: zero, negative, NaN",
+    [bayLayout(0, 1).count, bayLayout(5, 0).count, bayLayout(NaN, 1).count, bayLayout(5, -1).count, bayLayout(5, NaN).count], [0, 0, 0, 0, 0]);
+  const tooBig = bayLayout(3, 4);
+  eq("a bay longer than the run: none, and the whole run is one space", [tooBig.count, tooBig.spaces.length, tooBig.spaces[0]?.width], [0, 1, 3]);
+}
+{
+  const lay = facadeSlots({ length: 9.8, bay: (f) => (f === 0 ? 3.2 : 1.4), floors: 3, floorHeight: 3 });
+  eq("a bay size per floor: three shop bays below, seven windows above", lay.floors.map((f) => f.count), [3, 7, 7]);
+  eq("a slot for each", lay.slots.length, 17);
+  eq("the floors stack", lay.floors.map((f) => f.y), [0, 3, 6]);
+  eq("and the height adds up", lay.height, 9);
+  ok("only the top floor is top", lay.slots.every((s) => s.top === (s.floor === 2)));
+  ok("first and last mark the ends of each floor", lay.slots.filter((s) => s.first).length === 3 && lay.slots.filter((s) => s.last).length === 3);
+  const side = facadeSlots({ length: 6, bay: 1.5, floors: 1, at: [5, 0, 0], yaw: Math.PI / 2 });
+  const s0 = side.slots[0], sN = side.slots[side.slots.length - 1];
+  ok("a wall facing +x stands at its x", side.slots.every((s) => Math.abs(s.position[0] - 5) < 1e-9));
+  ok("and runs front to back, left to right as seen from outside", s0.position[2] > 0 && sN.position[2] < 0, JSON.stringify([s0.position, sN.position]));
+  near("its slots carry the wall's yaw", s0.yaw, Math.PI / 2);
+  const mixed = facadeSlots({ length: 6.4, bay: 0.75, floors: 2, perFloor: (f) => (f === 1 ? { spread: "centre", max: 4 } : null) });
+  eq("perFloor overrides one floor's spread and count", [mixed.floors[0].count, mixed.floors[1].count, +mixed.floors[1].gap.toFixed(9)], [8, 4, 0]);
+}
+{
+  let asked = 0;
+  const widths: Record<string, number> = { shop: 3.0, door: 1.0 };
+  const plan = facadePlan({ length: 6.4, bay: 1.6, floors: 1, spread: "centre" }, (s) => {
+    asked++;
+    if (s.bay === 0) return { piece: "shop", span: 2 };
+    if (s.bay === 2) return "door";
+    if (s.bay === 3) return "ghost";
+    return null;
+  }, (n) => widths[n]);
+  eq("a span of two is asked about once", asked, 3);
+  eq("the shop is centred on the two bays it covers", +plan.placements.shop[0].position![0].toFixed(9), -1.6);
+  eq("the door takes its own bay", +plan.placements.door[0].position![0].toFixed(9), 0.8);
+  eq("a name the kit lacks is reported, not placed", [plan.missing, plan.placements.ghost], [["ghost"], undefined]);
+  eq("and no slot was left empty", plan.empty, 0);
+  const filled = facadePlan({ length: 6.4, bay: 1.6, floors: 1, margin: 0.2, fill: "strip" }, (s) => (s.bay === 1 ? null : "win"),
+    (n) => ({ win: 1.0, strip: 0.5 } as Record<string, number>)[n]);
+  const stripW = filled.placements.strip.reduce((acc, p) => acc + (p.scale as V3)[0] * 0.5, 0);
+  near("the filler closes exactly what no piece covers, between the margins", stripW + filled.placements.win.length * 1.0, 6.4 - 0.4, 1e-9);
+  eq("one filler per open stretch: both ends and the empty middle bay with its gaps", filled.placements.strip.length, 3);
+  ok("and only the filler is ever scaled", filled.placements.win.every((p) => p.scale === undefined));
+  const street = facadePlan({ length: 4, bay: 2, floors: 1, at: [0, 0, 3] }, () => ({ piece: "crate", offset: [0, 0, 1.5], flip: true }));
+  ok("an offset in z stands a piece out in the street", street.placements.crate.every((p) => Math.abs(p.position![2] - 4.5) < 1e-9));
+  ok("and a flip is passed through", street.placements.crate.every((p) => p.flip === true));
+}
+{
+  const p = perimeterSlots(8, 6, 0.5, { corner: 0.25 });
+  eq("four corners, each where its side ends", p.corners.map((c) => c.position.map((v) => +v.toFixed(9))), [[4, 0, 3], [4, 0, -3], [-4, 0, -3], [-4, 0, 3]]);
+  eq("the corner yaws follow the sides", p.corners.map((c) => +c.yaw.toFixed(6)), [0, 1.570796, 3.141593, -1.570796]);
+  eq("each side is its own bay layout: the 8 m sides take 15, the 6 m sides 11", p.sides.map((s) => s.count), [15, 11, 15, 11]);
+  let inward = 0, off = 0;
+  for (const e of p.edges) {
+    if (Math.sin(e.yaw) * e.position[0] + Math.cos(e.yaw) * e.position[2] <= 0) inward++;
+    const onX = Math.abs(Math.abs(e.position[0]) - 4) < 1e-9, onZ = Math.abs(Math.abs(e.position[2]) - 3) < 1e-9;
+    if (!onX && !onZ) off++;
+  }
+  eq("every edge slot faces outward", inward, 0);
+  eq("and sits on the rectangle", off, 0);
+  eq("an inset moves the corners in", perimeterSlots(8, 6, 0.5, { inset: 0.5 }).corners[0].position.map((v) => +v.toFixed(9)), [3.5, 0, 2.5]);
+}
+{
+  const T = THREE;
+  const det3 = (m: ArrayLike<number>) => m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9]) + m[8] * (m[1] * m[6] - m[2] * m[5]);
+  const o = new T.Object3D();
+  o.position.set(1, 2, 3); o.rotation.set(0.3, 0.7, -0.2); o.scale.set(2, 0.5, 1.5); o.updateMatrix();
+  const mine = placementMatrix({ position: [1, 2, 3], rotation: [0.3, 0.7, -0.2], scale: [2, 0.5, 1.5] });
+  ok("position, rotation and scale compose the way three does", mine.every((v, i) => Math.abs(v - o.matrix.elements[i]) < 1e-9), JSON.stringify(mine));
+  near("a yaw of PI/2 turns the front (+z) to face +x", placementMatrix({ yaw: Math.PI / 2 })[8], 1, 1e-9);
+  const f = placementMatrix({ flip: true, yaw: 0.4 });
+  ok("a flip mirrors", det3(f) < 0);
+  const d = mat4Decompose(f);
+  ok("and decomposes to a negative x scale, as three's does", Math.abs(d.scale[0] + 1) < 1e-9, JSON.stringify(d.scale));
+  eq("a bare position is a placement", placementMatrix([1, 2, 3]).slice(12, 15), [1, 2, 3]);
+  eq("a Matrix4 passes through", placementMatrix(o.matrix), Array.from(o.matrix.elements));
+  const r = rng(7);
+  let worst = 0;
+  for (let i = 0; i < 200; i++) {
+    const m = placementMatrix({
+      position: [r() * 10 - 5, r() * 10, r() * 10 - 5], rotation: [r() * 6, r() * 6, r() * 6],
+      scale: [0.2 + r() * 3, 0.2 + r() * 3, 0.2 + r() * 3], flip: r() < 0.3,
+    });
+    const dd = mat4Decompose(m);
+    const back = new T.Matrix4().compose(new T.Vector3(...dd.position), new T.Quaternion(...dd.quaternion), new T.Vector3(...dd.scale));
+    for (let k = 0; k < 16; k++) worst = Math.max(worst, Math.abs(back.elements[k] - m[k]));
+  }
+  ok("decompose then compose gives the matrix back, mirrors included", worst < 1e-9, String(worst));
+}
+{
+  // The kit on real three objects: measured, pivots normalised, the source left alone.
+  const T = THREE;
+  const std = new T.MeshStandardMaterial();
+  const box = (w: number, h: number, d: number, name: string) => { const m = new T.Mesh(new T.BoxGeometry(w, h, d), std); m.name = name; return m; };
+  const src = new T.Group();
+  const wall = box(1.2, 3, 0.2, "wall"); wall.position.set(5, 7, 1);        // pack files lay pieces out anywhere
+  const post = new T.Group(); post.name = "post"; post.position.set(-3, 0, 2);
+  const shaft = box(0.2, 2.6, 0.2, "shaft"); shaft.position.y = 1.5;
+  const cap = box(0.3, 0.2, 0.3, "cap"); cap.position.y = 2.9;
+  post.add(shaft, cap);
+  const bad = box(1.19, 3, 0.2, "bad");
+  const nameless = box(1, 1, 1, "");
+  const dupA = box(1, 1, 1, "dup"), dupB = box(2, 2, 2, "dup");
+  const hollow = new T.Group(); hollow.name = "hollow";
+  src.add(wall, post, bad, nameless, dupA, dupB, hollow);
+  const ops = makeOps(T);
+  const kit = ops.kit(src, { anchor: "back", anchors: { post: "bottom" }, grid: 0.2 });
+  eq("pieces by name; the nameless and the hollow left out", kit.names, ["wall", "post", "bad", "dup"]);
+  const w = kit.get("wall");
+  // Six places, not nine: a BoxGeometry stores its corners as float32, so 0.6 is 0.600000024.
+  eq("back anchor: back face on z = 0, centred, standing on y = 0", [w.min, w.max].map((v) => v.map((n) => +n.toFixed(6))), [[-0.6, 0, 0], [0.6, 3, 0.2]]);
+  eq("measured in grid cells", w.cells, [6, 15, 1]);
+  eq("and on the grid", w.offGrid, []);
+  ok("a one-mesh piece is single", w.single);
+  const p = kit.get("post");
+  near("bottom anchor: stands on y = 0", p.min[1], 0, 1e-9);
+  near("centred in x", p.min[0] + p.max[0], 0, 1e-9);
+  near("and in z", p.min[2] + p.max[2], 0, 1e-9);
+  ok("two meshes is not single", !p.single && p.meshes.length === 2);
+  eq("its triangles counted", p.triangles, 24);
+  eq("the off-grid piece is caught", kit.get("bad").offGrid, ["x"]);
+  ok("and named in the notes with its error", kit.notes.some((n) => /^bad is 1\.190 wide: -0\.010 off the 0\.2 grid/.test(n)), kit.notes.join(" | "));
+  ok("the nameless child is counted", kit.notes.some((n) => /1 child node\(s\) have no name/.test(n)));
+  ok("the repeated name is named", kit.notes.some((n) => /"dup" names more than one node/.test(n)));
+  ok("the hollow group is named", kit.notes.some((n) => /^hollow has no mesh/.test(n)));
+  eq("the first of a repeated name wins", kit.get("dup").size.map((v) => +v.toFixed(9)), [1, 1, 1]);
+  let threw = "";
+  try { kit.get("walll"); } catch (e: any) { threw = String(e?.message || e); }
+  ok("a typo throws, and lists what there is", /no piece "walll"/.test(threw) && /wall, post, bad, dup/.test(threw), threw);
+  ok("the source is left alone", wall.position.x === 5 && wall.parent === src && post.position.x === -3);
+
+  // A Z-up exporter puts its turn on an ancestor; a piece found by `match` must keep it.
+  const zup = new T.Group(); zup.name = "RootNode"; zup.rotation.x = -Math.PI / 2;
+  const tileA = box(1, 2, 3, "tileA"); tileA.position.set(9, 9, 9);
+  const tileB = box(1, 2, 3, "tileB");
+  zup.add(tileA, tileB);
+  const pack = new T.Group(); pack.add(zup);
+  const k2 = ops.kit(pack, { match: /^tile/g, anchor: "corner" });
+  eq("match finds pieces at any depth, a /g RegExp included", k2.names, ["tileA", "tileB"]);
+  eq("and a piece keeps the turn its ancestors gave it: 1 x 2 x 3 stood up is 1 x 3 x 2", k2.get("tileA").size.map((v) => +v.toFixed(9)), [1, 3, 2]);
+  eq("the corner anchor puts the min corner at the origin", k2.get("tileA").min.map((v) => +v.toFixed(9)), [0, 0, 0]);
+  eq("a record is a kit too, named by its keys", ops.kit({ a: box(1, 1, 1, "x"), b: post }).names, ["a", "b"]);
+  // "wall": centred, back on z = 0, and the height it was modelled at kept — a window keeps its sill,
+  // where "back" would stand it on the ground.
+  const win = new T.Group(); win.name = "win";
+  const glass = box(1.1, 1.3, 0.1, "glass"); glass.position.set(2, 0.95 + 0.65, 3); win.add(glass);
+  eq("'wall' keeps a window's sill 0.95 up, centres it and backs it on z = 0", ops.kit({ win }, { anchor: "wall" }).get("win").min.map((v) => +v.toFixed(6)), [-0.55, 0.95, 0]);
+  eq("'back' would have stood it on the floor", ops.kit({ win }, { anchor: "back" }).get("win").min.map((v) => +v.toFixed(6)), [-0.55, 0, 0]);
+  eq("a null axis keeps the modeller's pivot on that axis", ops.kit({ win }, { anchor: [null, 0, null] }).get("win").min.map((v) => +v.toFixed(6)), [1.45, 0, 2.95]);
+  eq("'origin' keeps all three", ops.kit({ win }, { anchor: "origin" }).get("win").min.map((v) => +v.toFixed(6)), [1.45, 0.95, 2.95]);
+
+  // repeat: one mesh is one InstancedMesh; anything else is clones sharing their geometry.
+  const at = [{ position: [0, 0, 0] as V3 }, { position: [2, 0, 0] as V3 }, { position: [4, 0, 0] as V3, yaw: Math.PI / 2 }];
+  const walls = ops.repeat(w, at);
+  const im = walls.children[0];
+  ok("a single-mesh piece becomes ONE InstancedMesh", walls.children.length === 1 && im.isInstancedMesh && im.count === 3, walls.children.map((c: any) => c.type).join());
+  eq("named for the piece", [walls.name, im.name], ["wall", "wall_inst"]);
+  const M = new T.Matrix4();
+  im.getMatrixAt(0, M);
+  eq("the first copy's mesh centre is 1.5 up and 0.1 off the wall", [M.elements[12], M.elements[13], M.elements[14]].map((v) => +v.toFixed(6)), [0, 1.5, 0.1]);
+  near("the turned copy faces +x: it reaches 0.2 past its own x", im.boundingBox.max.x, 4.2, 1e-6);
+  near("every copy stands on the floor", im.boundingBox.min.y, 0, 1e-9);
+  ok("the bounding sphere holds every copy, not just the one at the origin", im.boundingSphere.radius > 2, String(im.boundingSphere?.radius));
+  eq("repeat says what it did", walls.userData.repeat, { piece: "wall", count: 3, instanced: true, draws: 1, triangles: 36 });
+  const posts = ops.repeat(p, at);
+  ok("a two-mesh piece is cloned", posts.children.length === 3 && posts.children.every((c: any) => !c.isInstancedMesh));
+  eq("clones are named in order", posts.children.map((c: any) => c.name), ["post_0", "post_1", "post_2"]);
+  let shared = 0;
+  posts.children[1].traverse((c: any) => { if (c.isMesh && (c.geometry === shaft.geometry || c.geometry === cap.geometry)) shared++; });
+  eq("and every clone shares the source's geometry", shared, 2);
+  const always = ops.repeat(p, at, { instance: "always" });
+  eq("'always' instances each mesh of a multi-mesh piece", always.children.map((c: any) => c.name).sort(), ["post_cap", "post_shaft"]);
+  ok("...one copy per placement in each", always.children.every((c: any) => c.isInstancedMesh && c.count === 3));
+  const never = ops.repeat(w, at, { instance: "never" });
+  ok("'never' clones even a single mesh", never.children.length === 3 && !never.children[0].isInstancedMesh);
+  ok("one copy is a clone, not an InstancedMesh of one", !ops.repeat(w, [[1, 0, 0]]).children[0].isInstancedMesh);
+  const mir = ops.repeat(w, [{ position: [0, 0, 0] }, { position: [2, 0, 0] }, { position: [4, 0, 0], flip: true }]);
+  eq("a mirrored copy gets a draw of its own", mir.children.map((c: any) => c.name), ["wall_inst", "wall_inst_mirrored"]);
+  const mm = mir.children[1];
+  ok("that node is itself mirrored, so its faces stay the right way out", mm.scale.x === -1 && mm.count === 1);
+  mm.getMatrixAt(0, M);
+  mm.updateMatrix();
+  const net = new T.Matrix4().multiplyMatrices(mm.matrix, M).elements;
+  const want = mat4Mul(placementMatrix({ position: [4, 0, 0], flip: true }), w.meshes[0].matrix);
+  ok("and net, the copy is exactly the placement asked for", want.every((v, i) => Math.abs(v - net[i]) < 1e-9), JSON.stringify([Array.from(net), want]));
+  let threw2 = "";
+  try { ops.repeat(undefined, at); } catch (e: any) { threw2 = String(e?.message || e); }
+  ok("repeating nothing says where pieces come from", /kit\.get\(name\)/.test(threw2), threw2);
+
+  // facade: widening adds window bays and, past a threshold, a second shop — never a wider one.
+  const fk = ops.kit({ win: box(1.0, 1.2, 0.1, "win"), shop: box(3.0, 2.6, 0.3, "shop"), strip: box(1, 3, 0.05, "strip") }, { anchor: "back" });
+  const front = (width: number) => ops.facade(fk, { length: width, bay: (f) => (f === 0 ? 3.2 : 1.4), floors: 3, margin: 0.3, name: "front" },
+    (s) => (s.floor === 0 ? "shop" : "win"));
+  const count = (g: any, name: string) => g.getObjectByName(name)?.userData?.repeat?.count || 0;
+  const narrow = front(5.8), wide = front(9.8);
+  eq("5.8 m: one shop, and three windows a floor", [count(narrow, "front_shop"), count(narrow, "front_win")], [1, 6]);
+  eq("9.8 m: two shops, and six windows a floor", [count(wide, "front_shop"), count(wide, "front_win")], [2, 12]);
+  let unit = 0;
+  const pos = new T.Vector3(), quat = new T.Quaternion(), scl = new T.Vector3();
+  const wins = wide.getObjectByName("front_win").children[0];
+  for (let i = 0; i < wins.count; i++) {
+    wins.getMatrixAt(i, M);
+    M.decompose(pos, quat, scl);
+    if (Math.abs(scl.x - 1) < 1e-9 && Math.abs(scl.y - 1) < 1e-9 && Math.abs(scl.z - 1) < 1e-9) unit++;
+  }
+  eq("and not one window is scaled", unit, 12);
+  eq("the facade reports its floors", wide.userData.facade.floors.map((f: any) => f.count), [2, 6, 6]);
+  const holes = ops.facade(fk, { length: 5.8, bay: 1.4, floors: 1, margin: 0.3, fill: "strip", name: "side" }, (s) => (s.bay === 1 ? null : "win"));
+  eq("a filler closes the empty bay and the leftover", holes.getObjectByName("side_strip")?.userData?.repeat?.count, 3);
+  eq("two facades in one scene, no name used twice", sceneReport(new T.Group().add(narrow, holes)).duplicates, []);
+  eq("a piece the kit lacks is named in the facade's report", ops.facade(fk, { length: 4, bay: 1, floors: 1 }, () => "chimney").userData.facade.missing, ["chimney"]);
+}
+{
+  // The same kit on PlayCanvas entities, read by duck type the way the rest of the pc code is.
+  class Ent {
+    name: string; children: Ent[] = []; parent: Ent | null = null; enabled = true; render: any = null;
+    p: V3 = [0, 0, 0]; q: [number, number, number, number] = [0, 0, 0, 1]; s: V3 = [1, 1, 1];
+    constructor(name = "") { this.name = name; }
+    addChild(c: Ent) { this.children.push(c); c.parent = this; }
+    setLocalPosition(x: number, y: number, z: number) { this.p = [x, y, z]; }
+    setLocalRotation(x: number, y: number, z: number, w: number) { this.q = [x, y, z, w]; }
+    setLocalScale(x: number, y: number, z: number) { this.s = [x, y, z]; }
+    getWorldTransform(): { data: number[] } {
+      const l = Array.from(new THREE.Matrix4().compose(new THREE.Vector3(...this.p), new THREE.Quaternion(...this.q), new THREE.Vector3(...this.s)).elements) as number[];
+      return { data: this.parent ? mat4Mul(this.parent.getWorldTransform().data, l) : l };
+    }
+    clone(): Ent {
+      const c = new Ent(this.name);
+      c.p = [...this.p] as V3; c.q = [...this.q] as [number, number, number, number]; c.s = [...this.s] as V3; c.enabled = this.enabled;
+      if (this.render) c.render = { meshInstances: this.render.meshInstances.map((mi: any) => ({ mesh: mi.mesh, node: c })) };
+      for (const k of this.children) c.addChild(k.clone());
+      return c;
+    }
+  }
+  const pops = makeOpsPc({ Entity: Ent }, null);
+  const root = new Ent("pack");
+  const wallE = new Ent("wall");
+  wallE.render = { meshInstances: [{ mesh: { aabb: { center: { x: 0, y: 0, z: 0 }, halfExtents: { x: 0.6, y: 1.5, z: 0.1 } }, primitive: [{ count: 36 }] }, node: wallE }] };
+  wallE.setLocalPosition(4, 2, 0);
+  root.addChild(wallE);
+  const pk = pops.kit(root, { anchor: "back", grid: 0.2 });
+  const pw = pk.get("wall");
+  eq("the kit measures entities the same way", [pw.min, pw.max].map((v) => v.map((n) => +n.toFixed(9))), [[-0.6, 0, 0], [0.6, 3, 0.2]]);
+  eq("and counts their triangles", pw.triangles, 12);
+  const row = pops.repeat(pw, [{ position: [1, 0, 0] }, { position: [3, 0, 0], yaw: Math.PI }]);
+  eq("PlayCanvas copies are clones, named in order", row.children.map((c: Ent) => c.name), ["wall_0", "wall_1"]);
+  const deepest = (e: Ent) => { let n = e; while (n.children.length) n = n.children[0]; const d = n.getWorldTransform().data; return [d[12], d[13], d[14]].map((v) => +v.toFixed(9)); };
+  eq("a turned clone lands where its placement says", deepest(row.children[1]), [3, 1.5, -0.1]);
+  eq("and repeat says it cloned", row.userData.repeat.instanced, false);
+  const pf = pops.facade(pk, { length: 5.8, bay: 1.4, floors: 2, margin: 0.3, name: "front" }, () => "wall");
+  eq("a PlayCanvas facade places what a three one does", pf.userData.facade.placed, { wall: 6 });
+}
+
 // ------------------------------------------------------------------
 console.log(pass + " checks passed" + (fails.length ? ", " + fails.length + " FAILED" : ""));
 for (const f of fails) console.log("  FAIL " + f);

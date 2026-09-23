@@ -2,25 +2,7 @@ import { useEffect, useState } from "react";
 import { Cpu } from "lucide-react";
 import { api } from "../api/client";
 import { ccClaudePref, cls, pollWhileVisible } from "./ui";
-
-function friendlyModel(id: string): string {
-  const m = (id || "").toLowerCase();
-  if (!m) return "";
-  if (m.includes("opus-5")) return "Opus 5";
-  if (m.includes("opus-4-8") || m.includes("opus-4.8")) return "Opus 4.8";
-  if (m.includes("opus")) return "Opus";
-  if (m.includes("sonnet-4-6") || m.includes("sonnet-4.6")) return "Sonnet 4.6";
-  if (m.includes("sonnet")) return "Sonnet";
-  if (m.includes("haiku")) return "Haiku";
-  if (m.includes("fable-5-1") || m.includes("fable-5.1")) return "Fable 5.1";
-  if (m.includes("mythos-5-1")) return "Mythos 5.1";
-  if (m.includes("mythos")) return "Mythos 5";
-  if (m.includes("fable")) return "Fable 5";
-  if (m.includes("kimi-k3")) return "Kimi K3";
-  if (m.includes("kimi-k2")) return "Kimi K2";
-  if (m.includes("kimi")) return "Kimi";
-  return id.replace(/^claude-/, "").replace(/-/g, " ");
-}
+import { friendlyModel } from "./modelLabel";
 
 const EFFORT_LABEL: Record<string, string> = {
   low: "low", medium: "medium", high: "high", xhigh: "x-high", max: "max",

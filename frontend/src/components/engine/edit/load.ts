@@ -18,14 +18,19 @@
 // a signature on every asset in the library, three are tried in the order a person would guess.
 
 import type { ParamSpec, ParamValue } from "./kit";
+import type { ModularManifest } from "./configurator";
 import { labelOf, rangeFor } from "./kit";
 
 export interface FileAsset {
-  build(THREE: any, params: Record<string, ParamValue>): Promise<any>;
+  /** `ctx` is the run context (loadGLB, buildAsset, …) every call shape passes on; optional. */
+  build(THREE: any, params: Record<string, ParamValue>, ctx?: any): Promise<any>;
   /** The export that was found, so the panel can say which one it is calling. */
   entry: string;
   /** Declared parameters, if the file exports a manifest. */
   specs: ParamSpec[];
+  /** The manifest exactly as the module exported it, or null. Presets and handles are read from
+   *  it by presets.ts and handles.ts — untrusted input, so each reader validates. */
+  manifest: ModularManifest | null;
   dispose(): void;
 }
 
@@ -228,7 +233,8 @@ export async function loadFileAsset(code: string, threeUrl: string, resolveRel: 
       + (lastErr ? "\n\n" + String(lastErr.stack || lastErr).slice(0, 800) : ""));
   };
 
-  return { build, entry, specs, dispose: () => URL.revokeObjectURL(url) };
+  const manifest = mod.manifest && typeof mod.manifest === "object" ? (mod.manifest as ModularManifest) : null;
+  return { build, entry, specs, manifest, dispose: () => URL.revokeObjectURL(url) };
 }
 
 function describe(v: any): string {
@@ -247,7 +253,27 @@ function describe(v: any): string {
  *
  *   export const manifest = { params: { sailHeight: { value: 0.9, min: 0, max: 2, label: '…' } } }
  *   export const manifest = { params: { sailHeight: 0.9 } }
+ *
+ * Two more fields come from the configurator contract (configurator.ts). `options: [...]` makes a
+ * CHOICE — a dropdown of those strings — and `advanced: true` hides the setting until the panel's
+ * Advanced switch is on. A `kind` the editor does not know is ignored and the kind is inferred
+ * from the value instead: an unknown kind used to reach the panel as-is and draw no control.
  */
+const KINDS = new Set<ParamSpec["kind"]>(["number", "bool", "text", "color", "choice"]);
+
+/** The strings a choice offers, in order: non-empty strings only, first of any duplicate kept.
+ *  Never trimmed — the build compares against the exact string, and so must the dropdown. */
+export function choiceOptions(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const o of raw) {
+    if (typeof o !== "string" || !o.trim() || out.includes(o)) continue;
+    out.push(o);
+    if (out.length >= 200) break;
+  }
+  return out;
+}
+
 export function specsFromManifest(manifest: any): ParamSpec[] {
   const out: ParamSpec[] = [];
   const params = manifest?.params;
@@ -268,13 +294,30 @@ export function specsFromManifest(manifest: any): ParamSpec[] {
       continue;
     }
     if (typeof raw !== "object") continue;
-    const v = raw.value ?? raw.default ?? 0;
-    const kind: ParamSpec["kind"] = raw.kind || (typeof v === "boolean" ? "bool"
-      : typeof v === "string" ? (/^#[0-9a-fA-F]{3,8}$/.test(v) ? "color" : "text") : "number");
+    const label = typeof raw.label === "string" && raw.label ? raw.label : labelOf(key);
+    const group = typeof raw.group === "string" ? raw.group : undefined;
+    const advanced = raw.advanced === true ? { advanced: true } : {};
+    const given = raw.value ?? raw.default;
+    // A CHOICE. Its value stays whatever the manifest said, even when that is not one of the
+    // options — the panel shows such a value as unknown rather than silently replacing it, and
+    // the build receives exactly what the author wrote. With no value at all, the first option.
+    const options = choiceOptions(raw.options);
+    if (options.length) {
+      const value = typeof given === "string" ? given
+        : given === undefined || given === null ? options[0] : String(given);
+      out.push({ key, from: "declared", value, kind: "choice", options, label, group, ...advanced });
+      continue;
+    }
+    const v = given ?? 0;
+    const inferred: ParamSpec["kind"] = typeof v === "boolean" ? "bool"
+      : typeof v === "string" ? (/^#[0-9a-fA-F]{3,8}$/.test(v) ? "color" : "text") : "number";
+    // "choice" without options cannot be drawn as a dropdown, so it is inferred like any other.
+    const kind: ParamSpec["kind"] = KINDS.has(raw.kind) && raw.kind !== "choice" ? raw.kind : inferred;
     out.push({
       key, from: "declared", value: v, kind,
-      label: raw.label || labelOf(key),
-      group: typeof raw.group === "string" ? raw.group : undefined,
+      label,
+      group,
+      ...advanced,
       ...(kind === "number"
         ? {
           min: typeof raw.min === "number" ? raw.min : rangeFor(Number(v)).min,

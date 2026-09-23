@@ -41,6 +41,9 @@ export interface AssetRef {
   name?: string;
   /** Project-relative source file, e.g. `rot-rush/src/render/proplib.ts`. */
   file?: string;
+  /** The same file's absolute path on disk, when the index knew it. Tried first, through
+   *  Vite's `/@fs/`, which beats guessing where a dev server mounted it. */
+  path?: string;
   /** The game folder inside the workspace that owns the file, e.g. `rot-rush`. */
   root?: string;
   /** The export to call (code), or the table the entry came from (spec). */
@@ -52,6 +55,10 @@ export interface AssetRef {
   builder?: string;
   /** A model file this entry points at, project-relative — resolved by the index. */
   model?: string;
+  /** The Studio's own origin, e.g. `http://127.0.0.1:8777`. When the index knew the absolute
+   *  path, this is the LAST import candidate — the only one that can reach a file living outside
+   *  every game's dev-server root, which Vite answers 403 to and rightly so. */
+  studio?: string;
   /** The file's own imports, project-relative, for finding real argument values. */
   deps?: string[];
 }
@@ -95,16 +102,32 @@ const clean = (s: string) => String(s || "").replace(/\\/g, "/").replace(/^\/+/,
  *  `rot-rush/src/render/proplib.ts` is `src/render/proplib.ts` to it — and that is the first
  *  thing asked for. The rest of the ladder stays, because a workspace-level server wants the
  *  whole path and nothing in a URL says which kind of server answered. */
-export function importCandidates(rel: string, bases: string[], strip = ""): string[] {
+export function importCandidates(rel: string, bases: string[], strip = "", abs = "",
+                                 studio = ""): string[] {
   const parts = clean(rel).split("/").filter(Boolean);
   const cut = clean(strip).split("/").filter(Boolean);
   let head = 0;
   while (head < cut.length && parts[head] && parts[head].toLowerCase() === cut[head].toLowerCase()) head++;
   const order: number[] = [];
-  if (head) order.push(head);
+  // ALWAYS the head, 0 included. `if (head)` skipped it for a game at the project root — every new
+  // game — and the loop below then skipped index 0 too, so `src/assets.js` was never asked of the
+  // game's own server: only `assets.js`, the Vite-only /@fs/ and the Studio were tried.
+  order.push(head);
   for (let i = 0; i < parts.length; i++) if (i !== head) order.push(i);
   const out: string[] = [];
   const roots = bases.length ? bases : [""];
+  // THE ABSOLUTE PATH FIRST, when the index knew it. Vite mounts every file inside its allowed
+  // root under `/@fs/` and transpiles TypeScript on the way out, so there is nothing left to
+  // guess. Measured on the running rot-rush server: `/@fs/<abs>/src/render/proplib.ts` answered
+  // 200 text/javascript while all four guesses below failed. A file outside the root answers
+  // 403, which is why the guesses stay.
+  if (abs) {
+    const p = String(abs).replace(/\\/g, "/");
+    for (const b of roots) {
+      const u = String(b || "").replace(/\/+$/, "") + "/@fs/" + encodeURI(p);
+      if (!out.includes(u)) out.push(u);
+    }
+  }
   for (const b of roots) {
     const base = String(b || "").replace(/\/+$/, "");
     for (const i of order) {
@@ -112,23 +135,70 @@ export function importCandidates(rel: string, bases: string[], strip = ""): stri
       if (!out.includes(u)) out.push(u);
     }
   }
+  // AND THE STUDIO, LAST. A file that belongs to no game belongs to no dev server: both of this
+  // workspace's servers answered `200 text/html` for it — their SPA fallback — and Vite's own
+  // `/@fs/` answered 403, because the file is outside its allowed root. Last, so a file a game
+  // really owns still comes from that game, with that game's transpiling and its own imports.
+  if (studio && abs && /\.(m?js)$/i.test(abs)) {
+    const u = String(studio).replace(/\/+$/, "") + "/api/engine/source?path="
+      + encodeURIComponent(String(abs).replace(/\\/g, "/"));
+    if (!out.includes(u)) out.push(u);
+  }
   return out;
 }
 
+/**
+ * Which engine the Edit tab builds a thing in.
+ *
+ * A LIBRARY ENTRY IS BUILT BY `openAsset`, AND `openAsset` BUILDS INTO THREE. A model loads through
+ * a three loader; a spec or a code row comes back as a three object, box descriptors included,
+ * whatever engine the game around it ships with. So every Library entry opens in the editor's own
+ * three viewport. Only a plain SOURCE FILE of a PlayCanvas game — code that calls `pc.*` itself —
+ * needs the hidden PlayCanvas studio.
+ *
+ * This decision used to be inline in the Engine page, and it was wrong twice in the same way: a
+ * .glb in a PlayCanvas game opened to an empty grid, which was fixed for models only; then every
+ * spec and code row of the same games did the same thing, because they were sent to a PlayCanvas
+ * studio whose context has no `buildAsset` for the Library's snippet to call.
+ */
+export function editEngineFor(asset: { type?: string; model?: string } | null | undefined,
+                              gameIsPlayCanvas: boolean): "three" | "playcanvas" {
+  if (asset) return "three";
+  return gameIsPlayCanvas ? "playcanvas" : "three";
+}
+
 /** Import one of the game's modules, from whichever of its servers actually has it. */
-export async function importAny(rel: string, bases: string[], strip = ""): Promise<any> {
+export async function importAny(rel: string, bases: string[], strip = "",
+                                abs = "", studio = ""): Promise<any> {
   const tried: string[] = [];
   let first = "";
-  for (const u of importCandidates(rel, bases, strip)) {
+  // A PAGE REMEMBERS A FAILED IMPORT FOR AS LONG AS IT LIVES. The same URL rejects instantly the
+  // second time, even after the file is unquestionably there — and the thumbnail pass runs many
+  // times in one tab. Measured: 60 of the workspace's assets reported "could not import, tried 5
+  // URLs" while both of those URLs imported by hand, in that same tab, under a fresh query. The
+  // first attempt had failed months of milliseconds earlier, when the tab was still on the
+  // neighbouring game's origin, and nothing since could ever succeed.
+  //
+  // A distinct query is a distinct fetch and a distinct module instance, which for building one
+  // asset is exactly what is wanted. The plain URL is tried first so a page with nothing
+  // remembered pays nothing.
+  const stamp = "open=" + Date.now().toString(36);
+  for (const u of importCandidates(rel, bases, strip, abs, studio)) {
     tried.push(u);
-    try {
-      return await import(/* @vite-ignore */ u);
-    } catch (e: any) {
-      if (!first) first = String(e?.message || e).slice(0, 160);
+    for (const t of [u, u + (u.indexOf("?") < 0 ? "?" : "&") + stamp]) {
+      try {
+        return await import(/* @vite-ignore */ t);
+      } catch (e: any) {
+        if (!first) first = String(e?.message || e).slice(0, 160);
+      }
     }
   }
-  throw new Error("could not import " + rel + " — tried " + tried.length + " URLs ("
-    + tried.slice(0, 4).join(", ") + (tried.length > 4 ? ", …" : "") + "). First failure: " + first);
+  // THE REASON FIRST, THE URLs AFTER. Every consumer truncates this message, and the URL list
+  // is long enough that the truncation always ate the one part that says WHY — leaving "tried 5
+  // URLs" and nothing to act on. A module served raw by the Studio, for instance, fails on its
+  // own bare specifiers, and that is a completely different problem from a 404.
+  throw new Error("could not import " + rel + ": " + first + " — tried " + tried.length
+    + " URLs (" + tried.slice(0, 4).join(", ") + (tried.length > 4 ? ", …" : "") + ")");
 }
 
 // ---------------------------------------------------------------------------
@@ -191,6 +261,13 @@ const NOT_BUILD = /^(load|preload|dispose|update|tick|animate|render|init|setup|
 export interface Builder { fn: Function; self: any; name: string; wantsSpec: boolean; }
 
 /** Everything in this module that could build this asset, most likely first. */
+/** An ES class. Calling one without `new` is a guaranteed TypeError, so it is never a guess worth
+ *  making: `class Actors` was the first line of an error about an asset called boxMesh. */
+export function isClass(fn: any): boolean {
+  try { return typeof fn === "function" && /^class[\s{]/.test(Function.prototype.toString.call(fn)); }
+  catch { return false; }
+}
+
 export function findBuilders(m: any, ref: AssetRef, spec: any): Builder[] {
   const out: Builder[] = [];
   const push = (fn: any, self: any, name: string, wantsSpec: boolean) => {
@@ -213,8 +290,9 @@ export function findBuilders(m: any, ref: AssetRef, spec: any): Builder[] {
   if (ref.type !== "spec" && ref.name && typeof m?.[ref.name] === "function") push(m[ref.name], m, ref.name, false);
   if (typeof m?.default === "function") push(m.default, m, "default", ref.type === "spec");
   const fns = Object.keys(m || {}).filter((k) => typeof (m as any)[k] === "function");
-  for (const k of fns) if (BUILD_NAME.test(k) && !NOT_BUILD.test(k)) push((m as any)[k], m, k, true);
-  for (const k of fns) if (!NOT_BUILD.test(k) && (m as any)[k].length <= 3) push((m as any)[k], m, k, true);
+  // The GUESSES skip classes: see `isClass`. A class the index named on purpose was pushed above.
+  for (const k of fns) if (BUILD_NAME.test(k) && !NOT_BUILD.test(k) && !isClass((m as any)[k])) push((m as any)[k], m, k, true);
+  for (const k of fns) if (!NOT_BUILD.test(k) && !isClass((m as any)[k]) && (m as any)[k].length <= 3) push((m as any)[k], m, k, true);
   return out;
 }
 
@@ -562,7 +640,8 @@ export async function openAsset(ref: AssetRef, env: OpenEnv): Promise<OpenResult
     tried.push(direct + " did not load");
   }
 
-  const m = await importAny(String(ref.file || ""), bases, strip);
+  const m = await importAny(String(ref.file || ""), bases, strip, String(ref.path || ""),
+                            String(ref.studio || ""));
   const deps: any[] = [];
   for (const d of (ref.deps || []).slice(0, 8)) {
     try { deps.push(await importAny(d, bases, strip)); } catch { tried.push("dep " + d + " did not import"); }
@@ -600,6 +679,13 @@ export function buildFrom(m: any, ref: AssetRef, env: OpenEnv, deps: any[] = [],
   const wantsSpec = ref.type === "spec" || !!ref.key || Number(ref.index) >= 0;
   const { spec, how } = wantsSpec ? findSpec(m, ref) : { spec: null, how: "" };
   if (wantsSpec && !spec && ref.key) tried.push("no entry called " + ref.key + " in " + (ref.file || "the module"));
+  // THE REAL REASON FIRST. The index can record a function the module never exports — a private
+  // helper like `function boxMesh(device, ...)` — and the search then falls through to whatever
+  // else the module offers, so the banner named a different function entirely.
+  if (ref.type !== "spec" && ref.export && typeof m?.[ref.export] !== "function") {
+    tried.push(ref.export + " is not exported by " + (ref.file || "the module")
+      + " - only what a module exports can be built from outside it");
+  }
   const builders = findBuilders(m, ref, spec);
   if (!builders.length) {
     return { object: null, how: "", parts: 0, tried: tried.concat("nothing in " + (ref.file || "the module") + " is a function that could build this") };

@@ -94,21 +94,39 @@ export function Library({ project, game = "", onOpenFile, onOpenAsset }: Props) 
   const [renderNote, setRenderNote] = useState("");
   useEffect(() => { setThumbs({}); setThumbErr({}); setRenderNote(""); }, [project?.path]);
 
+  // Cheapest first, so the shelf fills while the slow half is still going: an image IS its
+  // picture and needs no browser at all, a model is one load, and a builder is a page visit.
+  const COST: Record<string, number> = { image: 0, texture: 0, model: 1, spec: 2, code: 2 };
+
   const renderThumbs = async () => {
     if (!project?.path || rendering) return;
-    const want = items.filter((a) => (a.type === "code" || a.type === "spec")
-                                     && !thumbs[a.id] && !thumbErr[a.id]).slice(0, 40);
-    if (!want.length) { setRenderNote("nothing left to render on this shelf"); return; }
+    // ONE CLICK DOES THE WHOLE SHELF, OF EVERY KIND. It used to ask for forty of the two kinds
+    // it knew about; on a workspace of 816 that left 616 images and models never offered to the
+    // renderer at all, and made the other 200 twenty clicks with no sign of how far it had got.
+    const done: Record<string, string> = { ...thumbs };
+    const bad: Record<string, string> = { ...thumbErr };
+    const left = () => items.filter((a) => !done[a.id] && !bad[a.id])
+      .sort((x, y) => (COST[x.type] ?? 3) - (COST[y.type] ?? 3));
+    if (!left().length) { setRenderNote("everything on this shelf has a picture"); return; }
     setRendering(true);
-    setRenderNote(`rendering ${want.length}…`);
     try {
-      const r = await api.engineThumbs(project.path, want.map((a) => a.id));
-      if (!r.ok) { setRenderNote(r.error || "could not render"); return; }
-      setThumbs((t) => ({ ...t, ...(r.thumbs || {}) }));
-      setThumbErr((e) => ({ ...e, ...(r.errors || {}) }));
-      const missed = Object.keys(r.errors || {}).length;
-      setRenderNote(`${Object.keys(r.thumbs || {}).length} rendered`
-        + (missed ? ` · ${missed} could not be drawn from their file alone` : ""));
+      for (let round = 0; round < 60; round++) {
+        const want = left().slice(0, 60);
+        if (!want.length) break;
+        setRenderNote(`${Object.keys(done).length} of ${items.length}…`);
+        const r = await api.engineThumbs(project.path, want.map((a) => a.id));
+        if (!r.ok) { setRenderNote(r.error || "could not render"); break; }
+        Object.assign(done, r.thumbs || {});
+        Object.assign(bad, r.errors || {});
+        // Anything the server answered nothing about is not asked again in this pass, or the
+        // loop never ends.
+        for (const a of want) if (!done[a.id] && !bad[a.id]) bad[a.id] = "no answer";
+        setThumbs({ ...done });
+        setThumbErr({ ...bad });
+      }
+      const missed = items.filter((a) => bad[a.id]).length;
+      setRenderNote(`${items.filter((a) => done[a.id]).length} of ${items.length} have a picture`
+        + (missed ? ` · ${missed} could not be drawn` : ""));
     } catch (e: any) {
       setRenderNote(e?.message || "could not render");
     } finally {
@@ -191,7 +209,7 @@ export function Library({ project, game = "", onOpenFile, onOpenAsset }: Props) 
               {query && <button onClick={() => setQuery("")} className="hover:text-text" title="Clear"><X size={10} /></button>}
             </label>
             <button onClick={renderThumbs} disabled={rendering}
-              title="Render a picture of every builder and species on this shelf, by calling the project's own code. Cached after the first time."
+              title="Give every asset on this shelf a picture: an image is its own, a model is loaded by the game's engine, and a builder or a table is called in the project's own code. Cached after the first time."
               className={cls("chip flex items-center gap-1", rendering ? "opacity-60" : "hover:text-text")}>
               {rendering ? <Loader2 size={11} className="animate-spin" /> : <Camera size={11} />}
               {rendering ? "rendering" : "render previews"}

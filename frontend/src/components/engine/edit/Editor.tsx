@@ -16,31 +16,48 @@
 //
 // Vertex editing is deliberately absent. It would fight the medium and lose.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { X, Image as ImageIcon, Boxes, Trash2, CopyPlus, Plus,
-  AlertTriangle, Box, Bone as BoneIcon, CircleHelp, Diamond, Eye, EyeOff, FileCode, Focus, Grid3x3, Link2, Loader2,
-  Maximize2, Move, MousePointer2, PanelRight, PersonStanding, Radio, RefreshCw, RotateCw, Ruler, Save, Scaling,
-  Shapes, Sliders, Sparkles, Sun, Undo2, Video,
+  AlertTriangle, ArrowDownToLine, Box, Bone as BoneIcon, CircleHelp, Diamond, Eye, EyeOff, FileCode, Focus, Grid3x3, Layers, Link2, Loader2,
+  Map as MapIcon, Maximize2, Mountain, Move, MousePointer2, PanelRight, PersonStanding, Play, Radio, Redo2, RefreshCw, RotateCw, Ruler, Save, Scaling,
+  Shapes, Sliders, Sparkles, Sprout, Sun, Undo2, Video,
 } from "lucide-react";
 import { api } from "../../../api/client";
 import { cls, useSticky as useLocal } from "../../ui";
 import { buildStudio, loadEngine, runGeneration, type EngineKind, type Studio } from "../studio";
-import { placedIdOf, PRIMITIVES, pcSnapshot } from "./ops";
+import { placedIdOf, PRIMITIVES, pcSnapshot, threeToPcPlace } from "./ops";
+import { dressForGame } from "./gamedress";
 import { type PlacedRef, type PlacedItem,
-  applyParams, countEdits, emptyEdits, insertKey, keyFrames, normaliseEdits, removeKeysAt,
+  applyParams, countEdits, emptyEdits, insertKey, keyFrames, loaderThreeRef, normaliseEdits, removeKeysAt,
   scanCallParams, scanParams, sidecarFor, type Clip, type Edits, type Mod, type ParamSpec, type ParamValue,
   type PartOverride, type V3, type WorldOverride,
 } from "./kit";
 import { dirOf, joinPath, loadFileAsset, mergeSpecs, type FileAsset, type PcEngine } from "./load";
 import { boneFromObject, uniqueBoneName } from "./rig";
-import { DEFAULT_OVERLAYS, EditWorld, type Mode, type Overlays, type PartInfo, type Shading, type SolidColor, type SolidLight, type Stats } from "./world";
+import { type ElemKind } from "./vertedit";
+import { DEFAULT_OVERLAYS, EditWorld, type Mode, type Overlays, type PartInfo, type Shading, type SolidColor, type SolidLight, type Stats, type TerrainViewEnv } from "./world";
+import { deserialize as terrainRead, emitBuilder, makeTerrain, report as terrainReport, serialize as terrainWrite,
+  type Brush, type TerrainData, type TerrainLayer, type TerrainReport } from "./terrain";
+import { CHUNK_SAMPLES, TerrainTool, builderName, emitRes, ensureLayers, packTerrain, pickEmitEngine,
+  scatterAssetOf, terrainBuilderPath, terrainSidecarPath, unpackTerrain, usedPalette, wantChunks,
+  type LiveTab, type ScatterAsset } from "./terrainTool";
 import { ENGINE_DEFAULTS, worldOptions, type EnginePrefs } from "../prefs";
 import type { Axis, GizmoMode } from "./gizmo";
 import {
-  BakePanel, CameraPanel, Check, Choice, KEYMAP, LightPanel, NavGizmo, NumField, Outliner, ParamsPanel, Popover, RigPanel, Section,
-  MeshPanel, StatsBar, Timeline, Toolbar, Vec3Field, WorldPanel, type BakeKind, type Tool,
+  BakePanel, CameraPanel, Check, Choice, keymapFor, LightPanel, NavGizmo, NumField, Outliner, Popover, RigPanel, Section,
+  MeshPanel, StatsBar, TerrainBrushes, TerrainEmit, TerrainLayers, TerrainScatter, TerrainStart, TerrainStats,
+  Timeline, Toolbar, Vec3Field, WorldPanel, type BakeKind, type Tool,
 } from "./panels";
 import type { Defects } from "./ops";
+// The configurator (configurator.ts is the contract): presets, handles, the view / day-night bar.
+import { NIGHT_PARAM, type ModularManifest, type ParamHandleCallbacks, type PresetSpec } from "./configurator";
+import { handlesFromManifest } from "./handles";
+import { matchPreset, presetBuildValues, presetChanges, presetEntries, presetsFromManifest, withParams } from "./presets";
+import { declaredHandleCount, hasNightParam, isConfigurator, leavesFrame, panelSpecs } from "./configModel";
+import { ConfigBar, ConfigPanel, SideTabs } from "./ConfigPanel";
+import { applyStudioLook, captureStudio, type StudioLook, type StudioRefs } from "./configLook";
+import { hashString, liveResources, releaseThumb, shootThumb, usePresetThumbs } from "./presetThumbs";
+import { makeSignal, samePartsView, statsShape, type Signal } from "./viewSync";
 
 export interface EditorSource {
   /** A file can be written back to; a recorded run cannot; a live game is mirrored through the
@@ -110,6 +127,9 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
 
   const [phase, setPhase] = useState<Phase>("idle");
   const [error, setError] = useState("");
+  // The first exception the frame loop caught. Kept apart from `error`, because the asset DID
+  // build — the outliner and the numbers are true — and only the picture is missing.
+  const [renderError, setRenderError] = useState("");
   const [log, setLog] = useState<string[]>([]);
   const [parts, setParts] = useState<PartInfo[]>([]);
   const [stats, setStats] = useState<Stats | null>(null);
@@ -117,6 +137,12 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
   const [active, setActive] = useState("");
   const [activeBoneTick, force] = useState(0);
   const bump = useCallback(() => force((n) => n + 1), []);
+  // What follows the camera, the frame rate, the transform readout and the box-select rectangle
+  // each re-render alone through a signal, at most once a frame. The editor itself no longer
+  // re-renders when the view moves: that was a whole-editor render per mouse move (viewSync.ts).
+  const navSig = useMemo(() => makeSignal(), []);
+  const statsSig = useMemo(() => makeSignal(), []);
+  const liveStats = useRef<{ fps: number; drawCalls: number; drawn: boolean; error: string } | null>(null);
 
   const [shading, setShading] = useState<Shading>(P.shading);
   const [solidLight, setSolidLight] = useState<SolidLight>(P.solid_light);
@@ -127,10 +153,18 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
     ...DEFAULT_OVERLAYS, grid: P.grid, axes: P.axes, outline: P.outline, bones: P.bones, extras: P.extras,
   });
   const [mode, setMode] = useState<Mode>("object");
+  // Which element one click selects. Not what gets stored -- the document is always corners.
+  const [elem, setElem] = useState<ElemKind>("vert");
   const [gizmoMode, setGizmoMode] = useState<GizmoMode>("move");
   const [space, setSpace] = useState<"global" | "local">(P.space);
   const [filter, setFilter] = useState("");
-  const [readout, setReadout] = useState("");
+  const readoutRef = useRef("");
+  const readoutSig = useMemo(() => makeSignal(), []);
+  const setReadout = useCallback((t: string) => {
+    if (readoutRef.current === t) return;
+    readoutRef.current = t;
+    readoutSig.emit();
+  }, [readoutSig]);
   const [toolsOpen, setToolsOpen] = useLocal("edit.tools", true);
   const [sideOpen, setSideOpen] = useLocal("edit.side", true);
   /** The gizmo is off while the select tool is active, the way Blender's Tweak tool works. */
@@ -144,6 +178,10 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
   const [bakePreviews, setBakePreviews] = useState<Record<string, string>>({});
   const [bakeNote, setBakeNote] = useState("");
   const [liveNote, setLiveNote] = useState("");
+  /** "Start game" is pressing play in the Studio's copy of the game and taking the scene again. */
+  const [starting, setStarting] = useState(false);
+  /** The whole level, or only what the game draws right now (see EditWorld.setShowCulled). */
+  const [showCulled, setShowCulled] = useState(true);
   /** The last snapshot of a live game, so a modifier change can rebuild without asking again. */
   const liveSnap = useRef<any>(null);
   const livePending = useRef<{ parts: Record<string, PartOverride>; world?: WorldOverride | null } | null>(null);
@@ -156,11 +194,48 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
   const pcMod = useRef<any>(null);
   const pcUrl = useRef("");
   const [report, setReport] = useState<Defects | null>(null);
+  /** The Mesh section is open. The defect report is taken only then. */
+  const [meshOpen, setMeshOpen] = useState(false);
   const [modErrors, setModErrors] = useState<string[]>([]);
 
   const [specs, setSpecs] = useState<ParamSpec[]>([]);
+  // The module's manifest as it was exported, kept from the moment the asset opened: presets and
+  // handles are read from it (presets.ts, handles.ts), and both validate it themselves.
+  const [manifest, setManifest] = useState<ModularManifest | null>(null);
   const [edits, setEdits] = useState<Edits>(() => emptyEdits(""));
   const [saved, setSaved] = useState<string>("");
+  // ---- the configurator ----------------------------------------------------------------
+  /** Which tab the side panel shows for a configurator asset. Others have no tabs at all. */
+  const [sideTab, setSideTab] = useState<"options" | "scene">("options");
+  /** The studio lighting the DAY / NIGHT bar chose, for an asset with no `night` setting. */
+  const [look, setLook] = useState<StudioLook>("day");
+  /** Arrows on the model. On by default, remembered, and only offered when the asset has handles. */
+  const [handlesOn, setHandlesOn] = useLocal("edit.cfg.handles", true);
+  /** The studio's own backdrop and environment, captured the moment each world is made — before
+   *  any asset can put a background of its own on the scene. DAY / NIGHT and the thumbnails. */
+  const studioRef = useRef<StudioRefs | null>(null);
+  const studioEnv = useRef<any>(null);
+  /** Rebuilds in flight, and when a value last moved: the thumbnail queue waits on both. */
+  const rebuilding = useRef(0);
+  const lastValuesAt = useRef(0);
+  /** Modules imported for thumbnails whose detected constants differ from the live module's. */
+  const thumbModules = useRef(new Map<string, FileAsset>());
+  /** The edit document as it was when the current slider / handle / colour gesture began: pushed
+   *  onto undo when the gesture ends, so one undo takes back the whole drag. */
+  const gesture = useRef<Edits | null>(null);
+  /** A sidecar with something in it is on disk for this source — read at open, set by a save. A
+   *  save that has nothing left to keep must then empty it, or the old edits come back next open. */
+  const sidecarOnDisk = useRef(false);
+  /** Bumped each time the sidecar's document arrives; `docBuilt` is the bump the model on screen
+   *  was built after. See the effect beside the parameter rebuild for why both exist. */
+  const [docTick, setDocTick] = useState(0);
+  const docTickRef = useRef(0);
+  docTickRef.current = docTick;
+  const docBuilt = useRef(-1);
+  /** The view the editor itself last framed (camSig). A configurator keeps a growing model in
+   *  view only while the camera is still exactly there — never against a view the person chose. */
+  const framedCam = useRef("");
+  const noteFramed = () => { const w = world.current; if (w) framedCam.current = camSig(w); };
 
   // A setting changed in the Settings page while the editor is open: apply the fields that
   // changed, and only those, so a choice made in this session is not undone by an unrelated switch.
@@ -182,7 +257,274 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
   }, [P]);   // eslint-disable-line react-hooks/exhaustive-deps
   const [saving, setSaving] = useState(false);
   const [saveNote, setSaveNote] = useState("");
+  // Read by callbacks made once, so they see this render's document and mode rather than the
+  // one that existed when they were created.
+  const editsRef = useRef<Edits>(edits);
+  editsRef.current = edits;
+  const modeRef = useRef<Mode>(mode);
+  modeRef.current = mode;
+
+  /**
+   * The mesh half of the document, in the one order that is correct.
+   *
+   * Hand-moved vertices belong to the BASE mesh and the modifier stack evaluates over them, which
+   * is Blender's order; the reverse would let a subdivide quietly throw away hand work.
+   *
+   * And in edit mode the stack is held off completely. You drag the corners the code made, not
+   * whatever a remesh left behind — again what Blender does, and the only version where the
+   * position you save is a position a rebuild can find again.
+   */
+  const applyMeshEdits = (w: EditWorld) => {
+    w.applyVertEdits(editsRef.current.verts || []);
+    return w.applyMods(modeRef.current === "edit" ? [] : editsRef.current.mods);
+  };
+
   const undo = useRef<Edits[]>([]);
+
+  // ---- terrain -------------------------------------------------------------------------
+  //
+  // The field lives in a REF, not in state. A 513-sample heightfield is a megabyte of
+  // Float32Array; in `edits` it would be deep-copied by JSON on every undo push, and in state it
+  // would be compared by identity on every render of a component that changes sixty times a
+  // second while a brush is down. What React is told is `terrainTick` — that something changed.
+  const terrain = useRef<TerrainData | null>(null);
+  const tool = useRef<TerrainTool>(new TerrainTool());
+  const [terrainTick, setTerrainTick] = useState(0);
+  const tbump = useCallback(() => setTerrainTick((n) => n + 1), []);
+  const [terrainDirty, setTerrainDirty] = useState(false);
+  const [terrainNote, setTerrainNote] = useState("");
+  const [tReport, setTReport] = useState<TerrainReport | null>(null);
+  const [layerIdx, setLayerIdx] = useState(0);
+  const [tSize, setTSize] = useState(256);
+  const [tRes, setTRes] = useState(257);
+  const [palette, setPalette] = useState<ScatterAsset[]>([]);
+  const paletteRef = useRef<ScatterAsset[]>([]);
+  paletteRef.current = palette;
+  const [scatterQ, setScatterQ] = useState("");
+  const [scatterRows, setScatterRows] = useState<any[]>([]);
+  const [scatterBusy, setScatterBusy] = useState(false);
+  // ---- the emitted builder. See `doEmit`; the whole point of the mode is this one button. ----
+  const [emitPath, setEmitPath] = useState("");
+  const [emitEngine, setEmitEngine] = useState<"three" | "playcanvas" | "">("");
+  const [emitLod, setEmitLod] = useState(1);
+  const [emitBusy, setEmitBusy] = useState(false);
+  const [emitNote, setEmitNote] = useState("");
+  const [emitError, setEmitError] = useState("");
+  /** The shared browser's open games. Null until asked, so "unknown" and "none" stay apart. */
+  const [liveTabs, setLiveTabs] = useState<LiveTab[] | null>(null);
+  /** One built object per scattered asset, cloned for every item standing on the ground. The
+   *  Library's builder is an async import; resolving it once and cloning is the difference
+   *  between five hundred trees and five hundred module evaluations. */
+  const protos = useRef(new Map<string, any>());
+  const protoBusy = useRef(new Set<string>());
+  const srcRef = useRef(source);
+  srcRef.current = source;
+
+  const reportTimer = useRef(0);
+  /** Straight away — for the moment the ground is made or loaded, which is exactly when somebody
+   *  reads the panel. 13 ms on 513², and it is paid once. */
+  const reportNow = useCallback((t: TerrainData | null) => {
+    window.clearTimeout(reportTimer.current);
+    if (!t) { setTReport(null); return; }
+    try { setTReport(terrainReport(t)); } catch { setTReport(null); }
+  }, []);
+  /** The report walks slope bands and coverage over the WHOLE field, so during a stroke it is
+   *  taken when the button comes up rather than on every frame. */
+  const scheduleReport = useCallback(() => {
+    window.clearTimeout(reportTimer.current);
+    reportTimer.current = window.setTimeout(() => {
+      const t = terrain.current;
+      if (!t) { setTReport(null); return; }
+      try { setTReport(terrainReport(t)); } catch { setTReport(null); }
+    }, 180);
+  }, []);
+
+  const terrainEnv = useRef<TerrainViewEnv>({
+    prototype: (asset: string) => {
+      const got = protos.current.get(asset);
+      if (got) return got;
+      if (protoBusy.current.has(asset)) return null;
+      const a = paletteRef.current.find((p) => p.id === asset);
+      if (!a) return null;
+      protoBusy.current.add(asset);
+      // The SAME resolver the Add palette uses. A tree planted by the brush and a tree dropped by
+      // hand have to be the same object, or the level is dressed with two kinds of the same tree.
+      resolveRefRef.current(a.ref)
+        .then((obj: any) => {
+          if (!obj) throw new Error("built nothing");
+          protos.current.set(asset, obj);
+          const tv = world.current?.terrain;
+          tv?.dropScatterFor(asset);
+          tv?.syncScatter();
+        })
+        .catch((e: any) => setTerrainNote("could not build " + a.name + ": " + String(e?.message || e).slice(0, 90)))
+        .finally(() => protoBusy.current.delete(asset));
+      return null;
+    },
+    textureUrl: (p: string) => api.engineModelUrl(srcRef.current?.project || "", p),
+    chunkSamples: CHUNK_SAMPLES,
+  }).current;
+
+  /**
+   * Put the field in the viewport, or take it out. Handing in the same one twice is free.
+   *
+   * The two round-two settings are read HERE rather than inside the view, because a `TerrainView`
+   * decides at construction whether it is chunked and whether its scatter is instanced — one
+   * decision, not a branch on every frame. Changing either in Settings therefore has to build the
+   * view again, which is what the null in the middle is for.
+   */
+  useEffect(() => {
+    const t = terrain.current;
+    const chunks = !!t && wantChunks(P.terrain_chunks, t.spec.res);
+    const instances = !!P.terrain_instances;
+    if (terrainEnv.chunks !== chunks || terrainEnv.instances !== instances) {
+      terrainEnv.chunks = chunks;
+      terrainEnv.instances = instances;
+      world.current?.showTerrain(null, terrainEnv);
+    }
+    world.current?.showTerrain(terrain.current, terrainEnv);
+  }, [terrainTick, phase, terrainEnv, P.terrain_chunks, P.terrain_instances]);
+
+  const makeGround = useCallback(() => {
+    try {
+      terrain.current = ensureLayers(makeTerrain({ size: tSize, res: tRes, maxHeight: Math.max(8, Math.round(tSize / 8)) }));
+      tool.current.history.clear();
+      protos.current.clear();
+      setTerrainDirty(true);
+      setTerrainNote("");
+      tbump();
+      reportNow(terrain.current);
+    } catch (e: any) {
+      setTerrainNote("the ground could not be made: " + String(e?.message || e).slice(0, 140));
+    }
+  }, [tSize, tRes, tbump, reportNow]);
+
+  /** One undo or redo of a whole stroke. Its own stack, not the document's: an `Edits` step is a
+   *  JSON clone and a terrain step is a rectangle of samples. */
+  const terrainStep = useCallback((redo: boolean) => {
+    const t = terrain.current;
+    if (!t) return;
+    const r = redo ? tool.current.history.redo(t) : tool.current.history.undo(t);
+    if (!r) { setTerrainNote(redo ? "nothing to redo" : "nothing to undo"); return; }
+    const tv = world.current?.terrain;
+    tv?.update(r);
+    tv?.syncScatter();
+    setTerrainNote("");
+    setTerrainDirty(true);
+    scheduleReport();
+    tbump();
+  }, [scheduleReport, tbump]);
+
+  const pickLayer = useCallback((i: number) => {
+    setLayerIdx(i);
+    tool.current.brush.layer = i;
+    tool.current.setKind("paint");
+    tbump();
+  }, [tbump]);
+
+  const changeLayer = useCallback((i: number, patch: Partial<TerrainLayer>) => {
+    const t = terrain.current;
+    if (!t?.layers?.[i]) return;
+    t.layers[i] = { ...t.layers[i], ...patch };
+    world.current?.terrain?.readLayers(true);
+    setTerrainDirty(true);
+    tbump();
+  }, [tbump]);
+
+  const pickScatter = useCallback((id: string) => {
+    tool.current.brush.asset = id;
+    tool.current.setKind("scatter");
+    tbump();
+  }, [tbump]);
+
+  // ---- the emitted builder ---------------------------------------------------------------
+  //
+  // WHY THIS BUTTON IS THE POINT OF TERRAIN MODE. Everything else here writes `.terrain.json`:
+  // the editor's own memory of the field, so that reopening the asset finds it as it was left.
+  // No game can read that file, and no game should have to. This writes the other one — a module
+  // the game imports, holding the heights, the layers and the scatter as code that imports
+  // nothing back. Unity ships a .asset the runtime decodes; Godot ships a resource; this ships
+  // the game's own source, which is the whole premise of the Studio and was the one thing terrain
+  // could not yet do.
+  //
+  // The engine is decided rather than assumed: `new THREE.BufferGeometry()` in a PlayCanvas game
+  // is a ReferenceError on the first line, so the running game is asked first and believed.
+
+  /** Which engine, and whether the game is up. Recomputed as the browser's tabs come back. */
+  const emitPick = useMemo(
+    () => pickEmitEngine(source?.project || "", liveTabs, source?.engine || "",
+                         !!source && isPcSource(source)),
+    [source, liveTabs]);
+  const emitFor = emitEngine || emitPick.engine;
+
+  // The file's default name comes off the SIDECAR's, one step along the same chain, so the data
+  // and the code cannot end up in different folders.
+  useEffect(() => {
+    setEmitPath(source ? terrainBuilderPath(sidecarPathOf(source)) : "");
+    setEmitEngine("");
+    setEmitNote("");
+    setEmitError("");
+  }, [source]);
+
+  // Asked once when the mode opens: it answers both "which engine" and "is it running".
+  useEffect(() => {
+    if (mode !== "terrain" || liveTabs) return;
+    let dead = false;
+    api.liveGameStatus()
+      .then((r: any) => { if (!dead) setLiveTabs((r?.tabs || []) as LiveTab[]); })
+      .catch(() => { if (!dead) setLiveTabs([]); });
+    return () => { dead = true; };
+  }, [mode, liveTabs]);
+
+  const doEmit = useCallback(async () => {
+    const t = terrain.current;
+    if (!t || !source) return;
+    const path = emitPath.trim();
+    if (!path) { setEmitError("give the file a path"); return; }
+    setEmitBusy(true);
+    setEmitNote("");
+    setEmitError("");
+    try {
+      const fn = builderName(path);
+      const code = emitBuilder(t, fn, emitFor, { lod: emitLod });
+      // The PlayCanvas splat material is inside `emitBuilder` now, so this button and the HTTP
+      // `code` action write the same file. It used to be appended here and only here.
+      // THE SAME WRITE THE SIDECAR USES. There is one path out of this editor to disk and this
+      // is it: the workspace endpoint, with the project as its root.
+      await api.wsWrite(path, code);
+      const kb = Math.max(1, Math.round(code.length / 1024));
+      const where = path.replace(/\\/g, "/").split("/").slice(-2).join("/");
+      setEmitNote(where + " · " + kb.toLocaleString() + " KB · " + fn
+        + (emitPick.running ? " — written to disk; the running game shows it after a reload" : ""));
+    } catch (e: any) {
+      setEmitError("could not write it: " + String(e?.message || e).slice(0, 140));
+    } finally {
+      setEmitBusy(false);
+    }
+  }, [source, emitPath, emitFor, emitLod, emitPick.running]);
+
+  // Only things with a shape: a sprite has nothing to stand on the ground. The rows are the
+  // Library's own, unfiltered otherwise — this is the project's list, not a second one.
+  useEffect(() => {
+    if (mode !== "terrain" || !source?.project) return;
+    let dead = false;
+    setScatterBusy(true);
+    api.engineAssets(source.project, { q: scatterQ, root: source.assetRoot || "" })
+      .then((r: any) => {
+        if (dead) return;
+        setScatterRows((r.items || []).filter((a: any) => a.type === "spec" || a.type === "code" || a.type === "model").slice(0, 80));
+      })
+      .catch(() => { if (!dead) setScatterRows([]); })
+      .finally(() => { if (!dead) setScatterBusy(false); });
+    return () => { dead = true; };
+  }, [mode, scatterQ, source?.project, source?.assetRoot]);
+
+  const scatterCounts = useMemo(() => {
+    const out: Record<string, number> = {};
+    for (const s of terrain.current?.scatter || []) out[s.asset] = (out[s.asset] || 0) + 1;
+    return out;
+  }, [terrainTick, tReport]);   // eslint-disable-line react-hooks/exhaustive-deps
+
 
   const [frame, setFrame] = useState(0);
   const [playing, setPlaying] = useState(false);
@@ -190,10 +532,17 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
   const [showTimeline, setShowTimeline] = useState(false);
 
   const box = useRef({
-    dragging: false, mode: "" as "" | "nav" | "gizmo" | "box" | "click",
+    dragging: false, mode: "" as "" | "nav" | "gizmo" | "box" | "click" | "terrain" | "fly",
     x0: 0, y0: 0, x1: 0, y1: 0, moved: false, shift: false,
   });
-  const [rect, setRect] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+  /** Where the pointer was on the last move of a flight, for a browser that would not lock it. */
+  const flyLast = useRef({ x: 0, y: 0 });
+  const rectRef = useRef<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+  const rectSig = useMemo(() => makeSignal(), []);
+  const setRect = useCallback((r: { x0: number; y0: number; x1: number; y1: number } | null) => {
+    rectRef.current = r;
+    rectSig.emit();
+  }, [rectSig]);
 
   const clip: Clip | null = edits.clips[clipIdx] || null;
   const canWrite = ((source?.kind === "file" || source?.kind === "asset") && !!source.path)
@@ -203,6 +552,10 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
 
   // ---- the edit document ---------------------------------------------------------------
   const push = useCallback((next: Edits | ((e: Edits) => Edits)) => {
+    // Any discrete edit ends a parameter gesture that was never committed (a handle drag that
+    // was cancelled, say): its snapshot is older than this edit, and pushing it later would make
+    // one undo take back both.
+    gesture.current = null;
     setEdits((prev) => {
       undo.current.push(JSON.parse(JSON.stringify(prev)));
       if (undo.current.length > Math.max(1, prefsRef.current.undo_max || UNDO_MAX)) undo.current.shift();
@@ -211,6 +564,7 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
   }, []);
 
   const stepBack = useCallback(() => {
+    gesture.current = null;
     const prev = undo.current.pop();
     if (prev) setEdits(prev);
   }, []);
@@ -271,6 +625,11 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
         const out = await fileAsset.current.build(pcMod.current, vals);
         const c = s.ctx();
         for (const o of Array.isArray(out) ? out : [out]) if (o) c.add(o);
+      } else {
+        // NOTHING TO RUN IS AN ERROR, NOT AN EMPTY SCENE. Mirroring the studio's bare root here
+        // is exactly how "no code reached the builder" looked like a successful build of nothing.
+        return { error: "nothing was run: this " + (source?.kind || "source")
+          + " reached the PlayCanvas studio with no code and no file to build" };
       }
       s.app?.root?.syncHierarchy?.();
       const snap = pcSnapshot(s.root, { app: s.app });
@@ -280,9 +639,10 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
     }
   }, [source]);
 
-  const rebuild = useCallback(async (vals: Record<string, ParamValue>, why: string) => {
+  const rebuildNow = useCallback(async (vals: Record<string, ParamValue>, why: string) => {
     const w = world.current;
     if (!w || !source) return;
+    docBuilt.current = docTickRef.current;
     setPhase(why === "params" ? "ready" : "build");
     // A DETECTED value lives in the text, not in `params`: the module was imported once, with
     // the constants it had then. So when one changes, the source is rewritten in memory — the
@@ -319,7 +679,7 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
     // modifier that runs before them would weld the model in the wrong pose. Then the stack,
     // then the rig, which has to bind to whatever meshes the stack left behind.
     w.applyOverrides(edits);
-    setModErrors(w.applyMods(edits.mods).errors);
+    setModErrors(applyMeshEdits(w).errors);
     if (edits.bones.length) w.buildRigFrom(edits.bones, w.rig?.mode || "parts", edits.pose);
     if (why !== "params") {
       // A mirrored game opens through its own camera: what the player sees is the view to edit
@@ -328,17 +688,30 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
       if (!(source.kind === "live" && w.lookThroughGameCamera())) {
         if (!(aimRef.current && w.aimSpec(aimRef.current))) w.frameAll();
       }
+      noteFramed();
     }
     // The placements go on LAST: they are positioned in the world the code just made, and a
     // clone can only be made once the thing it copies exists.
     if (edits.placed?.length) {
       const put = await w.applyPlacedDoc(edits.placed, resolveRefRef.current);
       if (put.errors.length) setPlaceNote(put.errors[0]);
+      // A placement MOVED after it was placed keeps that move in `parts`, which went on above,
+      // before the placement existed to take it. Again, now that it does.
+      w.applyOverrides(edits);
+      if (source.kind === "live") void liveSyncRef.current(edits.placed);
     }
     setParts(w.parts());
     setStats(w.stats());
     setPhase("ready");
+    // A configurator's model that just grew out of the view is brought back into it (see
+    // `keepInView`), unless the person has moved the camera themselves.
+    if (why === "params") keepInViewRef.current();
   }, [source, edits, specs, buildPc]);
+  /** The same, counted: the preset thumbnails wait while any rebuild is in flight. */
+  const rebuild = useCallback(async (vals: Record<string, ParamValue>, why: string) => {
+    rebuilding.current++;
+    try { await rebuildNow(vals, why); } finally { rebuilding.current--; }
+  }, [rebuildNow]);
 
   // The parameter values a build should use: what the file says, then what the user changed.
   const values = useMemo(() => {
@@ -346,6 +719,33 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
     for (const s of specs) v[s.key] = s.value;
     return { ...v, ...edits.params };
   }, [specs, edits.params]);
+
+  // ---- the configurator, derived -------------------------------------------------------
+  // Read through refs by the callbacks handed to the world and to the thumbnail queue, which are
+  // made once and must still see this render's values.
+  const valuesRef = useRef(values);
+  valuesRef.current = values;
+  const specsRef = useRef(specs);
+  specsRef.current = specs;
+  const phaseRef = useRef(phase);
+  phaseRef.current = phase;
+  const presets = useMemo(() => presetsFromManifest(manifest), [manifest]);
+  const declaredHandles = useMemo(() => declaredHandleCount(manifest), [manifest]);
+  // Agent C's parser; it promises never to throw, and the editor does not bet the panel on it.
+  const handleSpecs = useMemo(() => {
+    try { return handlesFromManifest(manifest, specs); } catch { return []; }
+  }, [manifest, specs]);
+  const handleAxes = useMemo(() => Object.fromEntries(handleSpecs.map((h) => [h.param, h.axis])) as Record<string, "x" | "y" | "z">,
+    [handleSpecs]);
+  const configurable = useMemo(() => isConfigurator(presets, declaredHandles, specs), [presets, declaredHandles, specs]);
+  /** What the Options tab lists: the parameters, less the manifest's own name and flags. */
+  const optionSpecs = useMemo(() => panelSpecs(specs, configurable), [specs, configurable]);
+  const nightParam = useMemo(() => hasNightParam(specs), [specs]);
+  const activePreset = useMemo(() => matchPreset(presets, values, specs), [presets, values, specs]);
+  // An asset with its own `night` setting decides the look itself, so the bar and that setting
+  // can never disagree; one without it keeps the bar's own choice.
+  const lookNow: StudioLook = nightParam ? (values[NIGHT_PARAM] ? "night" : "day") : look;
+  useEffect(() => { lastValuesAt.current = performance.now(); }, [JSON.stringify(values)]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   // ---- boot ----------------------------------------------------------------------------
   useEffect(() => {
@@ -355,10 +755,15 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
     if (!el) return;
     setPhase("engine");
     setError("");
+    setRenderError("");
     setLog([]);
 
     (async () => {
-      const want: EngineKind | "" = source.engine === "three" ? "three" : "";
+      // ALWAYS THREE, for the viewport. It was "" for anything not labelled three, so the FIRST
+      // module that loaded won — PlayCanvas, for a PlayCanvas asset — and was then refused two
+      // lines down. A PlayCanvas asset is built in the hidden PlayCanvas app below; the viewport
+      // that shows it is three either way, so three is the only thing worth asking for here.
+      const want: EngineKind = "three";
       let mod: any;
       let threeUrl = "";
       try {
@@ -407,13 +812,32 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
           if (kind === "part") {
             push((e) => ({ ...e, parts: { ...e.parts, [key]: value } }));
             liveApply({ parts: { [key]: value } });
+          } else if (kind === "vert") {
+            // The complete list for that mesh replaces the old one. A delta would need an inverse
+            // for undo and would drift if the document were ever applied twice; a replacement
+            // cannot do either, and push() gives undo for nothing.
+            const next = (value || []) as Edits["verts"];
+            push((e) => ({
+              ...e,
+              verts: [...(e.verts || []).filter((v) => v.mesh !== key), ...(next || [])],
+            }));
           } else push((e) => ({ ...e, pose: { ...e.pose, [key]: value } }));
         },
-        onNav: () => bump(),
+        onNav: () => navSig.emit(),
       }, worldOptions(prefsRef.current));
+      // Before anything has run in it: the backdrop Color and the environment are still the
+      // studio's own. DAY / NIGHT tints that Color in place; the thumbnails light with that map.
+      studioRef.current = captureStudio(w.scene);
+      studioEnv.current = w.scene.environment || null;
       // A glTF loader that shares this three, for any code in the editor that wants to place
       // a model file. The server binds it to the same engine module the viewport loaded.
-      w.loaderUrl = api.engineLoaderUrl(source.project || "");
+      // THE THREE THE VIEWPORT ACTUALLY LOADED, by URL. Not the project's, not the Studio's: the
+      // list above can end on another project's build, and a loader bound by any other rule makes
+      // materials the renderer here cannot draw — r160 called `material.onBuild` on r183
+      // materials, threw every frame, and the viewport was blank under a full outliner.
+      w.engineUrl = threeUrl;
+      w.loaderUrl = api.engineLoaderUrl(source.project || "", loaderThreeRef(threeUrl, window.location.href));
+      w.onRenderError = (msg) => { if (!dead) setRenderError(msg); };
       // WHICH SERVER THE GAME'S CODE COMES FROM. Not the workspace's — the OWNING game's. A
       // workspace here holds rot-haul on 5178 and rot-rush on 5179, and asking 5178 for one of
       // rot-rush's four hundred files returns a 404 that reads exactly like a missing file.
@@ -466,13 +890,20 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
         }
       }
       setSpecs(found);
+      const man = source.kind === "file" ? fileAsset.current?.manifest ?? null : null;
+      setManifest(man);
+      // A configurator opens on HERO, the view its preset thumbnails are photographed from.
+      const hero = isConfigurator(presetsFromManifest(man), declaredHandleCount(man), found);
 
       const first = Object.fromEntries(found.map((s) => [s.key, s.value]));
       importedSig.current = spanSig(found, first);
       const run = source.kind === "live"
         ? await snapshotLive(w, source.project, liveSnap, liveInfo)
         : pcStudio.current
-          ? await buildPc(first, source.kind === "generation" ? source.code : undefined)
+          // EVERY KIND BUT A FILE CARRIES ITS CODE, the rule `rebuild` already used. This said
+          // `kind === "generation"`, so an asset reached `buildPc` with no code, ran nothing,
+          // mirrored an empty root and reported the build ready - 0 triangles and no error.
+          ? await buildPc(first, source.kind === "file" ? undefined : source.code)
           : fileAsset.current
             ? await w.runFile(fileAsset.current.build, first)
             : await w.run(source.code, source.devUrl, first);
@@ -480,10 +911,14 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
       if (run.error) { setError(run.error); setPhase("error"); }
       else {
         if ("log" in run) setLog((run as { log: string[] }).log.slice(0, 20));
-        setModErrors(w.applyMods(edits.mods).errors);
+        setModErrors(applyMeshEdits(w).errors);
         if (!(source.kind === "live" && w.lookThroughGameCamera())) {
-        if (!(aimRef.current && w.aimSpec(aimRef.current))) w.frameAll();
-      }
+          if (!(aimRef.current && w.aimSpec(aimRef.current))) {
+            if (hero) w.setView("3q");
+            w.frameAll();
+          }
+        }
+        noteFramed();
         setParts(w.parts());
         setStats(w.stats());
         setPhase("ready");
@@ -507,6 +942,7 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
 
   // ---- the sidecar ---------------------------------------------------------------------
   useEffect(() => {
+    sidecarOnDisk.current = false;
     if (!source || source.kind === "generation" || (source.kind === "file" && !source.path)) {
       // A recorded run has no sidecar, but it still starts CLEAN. Leaving `saved` empty made the
       // status bar say "unsaved" the moment the editor opened, before anything had been touched.
@@ -518,12 +954,39 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
     }
     let dead = false;
     const p = sidecarPathOf(source);
+    // A new asset starts on bare ground: the field, the palette and the stack all belong to the
+    // thing that was open, and leaving them would sculpt one level into another.
+    terrain.current = null;
+    protos.current.clear();
+    tool.current.history.clear();
+    setPalette([]);
+    setTReport(null);
+    setTerrainDirty(false);
+    setTerrainNote("");
+    setTerrainTick((n) => n + 1);
+    if (prefsRef.current.terrain) api.wsFile(terrainSidecarPath(p))
+      .then((f) => {
+        if (dead) return;
+        const doc = unpackTerrain(f.text || "");
+        if (!doc) return;
+        try {
+          terrain.current = ensureLayers(terrainRead(doc.field));
+          setPalette(doc.palette);
+          setTerrainTick((n) => n + 1);
+          reportNow(terrain.current);
+        } catch (err: any) {
+          setTerrainNote("the saved ground could not be read: " + String(err?.message || err).slice(0, 120));
+        }
+      })
+      .catch(() => { /* no terrain beside this asset, which is the normal case */ });
     api.wsFile(p)
       .then((f) => {
         if (dead) return;
         const e = normaliseEdits(JSON.parse(f.text || "{}"), source.path || source.project);
+        sidecarOnDisk.current = countEdits(e) > 0;
         setEdits(e);
         setSaved(JSON.stringify(e));
+        setDocTick((n) => n + 1);
         undo.current = [];
         // A live game gets its saved edits back the moment the editor opens on it, so the tab
         // and the sidecar agree from the first frame.
@@ -544,7 +1007,9 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
       raf.current = requestAnimationFrame(tick);
       const w = world.current;
       if (!w) return;
-      w.render();
+      // Guarded. A throw inside an animation frame reaches nobody: the loop keeps running, the
+      // outliner stays full, and the viewport is blank with no sentence anywhere to say why.
+      w.renderSafe();
     };
     raf.current = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf.current);
@@ -567,23 +1032,39 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
   // is stale the moment anyone orbits, and the frame rate would have read zero for ever.
   useEffect(() => {
     if (phase !== "ready") return;
+    let shape = "";
     const id = window.setInterval(() => {
       const w = world.current;
       if (!w || document.hidden) return;
-      setStats(w.stats());
-      if (overlays.sizes || w.selection.size) setParts(w.parts());
+      // The frame rate and the draw count: read on every beat, drawn by the status bar alone.
+      liveStats.current = w.liveStats();
+      statsSig.emit();
+      // The rest re-renders the editor, so it is set only when what it shows has changed; and the
+      // walk over the whole scene waits while a hand is on the view, where it would cost a frame.
+      const busy = w.nav.dragging || w.nav.flying || w.gizmo.dragging;
+      if (!busy) {
+        const s = w.stats();
+        const k = statsShape(s);
+        if (k !== shape) { shape = k; setStats(s); }
+      }
+      if (overlays.sizes || (!busy && w.selection.size)) {
+        const next = w.parts();
+        setParts((prev) => (samePartsView(prev, next, overlays.sizes) ? prev : next));
+      }
     }, 500);
     return () => window.clearInterval(id);
-  }, [phase, overlays.sizes]);
+  }, [phase, overlays.sizes, statsSig]);
 
   // The defect report is expensive — it welds a copy of the mesh to count duplicates — so it is
-  // taken when the thing being looked at changes, not on a timer.
+  // taken when the thing being looked at changes, not on a timer, and only while the Mesh section
+  // that shows it is open. It used to run on every selection with that section closed: 250 ms
+  // frozen for one click on a Dino Smash dino, and two seconds after a box select.
   useEffect(() => {
     const w = world.current;
-    if (!w || phase !== "ready") { setReport(null); return; }
+    if (!w || phase !== "ready" || !meshOpen) { setReport(null); return; }
     const id = window.setTimeout(() => { try { setReport(w.inspect(active)); } catch { setReport(null); } }, 120);
     return () => window.clearTimeout(id);
-  }, [phase, active, JSON.stringify(edits.mods), stats?.triangles]);   // eslint-disable-line react-hooks/exhaustive-deps
+  }, [phase, active, JSON.stringify(edits.mods), stats?.triangles, meshOpen]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   // Keep the world's flags in step with the panel.
   useEffect(() => { world.current?.setShading(shading); }, [shading]);
@@ -609,13 +1090,20 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
     w.refreshNormals();
     w.refreshOrigins();
   }, [overlays]);
-  useEffect(() => { world.current?.setMode(mode); bump(); }, [mode, bump]);
+  useEffect(() => {
+    world.current?.setMode(mode);
+    // Leaving mid-stroke: drop the open stroke rather than push half of one.
+    if (mode !== "terrain") { tool.current.cancel(); setReadout(""); }
+    bump();
+  }, [mode, bump]);
   useEffect(() => { world.current?.setGizmoMode(gizmoMode); }, [gizmoMode]);
   useEffect(() => {
     const w = world.current;
     if (!w) return;
     w.gizmo.enabled = gizmoOn;
-    w.gizmo.show(gizmoOn && (mode === "pose" ? !!w.activeBone : w.selection.size > 0));
+    // Never in Terrain mode: the gizmo would sit over the ground offering to move a part that
+    // the brush is not aimed at.
+    w.gizmo.show(gizmoOn && mode !== "terrain" && (mode === "pose" ? !!w.activeBone : w.selection.size > 0));
   }, [gizmoOn, mode, selection, activeBoneTick]);
   useEffect(() => { world.current?.setGizmoSpace(space); }, [space]);
   useEffect(() => {
@@ -638,7 +1126,23 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
     // On the VALUES and the STACK, not on the whole document. Moving a part must not re-run the
     // code; changing a modifier must, because a modifier is destructive to the live geometry and
     // the only honest way to remove one is to build again from the source and re-apply the rest.
-  }, [JSON.stringify(values), JSON.stringify(edits.mods)]);   // eslint-disable-line react-hooks/exhaustive-deps
+  }, [JSON.stringify(values), JSON.stringify(edits.mods), mode]);   // eslint-disable-line react-hooks/exhaustive-deps
+
+  // THE SAVED DOCUMENT, ONTO THE MODEL, ONCE. The sidecar is fetched alongside the first build and
+  // usually lands first, while the engine is still loading: its values then reached the panel but
+  // the effect above skipped the rebuild (not ready yet) and never ran again — and the part
+  // overrides, bones and placements, which only a rebuild applies, were not applied at all until
+  // something else changed. A saved preset reopened showing the file's shape under the preset's
+  // numbers. So when the editor is ready and the document it holds has not been built with yet,
+  // build once. An asset with no sidecar has nothing in it and pays nothing.
+  // Not a "params" rebuild: the saved document can change the model's whole shape, so this one is
+  // framed the way the first build was — the camera had been framed around the file's defaults.
+  useEffect(() => {
+    if (phase !== "ready" && phase !== "error") return;
+    if (docBuilt.current === docTick || !countEdits(editsRef.current)) return;
+    window.clearTimeout(rebuildTimer.current);
+    rebuildTimer.current = window.setTimeout(() => { rebuild(valuesRef.current, "document"); }, 70);
+  }, [phase, docTick]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   // Playback.
   useEffect(() => {
@@ -662,7 +1166,7 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
   }, [playing, clipIdx]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   // ---- pointer -------------------------------------------------------------------------
-  const ndcOf = (e: React.PointerEvent | PointerEvent) => {
+  const ndcOf = (e: { clientX: number; clientY: number }) => {
     const el = canvasBox.current!;
     const r = el.getBoundingClientRect();
     return { x: ((e.clientX - r.left) / r.width) * 2 - 1, y: -(((e.clientY - r.top) / r.height) * 2 - 1), px: e.clientX - r.left, py: e.clientY - r.top };
@@ -683,14 +1187,60 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
       setReadout("");
       return;
     }
-    if (w.nav.down(e.nativeEvent, true)) { box.current.mode = "nav"; return; }
+    // Alt+left orbits — except in Terrain mode with Blender's mouse, where Alt+click is the
+    // eyedropper below and the middle button orbits. It used to orbit there too, so the eyedropper
+    // could never be reached.
+    if (w.nav.down(e.nativeEvent, mode !== "terrain" || w.nav.scheme === "unity")) { box.current.mode = "nav"; return; }
+    // Hold the right button to fly: look with the mouse, W A S D to move — the way Unity, Godot
+    // and Unreal all move through a level. The pointer is locked, so a turn never stops at the edge
+    // of the screen; a browser that refuses flies on the cursor's own movement instead.
+    if (e.button === 2) {
+      w.flyStart();
+      box.current.mode = "fly";
+      flyLast.current = { x: e.clientX, y: e.clientY };
+      try {
+        const p: any = (el as any).requestPointerLock?.();
+        if (p && typeof p.catch === "function") p.catch(() => { /* flies unlocked */ });
+      } catch { /* flies unlocked */ }
+      return;
+    }
     if (e.button !== 0) return;
+
+    // TERRAIN, before the gizmo. There is no selection to transform in this mode, so a handle
+    // cannot be under the cursor — and a brush that lost its first stamp to an invisible one
+    // would be maddening to use.
+    // Alt-click names the thing under the cursor instead of painting: which of the ten thousand
+    // scattered items that is, and its asset armed on the brush. Sculpting tools all put the
+    // eyedropper on alt, and alt did nothing here before, so nothing a hand already knows moved.
+    // It is also the only way to see that instancing kept picking honest — an InstancedMesh is
+    // ONE object, and without `ScatterBatch.index` every tree in a forest has the same name.
+    if (mode === "terrain" && terrain.current && e.altKey) {
+      const hit = w.terrainScatterHit(n);
+      if (hit) {
+        pickScatter(hit.item.asset);
+        const named = paletteRef.current.find((p) => p.id === hit.item.asset);
+        setTerrainNote((named?.name || hit.item.asset) + " — item " + (hit.index + 1)
+          + " of " + (terrain.current.scatter?.length || 0));
+      } else {
+        setTerrainNote("nothing scattered under the cursor");
+      }
+      return;
+    }
+    if (mode === "terrain" && terrain.current) {
+      const at = w.terrainHit(n);
+      tool.current.down(terrain.current, at, e.clientX, e.nativeEvent.timeStamp || performance.now(), { shift: e.shiftKey });
+      w.terrain?.setCursor(at, tool.current.brush.radius, tool.current.brush.falloff);
+      box.current = { dragging: true, mode: "terrain", x0: n.px, y0: n.py, x1: n.px, y1: n.py, moved: false, shift: e.shiftKey };
+      setTerrainNote(tool.current.blocked());
+      return;
+    }
 
     const axis = w.gizmo.hover(n, w.camera);
     if (axis) {
       w.beginDrag();
       w.gizmo.begin(n, w.camera, { w: r.width, h: r.height });
-      box.current.mode = "gizmo";
+      // Where the press began, so a press that never moves can be told apart from a drag.
+      box.current = { dragging: false, mode: "gizmo", x0: n.px, y0: n.py, x1: n.px, y1: n.py, moved: false, shift: e.shiftKey };
       return;
     }
     box.current = { dragging: true, mode: "click", x0: n.px, y0: n.py, x1: n.px, y1: n.py, moved: false, shift: e.shiftKey };
@@ -704,8 +1254,36 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
     const r = el.getBoundingClientRect();
     const b = box.current;
 
+    if (b.mode === "fly") {
+      const locked = document.pointerLockElement === el;
+      const dx = locked ? e.movementX : e.clientX - flyLast.current.x;
+      const dy = locked ? e.movementY : e.clientY - flyLast.current.y;
+      flyLast.current = { x: e.clientX, y: e.clientY };
+      w.flyLook(dx, dy);
+      return;
+    }
+
+    // The ring follows the cursor whether or not the button is down: seeing the size of the
+    // brush BEFORE it takes anything is the whole reason a ring is drawn at all.
+    if (mode === "terrain" && (b.mode === "terrain" || !b.dragging)) {
+      const at = w.terrainHit(n);
+      if (b.mode === "terrain") {
+        const kind = tool.current.brush.kind;
+        const rect = tool.current.move(terrain.current, at, e.clientX,
+                                       e.nativeEvent.timeStamp || performance.now(), { shift: b.shift });
+        if (rect) w.terrain?.update(rect);
+        if (kind === "scatter" || kind === "erase") w.terrain?.syncScatter();
+        setReadout(brushReadout(tool.current.brush, tool.current.doing));
+      }
+      if (tool.current.doing !== "strength") {
+        w.terrain?.setCursor(at, tool.current.brush.radius, tool.current.brush.falloff);
+      }
+      return;
+    }
+
     if (b.mode === "nav") { w.nav.move(e.nativeEvent, r.height); return; }
     if (b.mode === "gizmo" || (w.gizmo.dragging && w.gizmo.isModal)) {
+      if (b.mode === "gizmo" && !b.moved && Math.hypot(n.px - b.x0, n.py - b.y0) > 3) b.moved = true;
       const d = w.gizmo.drag(n, w.camera, { w: r.width, h: r.height }, { snap: e.ctrlKey, fine: e.shiftKey });
       setReadout(d?.text || "");
       return;
@@ -726,20 +1304,59 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
     try { el.releasePointerCapture(e.pointerId); } catch { /* never held */ }
     const b = box.current;
 
+    if (b.mode === "fly") {
+      w.flyEnd();
+      try { if (document.pointerLockElement) document.exitPointerLock(); } catch { /* never locked */ }
+      box.current.mode = "";
+      return;
+    }
     if (b.mode === "nav") { w.nav.up(); box.current.mode = ""; return; }
-    if (b.mode === "gizmo") { w.gizmo.end(true); setReadout(""); box.current.mode = ""; return; }
+    if (b.mode === "terrain") {
+      if (tool.current.up(terrain.current)) { setTerrainDirty(true); scheduleReport(); tbump(); }
+      w.terrain?.syncScatter();
+      setReadout("");
+      box.current = { ...b, dragging: false, mode: "", moved: false };
+      return;
+    }
+    if (b.mode === "gizmo") {
+      // A PRESS ON THE HANDLES THAT WENT NOWHERE IS A CLICK ON WHAT IS UNDER THEM. The handles sit
+      // on the middle of the selection, so on anything small they cover it: the second click on a
+      // sign letter — the one that should take the whole sign — landed on the move handle, moved
+      // nothing, and wrote a no-op edit. Now it is let go, and the click goes through.
+      if (!b.moved && !w.gizmo.isModal) {
+        w.gizmo.end(false);
+        setReadout("");
+        box.current = { ...b, dragging: false, mode: "", moved: false };
+        if (mode === "object") {
+          const keys = w.pickMany(ndcOf(e), b.shift);
+          if (keys.length) w.select(keys, b.shift);
+        }
+        return;
+      }
+      w.gizmo.end(true); setReadout(""); box.current.mode = ""; return;
+    }
     if (b.mode === "box") {
-      w.boxSelect({ x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 }, b.shift);
+      if (mode === "edit") w.boxSelectElems({ x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 }, b.shift);
+      else w.boxSelect({ x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 }, b.shift);
       setRect(null);
       setParts(w.parts());
+      bump();
     } else if (b.mode === "click") {
       const n = ndcOf(e);
-      if (mode === "pose") {
+      if (mode === "edit") {
+        // Pixels, not normalised coordinates: a corner is a dot a few pixels across, and "the one
+        // nearest the cursor" is the only rule that feels the same at every zoom.
+        const hit = w.pickElem(n.px, n.py);
+        if (hit.length) w.selectElems(hit, b.shift);
+        else if (!b.shift) w.selectElems([], false);
+        bump();
+      } else if (mode === "pose") {
         w.selectBone(w.pickBone(n), b.shift);
         bump();
       } else {
-        const key = w.pick(n);
-        if (key) w.select([key], b.shift);
+        // One click can mean several keys: every piece of a group, moved together.
+        const keys = w.pickMany(n, b.shift);
+        if (keys.length) w.select(keys, b.shift);
         else if (!b.shift) w.deselectAll();
       }
     }
@@ -752,12 +1369,16 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
   const onWheel = (e: React.WheelEvent) => {
     const w = world.current;
     if (!w) return;
+    // Flying, the wheel sets the speed (Unity's rule), whatever else is held.
+    if (w.nav.flying) { w.zoomAt(ndcOf(e), e.deltaY); return; }
     const h = canvasBox.current?.getBoundingClientRect().height || 600;
     if (e.shiftKey) w.nav.pan(0, e.deltaY * 0.6, h);
     else if (e.altKey) w.nav.pan(e.deltaY * 0.6, 0, h);
     else {
       if (e.deltaX) w.nav.pan(-e.deltaX * 0.6, 0, h);
-      if (e.deltaY) w.nav.zoom(e.deltaY);
+      // Toward the point under the cursor, so the wheel reaches the thing you point at instead of
+      // flying past it toward the middle of the level (navmath.zoomToward; a setting).
+      if (e.deltaY) w.zoomAt(ndcOf(e), e.deltaY);
     }
   };
 
@@ -766,9 +1387,15 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
     const w = world.current;
     if (!w) return;
     const tag = (e.target as HTMLElement)?.tagName;
-    if (tag === "INPUT" || tag === "TEXTAREA") return;
+    // A dropdown takes letters too (type "h" to jump to "house"): they must not also hide the
+    // selection or start a scale in the viewport behind it.
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
     const k = e.key;
     const stop = () => { e.preventDefault(); e.stopPropagation(); };
+
+    // Flying: W A S D, Q E and Shift move the camera while the right button is held, and only
+    // then — let go, and every Blender key on those letters works again.
+    if (w.nav.flying && w.nav.flyKey(e.code, true)) return stop();
 
     // A live modal transform swallows almost everything: that is the point of a modal.
     if (w.gizmo.dragging) {
@@ -784,6 +1411,34 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
       return;
     }
 
+    // TERRAIN'S KEYS COME FIRST, because several of them are letters the object modes have
+    // already spent — R, S and X. In this mode those three do nothing anyway: two of them
+    // transform a selection and one deletes it, and Terrain mode never has one.
+    if (mode === "terrain") {
+      const wantRedo = e.shiftKey || k === "y" || k === "Y";
+      if ((k === "z" || k === "Z" || k === "y" || k === "Y") && (e.ctrlKey || e.metaKey)) {
+        terrainStep(wantRedo);
+        return stop();
+      }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        const did = tool.current.key(k);
+        if (did) {
+          if (did === "radius") {
+            w.terrain?.setCursor(tool.current.cursor, tool.current.brush.radius, tool.current.brush.falloff);
+          }
+          setTerrainNote(tool.current.blocked());
+          tbump();
+          return stop();
+        }
+      }
+    }
+    // Terrain mode, on and off. Blender puts sculpt on a mode key for the same reason: a mode you
+    // can only reach with the mouse is one you use less than you should.
+    if (P.terrain && (k === "t" || k === "T") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      setMode((m) => (m === "terrain" ? "object" : "terrain"));
+      return stop();
+    }
+
     // Blender's modal transform: press the key, then move the mouse.
     const modal = (m: GizmoMode, axis: Axis) => {
       if (mode === "pose" ? !w.activeBone : !w.selection.size) return;
@@ -795,12 +1450,23 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
       w.gizmo.begin(lastNdc.current, w.camera, { w: r.width, h: r.height }, axis);
       stop();
     };
+    // The tool keys Unity and Godot share: Q select, W move, E rotate — and R scale when the
+    // mouse is laid out like Unity's. Otherwise R stays Blender's modal rotate.
+    if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (k === "q" || k === "Q") { pickTool("select"); return stop(); }
+      if (k === "w" || k === "W") { pickTool("move"); return stop(); }
+      if (k === "e" || k === "E") { pickTool("rotate"); return stop(); }
+      if ((k === "r" || k === "R") && w.nav.scheme === "unity") { pickTool("scale"); return stop(); }
+    }
     if (k === "g" || k === "G") return modal("move", "view");
     if (k === "r" || k === "R") return modal("rotate", "view");
     if (k === "s" || k === "S") return modal("scale", "all");
 
-    if (k === "Home") { w.frameAll(); return stop(); }
+    if (k === "Home") { w.frameAll(); noteFramed(); return stop(); }
+    // F frames the selection: Unity's and Godot's key, beside Blender's numpad period.
+    if ((k === "f" || k === "F") && !e.ctrlKey && !e.metaKey && !e.altKey) { w.frameSelected(); return stop(); }
     if (k === "Delete" || k === "x" || k === "X") { deleteSelected(); return stop(); }
+    if (k === "PageDown") { dropSelected(); return stop(); }
     if (e.shiftKey && (k === "d" || k === "D")) { duplicateSelected(); return stop(); }
     if (e.shiftKey && (k === "a" || k === "A")) { setPaletteOpen((v) => !v); return stop(); }
     if (k === "." && e.code === "NumpadDecimal") { w.frameSelected(); return stop(); }
@@ -817,8 +1483,15 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
     if (e.code === "NumpadAdd") { w.nav.zoom(-120); return stop(); }
     if (e.code === "NumpadSubtract") { w.nav.zoom(120); return stop(); }
 
-    if ((k === "a" || k === "A") && e.altKey) { w.deselectAll(); return stop(); }
-    if (k === "a" || k === "A") { w.selectAll(); setParts(w.parts()); return stop(); }
+    if ((k === "a" || k === "A") && e.altKey) {
+      if (mode === "edit") { w.selectElems([], false); bump(); } else w.deselectAll();
+      return stop();
+    }
+    if (k === "a" || k === "A") {
+      // Blender's A toggles: everything, then nothing. Same key, one level down.
+      if (mode === "edit") { w.selectAllElems(); bump(); } else { w.selectAll(); setParts(w.parts()); }
+      return stop();
+    }
     if ((k === "h" || k === "H") && e.altKey) {
       push((ed) => {
         const parts = { ...ed.parts };
@@ -839,15 +1512,24 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
       setParts(w.parts());
       return stop();
     }
+    // Ctrl+Z BEFORE plain Z. It used to be tested after, so the shading cycle swallowed it and
+    // the only undo in the editor was the button in the corner.
+    if ((k === "z" || k === "Z") && (e.ctrlKey || e.metaKey)) { stepBack(); return stop(); }
     if ((k === "z" || k === "Z") && e.shiftKey) { setOverlays((o) => ({ ...o, wireframe: !o.wireframe })); return stop(); }
     if (k === "z" || k === "Z") {
       setShading((s) => (s === "solid" ? "material" : s === "material" ? "rendered" : s === "rendered" ? "wire" : "solid"));
       return stop();
     }
-    if ((k === "z" || k === "Z") && (e.ctrlKey || e.metaKey)) { stepBack(); return stop(); }
     if (k === "i" || k === "I") { insertKeyHere(); return stop(); }
     if (k === " ") { setPlaying((p) => !p); return stop(); }
     if (k === "Tab" && e.ctrlKey) { setMode((m) => (m === "object" ? "pose" : "object")); return stop(); }
+    // Blender's Tab. Plain, because this is the mode a modeller is in and out of constantly.
+    if (k === "Tab") { setMode((m) => (m === "object" ? "edit" : "object")); return stop(); }
+    if (mode === "edit" && (k === "1" || k === "2" || k === "3")) {
+      const kind = (k === "1" ? "vert" : k === "2" ? "edge" : "face") as ElemKind;
+      setElem(kind); w.setElem(kind); bump();
+      return stop();
+    }
     if (k === "Escape") { w.deselectAll(); return stop(); }
   };
 
@@ -863,18 +1545,213 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
     return () => el.removeEventListener("pointermove", track);
   }, []);
 
-  // ---- actions -------------------------------------------------------------------------
-  const setParam = (key: string, v: ParamValue) => {
-    const spec = specs.find((s) => s.key === key);
-    setEdits((e) => {
-      const params = { ...e.params };
-      if (spec && String(spec.value) === String(v)) delete params[key];
-      else params[key] = v;
-      return { ...e, params };
-    });
+  // A flying key let go. Leaving the window mid-flight lands the camera: the key-up for a held W
+  // would never arrive, and the view would fly on by itself.
+  const onKeyUp = (e: React.KeyboardEvent) => {
+    const w = world.current;
+    if (w?.nav.flying && w.nav.flyKey(e.code, false)) e.preventDefault();
   };
-  const commitParam = () => { push((e) => e); };
-  const resetParam = (key: string) => push((e) => { const p = { ...e.params }; delete p[key]; return { ...e, params: p }; });
+  useEffect(() => {
+    const land = () => {
+      const w = world.current;
+      if (!w?.nav.flying) return;
+      w.flyEnd();
+      if (box.current.mode === "fly") box.current.mode = "";
+      try { if (document.pointerLockElement) document.exitPointerLock(); } catch { /* never locked */ }
+    };
+    // A lock the browser grants after a quick right-click has already let go would hide the cursor
+    // with no flight to end it: give it straight back.
+    const lockChanged = () => {
+      if (document.pointerLockElement && box.current.mode !== "fly") {
+        try { document.exitPointerLock(); } catch { /* already gone */ }
+      }
+    };
+    window.addEventListener("blur", land);
+    document.addEventListener("pointerlockchange", lockChanged);
+    return () => {
+      window.removeEventListener("blur", land);
+      document.removeEventListener("pointerlockchange", lockChanged);
+    };
+  }, []);
+
+  // ---- actions -------------------------------------------------------------------------
+  // One GESTURE is one step of undo: the document as it was when a slider, a handle or a colour
+  // picker was first touched is kept, and pushed when it is let go. This used to push the state
+  // AFTER the change, so the first Ctrl+Z after moving a slider took back nothing at all.
+  // A value equal to the file's own is dropped rather than stored (presets.ts `withParams`), the
+  // rule this always followed — now with colours compared regardless of case.
+  const setParam = (key: string, v: ParamValue) => {
+    if (!gesture.current) gesture.current = JSON.parse(JSON.stringify(editsRef.current));
+    setEdits((e) => ({ ...e, params: withParams(e.params, specsRef.current, { [key]: v }) }));
+  };
+  const commitParam = () => {
+    const before = gesture.current;
+    gesture.current = null;
+    if (!before) return;
+    undo.current.push(before);
+    if (undo.current.length > Math.max(1, prefsRef.current.undo_max || UNDO_MAX)) undo.current.shift();
+    bump();
+    // A handle drag held still at its end has no rebuild after it to look again: this does.
+    window.setTimeout(() => keepInViewRef.current(), 250);
+  };
+  const resetParam = (key: string) => {
+    gesture.current = null;
+    push((e) => { const p = { ...e.params }; delete p[key]; return { ...e, params: p }; });
+  };
+  /** Every parameter back to the file's value, as ONE step of undo. */
+  const resetAllParams = () => {
+    gesture.current = null;
+    push((e) => ({ ...e, params: {} }));
+  };
+  /** A preset is one click and one step of undo. Only what the asset can take is applied; the
+   *  values it does not name stay as they are (presets.ts `presetEntries` says why). */
+  const applyPresetNow = (p: PresetSpec) => {
+    gesture.current = null;
+    if (!presetChanges(p, specs, values).length) return;
+    const { values: patch } = presetEntries(p, specs);
+    push((e) => ({ ...e, params: withParams(e.params, specs, patch) }));
+  };
+  /** DAY / NIGHT. The studio's lighting always; the asset's own `night` setting too, when it has
+   *  one, so a building can light its windows when the sun goes down. */
+  const chooseLook = (l: StudioLook) => {
+    setLook(l);
+    if (nightParam && !!values[NIGHT_PARAM] !== (l === "night")) { setParam(NIGHT_PARAM, l === "night"); commitParam(); }
+  };
+  const setParamRef = useRef(setParam);
+  setParamRef.current = setParam;
+  const commitParamRef = useRef(commitParam);
+  commitParamRef.current = commitParam;
+  /** What a drag handle reads and writes: the same values the sliders write, so the same 70 ms
+   *  debounced rebuild runs, and the same commit, so a drag is one step of undo. */
+  const handleCb = useMemo<ParamHandleCallbacks>(() => ({
+    get: (key: string) => Number(valuesRef.current[key]),
+    set: (key: string, v: number) => setParamRef.current(key, v),
+    commit: () => commitParamRef.current(),
+  }), []);
+
+  /**
+   * KEEP A GROWING MODEL IN VIEW — a configurator's only. The camera deliberately does not follow
+   * a parameter change (a slider must not throw away a view), so a building given two more floors
+   * grew straight out of the top of the viewport, the floors handle with it. When the model has
+   * left the safe part of the frame (configModel `leavesFrame`), it is framed again — but only while
+   * the camera is still exactly where the editor last framed it: a view the person chose is never
+   * taken away from them. And never under a handle that is being dragged, whose drag is measured
+   * through this camera; the gesture's end looks again.
+   */
+  const configurableRef = useRef(configurable);
+  configurableRef.current = configurable;
+  const keepInView = () => {
+    const w = world.current;
+    if (!w || !configurableRef.current || modeRef.current !== "object") return;
+    if (!framedCam.current || framedCam.current !== camSig(w)) return;
+    try { if (w.paramHandleInfo().some((h) => h.dragging)) return; } catch { /* no handle layer */ }
+    const T = w.T;
+    const box = new T.Box3().setFromObject(w.subject);
+    if (box.isEmpty()) return;
+    const cam = w.camera;
+    cam.updateMatrixWorld(true);
+    const ndc: Array<[number, number, number]> = [];
+    for (const x of [box.min.x, box.max.x]) for (const y of [box.min.y, box.max.y]) for (const z of [box.min.z, box.max.z]) {
+      const v = new T.Vector3(x, y, z).project(cam);
+      ndc.push([v.x, v.y, v.z]);
+    }
+    if (!leavesFrame(ndc)) return;
+    w.frameAll();
+    noteFramed();
+    bump();
+  };
+  const keepInViewRef = useRef(keepInView);
+  keepInViewRef.current = keepInView;
+
+  // A new asset opens on its options, in daylight.
+  useEffect(() => { setSideTab("options"); setLook("day"); }, [source?.path, source?.code]);
+  // The terrain tools live in the Scene tab: entering Terrain mode shows them.
+  useEffect(() => { if (mode === "terrain") setSideTab("scene"); }, [mode]);
+  // DAY / NIGHT onto the world — and onto every NEW world, which is born in daylight.
+  useEffect(() => {
+    const w = world.current;
+    if (w) applyStudioLook(w.scene, lookNow, studioRef.current);
+  }, [lookNow, phase]);
+  // The arrows, when they are on, the asset has any, it built, and a click means "select": in
+  // edit, pose and terrain modes a click already means something else.
+  useEffect(() => {
+    const w = world.current;
+    if (!w) return;
+    const on = handlesOn && handleSpecs.length > 0 && phase === "ready" && mode === "object";
+    try { w.setParamHandles(on ? handleSpecs : null, on ? handleCb : undefined); }
+    catch (e) { console.warn("[configurator] setParamHandles failed", e); }
+  }, [handlesOn, handleSpecs, phase, mode, handleCb]);
+  // A thumbnail module belongs to the source it was imported from.
+  useEffect(() => () => {
+    for (const m of thumbModules.current.values()) { try { m.dispose(); } catch { /* already gone */ } }
+    thumbModules.current.clear();
+  }, [source?.path, source?.code]);
+
+  /** One preset's object, for its thumbnail: built by the asset's own function with the viewport's
+   *  own THREE, into a holder of its own — the live viewport is never touched. A preset that moves
+   *  a DETECTED constant needs the module imported with that constant written in, exactly as
+   *  `rebuild` does; those modules are kept, a few at a time, for the next thumbnail. */
+  const buildThumb = useCallback(async (vals: Record<string, ParamValue>): Promise<any> => {
+    const w = world.current, src = srcRef.current;
+    if (!w || !src || !fileAsset.current) throw new Error("the asset is not open");
+    const sp = specsRef.current;
+    const sig = spanSig(sp, vals);
+    let asset: FileAsset = fileAsset.current;
+    if (sig !== importedSig.current) {
+      let m = thumbModules.current.get(sig);
+      if (!m) {
+        m = await loadFileAsset(applyParams(src.code, vals, sp).source, engineUrl.current, relResolver(src));
+        thumbModules.current.set(sig, m);
+        while (thumbModules.current.size > 4) {
+          const oldest = thumbModules.current.keys().next().value as string;
+          thumbModules.current.get(oldest)?.dispose();
+          thumbModules.current.delete(oldest);
+        }
+      }
+      asset = m;
+    }
+    const T = w.T;
+    const holder = new T.Group();
+    holder.name = "preset-thumbnail";
+    const add = (thing: any) => {
+      for (const t of Array.isArray(thing) ? thing : [thing]) if (t?.isObject3D && t !== holder) holder.add(t);
+      return thing;
+    };
+    // The run context every build gets, with everything that would reach the live scene replaced.
+    const ctx = { ...w.ctx(vals), root: holder, scene: new T.Scene(), camera: new T.PerspectiveCamera(),
+      add, clear: () => holder.clear(), forge: undefined, params: vals };
+    const out = await asset.build(T, vals, ctx);
+    for (const o of Array.isArray(out) ? out : [out]) if (o?.isObject3D && o !== holder && !o.parent) holder.add(o);
+    return holder;
+  }, []);
+
+  const thumbJobs = useMemo(() => presets.map((p) => ({ name: p.name, values: presetBuildValues(p, specs) })), [presets, specs]);
+  // Hashed once per source, not once per render: the editor renders on every orbit.
+  const thumbSig = useMemo(() => (source?.kind === "file" && source.path ? source.path + ":" + hashString(source.code || "") : ""),
+    [source?.kind, source?.path, source?.code]);
+  const thumbsOff = !presets.length ? ""
+    : source?.kind !== "file" ? "No thumbnails: this asset was not opened from its own file."
+    : pcStudio.current ? "No thumbnails for a PlayCanvas asset: the viewport can only photograph three.js." : "";
+  const thumbs = usePresetThumbs({
+    enabled: presets.length > 0 && !!thumbSig && !thumbsOff,
+    sig: thumbSig,
+    jobs: thumbJobs,
+    build: buildThumb,
+    shoot: (obj) => {
+      const w = world.current;
+      if (!w) throw new Error("the viewport is gone");
+      return shootThumb(w.T, w.ctx({}).renderer, obj, { env: studioEnv.current, redraw: () => w.renderSafe() });
+    },
+    release: (obj) => releaseThumb(obj, liveResources(world.current?.subject)),
+    // Never while the viewport is busy: a rebuild in flight, a value moved in the last beat, or
+    // anything being dragged. The thumbnails are the least urgent thing on the page.
+    busy: () => {
+      const w = world.current;
+      const ph = phaseRef.current;
+      return rebuilding.current > 0 || (ph !== "ready" && ph !== "error") || performance.now() - lastValuesAt.current < 700
+        || !!w?.gizmo.dragging || !!w?.nav.dragging || !!w?.nav.flying || box.current.dragging;
+    },
+  });
 
   const addBone = () => {
     const w = world.current;
@@ -1068,35 +1945,113 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
       // compression already taken out, and the loader comes back bound to this three. Neither
       // needs anything of the game, which is the point — a Draco model in a PlayCanvas project
       // used to be unopenable here, and it is a file like any other.
-      return await w.loadGLB(api.engineModelUrl(source?.project || "", ref.url));
+      const obj = await w.loadGLB(api.engineModelUrl(source?.project || "", ref.url));
+      // NOTHING TO SEE IS AN ANSWER, NOT A PLACEMENT. A clip file loads as bones and nothing
+      // else; placed, it was an empty group that the note called "placed".
+      let drawn = 0;
+      obj?.traverse?.((c: any) => { if (c.isMesh || c.isPoints || c.isLine || c.isSprite) drawn++; });
+      if (obj && !drawn) throw new Error("that file holds no mesh (an animation clip, or an empty scene) — place the model it belongs to");
+      if (!obj) return obj;
+      // THE GAME'S VERSION, WHEN THE MIRROR HAS ONE: a copy of the one the game draws, or the file
+      // painted like the rest of its folder — not a grey figure of every variant at its own size.
+      const live = source?.kind === "live" && liveInfo.current.engine === "playcanvas";
+      const d = dressForGame(w.T, live ? w.keyRoot() : null, ref.url, obj, ref.nodes || [], ref.parts || []);
+      if (d.note) d.object.userData.studioDressNote = d.note;
+      return d.object;
     }
     return null;
   }, [projUrl]);
 
   resolveRefRef.current = resolveRef;
 
+  // ---- placing INTO a running game ------------------------------------------------------
+  //
+  // In a PlayCanvas game the Studio is editing live, a placement goes into the game as well as the
+  // mirror: the model the editor already loaded is sent as arrays (threeToPcPlace) through a file,
+  // and the game builds it with its own classes (pcPlace). The same id replaces an earlier copy,
+  // so sending one again is harmless — which is what keeps the game in step after a refresh.
+  const livePlace = useCallback(async (id: string): Promise<string> => {
+    const w = world.current;
+    if (!w || source?.kind !== "live" || liveInfo.current.engine !== "playcanvas") return "";
+    const obj = w.placedObject(id);
+    if (!obj) return "not in the editor";
+    const root = source.project.replace(/\\/g, "/").replace(/\/+$/, "");
+    const path = root + "/.studio/place-" + id + "-" + Date.now().toString(36) + ".json";
+    try {
+      const spec = threeToPcPlace(w.T, obj, { id, name: obj.name || id });
+      try { await api.wsMkdir(root + "/.studio"); } catch { /* there already */ }
+      await api.wsWrite(path, JSON.stringify(spec));
+      const url = window.location.origin + api.wsRaw(path);
+      const js = "(async () => { const m = await import(" + JSON.stringify(window.location.origin + "/forge-ops.js") + " + '?v=' + Date.now());"
+        + " const app = " + PC_APP_JS(liveInfo.current.at) + "; if (!app) return { ok: false, error: 'no PlayCanvas app' };"
+        + " const spec = await (await fetch(" + JSON.stringify(url) + ")).json(); return await m.pcPlace(app, spec); })()";
+      const r = await api.liveEval(source.project, js);
+      const v = r?.value;
+      if (!r?.ok || !v?.ok) return (r?.error || v?.error || "no answer from the game");
+      return "";
+    } catch (e: any) {
+      return String(e?.message || e).slice(0, 160);
+    } finally {
+      api.wsDelete(path).catch(() => { /* a leftover file, nothing worse */ });
+    }
+  }, [source]);
+
+  const liveUnplace = useCallback((ids: string[]) => {
+    if (!ids.length || source?.kind !== "live" || liveInfo.current.engine !== "playcanvas") return;
+    const js = "(async () => { const m = await import(" + JSON.stringify(window.location.origin + "/forge-ops.js") + " + '?v=' + Date.now());"
+      + " const app = " + PC_APP_JS(liveInfo.current.at) + "; if (!app) return 0;"
+      + " let n = 0; for (const id of " + JSON.stringify(ids) + ") n += m.pcUnplace(app, id); return n; })()";
+    api.liveEval(source.project, js).catch(() => { /* the game tab went away; the sidecar is right */ });
+  }, [source]);
+
+  /** Every placement in the document, into the game. After a refresh the game may have lost them
+   *  (a reloaded tab) or still hold them; either way it ends with exactly one of each. */
+  const liveSyncPlaced = useCallback(async (placed: PlacedItem[] | undefined) => {
+    if (!placed?.length || source?.kind !== "live" || liveInfo.current.engine !== "playcanvas") return;
+    let failed = "";
+    for (const it of placed) { const err = await livePlace(it.id); if (err && !failed) failed = it.name + ": " + err; }
+    if (failed) setLiveNote("a placed model did not reach the game — " + failed);
+  }, [source, livePlace]);
+  const liveSyncRef = useRef(liveSyncPlaced);
+  liveSyncRef.current = liveSyncPlaced;
+
   const placeRef = useCallback(async (ref: PlacedRef, name: string) => {
     const w = world.current;
     if (!w) return;
     const id = "p" + Math.random().toString(36).slice(2, 9);
-    const item: PlacedItem = { id, name, ref, pos: w.dropPoint(), rot: [0, 0, 0], scale: [1, 1, 1] };
+    // A name of its own. It is the key the game finds the placement by, so two of one model must
+    // not share one — "Labubu_idle", then "Labubu_idle 2".
+    const taken = new Set(w.parts().map((p) => p.name));
+    let unique = name, n = 2;
+    while (taken.has(unique)) unique = name + " " + n++;
+    const item: PlacedItem = { id, name: unique, ref, pos: w.dropPoint(), rot: [0, 0, 0], scale: [1, 1, 1] };
     const r = await w.applyPlacedDoc([item], resolveRef);
     if (!r.added) { setPlaceNote(r.errors[0] || "could not place that"); return; }
     setPlaceNote("");
     push((e) => ({ ...e, placed: [...(e.placed || []), item] }));
     setParts(w.parts());
     setStats(w.stats());
-  }, [resolveRef, push]);
+    const note: string = w.placedObject(id)?.userData?.studioDressNote || "";
+    const how = note ? note[0].toUpperCase() + note.slice(1) + "." : "";
+    if (source?.kind === "live" && liveInfo.current.engine === "playcanvas") {
+      const err = await livePlace(id);
+      setPlaceNote(err ? "placed here, but the game did not take it: " + err
+        : "placed — in the editor and in the running game." + (how ? " " + how : ""));
+    } else if (how) setPlaceNote("placed. " + how);
+  }, [resolveRef, push, source, livePlace]);
 
   /** Delete means delete for something the editor put there, and HIDE for something the game's
    *  own code built — because the code will build it again next run, and a sidecar that claimed
    *  otherwise would be lying to you every reload. */
   const deleteSelected = useCallback(() => {
     const w = world.current;
-    if (!w || !selection.length) return;
+    // The viewport's own selection, not the copy React last rendered: a key pressed in the same
+    // tick as the click that selected must delete what that click selected.
+    const sel: string[] = w ? [...w.selection] : [];
+    if (!w || !sel.length) return;
     const gone: string[] = [];
     const hid: string[] = [];
-    for (const k of selection) {
+    for (const k of sel) {
       const o = w.objectOf(k);
       const pid = o ? placedIdOf(o) : "";
       const r = w.removeKey(k);
@@ -1112,7 +2067,20 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
     setPlaceNote(hid.length ? `${hid.length} hidden — the game builds those, so they cannot be removed, only hidden`
                             : `${gone.length} removed`);
     setParts(w.parts());
-  }, [selection, push]);
+    liveUnplace(gone);
+  }, [push, liveUnplace]);
+
+  /** Godot's "Snap Object to Floor": each selected object down onto the surface under it. The
+   *  answer shows in the readout chip for two seconds, unless a drag has taken the chip since. */
+  const dropSelected = useCallback(() => {
+    const w = world.current;
+    if (!w || !selection.length) return;
+    const n = w.dropToFloor();
+    const note = n ? (n === 1 ? "put down on the ground" : n + " put down on the ground") : "nothing under it to stand on";
+    setReadout(note);
+    window.setTimeout(() => { if (readoutRef.current === note) setReadout(""); }, 2000);
+    if (n) setParts(w.parts());
+  }, [selection, setReadout]);
 
   const duplicateSelected = useCallback(() => {
     const w = world.current;
@@ -1137,7 +2105,8 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
     setPlaceNote("");
     setParts(w.parts());
     setStats(w.stats());
-  }, [active, edits.placed, push]);
+    if (source?.kind === "live") void livePlace(item.id).then((err) => { if (err) setPlaceNote("copied here, but the game did not take it: " + err); });
+  }, [active, edits.placed, push, source, livePlace]);
 
   // ---- saving --------------------------------------------------------------------------
   const save = async () => {
@@ -1147,25 +2116,52 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
     try {
       const notes: string[] = [];
       // Parameters go back into the source as one changed number each; overrides go beside it.
+      let written: string[] = [];
       if (Object.keys(edits.params).length) {
         const file = await api.wsFile(source.path);
         const r = applyParams(file.text || "", edits.params, specs);
         if (r.changed.length) {
           await api.wsWrite(source.path, r.source);
+          written = r.changed;
           notes.push(r.changed.length + " parameter" + (r.changed.length === 1 ? "" : "s") + " written to the file");
         }
         if (r.skipped.length) {
           notes.push(r.skipped.length + " skipped — the file changed under the editor; reopen it");
         }
       }
-      const doc: Edits = { ...edits, asset: source.kind === "live" ? source.project : source.path, updated: Date.now() / 1000 };
-      const body = countEdits(doc) - Object.keys(doc.params).length > 0 || doc.clips.length
-        ? JSON.stringify(doc, null, 2) : "";
+      // WHAT THE SOURCE CANNOT TAKE STAYS IN THE SIDECAR. A DECLARED parameter — every setting in
+      // a manifest, so every preset and every choice — has no literal in the text to rewrite: it
+      // reaches the build as an argument, and the sidecar is its only home. This used to write the
+      // sidecar only for edits OTHER than parameters, so a preset applied and saved was silently
+      // gone on the next open. A parameter the file did take is left out: it is in the file now.
+      const kept: Record<string, ParamValue> = {};
+      for (const [k, v] of Object.entries(edits.params)) if (!written.includes(k)) kept[k] = v;
+      const assetId = source.kind === "live" ? source.project : source.path;
+      const doc: Edits = { ...edits, params: kept, asset: assetId, updated: Date.now() / 1000 };
+      const body = countEdits(doc) > 0 || doc.clips.length ? JSON.stringify(doc, null, 2) : "";
       if (body) {
         await api.wsWrite(sidecarPathOf(source), body);
+        sidecarOnDisk.current = true;
         notes.push(source.kind === "live"
           ? "saved as studio.edits.json at the game's root — it applies them with applyEdits(scene, edits) from forge-ops.js"
           : "edits saved beside the asset");
+      } else if (sidecarOnDisk.current) {
+        // Everything was put back. The sidecar is emptied, not left holding what "Reset all" took
+        // away — or the next open would bring it all back. (Emptied, never deleted: it is a file
+        // the person may keep in version control.)
+        await api.wsWrite(sidecarPathOf(source), JSON.stringify({ ...emptyEdits(assetId), updated: Date.now() / 1000 }, null, 2));
+        sidecarOnDisk.current = false;
+        notes.push("the edits beside the asset were cleared");
+      }
+      // The ground gets a file of its own beside the edits. See terrainTool for the two numbers
+      // that decided that: a 513-sample field base64s to 1.4 MB, and every undo push in this
+      // editor deep-copies the edit document with JSON.
+      const ground = terrain.current;
+      if (ground && terrainDirty) {
+        const body = packTerrain(terrainWrite(ground), usedPalette(ground.scatter, paletteRef.current));
+        await api.wsWrite(terrainSidecarPath(sidecarPathOf(source)), body);
+        setTerrainDirty(false);
+        notes.push("terrain saved beside the asset (" + Math.round(body.length / 1024) + " KB)");
       }
       setSaved(JSON.stringify(edits));
       setSaveNote(notes.join(" · ") || "nothing to write");
@@ -1183,11 +2179,7 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
   const activeBone = w?.activeBone || "";
   const extra = w && active ? w.extraOf(active) : null;
   const cameraKeys = w ? w.cameras() : [];
-  const camFrame = w?.cameraFrame() || null;
-  // Blender's corner text: what you are looking through, and how.
-  const viewLabel = camFrame
-    ? "Camera · " + camFrame.name
-    : (w?.nav.axisView ? VIEW_LABEL[w.nav.axisView] || w.nav.axisView : "User") + (w?.nav.ortho ? " orthographic" : " perspective");
+  const unityMouse = P.nav_scheme === "unity";
   const selSet = useMemo(() => new Set(selection), [selection]);
   const boneSel = w ? w.boneSelection : new Set<string>();
   const smallParts = parts.filter((p) => p.px > 0 && p.px < 24).length;
@@ -1198,20 +2190,22 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
     setGizmoMode(m);
   };
   const tools: Tool[] = [
-    { id: "select", icon: <MousePointer2 size={14} />, label: "Select — click a part, drag a box", key: "click",
+    { id: "select", icon: <MousePointer2 size={14} />, label: "Select — click a part, drag a box", key: "Q · click",
       active: !gizmoOn, onClick: () => pickTool("select") },
-    { id: "move", icon: <Move size={14} />, label: "Move", key: "G", active: gizmoOn && gizmoMode === "move", onClick: () => pickTool("move") },
-    { id: "rotate", icon: <RotateCw size={14} />, label: "Rotate", key: "R", active: gizmoOn && gizmoMode === "rotate", onClick: () => pickTool("rotate") },
-    { id: "scale", icon: <Scaling size={14} />, label: "Scale", key: "S", active: gizmoOn && gizmoMode === "scale", onClick: () => pickTool("scale") },
+    { id: "move", icon: <Move size={14} />, label: "Move", key: "W · G", active: gizmoOn && gizmoMode === "move", onClick: () => pickTool("move") },
+    { id: "rotate", icon: <RotateCw size={14} />, label: "Rotate", key: unityMouse ? "E" : "E · R", active: gizmoOn && gizmoMode === "rotate", onClick: () => pickTool("rotate") },
+    { id: "scale", icon: <Scaling size={14} />, label: "Scale", key: unityMouse ? "R · S" : "S", active: gizmoOn && gizmoMode === "scale", onClick: () => pickTool("scale") },
     { id: "add", icon: <Plus size={14} />, label: "Add — a shape, a light, or one of this project's own assets",
       key: "Shift+A", sep: true, active: paletteOpen, onClick: () => setPaletteOpen((v) => !v) },
     { id: "dup", icon: <CopyPlus size={14} />, label: "Duplicate the selection", key: "Shift+D",
       disabled: !active, onClick: duplicateSelected },
     { id: "del", icon: <Trash2 size={14} />, label: "Remove — or hide, when the game's code made it",
       key: "X", disabled: !selection.length, onClick: deleteSelected },
-    { id: "frameSel", icon: <Focus size={14} />, label: "Frame the selection", key: "numpad .", sep: true,
+    { id: "frameSel", icon: <Focus size={14} />, label: "Frame the selection", key: "F · numpad .", sep: true,
       disabled: !selection.length, onClick: () => w?.frameSelected() },
-    { id: "frameAll", icon: <Maximize2 size={14} />, label: "Frame everything", key: "Home", onClick: () => w?.frameAll() },
+    { id: "drop", icon: <ArrowDownToLine size={14} />, label: "Drop onto the ground — the selection comes down onto the surface under it",
+      key: "PgDn", disabled: !selection.length, onClick: dropSelected },
+    { id: "frameAll", icon: <Maximize2 size={14} />, label: "Frame everything", key: "Home", onClick: () => { w?.frameAll(); noteFramed(); } },
     { id: "xray", icon: overlays.xray ? <EyeOff size={14} /> : <Eye size={14} />, sep: true,
       label: "X-ray — see through the surface", active: overlays.xray,
       onClick: () => setOverlays((o) => ({ ...o, xray: !o.xray })) },
@@ -1231,6 +2225,9 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
       onClick: () => { setIkDepth(ikDepth > 0 ? 0 : 2); setGizmoMode("move"); setGizmoOn(true); } },
     { id: "key", icon: <Diamond size={14} />, label: "Insert a keyframe here", key: "I",
       disabled: !active && !activeBone, onClick: insertKeyHere },
+    ...(P.terrain ? [{ id: "terrain", icon: <Mountain size={14} />, sep: true,
+      label: "Terrain — sculpt and paint the ground", key: "T", active: mode === "terrain",
+      onClick: () => setMode(mode === "terrain" ? "object" : "terrain") }] : []),
   ];
 
   if (!source) {
@@ -1247,7 +2244,7 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
   }
 
   return (
-    <div ref={host} tabIndex={0} onKeyDown={onKeyDown}
+    <div ref={host} tabIndex={0} onKeyDown={onKeyDown} onKeyUp={onKeyUp}
       className="absolute inset-0 flex flex-col outline-none bg-bg">
       {/* ---------------------------------------------------------------- header */}
       <div className="h-9 shrink-0 flex items-center gap-1.5 px-2 border-b border-line bg-panel">
@@ -1255,7 +2252,39 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
           options={[
             { v: "object" as Mode, label: "Object", hint: "Move, rotate and scale the parts" },
             { v: "pose" as Mode, label: "Pose", hint: "Pose the armature (Ctrl+Tab)" },
+            { v: "edit" as Mode, label: "Edit", hint: "Move the mesh itself: vertices, edges and faces (Tab)" },
+            ...(P.terrain ? [{ v: "terrain" as Mode, label: "Terrain", hint: "Sculpt and paint the ground (T)" }] : []),
           ]} />
+
+        {/* THE ELEMENT, and what is chosen. Only in edit mode, because everywhere else it would
+            be a control for something that is not happening. The modifier stack is held off while
+            this is open, so the corners here are the ones the code made. */}
+        {mode === "edit" && (() => {
+          const c = world.current?.elemCounts() || { verts: 0, edges: 0, faces: 0, total: 0 };
+          return (
+            <>
+              <Choice value={elem} onChange={(k) => { setElem(k); world.current?.setElem(k); bump(); }}
+                options={[
+                  { v: "vert" as ElemKind, label: "Vertex", hint: "One corner  (1)" },
+                  { v: "edge" as ElemKind, label: "Edge", hint: "Both ends of an edge  (2)" },
+                  { v: "face" as ElemKind, label: "Face", hint: "All three corners of a face  (3)" },
+                ]} />
+              <span className="text-[10px] text-muted ml-1 tabular-nums" title={
+                "A corner, not a vertex: generated geometry duplicates its corners, and moving one "
+                + "of three coincident vertices would tear the surface open."}>
+                {c.verts} / {c.total} corners
+                {c.edges ? " \u00b7 " + c.edges + " edges" : ""}
+                {c.faces ? " \u00b7 " + c.faces + " faces" : ""}
+              </span>
+              {c.verts > 0 && (
+                <button className="chip" title={
+                  "Put these corners back where the code put them. Blender has no equivalent, "
+                  + "because in Blender there is nothing to go back to."}
+                  onClick={() => { world.current?.resetElems(); bump(); }}>Reset</button>
+              )}
+            </>
+          );
+        })()}
 
         <div className="flex items-center gap-0.5 ml-1">
           {([["move", Move], ["rotate", RotateCw], ["scale", Scaling]] as const).map(([m, Icon]) => (
@@ -1278,11 +2307,30 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
           <button onClick={resnap} title="Take the game's scene again. The game keeps running while you edit; this catches up with it."
             className="chip flex items-center gap-1"><RefreshCw size={11} /> refresh</button>
         )}
+        {source.kind === "live" && (
+          <button onClick={startGame} disabled={starting}
+            title={"Press play in the game, wait for it to load what it loads on the first run — rot-rush fetches its brainrot "
+              + "models only then — and take the scene again. It happens in the Studio's own copy of the game, not in your browser."}
+            className={cls("chip flex items-center gap-1", starting && "opacity-60")}>
+            {starting ? <Loader2 size={11} className="animate-spin" /> : <Play size={11} />} start game
+          </button>
+        )}
+        {source.kind === "live" && (w?.culled.shown || !showCulled) ? (
+          <button onClick={() => { const next = !showCulled; setShowCulled(next); world.current?.setShowCulled(next); setParts(world.current?.parts() || []); }}
+            title={showCulled
+              ? "Showing the whole level. The game switches off what is far from the player — "
+                + (w?.culled.shown || 0) + " parts here are off in the game right now. Click to see only what the game draws now."
+              : "Showing only what the game draws right now. Click to show the whole level, including the parts the game switched off because they are far away."}
+            className={cls("chip flex items-center gap-1", showCulled ? "text-brand border-brand/40 bg-brand/10" : "")}>
+            <MapIcon size={11} /> {showCulled ? "whole level" : "as the game shows it"}
+          </button>
+        ) : null}
         {liveNote && <span className="chip text-warn border-warn/40 max-w-[22rem] truncate" title={liveNote}>{liveNote}</span>}
 
         <div className="ml-auto flex items-center gap-1.5">
-          {readout && <span className="chip text-brand border-brand/40 bg-brand/10 font-mono">{readout}</span>}
-          {dirty && (
+          <Follow signal={readoutSig}>{() => readoutRef.current
+            && <span className="chip text-brand border-brand/40 bg-brand/10 font-mono">{readoutRef.current}</span>}</Follow>
+          {(dirty || terrainDirty) && (
             <button onClick={save} disabled={saving || !canWrite}
               title={canWrite ? "Write the parameters into the file and the edits beside it"
                 : "A recorded run has no file to write to. Open the source to save."}
@@ -1292,14 +2340,27 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
               save
             </button>
           )}
-          <button onClick={stepBack} disabled={!undo.current.length} title="Undo (Ctrl+Z)"
-            className={cls("chip", undo.current.length ? "" : "opacity-40")}><Undo2 size={11} /></button>
+          {/* In Terrain mode these drive the STROKE stack, which is a different history with a
+              different unit: one entry is one held brush stroke, not one edited field. */}
+          {mode === "terrain" ? (
+            <>
+              <button onClick={() => terrainStep(false)} disabled={!tool.current.history.depth}
+                title={tool.current.history.depth ? "Undo the " + tool.current.history.topLabel + " stroke  (Ctrl+Z)" : "Nothing to undo"}
+                className={cls("chip", tool.current.history.depth ? "" : "opacity-40")}><Undo2 size={11} /></button>
+              <button onClick={() => terrainStep(true)} disabled={!tool.current.history.redoDepth}
+                title="Redo  (Ctrl+Shift+Z)"
+                className={cls("chip", tool.current.history.redoDepth ? "" : "opacity-40")}><Redo2 size={11} /></button>
+            </>
+          ) : (
+            <button onClick={stepBack} disabled={!undo.current.length} title="Undo (Ctrl+Z)"
+              className={cls("chip", undo.current.length ? "" : "opacity-40")}><Undo2 size={11} /></button>
+          )}
           <button onClick={() => setSideOpen(!sideOpen)} title={sideOpen ? "Hide the side panel" : "Show the side panel"}
             className={cls("chip", sideOpen ? "" : "text-muted/60")}><PanelRight size={11} /></button>
 
           <Popover label="keys" icon={<CircleHelp size={11} />} width={360}>
             <div className="text-[10px] uppercase tracking-wide text-muted/70 px-1.5 pt-0.5 pb-1">How to move around</div>
-            {KEYMAP.map(([k, v]) => (
+            {keymapFor(unityMouse, P.zoom_to_cursor).map(([k, v]) => (
               <div key={k} className="grid grid-cols-[5.2rem_1fr] gap-2 px-1.5 py-[3px] text-[11px] leading-snug">
                 <span className="text-text">{k}</span>
                 <span className="text-muted">{v}</span>
@@ -1383,9 +2444,23 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
       {/* ---------------------------------------------------------------- body */}
       <div className="flex-1 min-h-0 flex">
         <div className="flex-1 min-w-0 flex flex-col">
+          {/* THE CONFIGURATOR BAR: five views, day or night, and the arrows on the model — a strip
+              above the viewport, so it can never cover the model (see ConfigBar). Only for an
+              asset that uses the configurator contract; every other asset keeps the viewport
+              exactly as it was. */}
+          {configurable && (
+            <Follow signal={navSig}>{() => (
+            <ConfigBar view={world.current?.nav.axisView || ""}
+              onView={(id) => { const ww = world.current; if (!ww) return; ww.setView(id); ww.frameAll(); noteFramed(); bump(); }}
+              look={lookNow} onLook={chooseLook} nightParam={nightParam}
+              handles={handlesOn} onHandles={setHandlesOn} declared={declaredHandles}
+              usable={[...new Set(handleSpecs.map((h) => specs.find((s) => s.key === h.param)?.label || h.param))]} />
+            )}</Follow>
+          )}
           <div className="flex-1 min-h-0 relative overflow-hidden">
             <div ref={canvasBox} className="absolute inset-0"
               onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
+              onPointerLeave={() => world.current?.terrain?.setCursor(null)}
               onPointerCancel={onPointerUp} onWheel={onWheel} onContextMenu={(e) => e.preventDefault()} />
 
             {/* The hidden PlayCanvas studio lives here when the asset is PlayCanvas: a real
@@ -1400,13 +2475,16 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
             )}
 
             {/* box select */}
-            {rect && (
-              <div className="absolute border border-brand/80 bg-brand/10 pointer-events-none"
-                style={{
-                  left: Math.min(rect.x0, rect.x1), top: Math.min(rect.y0, rect.y1),
-                  width: Math.abs(rect.x1 - rect.x0), height: Math.abs(rect.y1 - rect.y0),
-                }} />
-            )}
+            <Follow signal={rectSig}>{() => {
+              const rect = rectRef.current;
+              return rect && (
+                <div className="absolute border border-brand/80 bg-brand/10 pointer-events-none"
+                  style={{
+                    left: Math.min(rect.x0, rect.x1), top: Math.min(rect.y0, rect.y1),
+                    width: Math.abs(rect.x1 - rect.x0), height: Math.abs(rect.y1 - rect.y0),
+                  }} />
+              );
+            }}</Follow>
 
             {/* the pixel size of each part, where the forge would have measured it */}
             {overlays.sizes && parts.filter((p) => !p.at.behind && p.px > 0).map((p) => (
@@ -1417,31 +2495,47 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
               </div>
             ))}
 
-            {/* Blender's passepartout: the camera's frame, and everything outside it dimmed. */}
-            {camFrame && (
-              <div className="absolute pointer-events-none border border-white/45"
-                style={{ left: camFrame.x, top: camFrame.y, width: camFrame.w, height: camFrame.h, boxShadow: "0 0 0 4000px rgba(8,10,14,0.58)" }} />
-            )}
-            <div className={cls("absolute top-2 text-[11px] text-white/75 pointer-events-none select-none", toolsOpen ? "left-12" : "left-10")}
-              style={{ textShadow: "0 1px 2px rgba(0,0,0,.8)" }}>
-              {viewLabel}
-            </div>
+            {/* What follows the camera re-renders here, alone, once a frame while the view moves. */}
+            <Follow signal={navSig}>{() => {
+              const ww = world.current;
+              const camFrame = ww?.cameraFrame() || null;
+              return (<>
+                {/* Blender's passepartout: the camera's frame, and everything outside it dimmed. */}
+                {camFrame && (
+                  <div className="absolute pointer-events-none border border-white/45"
+                    style={{ left: camFrame.x, top: camFrame.y, width: camFrame.w, height: camFrame.h, boxShadow: "0 0 0 4000px rgba(8,10,14,0.58)" }} />
+                )}
+                <div className={cls("absolute top-2 text-[11px] text-white/75 pointer-events-none select-none", toolsOpen ? "left-12" : "left-10")}
+                  style={{ textShadow: "0 1px 2px rgba(0,0,0,.8)" }}>
+                  {viewLabelOf(ww, camFrame)}
+                </div>
 
-            <div className="absolute top-2 right-2">
-              <NavGizmo theta={w?.nav.theta ?? 0} phi={w?.nav.phi ?? 1} view={w?.nav.axisView || ""}
-                ortho={!!w?.nav.ortho} hasCamera={cameraKeys.length > 0} cameraOn={!!camFrame}
-                onOrbit={(dx, dy) => w?.nav.orbit(dx, dy)}
-                onPick={(n) => { w?.setView(n); bump(); }}
-                onZoom={(dy) => w?.nav.zoom(dy)}
-                onPan={(dx, dy) => w?.nav.pan(dx, dy, canvasBox.current?.getBoundingClientRect().height || 600)}
-                onCamera={() => { w?.lookThrough(); bump(); }}
-                onOrtho={() => { if (w) { w.nav.ortho = !w.nav.ortho; w.syncCamera(); bump(); } }} />
-            </div>
+                <div className="absolute top-2 right-2">
+                  <NavGizmo theta={ww?.nav.theta ?? 0} phi={ww?.nav.phi ?? 1} view={ww?.nav.axisView || ""}
+                    ortho={!!ww?.nav.ortho} hasCamera={cameraKeys.length > 0} cameraOn={!!camFrame}
+                    onOrbit={(dx, dy) => ww?.nav.orbit(dx, dy)}
+                    onPick={(n) => { ww?.setView(n); bump(); }}
+                    onZoom={(dy) => ww?.nav.zoom(dy)}
+                    onPan={(dx, dy) => ww?.nav.pan(dx, dy, canvasBox.current?.getBoundingClientRect().height || 600)}
+                    onCamera={() => { ww?.lookThrough(); bump(); }}
+                    onOrtho={() => { if (ww) { ww.nav.ortho = !ww.nav.ortho; ww.syncCamera(); navSig.emit(); } }} />
+                </div>
+              </>);
+            }}</Follow>
 
             {(phase === "engine" || phase === "build") && (
               <div className="absolute inset-0 flex items-center justify-center gap-2 text-muted text-xs bg-bg/70">
                 <Loader2 size={14} className="animate-spin" />
                 {phase === "engine" ? "loading the project's engine…" : "running the asset…"}
+              </div>
+            )}
+            {renderError && phase !== "error" && (
+              <div className="absolute left-0 right-0 top-0 z-10 flex items-start gap-2 px-3 py-2 bg-danger/90 text-white text-[11px]">
+                <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+                <div className="min-w-0">
+                  <div className="font-medium">The viewport stopped drawing. The outliner and the numbers are still true; the picture is not.</div>
+                  <pre className="whitespace-pre-wrap font-mono opacity-90 leading-relaxed">{renderError}</pre>
+                </div>
               </div>
             )}
             {phase === "error" && (
@@ -1484,6 +2578,23 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
         {/* ---------------------------------------------------------------- right */}
         {sideOpen && (
         <aside className="w-[19rem] shrink-0 border-l border-line bg-panel flex flex-col min-h-0">
+          {/* A configurator asset gets two tabs: its options, full height, and the scene as it
+              always was. Anything else has no tabs and the side panel it always had. */}
+          {configurable && (
+            <SideTabs tab={sideTab} onTab={setSideTab} options={optionSpecs.length} scene={parts.length} selected={selection.length} />
+          )}
+          {configurable && sideTab === "options" ? (
+            <div className="flex-1 min-h-0">
+              <ConfigPanel key={source.path || source.label} variant="tab"
+                title={typeof manifest?.name === "string" ? manifest.name : ""}
+                specs={optionSpecs} values={values} changed={dirtyParams}
+                onChange={setParam} onCommit={commitParam} onReset={resetParam} onResetAll={resetAllParams}
+                canSave={canWrite} note={canWrite ? "" : "Opened from a recorded run: parameter changes are live only."}
+                presets={presets} activePreset={activePreset} onPreset={applyPresetNow}
+                thumbs={thumbs} thumbsOff={thumbsOff}
+                handleAxes={handlesOn ? handleAxes : undefined} onUndo={stepBack} />
+            </div>
+          ) : (<>
           <div className="h-[42%] min-h-0 border-b border-line">
             <Outliner parts={parts} selection={selSet} active={active} filter={filter} onFilter={setFilter}
               onSelect={(k, add) => { w?.select([k], add); }}
@@ -1496,6 +2607,66 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
           </div>
 
           <div className="flex-1 min-h-0 overflow-y-auto">
+            {mode === "terrain" && (terrain.current ? (
+              <>
+                <Section title="Brush" defaultOpen right={<Mountain size={11} className="text-muted" />}>
+                  <TerrainBrushes brush={tool.current.brush} blocked={tool.current.blocked()} note={terrainNote}
+                    onChange={(patch) => {
+                      if (patch.kind) tool.current.setKind(patch.kind);
+                      Object.assign(tool.current.brush, patch);
+                      w?.terrain?.setCursor(tool.current.cursor, tool.current.brush.radius, tool.current.brush.falloff);
+                      tbump();
+                    }} />
+                </Section>
+                <Section title="Layers" defaultOpen right={<Layers size={11} className="text-muted" />}>
+                  <TerrainLayers layers={terrain.current.layers || []} active={layerIdx}
+                    onPick={pickLayer} onChange={changeLayer} />
+                </Section>
+                <Section title={"Scatter" + (palette.length ? " (" + palette.length + ")" : "")} defaultOpen={false}
+                  right={<Sprout size={11} className="text-muted" />}>
+                  <TerrainScatter palette={palette} active={tool.current.brush.asset || ""} rows={scatterRows}
+                    busy={scatterBusy} query={scatterQ} onQuery={setScatterQ} counts={scatterCounts}
+                    onAdd={(id) => {
+                      const row = scatterRows.find((r: any) => r.id === id);
+                      if (!row) return;
+                      const a = scatterAssetOf(row);
+                      setPalette((ps) => (ps.some((x) => x.id === a.id) ? ps : [...ps, a]));
+                      pickScatter(a.id);
+                    }}
+                    onPick={pickScatter}
+                    onDrop={(id) => {
+                      setPalette((ps) => ps.filter((x) => x.id !== id));
+                      protos.current.delete(id);
+                      if (tool.current.brush.asset === id) { delete tool.current.brush.asset; tbump(); }
+                    }} />
+                </Section>
+                <Section title="Ground" defaultOpen>
+                  <TerrainStats report={tReport} drawn={w?.terrain?.drawn} hidden={w?.terrain?.hidden}
+                    chunks={w?.terrain?.chunkStats() || null} instanced={!!w?.terrain?.instanced} />
+                </Section>
+                <Section title="Emit builder" defaultOpen right={<FileCode size={11} className="text-muted" />}>
+                  {canWrite ? (
+                    <TerrainEmit
+                      path={emitPath} name={builderName(emitPath)} engine={emitFor}
+                      engineWhy={emitEngine ? "chosen by hand — " + emitPick.why : emitPick.why}
+                      lod={emitLod} res={emitRes(terrain.current.spec.res, emitLod)}
+                      size={terrain.current.spec.size} scatter={terrain.current.scatter?.length || 0}
+                      running={emitPick.running} busy={emitBusy} note={emitNote} error={emitError}
+                      onPath={setEmitPath} onEngine={setEmitEngine} onLod={setEmitLod} onEmit={doEmit} />
+                  ) : (
+                    <div className="text-[11px] text-muted leading-snug">
+                      Opened from a recorded run, so there is nowhere beside it to write. Open the
+                      asset from the Library and the builder can be emitted next to it.
+                    </div>
+                  )}
+                </Section>
+              </>
+            ) : (
+              <Section title="Terrain" defaultOpen right={<Mountain size={11} className="text-muted" />}>
+                <TerrainStart size={tSize} res={tRes} onSize={setTSize} onRes={setTRes} onMake={makeGround} />
+                {terrainNote && <div className="text-[10px] text-warn mt-1">{terrainNote}</div>}
+              </Section>
+            ))}
             <Section title="Transform" defaultOpen>
               {activeObj ? (
                 <>
@@ -1530,10 +2701,12 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
             )}
             {extra?.camera && (
               <Section title="Camera" defaultOpen right={<Video size={11} className="text-muted" />}>
-                <CameraPanel camera={extra.camera} looking={w?.nav.through === active}
+                <Follow signal={navSig}>{() => (
+                <CameraPanel camera={extra.camera} looking={world.current?.nav.through === active}
                   onChange={(p, v) => { w?.setProp(active, p, v); bump(); }}
                   onCommit={() => commitProps(["fov", "zoom", "near", "far"])}
                   onLook={() => { w?.lookThrough(active); bump(); }} />
+                )}</Follow>
               </Section>
             )}
 
@@ -1549,17 +2722,21 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
                 }} />
             </Section>
 
-            <Section title={"Parameters" + (specs.length ? " (" + specs.length + ")" : "")} defaultOpen
-              right={<Sliders size={11} className="text-muted" />}>
-              <div className="-mx-2">
-                <ParamsPanel specs={specs} values={values} dirty={dirtyParams} canSave={canWrite}
-                  onChange={setParam} onCommit={commitParam} onReset={resetParam}
-                  note={canWrite ? "" : "Opened from a recorded run: parameter changes are live only."} />
-              </div>
-            </Section>
+            {!configurable && (
+              <Section title={"Parameters" + (specs.length ? " (" + specs.length + ")" : "")} defaultOpen
+                right={<Sliders size={11} className="text-muted" />}>
+                <div className="-mx-2 -mb-2.5">
+                  <ConfigPanel key={source.path || source.label} variant="inline"
+                    specs={specs} values={values} changed={dirtyParams}
+                    onChange={setParam} onCommit={commitParam} onReset={resetParam} onResetAll={resetAllParams}
+                    canSave={canWrite} note={canWrite ? "" : "Opened from a recorded run: parameter changes are live only."}
+                    onUndo={stepBack} />
+                </div>
+              </Section>
+            )}
 
             <Section title={"Mesh" + (edits.mods.length ? " (" + edits.mods.length + ")" : "")} defaultOpen={false}
-              right={<Shapes size={11} className="text-muted" />}>
+              onOpen={setMeshOpen} right={<Shapes size={11} className="text-muted" />}>
               <div className="-mx-2">
                 <MeshPanel report={report} mods={edits.mods} target={active} errors={modErrors}
                   onAdd={addMod} onRemove={removeMod} onToggle={toggleMod} onArg={setModArg} />
@@ -1620,12 +2797,18 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
               )}
             </Section>
           </div>
+          </>)}
         </aside>
         )}
       </div>
 
-      <StatsBar stats={stats} gridCell={w?.gridCell ?? 1} mode={mode} note={dirty ? "unsaved" : ""}
-        hint="orbit: drag the axes, or middle-drag · pan: Shift+middle · zoom: wheel · every key under ? keys" />
+      <Follow signal={statsSig}>{() => {
+        const live = liveStats.current;
+        return (
+          <StatsBar stats={stats && live ? { ...stats, ...live } : stats} gridCell={world.current?.gridCell ?? 1} mode={mode}
+            note={dirty ? "unsaved" : ""} hint={mouseHint(unityMouse, P.zoom_to_cursor)} />
+        );
+      }}</Follow>
     </div>
   );
 
@@ -1634,13 +2817,53 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
     const w = world.current;
     if (!w || !source || source.kind !== "live") return;
     setPhase("build");
+    w.showCulled = showCulled;
     const r = await snapshotLive(w, source.project, liveSnap, liveInfo);
     if (r.error) { setError(r.error); setPhase("error"); return; }
     w.applyOverrides(edits);
-    setModErrors(w.applyMods(edits.mods).errors);
+    setModErrors(applyMeshEdits(w).errors);
+    // The placements are the editor's own and the snapshot leaves them out; they go back on, their
+    // moves after them, and the game is brought into step.
+    if (edits.placed?.length) {
+      const put = await w.applyPlacedDoc(edits.placed, resolveRefRef.current);
+      if (put.errors.length) setPlaceNote(put.errors[0]);
+      w.applyOverrides(edits);
+      void liveSyncRef.current(edits.placed);
+    }
     setParts(w.parts());
     setStats(w.stats());
     setPhase("ready");
+  }
+
+  /**
+   * Press play in the Studio's copy of the game, then take the scene again.
+   *
+   * A game at its title card has not loaded what it loads for play: rot-rush fetches its brainrot
+   * models only after "tap to run" (the portals count every byte fetched before play starts), so
+   * a mirror taken at the title has none of them. The press is a click where a play button sits,
+   * a tap for a touch layout, and Space and Enter for a keyboard one; then four seconds for the
+   * first models to land.
+   */
+  async function startGame() {
+    if (!source || source.kind !== "live" || starting) return;
+    setStarting(true);
+    setLiveNote("");
+    try {
+      const r = await api.liveInput(source.project, [
+        { type: "click", nx: 0.5, ny: 0.5 },
+        { type: "click", nx: 0.5, ny: 0.585 },
+        { type: "tap", nx: 0.5, ny: 0.585 },
+        { type: "key", key: " ", code: "Space", keyCode: 32 },
+        { type: "key", key: "Enter", code: "Enter", keyCode: 13 },
+      ]);
+      if (!r?.ok) setLiveNote("the game did not take the press: " + (r?.error || "no answer"));
+      await sleep(4000);
+      await resnap();
+    } catch (e: any) {
+      setLiveNote("the game did not take the press: " + String(e?.message || e).slice(0, 160));
+    } finally {
+      setStarting(false);
+    }
   }
 
   /** Record what a light or camera panel just changed, read back off the live object. */
@@ -1665,9 +2888,20 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
       rot: [r5(o.rotation.x), r5(o.rotation.y), r5(o.rotation.z)] as V3,
       scale: [r5(o.scale.x), r5(o.scale.y), r5(o.scale.z)] as V3,
     };
+    // A piece of a merged mesh carries what the game needs to find it again (pieces.ts).
+    if (o.userData?.piece) xf.piece = { c: o.userData.piece.c, n: o.userData.piece.n };
     push((e) => ({ ...e, parts: { ...e.parts, [active]: { ...(e.parts[active] || {}), ...xf } } }));
     liveApply({ parts: { [active]: xf } });
   }
+}
+
+/** The header chip while a brush is down: what it is doing, how wide and how hard. Terrain has
+ *  no numeric transform to echo the way a gizmo drag does, and "raise 8.0 @ 0.50" is the nearest
+ *  honest equivalent. */
+function brushReadout(b: Brush, doing: string): string {
+  if (doing === "strength") return "strength " + b.strength.toFixed(2);
+  return b.kind + "  r " + (b.radius >= 10 ? b.radius.toFixed(0) : b.radius.toFixed(1))
+    + "  \u00b7  " + b.strength.toFixed(2);
 }
 
 /** THE PALETTE — what you can put into the scene.
@@ -1692,11 +2926,13 @@ function Palette({ project, root = "", onPlace, onClose, note }: {
   const [rows, setRows] = useState<any[]>([]);
   const [counts, setCounts] = useState<Record<string, number>>({});
   const [busy, setBusy] = useState(false);
+  const [hint, setHint] = useState("");
 
   useEffect(() => {
     if (!project) return;
     let dead = false;
     setBusy(true);
+    setHint("");
     api.engineAssets(project, { type: kind, q, root })
       .then((r: any) => { if (!dead) { setRows(r.items || []); setCounts(r.by_type || {}); } })
       .catch(() => { if (!dead) setRows([]); })
@@ -1751,10 +2987,17 @@ function Palette({ project, root = "", onPlace, onClose, note }: {
             Nothing of that kind in this project.
           </div>
         )}
-        {rows.map((a: any) => (
-          <button key={a.id} title={`${a.file}${a.export ? " · " + a.export : ""}`}
-            onClick={() => onPlace(
-              a.model ? { kind: "model", url: a.model }
+        {rows.map((a: any) => {
+          // A model file with no mesh in it — a game's clip beside its model, "Labubu_idle.glb" —
+          // places an empty group. Said on the row, and refused with the reason on a click.
+          const bare = a.type === "model" && a.meshes === 0;
+          return (
+          <button key={a.id} title={`${a.file}${a.export ? " · " + a.export : ""}${bare ? " · no mesh in this file" : ""}`}
+            onClick={() => bare
+              ? setHint(`${a.name} holds ${a.anims ? "an animation" : "nothing"} and no mesh, so there is nothing to place. Pick the model it belongs to.`)
+              : (setHint(""), onPlace(
+              a.model ? { kind: "model", url: a.model, key: a.key || "",
+                          ...(a.nodes?.length ? { nodes: a.nodes } : {}), ...(a.parts?.length ? { parts: a.parts } : {}) }
                 : a.type === "spec" ? { kind: "code", spec: true, file: a.file, root: a.root || "",
                                         table: a.table || "", key: a.key || "",
                                         index: typeof a.index === "number" ? a.index : -1,
@@ -1763,16 +3006,18 @@ function Palette({ project, root = "", onPlace, onClose, note }: {
                                           export: a.export, deps: a.deps || [] }
                     : a.type === "model" ? { kind: "model", url: a.file }
                       : { kind: "image", url: a.file },
-              a.name)}
-            className="w-full text-left px-2 py-1 rounded hover:bg-panel2 flex items-center gap-2">
+              a.name))}
+            className={cls("w-full text-left px-2 py-1 rounded hover:bg-panel2 flex items-center gap-2", bare && "opacity-50")}>
             <span className="text-muted">{a.type === "code" || a.type === "spec" ? <Boxes size={12} /> : a.type === "model" ? <Box size={12} /> : <ImageIcon size={12} />}</span>
             <span className="truncate text-xs text-text">{a.name}</span>
+            {bare && <span className="shrink-0 text-[9px] uppercase tracking-wide text-muted">{a.anims ? "animation" : "empty"}</span>}
             <span className="ml-auto truncate text-[10px] text-muted/70 max-w-[8rem]">{a.file.split("/").slice(-1)[0]}</span>
           </button>
-        ))}
+          );
+        })}
       </div>
 
-      {note && <div className="px-2 py-1 text-[10px] text-warn border-t border-line">{note}</div>}
+      {(hint || note) && <div className="px-2 py-1 text-[10px] text-warn border-t border-line">{hint || note}</div>}
     </div>
   );
 }
@@ -1869,7 +3114,10 @@ async function snapshotLive(w: EditWorld, project: string, keep: { current: any 
     return { error: "the live link did not answer: " + String(e?.message || e).slice(0, 200) };
   }
   info.current = { engine, at };
-  const snapPath = root + "/.studio/live-snapshot.json";
+  // ONE FILE PER SNAPSHOT. The editor can start two at once — the page sets its source twice
+  // while the games list arrives — and with one shared name the first one's clean-up deleted the
+  // file the second had just written, so it read back a 404 and the level never opened.
+  const snapPath = root + "/.studio/live-snapshot-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7) + ".json";
   try { await api.wsMkdir(root + "/.studio"); } catch { /* it is there already, or the write below will say */ }
   let head: Awaited<ReturnType<typeof api.liveEval>>;
   const js = engine === "playcanvas" ? SNAP_JS_PC(snapPath, window.location.origin, at) : SNAP_JS(snapPath, window.location.origin, at);
@@ -1899,12 +3147,14 @@ const PC_APP_JS = (at: string) => "(() => { try { const v = " + (at ? "eval(" + 
   + " return (window.pc && window.pc.app) || null; })()";
 
 // The PlayCanvas twin of SNAP_JS: the page imports the ops library, snapshots its own app's root
-// with pcSnapshot, and hands the JSON over through the same file.
+// with pcSnapshot, and hands the JSON over through the same file. PACKED: every array as base64
+// of a typed array — rot-rush went from 184 MB of decimal JSON with no pictures to 56 MB with all
+// 66 of them. The query string defeats a cached copy of the library from before a rebuild.
 const SNAP_JS_PC = (path: string, studio: string, at: string) => `(async () => {
-  const m = await import(${JSON.stringify(studio + "/forge-ops.js")});
+  const m = await import(${JSON.stringify(studio + "/forge-ops.js")} + "?v=" + Date.now());
   const app = ${PC_APP_JS(at)};
   if (!app) return { error: "no PlayCanvas application is reachable in the game" };
-  const snap = m.pcSnapshot(app.root, { app });
+  const snap = m.pcSnapshot(app.root, { app, pack: true });
   const str = JSON.stringify(snap);
   const res = await fetch(${JSON.stringify(studio + "/api/workspace/file")}, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ path: ${JSON.stringify(path)}, text: str }) });
   return { length: str.length, wrote: res.ok, status: res.status, objects: snap.counts.entities };
@@ -1917,9 +3167,17 @@ function isPcSource(source: EditorSource): boolean {
   // the hidden PlayCanvas studio it cannot even be called, so every model in every PlayCanvas
   // game opened to an empty grid. Checked before the engine field, because that field describes
   // the GAME and a file belongs to no engine.
-  if (/loadGLB\s*\(/.test(source.code || "")) return false;
-  if (source.engine === "playcanvas") return true;
-  return /\bpc\.(create[A-Z]\w*|Entity|StandardMaterial|MeshInstance|Application|Color)\b/.test(source.code);
+  // THE CODE OUTRANKS THE GAME, for the same reason: a file written against one engine only is
+  // built with that engine, and the game's engine decides only when the code names both or
+  // neither. The Studio project itself resolves to PlayCanvas, so a pure three.js file in data/ab
+  // was built with the PlayCanvas call shapes and died on `new THREE.Group`.
+  const code = source.code || "";
+  if (/\bloadGLB\s*\(/.test(code)) return false;
+  const usesPc = /\bpc\.(create[A-Z]\w*|Entity|StandardMaterial|MeshInstance|Application|Color)\b/.test(code);
+  const usesThree = /\bTHREE\.[A-Z]\w*/.test(code);
+  if (usesThree && !usesPc) return false;   // written against three: build it with three
+  if (usesPc && !usesThree) return true;
+  return source.engine === "playcanvas";     // ambiguous: the game decides, as before
 }
 
 const r5 = (n: number) => Math.round(n * 1e5) / 1e5;
@@ -1935,6 +3193,38 @@ function bakedToUrl(b: { width: number; height: number; data: Uint8ClampedArray 
 const VIEW_LABEL: Record<string, string> = {
   front: "Front", back: "Back", right: "Right", left: "Left", top: "Top", bottom: "Bottom", "3q": "User", low: "User",
 };
+
+/** Where the viewport's camera is, as one string: orbit angles, distance, target, projection and
+ *  any scene camera looked through. Two equal strings are the same view. */
+/** Re-renders what it wraps when `signal` fires, and nothing around it (viewSync.ts). What it
+ *  wraps reads the world through refs, so it always draws the current view. */
+function Follow({ signal, children }: { signal: Signal; children: () => React.ReactNode }) {
+  useSyncExternalStore(signal.subscribe, signal.version);
+  return <>{children()}</>;
+}
+
+/** Blender's corner text: what you are looking through, and how — and, flying, how fast. */
+function viewLabelOf(w: EditWorld | null, frame: { name: string } | null): string {
+  if (frame) return "Camera · " + frame.name;
+  const n = w?.nav;
+  const view = (n?.axisView ? VIEW_LABEL[n.axisView] || n.axisView : "User") + (n?.ortho ? " orthographic" : " perspective");
+  if (!n?.flying) return view;
+  const v = n.flySpeed >= 10 ? String(Math.round(n.flySpeed)) : n.flySpeed.toFixed(1);
+  return view + " · flying " + v + " m/s · the wheel sets the speed";
+}
+
+/** The status bar's reminder of the mouse, for the layout chosen in Settings. */
+function mouseHint(unity: boolean, toCursor: boolean): string {
+  const zoom = "zoom: wheel" + (toCursor ? ", toward the cursor" : "");
+  return (unity ? "orbit: Alt+left drag · pan: middle drag" : "orbit: middle drag · pan: Shift+middle")
+    + " · " + zoom + " · fly: hold right, W A S D · click again: the next size up · every key under ? keys";
+}
+
+function camSig(w: EditWorld): string {
+  const n = w.nav;
+  return [n.theta, n.phi, n.dist, n.target.x, n.target.y, n.target.z].map((v: number) => v.toFixed(4)).join(",")
+    + (n.ortho ? ",ortho" : "") + (n.through ? ",through:" + n.through : "");
+}
 
 /** The values that live in the TEXT of the source, as one string, so a change to any of them is
  *  one comparison. Declared parameters are absent on purpose: they reach the build as arguments. */

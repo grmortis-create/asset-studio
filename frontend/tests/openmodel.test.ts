@@ -93,9 +93,66 @@ ok("openable() is the ONLY thing that decides it",
 
 console.log("\nA file belongs to no engine");
 
+// The rule moved into assetOpen.ts as `editEngineFor`, and grew: it covered models only, and
+// every spec and code row of a PlayCanvas game then opened to the same empty grid, sent to a
+// PlayCanvas studio with no `buildAsset`. Its behaviour is pinned in openasset.test.mjs; here the
+// page is held to USING it, so a second inline decision cannot creep back in.
+const assetOpen = src("components/engine/edit/assetOpen.ts");
 ok("a model opens as three whatever the game is built with",
-   /\(asset && \(asset\.model \|\| asset\.type === "model"\)\) \? "three"/.test(engine),
+   /engine: editEngineFor\(asset, /.test(engine)
+   && /export function editEngineFor/.test(assetOpen)
+   && /if \(asset\) return "three";/.test(assetOpen),
    "a .glb built in a hidden PlayCanvas studio cannot even call loadGLB");
+ok("...and so does every other Library entry, which is the half that was missed",
+   !/pcProject \? "playcanvas" : "three"/.test(engine),
+   "a spec or code row of a PlayCanvas game went to a studio with no buildAsset");
+
+// ---------------------------------------------------------------- one three, by URL
+//
+// The Ballerina GLB: the viewport ran Dino Smash's three (r160, the first URL that loaded) and
+// the loader was bound to the Studio's (r183). The r160 renderer called `material.onBuild` on
+// r183 materials and threw inside requestAnimationFrame: outliner full, 10,770 triangles counted,
+// viewport blank, no message anywhere. Two rules for "which three" can disagree; one cannot.
+
+console.log("\nThe loader is bound to the three the viewport loaded");
+const editor = src("components/engine/edit/Editor.tsx");
+const world = src("components/engine/edit/world.ts");
+
+ok("the loader URL carries the viewport's three",
+   /engineLoaderUrl\(source\.project \|\| "", loaderThreeRef\(threeUrl/.test(editor),
+   "a loader bound by any other rule can disagree with the scene");
+ok("...and the client appends it", /&three=\$\{encodeURIComponent\(three\)\}/.test(client));
+ok("the world remembers which three it runs", /w\.engineUrl = threeUrl/.test(editor));
+ok("a model from a foreign three is refused, naming both modules",
+   /instanceof this\.T\.Object3D/.test(world) && /different copy of three/.test(world) && /viewport: /.test(world));
+
+console.log("\nA throw in the frame loop is a message, not a blank");
+ok("the frame loop calls the guarded render", /w\.renderSafe\(\)/.test(editor));
+ok("...which keeps the first error and tells the editor once",
+   /renderSafe\(\)/.test(world) && /this\.lastError = msg/.test(world) && /onRenderError\?\.\(msg\)/.test(world));
+ok("the editor shows it without hiding the outliner", /renderError && phase !== "error"/.test(editor));
+ok("draw calls are counted over the whole frame, not the last pass",
+   /info\.autoReset = false;\s*\n\s*info\.reset\(\);/.test(world) && /this\.lastCalls = info\.render\.calls/.test(world));
+ok("stats() carries the error and whether anything was drawn",
+   /error: this\.lastError/.test(world) && /drawn: this\.lastCalls > 0/.test(world));
+
+// ---------------------------------------------------------------- PlayCanvas runs open
+//
+// Every PlayCanvas bench and every PlayCanvas run read "the asset did not build ... loaded, but
+// it is not three" in the Edit tab. Three lines together did it: the module list dropped the
+// Studio's three for PlayCanvas, the bench was labelled three, and the viewport asked for "" so
+// the PlayCanvas module won and was refused. Found twice on the same day, by two sessions.
+
+console.log("\nA PlayCanvas asset opens in the Edit tab");
+ok("the Studio's three is on every module list, PlayCanvas included",
+   /return withStudioThree\(urls\);\s*\n\s*\}, \[gen, projects, genDev\]\);/.test(engine)
+   && !/k === "playcanvas" \? urls : withStudioThree\(urls\)/.test(engine));
+ok("the bench carries the engine that built it", /engine: benchEngine/.test(engine) && /moduleUrls: benchUrls/.test(engine)
+   && !/moduleUrls, engine: "three",/.test(engine));
+ok("...read from the backend, with the code as the fallback", /b\.engine \|\| ""/.test(engine) && /PC_CODE\.test\(bench\.code\)/.test(engine));
+ok("...and its own project, not the rail's empty one", /project: b\.project \|\| proj/.test(engine));
+ok("the viewport always asks for three", /const want: EngineKind = "three";/.test(editor));
+ok("the bench type has the field", /project\?: string; engine\?: string;/.test(client));
 
 // ----------------------------------------------------------------
 

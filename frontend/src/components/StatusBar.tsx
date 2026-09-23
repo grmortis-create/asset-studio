@@ -9,6 +9,7 @@ import { BrowserPill } from "./BrowserPill";
 import { EnginePill } from "./EnginePill";
 import { CliPill } from "./CliPill";
 import { SubAgentPill } from "./SubAgentPill";
+import { NeedsYouPill } from "./NeedsYouPill";
 import { cls } from "./ui";
 
 // The persistent bottom bar: GPU/VRAM, CPU, RAM, disk, the link, the headless browser, jobs.
@@ -91,6 +92,7 @@ export default function StatusBar() {
   }
 
   // These belong at the far end: they report on work in progress rather than on the machine.
+  const showNeeds = statusItems.includes("needs");
   const showBrowser = statusItems.includes("browser");
   const showCli = statusItems.includes("cli");
   const showAgents = statusItems.includes("subagents");
@@ -104,9 +106,12 @@ export default function StatusBar() {
       z.bar, z.pad, z.gap, z.text)}>
       {showEngine && <EnginePill compact={statusSize === "compact"} />}
       {statusItems.filter((id) => id !== "browser" && id !== "cli" && id !== "jobs"
-        && id !== "subagents" && id !== "engine").map(item)}
+        && id !== "subagents" && id !== "engine" && id !== "needs").map(item)}
 
       <span className="ml-auto flex items-center gap-2">
+        {/* First of the right-hand group: a project waiting on an answer outranks every other
+            reading here, and it draws nothing at all while they are all quiet. */}
+        {showNeeds && <NeedsYouPill compact={statusSize === "compact"} />}
         {showCli && <CliPill compact={statusSize === "compact"} />}
         {showAgents && <SubAgentPill compact={statusSize === "compact"} />}
         {showBrowser && <BrowserPill count={stats?.headless_browsers ?? 0}

@@ -10,6 +10,7 @@ import {
   ClipboardPaste,
   Code2,
   Copy,
+  Crosshair,
   ExternalLink,
   Eye,
   File as FileIcon,
@@ -45,8 +46,9 @@ import {
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
 import type { Checkpoint, CheckpointChange, EntryInfo, FileResult, Session, Skill, TreeEntry, WorkspaceRoot } from "../types";
-import { ccClaudePref, cls, pollWhileVisible, timeAgo } from "../components/ui";
+import { ccClaudePref, cls, pollWhileVisible, timeAgo, useSetting } from "../components/ui";
 import { WorktreeDialog } from "../components/WorktreeDialog";
+import { NewGameButton } from "../components/NewGameDialog";
 
 // Loaded on demand, not with the page.
 //
@@ -55,6 +57,11 @@ import { WorktreeDialog } from "../components/WorktreeDialog";
 // on a page where most visits never open a file at all. Split out, the chat and the project list
 // arrive first and the editor loads the moment you actually open something.
 const CodeEditor = lazy(() => import("../components/CodeEditor").then((m) => ({ default: m.CodeEditor })));
+
+// The last file listing per folder, so switching back to a project draws its explorer at once and
+// then replaces it with the fresh listing. Paths are absolute, so two projects cannot collide.
+const lastTree = new Map<string, TreeEntry[]>();
+const LAST_TREE_KEEP = 8;
 const ModelViewer = lazy(() => import("../components/ModelViewer"));
 const AgentTerminal = lazy(() => import("../components/AgentTerminal"));
 
@@ -81,7 +88,8 @@ const ENTER = String.fromCharCode(13);
 
 type SessMode = { type: "live" } | { type: "session"; id: string } | { type: "new" };
 
-import { SessionFeed } from "../components/SessionFeed";
+import { DiffView, SessionFeed } from "../components/SessionFeed";
+import { LivePick } from "../components/LivePick";
 import { UsageLimitsBar } from "../components/UsageBar";
 import { ContextMeter } from "../components/ContextMeter";
 import { ChatComposer } from "../components/ChatComposer";
@@ -91,7 +99,7 @@ import { SpeedMeter } from "../components/SpeedMeter";
 
 
 
-interface OpenTab { path: string; name: string; kind: FileResult["kind"] | "prompts" | "checkpoints" | "skills" | "todos"; text: string; dirty: boolean; mtime: number; diskChanged?: boolean; previewable?: boolean; convert?: boolean; }
+interface OpenTab { path: string; name: string; kind: FileResult["kind"] | "prompts" | "checkpoints" | "skills" | "todos" | "inspect"; text: string; dirty: boolean; mtime: number; diskChanged?: boolean; previewable?: boolean; convert?: boolean; }
 
 /** The next shape up. Used when a file needs somewhere to go and every pane on screen is an
  *  agent: grow the room rather than close somebody's conversation to make space. */
@@ -108,6 +116,7 @@ const PROMPTS_TAB = "__prompts__";
 const CKPT_TAB = "__checkpoints__";
 const SKILLS_TAB = "__skills__";
 const TODOS_TAB = "__todos__";
+const INSPECT_TAB = "__inspect__";
 
 // apply the user's saved workspace order + hidden list (drag-to-reorder / removed projects)
 const wsNorm = (s: string) => (s || "").replace(/\\/g, "/").toLowerCase();
@@ -283,6 +292,9 @@ export default function Workspace() {
   // What the activity bar, the phases badge and the file tree are looking at: the focused pane's
   // project, which is what `activeRoot` now tracks.
   const feedId = feedOf(activeRoot);
+  // The Inspect button is hidden rather than left to fail: the endpoint behind it refuses when
+  // the switch is off, and a button whose only answer is a refusal is worse than no button.
+  const pickOn = useSetting("live_pick", true);
   // The bottom bar is global and the subagents are not, so tell it which project is in front.
   const setActiveProject = useStore((st) => st.setActiveProject);
   useEffect(() => { setActiveProject(feedId); }, [feedId, setActiveProject]);
@@ -523,8 +535,32 @@ export default function Workspace() {
   useEffect(() => {
     if (!activeRoot) return;
     localStorage.setItem("ws-root", activeRoot.path);
-    api.wsTree(activeRoot.path).then((t) => setRootEntries(t.entries)).catch(() => setRootEntries([]));
+    // The folder you already looked at is drawn at once, then replaced by the fresh listing.
+    // Measured: the tree took 760 ms to arrive on a workspace switch, so the explorer sat empty
+    // for most of a second every time. A listing is only ever REPLACED, never merged, and a
+    // failed refresh keeps what was there rather than emptying the panel.
+    const cached = lastTree.get(activeRoot.path);
+    if (cached) setRootEntries(cached);
+    api.wsTree(activeRoot.path).then((t) => {
+      setRootEntries(t.entries);
+      lastTree.delete(activeRoot.path);
+      lastTree.set(activeRoot.path, t.entries);
+      while (lastTree.size > LAST_TREE_KEEP) lastTree.delete(lastTree.keys().next().value as string);
+    }).catch(() => { if (!cached) setRootEntries([]); });
   }, [activeRoot, reloadKey]);
+
+  // THE CODE EDITOR, WARMED. It is a 3.7 MB chunk that loads the first time you open a file:
+  // measured at 186 ms of blocked screen, exactly when you are waiting to read something. Pulled
+  // in once the window has been idle for a moment, so the first file opens like the second (4 ms).
+  useEffect(() => {
+    const warm = () => { import("../components/CodeEditor").catch(() => {}); };
+    const ric = (window as any).requestIdleCallback as undefined | ((cb: () => void, o?: any) => number);
+    const h = ric ? ric(warm, { timeout: 4000 }) : window.setTimeout(warm, 2500);
+    return () => {
+      const cic = (window as any).cancelIdleCallback as undefined | ((id: number) => void);
+      if (ric && cic) cic(h); else window.clearTimeout(h as number);
+    };
+  }, []);
 
   // a file clicked in a chat feed (e.g. `.studio-uploads/x.png` in Claude's answer) →
   // open it in an editor tab on the right; switches project first when the click
@@ -941,6 +977,11 @@ export default function Workspace() {
     setActivePath(CKPT_TAB);
     setTabs((ts) => ts.some((t) => t.path === CKPT_TAB) ? ts
       : [...ts, { path: CKPT_TAB, name: "Checkpoints", kind: "checkpoints", text: "", dirty: false, mtime: 0 }]);
+  }
+  function openInspect() {
+    setActivePath(INSPECT_TAB);
+    setTabs((ts) => ts.some((t) => t.path === INSPECT_TAB) ? ts
+      : [...ts, { path: INSPECT_TAB, name: "Inspect", kind: "inspect", text: "", dirty: false, mtime: 0 }]);
   }
   function openSkills() {
     setActivePath(SKILLS_TAB);
@@ -1586,6 +1627,7 @@ ${text.trim()}`;
         ) : (
           <>
             <SessionFeed id={feed} rootPath={root.path} active fast font={wsFont} cliLook={cli}
+              notesProjectId={root.id}
               onAnswer={(t) => answerQuestion(pane.id, root, t)}
               onOpenAgent={openAgentPane}
               session={mode.type === "session" ? mode.id : ""} fresh={mode.type === "new"} />
@@ -1654,7 +1696,7 @@ ${text.trim()}`;
                     ? "bg-bg text-text border-l-brand"
                     : "bg-panel text-muted hover:text-text border-l-brand/25")}
                 onClick={() => focusTab(pane.id, t.path)}>
-                {t.kind === "image" ? <ImageIcon size={12} /> : t.kind === "model" ? <Box size={12} /> : t.kind === "todos" ? <ListChecks size={12} /> : t.kind === "prompts" ? <History size={12} /> : t.kind === "checkpoints" ? <RotateCcw size={12} /> : t.kind === "skills" ? <Wand2 size={12} /> : <FileIcon size={12} />}
+                {t.kind === "image" ? <ImageIcon size={12} /> : t.kind === "model" ? <Box size={12} /> : t.kind === "todos" ? <ListChecks size={12} /> : t.kind === "prompts" ? <History size={12} /> : t.kind === "checkpoints" ? <RotateCcw size={12} /> : t.kind === "inspect" ? <Crosshair size={12} /> : t.kind === "skills" ? <Wand2 size={12} /> : <FileIcon size={12} />}
                 {t.name}{t.dirty && <span className="text-warn">●</span>}
                 {t.diskChanged && <span className="text-accent" title="changed on disk">↻</span>}
                 <button className="opacity-0 group-hover:opacity-100 hover:text-danger" onClick={(e) => { e.stopPropagation(); closeTab(t.path); }}><X size={12} /></button>
@@ -1729,6 +1771,11 @@ ${text.trim()}`;
     if (tab.kind === "prompts") return activeRoot ? <PromptHistory root={activeRoot} /> : null;
     if (tab.kind === "checkpoints") return activeRoot ? <CheckpointsPanel root={activeRoot} /> : null;
     if (tab.kind === "skills") return activeRoot ? <SkillsPanel root={activeRoot} /> : null;
+    // `activeRoot.id`, NOT `feedId`: the composer is given `root.id`, and the feed id can carry
+    // an agent prefix ("kimi--…"). The insert is matched on the composer's own key, so a
+    // mismatch here would put the text nowhere and look like a button that does nothing.
+    if (tab.kind === "inspect") return activeRoot
+      ? <LivePick projectId={activeRoot.id} rootPath={activeRoot.path} rootName={activeRoot.name} /> : null;
     if (tab.kind === "todos") return <TodosPanel projectId={feedId} />;
     if (tab.kind === "model") {
       return (
@@ -1936,6 +1983,9 @@ ${text.trim()}`;
           </>
         );
       })()}
+      {/* "Who needs you" used to be a line here. It moved to the bottom bar, beside the CPU:
+          a strip that is on screen with nothing to report stops being read, and the bar already
+          lets the user choose which readings deserve a permanent place. */}
       <UsageLimitsBar cli={chromeCli} />
       <div className="flex-1 flex min-h-0">
         {/* activity bar */}
@@ -1954,6 +2004,12 @@ ${text.trim()}`;
           </button>
           <button className="p-2 rounded text-muted hover:text-text" title="Prompt history — list of every prompt you sent (click to jump the feed)" onClick={openPrompts}><History size={20} /></button>
           <button className="p-2 rounded text-muted hover:text-text" title="Checkpoints — review & undo what Claude changed" onClick={openCheckpoints}><RotateCcw size={20} /></button>
+          {/* Inspect — click a thing in the running page and hand the agent what it is: the
+              element, the CSS that applies, a crop of it. The live link's own switch decides
+              whether the page can be opened at all; this only asks for a frame. */}
+          {pickOn && (
+            <button className="p-2 rounded text-muted hover:text-text" title="Inspect — click an element in the running page and send it to the agent" onClick={openInspect}><Crosshair size={20} /></button>
+          )}
           <button className="p-2 rounded text-muted hover:text-text" title="Skills — enable/disable Claude skills (game-dev, UI/UX…)" onClick={openSkills}><Wand2 size={20} /></button>
           {/* Agents. The bottom bar has carried this count for a while, and the bottom bar is
               the one strip people hide. It belongs here, beside the phases badge, in the same
@@ -1981,6 +2037,7 @@ ${text.trim()}`;
             title="Workspaces — every project, with its worktrees under it. Drop a folder here to open it."
             onClick={() => { setWsPanel((v) => !v); setWsQuery(""); }}><FolderOpen size={20} /></button>
           <button className="p-2 rounded text-muted hover:text-text" title="New project (created & opened here)" onClick={newProject}><FolderPlus size={20} /></button>
+          <NewGameButton variant="rail" current={activeRoot} onCreated={selectRoot} />
 
           {agentsPanel && (
             <RunningAgents busy={agentBusy} onClose={() => setAgentsPanel(false)}
@@ -2074,6 +2131,7 @@ ${text.trim()}`;
                     onClick={() => { setWsPanel(false); newProject(); }}>
                     <FolderPlus size={13} className="text-warn shrink-0" /> New project
                   </button>
+                  <NewGameButton variant="row" current={activeRoot} onCreated={selectRoot} onOpen={() => setWsPanel(false)} />
                 </div>
               </div>
             </>
@@ -2716,6 +2774,7 @@ function SkillsPanel({ root }: { root: WorkspaceRoot }) {
 function CheckpointsPanel({ root }: { root: WorkspaceRoot }) {
   const [list, setList] = useState<Checkpoint[]>([]);
   const [openId, setOpenId] = useState<string | null>(null);
+  const [openFile, setOpenFile] = useState("");        // "<checkpoint id><path>" of the open file
   const [diffs, setDiffs] = useState<Record<string, CheckpointChange[]>>({});
   const [busy, setBusy] = useState(false);
   const toast = useStore((s) => s.toast);
@@ -2790,11 +2849,23 @@ function CheckpointsPanel({ root }: { root: WorkspaceRoot }) {
                   <>
                     <div className="text-[10px] text-muted uppercase tracking-wide">{diffs[c.id].length} changed</div>
                     {diffs[c.id].map((ch) => (
-                      <div key={ch.path} className="flex items-center gap-2 text-[12px]">
-                        <span className={cls("font-mono font-bold w-3 shrink-0", stColor(ch.status))}>{stTag(ch.status)}</span>
-                        <span className="font-mono truncate flex-1" title={ch.path}>{ch.path}</span>
-                        {ch.added > 0 && <span className="text-ok font-mono text-[11px]">+{ch.added}</span>}
-                        {ch.removed > 0 && <span className="text-danger font-mono text-[11px]">−{ch.removed}</span>}
+                      <div key={ch.path}>
+                        <button className="w-full text-left flex items-center gap-2 text-[12px] hover:bg-panel2 rounded px-0.5"
+                          onClick={() => setOpenFile((f) => f === c.id + ch.path ? "" : c.id + ch.path)}>
+                          <span className={cls("font-mono font-bold w-3 shrink-0", stColor(ch.status))}>{stTag(ch.status)}</span>
+                          <span className="font-mono truncate flex-1" title={ch.path}>{ch.path}</span>
+                          {ch.added > 0 && <span className="text-ok font-mono text-[11px]">+{ch.added}</span>}
+                          {ch.removed > 0 && <span className="text-danger font-mono text-[11px]">−{ch.removed}</span>}
+                        </button>
+                        {/* THE LINES, and they can be written on. `lineIsFile` is true here and
+                            only here: a checkpoint diff compares whole files, so its numbers are
+                            the file's own — unlike the feed's Edit cards, which diff two strings. */}
+                        {openFile === c.id + ch.path && ch.hunks && ch.hunks.length > 0 && (
+                          <div className="text-[11px] pl-1">
+                            <DiffView hunks={ch.hunks} total={ch.added + ch.removed}
+                              file={ch.path} projectId={root.id} lineIsFile />
+                          </div>
+                        )}
                       </div>
                     ))}
                     <button className="mt-1 btn-primary !py-1 !px-2 text-xs w-full" onClick={() => restore(c.id)}>

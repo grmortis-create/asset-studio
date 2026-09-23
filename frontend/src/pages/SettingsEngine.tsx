@@ -183,15 +183,57 @@ export function EnginePane() {
     { key: "cc_ops", label: "Mesh tools", on: flat.cc_ops !== false,
       why: "The modelling library agents import over HTTP: skin, subsurf, bevel, unwrap, bakes, heat weights, remesh, booleans and check().",
       set: (v) => setKey("cc_ops", v, "Mesh tools note " + onOff(v).toLowerCase() + ".") },
+    { key: "cc_vertedit", label: "Edit mode: the vertices", on: !!flat.cc_vertedit, cost: 322,
+      why: "Move vertices, edges and faces by hand in the Edit tab, and keep the move when the code runs again. Blender cannot do this — its mesh is stored, so it has nothing to rebuild against.",
+      set: (v) => setKey("cc_vertedit", v, "Edit mode note " + onOff(v).toLowerCase() + ".") },
+    { key: "cc_animate", label: "Animation review", on: !!flat.cc_animate, blocked: reviewWhy, cost: 274,
+      why: "Run a cycle and photograph every frame on ONE fixed camera, with the feet measured against a ground that does not move. Says which foot floats or slides while it is planted, and when. Blender, Unity and Godot all hand back a screenshot and leave the judging to your eyes.",
+      set: (v) => setKey("cc_animate", v, "Animation review " + onOff(v).toLowerCase() + ".") },
+    { key: "cc_navigate", label: "Navigate the running game", on: !!flat.cc_navigate, blocked: reviewWhy, cost: 386,
+      why: "Go to a place in the running game and look at it: a camera the Studio owns that the game's follow-camera cannot fight, the named things in view with their distances, and locate — a screenshot you pasted turned into a camera pose by rendering candidate views and scoring them against it. After a code change, the same view again with how much of the picture changed.",
+      set: (v) => setKey("cc_navigate", v, "Navigate " + onOff(v).toLowerCase() + ".") },
+    { key: "cc_scene_edit", label: "Scene edit for agents", on: flat.cc_scene_edit !== false, blocked: liveWhy, cost: 715,
+      why: "The running game's objects as an agent's own tools: each one's key, world size and the code line that named it; move, turn, scale, hide and place the game's own assets, with the answer saying whether the thing now floats, sinks or overlaps; undo; save a change to studio.edits.json so the Edit tab and the next reload see it; and the asset sheet, the whole shelf in one picture. Without it an agent writes its own eval, and the move is gone at the next reload. It rides the live game link.",
+      set: (v) => setKey("cc_scene_edit", v, "Scene edit " + onOff(v).toLowerCase() + ".") },
+    { key: "cc_new_game", label: "New game template", on: flat.cc_new_game !== false, cost: 189,
+      why: "In a folder with no game in it yet, the agent is told it can start one that is Studio-ready from the first minute — the app reachable, saved edits applied, review targets, a dev server — instead of wiring its own screenshots and test pages. Costs nothing in a folder that already has a game.",
+      set: (v) => setKey("cc_new_game", v, "New game note " + onOff(v).toLowerCase() + ".") },
+    { key: "cc_debugger", label: "Debugger", on: !!flat.cc_debugger, blocked: reviewWhy, cost: 163,
+      why: "Stop asset code where it threw and read every variable that was in scope, with real line numbers. The page is paused for a moment and always resumed.",
+      set: (v) => setKey("cc_debugger", v, "Debugger " + onOff(v).toLowerCase() + ".") },
+    { key: "cc_code_tools", label: "Code tools and tests", on: !!flat.cc_code_tools, cost: 241,
+      why: "A file's fingerprint without reading it, a typecheck, a narrow edit that refuses when the file moved under you, and the test suites as a job with pass and fail counts.",
+      set: (v) => setKey("cc_code_tools", v, "Code tools " + onOff(v).toLowerCase() + ".") },
     { key: "cc_review", label: "Visual review", on: !!flat.cc_review, blocked: reviewWhy, cost: 687,
       why: "Contact sheets of the running game on a stepped clock, with findings and metrics, so an effect is judged from the frames it actually has.",
       set: (v) => setKey("cc_review", v, "Visual review " + onOff(v).toLowerCase() + ".") },
+    { key: "scene_look", label: "A picture with every scene change", on: p.scene_look,
+      why: "When an agent moves or places something in the running game, the answer carries a picture: the object framed from a Studio camera, before beside after, with its outline and what changed written under each. Without it the agent reads numbers about the move and works half blind, or asks for a picture in a second call. It costs about half a second per change, and the game's own camera is handed back at once. An agent can still ask for none, or for the player's view.",
+      set: (v) => setPref({ scene_look: v }, v ? "Every scene change answers with a picture." : "Scene changes answer with numbers only.", true) },
     { key: "live_sidecar", label: "Apply saved edits when a game opens", on: p.live_sidecar,
       why: "A project's studio.edits.json, made in the Edit tab, is applied by name to the running game as it opens.",
       set: (v) => setPref({ live_sidecar: v }, v ? "Saved edits are applied when a game opens." : "Saved edits are not applied at open.", true) },
+    { key: "forge_detail", label: "Detail review of characters", on: p.forge_detail,
+      why: "A character built with a reference gets its face, head, hair and torso photographed close up, each beside the same crop of the reference, and each checked as built, upside down and mirrored. A face that matches best upside down is reported as upside down, with the texture that did it. Pictures of four sides are made only when a part is asked for or its numbers are wrong. Off: only the parts an agent names.",
+      set: (v) => setPref({ forge_detail: v }, v ? "Characters get a detail review against the reference." : "Detail review only for parts an agent names.", true) },
+    { key: "forge_colours", label: "Colour and size of every part", on: p.forge_colours,
+      why: "Beside each part's close-up, the answer carries the part's own colour, the reference's colour in the same place, and how tall and wide the part is as a share of the figure's height. That is how \u201cthe blue shirt should have been longer\u201d and \u201cthe hair is too red\u201d become numbers instead of opinions. Measured from frames already taken, so it costs no extra render. Off: close-ups and the upside-down check only.",
+      set: (v) => setPref({ forge_colours: v }, v ? "Every part reports its colour and size against the reference." : "No colour or size lines.", true) },
     { key: "sweep_browser_windows", label: "Sweep leaked browser windows", on: flat.sweep_browser_windows !== false,
       why: "A review browser that outlived its backend is closed at boot, rather than holding memory until somebody notices it.",
       set: (v) => setKey("sweep_browser_windows", v, "Sweep " + onOff(v).toLowerCase() + ".") },
+    { key: "perf_fast", label: "Instant window", on: flat.perf_fast !== false, cost: 0,
+      why: "The backend answers from memory while the files behind an answer have not changed: the project list, the phase files, the agent-spawn count, which AI CLIs are installed, the engine state and the browser count. Measured before it: a workspace switch waited 662 ms for the file tree, 680 ms for the change list and 796 ms for the agent list, and an idle poll of the context meter reached 1,343 ms, all of it work already done. Each cache is keyed on the file dates it describes, so a change is always seen. Off: every request reads from disk again — slower, and impossible to be stale.",
+      set: (v) => setKey("perf_fast", v, v ? "Answers come from memory until the files change." : "Every request reads from disk.") },
+    { key: "needs_you", label: "Who needs you", on: flat.needs_you !== false, cost: 0,
+      why: "A reading in the bottom bar, beside the CPU: how many projects stopped to ask you a question, and how many are still working — across every project, not only the open one. A session parked on a question is otherwise invisible until you happen to click on it. It draws NOTHING while they are all quiet, and clicking it lists them and jumps to one. Choose whether the bar carries it with the gear at the right-hand end of the bar; this switch decides whether the feature exists at all, and off it is not polled either. It reads the project overview the Studio already keeps, so it starts no scan of its own.",
+      set: (v) => setKey("needs_you", v, v ? "The bottom bar says who is waiting on you." : "Nothing is watching the other projects.") },
+    { key: "live_pick", label: "Send a page element", on: flat.live_pick !== false, cost: 0,
+      why: "Click an element in the running page — the Inspect button in the workspace rail — and the page answers with what is under that point: the element, the computed style that actually applies, and a cropped picture of it, ready to send to the agent. Saying the same thing in words costs the agent three guesses. It needs the live game link, which has its own switch, and costs nothing until the tab is opened.",
+      set: (v) => setKey("live_pick", v, v ? "Clicking the page sends the element to the agent." : "The Inspect tab is off.") },
+    { key: "diff_notes", label: "Comment on a diff", on: flat.diff_notes !== false, cost: 0,
+      why: "Write a remark on one line of a diff — in the chat feed or in a checkpoint — collect several, and hand them to the agent in one message with the code quoted. The quote is the point: a feed card for an Edit shows the diff of two strings, so its line numbers are not the file's, and only a checkpoint diff ever cites a number. Costs nothing until a comment is written.",
+      set: (v) => setKey("diff_notes", v, v ? "Diff lines can be commented on." : "No comment buttons on a diff.") },
   ];
 
   return (
@@ -213,7 +255,38 @@ export function EnginePane() {
         </Row>
       </Section>
 
+      <Section title="Watching the agent" desc="The Game tab can show the agent's own game tab, live, while it works. These are spent only while someone watches.">
+        <Row label="Frames a second" hint="How smooth the live view is. The browser only sends a frame when the game repaints.">
+          <Num value={p.live_watch_fps} min={1} max={30} step={1}
+            onChange={(n) => setPref({ live_watch_fps: Math.round(n) }, "Live view at " + Math.round(n) + " frames a second.")} />
+        </Row>
+        <Row label="Picture quality" hint="JPEG quality of each frame. Lower is lighter on the machine.">
+          <Num value={p.live_watch_quality} min={30} max={95} step={5}
+            onChange={(n) => setPref({ live_watch_quality: Math.round(n) }, "Live view quality " + Math.round(n) + ".")} />
+        </Row>
+        <Row label="Live view width" hint="The widest frame sent, in pixels.">
+          <Num value={p.live_watch_width} min={320} max={1920} step={40} unit="px"
+            onChange={(n) => setPref({ live_watch_width: Math.round(n) }, "Live view up to " + Math.round(n) + " px wide.")} />
+        </Row>
+      </Section>
+
       <Section title="Editor" desc="How the Edit tab opens. Anything here can still be changed inside the editor for the session.">
+        <Row label="Terrain" hint={"Sculpt, paint and scatter ground in the Edit tab: nine brushes, four blended layers, and the project's own trees and rocks planted by the same builders the game calls. It costs one extra look for a .terrain.json beside every asset you open, and a 513-sample field is 524,288 triangles in the viewport and about 1.4 MB on disk. Off: the mode is not offered and nothing is read."}>
+          <Check on={p.terrain} label={onOff(p.terrain)}
+            onChange={(v) => setPref({ terrain: v }, v ? "Terrain mode is available in the Edit tab." : "Terrain mode is off.")} />
+        </Row>
+        <Row label="Chunked ground" hint={"One mesh per 64-sample square of the field instead of one mesh for the whole thing, each with its own bounding sphere so the frustum can reject it, and its own detail level chosen by distance. Automatic turns it on above 257 samples a side — a 513² field and up, where a single draw is half a million triangles that nothing can cull. Below that it is pure overhead: a 129² field is faster as one mesh, because sixteen draw calls cost more than culling a field that is entirely on screen anyway saves. Only the chunks a stroke touches are rebuilt either way."}>
+          <Sel value={p.terrain_chunks}
+            options={[{ v: "auto" as const, l: "Automatic" }, { v: "on" as const, l: "Always" }, { v: "off" as const, l: "Never" }]}
+            onChange={(v) => setPref({ terrain_chunks: v },
+              v === "auto" ? "Ground is chunked above 257 samples a side."
+                : v === "on" ? "Ground is always chunked." : "Ground is always one mesh.")} />
+        </Row>
+        <Row label="Scatter as instances" hint={"Scattered trees and rocks drawn as one instanced draw call per asset instead of one cloned sub-tree each. A clone is a whole branch of the scene graph that three walks every frame, which is what capped the preview at 3,000 items; an instance is a 64-byte matrix, and the cap goes to 100,000. Clicking one still names the item it is. Off: clones, and the preview thins out past 3,000 — the field, the saved file and the emitted builder always hold every item either way."}>
+          <Check on={p.terrain_instances} label={onOff(p.terrain_instances)}
+            onChange={(v) => setPref({ terrain_instances: v },
+              v ? "Scattered items are drawn as instances." : "Scattered items are drawn as clones.")} />
+        </Row>
         <Row label="Shading">
           <Sel value={p.shading}
             options={[{ v: "wire", l: "Wireframe" }, { v: "solid", l: "Solid" }, { v: "material", l: "Material preview" }, { v: "rendered", l: "Rendered" }]}
@@ -285,11 +358,37 @@ export function EnginePane() {
         <Row label="Invert orbit">
           <Check on={p.invert_orbit} label={p.invert_orbit ? "Inverted" : "Normal"} onChange={(v) => setPref({ invert_orbit: v }, v ? "Orbit inverted." : "Orbit normal.")} />
         </Row>
+        <Row label="Mouse" hint="Blender and Godot: middle drag orbits, Shift+middle pans. Unity: Alt+left orbits, middle drag pans, Alt+right zooms. In both, hold the right button to fly with W A S D, and F frames the selection.">
+          <Sel value={p.nav_scheme} options={[{ v: "blender", l: "Blender / Godot" }, { v: "unity", l: "Unity" }]}
+            onChange={(v) => setPref({ nav_scheme: v }, v === "unity" ? "The mouse works like Unity." : "The mouse works like Blender and Godot.")} />
+        </Row>
+        <Row label="Wheel zooms toward" hint="The cursor: the wheel goes straight into the thing you point at, so you can get close to one object in a whole level.">
+          <Check on={p.zoom_to_cursor} label={p.zoom_to_cursor ? "The cursor" : "The centre"}
+            onChange={(v) => setPref({ zoom_to_cursor: v }, v ? "The wheel zooms toward the cursor." : "The wheel zooms toward the centre of the view.")} />
+        </Row>
       </Section>
 
       <Section title="Live game link" desc="Agents question and change the running game through the shared headless browser; the Edit tab mirrors it by name.">
         <Row label="Both switches are at the top of this pane"
           hint="The live link, and whether a project's saved edits are applied to a game as it opens." />
+      </Section>
+
+      <Section title="New games" desc="A game started from the Workspaces panel, or by an agent, is Studio-ready from the first minute.">
+        <Row label="Engine for new games" hint="The engine a new game starts on when nobody names one.">
+          <Sel value={(flat.new_game_engine || "three") as string}
+            options={[{ v: "three", l: "three.js" }, { v: "playcanvas", l: "PlayCanvas" }]}
+            onChange={(v) => setKey("new_game_engine", v, "New games start on " + (v === "three" ? "three.js" : "PlayCanvas") + ".")} />
+        </Row>
+        <Row label="Where new games go" hint="A folder. Empty puts a new game beside the project that is open.">
+          <input className="input !py-1 text-xs w-72" placeholder="beside the open project"
+            defaultValue={(flat.new_game_parent || "") as string}
+            key={"ngp-" + String(flat.new_game_parent || "")}
+            onBlur={(e) => { const v = e.target.value.trim(); if (v !== (flat.new_game_parent || "")) setKey("new_game_parent", v, v ? "New games go in " + v + "." : "New games go beside the open project."); }} />
+        </Row>
+        <Row label="Install packages at once" hint="Runs npm install in the background as the game is made, so it can be opened a minute later. Off: the game is made and nothing is downloaded.">
+          <Check on={flat.new_game_install !== false} label={onOff(flat.new_game_install !== false)}
+            onChange={(v) => setKey("new_game_install", v, v ? "New games install their packages at once." : "New games are made without installing.")} />
+        </Row>
       </Section>
 
       <Section title="Forge and mesh tools"

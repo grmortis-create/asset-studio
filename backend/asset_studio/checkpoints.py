@@ -36,7 +36,9 @@ _BIN_EXT = {
 
 
 def _proj_root(project_id: str) -> Optional[Path]:
-    for p in mission.overview().get("projects", []):
+    # The light index, not the overview: this only needs id -> folder, and the overview costs a
+    # full scan of every project when its three-second cache has expired.
+    for p in mission.project_index():
         if p.get("id") == project_id and p.get("path"):
             try:
                 rp = Path(p["path"]).resolve()

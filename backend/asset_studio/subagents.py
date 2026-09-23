@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Optional
 
 from . import mission
+from . import perf
 from . import pricing
 
 # A subagent transcript written within this many seconds is still being written to.
@@ -128,11 +129,213 @@ def _dirs(project_id: str) -> list[Path]:
 
 def _file_for(project_id: str, agent_id: str) -> Optional[Path]:
     name = f"agent-{agent_id}.jsonl"
-    for d in _dirs(project_id):
+    dirs = _dirs(project_id)
+    for d in dirs:
         f = d / name
         if f.is_file():
             return f
+    # A Workflow agent, one folder down. Asked second so a Task agent costs what it always did.
+    for d in dirs:
+        for run, _ended in _wf_runs(d):
+            f = run / name
+            if f.is_file():
+                return f
     return None
+
+
+def _session_of(f: Path) -> str:
+    """The session that owns an agent transcript, whichever of the two folders it is in."""
+    for p in f.parents:
+        if p.name == "subagents":
+            return p.parent.name
+    return f.parent.parent.name
+
+
+# ---------------------------------------------------------------------------
+# Workflow-tool agents
+# ---------------------------------------------------------------------------
+# A Workflow run writes its agents ONE FOLDER DOWN, not beside the Task agents:
+#
+#     <session>/subagents/workflows/wf_<run>/agent-<id>.jsonl       its own transcript
+#     <session>/subagents/workflows/wf_<run>/agent-<id>.meta.json   its label and its phase
+#     <session>/subagents/workflows/wf_<run>/journal.jsonl          "started" and "result", per agent
+#     <session>/workflows/wf_<run>.json                             written when the whole run ends
+#
+# Every count in this module scanned the first folder only. Four Opus 5.5 builders then worked
+# for twenty minutes while the rail, the bottom bar and the needs-you strip all said 0, and only
+# the Workflows tab knew. The model had nothing to do with it: the folder did.
+#
+# The parent transcript cannot close these agents the way it closes a Task agent. A Workflow is
+# ONE background task, launched with a run id and reported once, when the whole run ends. So the
+# run's own journal is the record: a "result" line ends one agent, and the consolidated file ends
+# them all, the ones the script skipped included. Until then the agent is owed a result, exactly
+# like a background Task agent, and it goes on counting while it is quiet inside a long turn.
+_wf_journal_cache: dict = {}
+_meta_cache: dict = {}
+_wf_model_cache: dict = {}
+_WF_CACHE_MAX = 512
+
+
+def _wf_runs(d: Path) -> list[tuple[Path, float]]:
+    """Every Workflow run under one `subagents/` folder, and when it ended (0.0 = still going).
+
+    Two scandirs, and the second is only made when there is a run at all. On Windows a scandir
+    entry carries its own dates, so this opens nothing."""
+    try:
+        with os.scandir(d / "workflows") as it:
+            runs = [Path(e.path) for e in it if e.name.startswith("wf_") and e.is_dir()]
+    except OSError:
+        return []
+    if not runs:
+        return []
+    ended: dict = {}
+    try:
+        with os.scandir(d.parent / "workflows") as it:
+            for e in it:
+                if e.name.startswith("wf_") and e.name.endswith(".json"):
+                    try:
+                        ended[e.name[:-5]] = e.stat().st_mtime or 1.0
+                    except OSError:
+                        ended[e.name[:-5]] = 1.0
+    except OSError:
+        pass
+    return [(r, ended.get(r.name, 0.0)) for r in runs]
+
+
+def _wf_ended(run: Path) -> float:
+    """When this run ended, from its consolidated file; 0.0 while it is still going."""
+    try:
+        return (run.parent.parent.parent / "workflows" / (run.name + ".json")).stat().st_mtime or 1.0
+    except OSError:
+        return 0.0
+
+
+def _wf_agent_files(run: Path) -> list[tuple[Path, float]]:
+    """(transcript, mtime) for every agent of one run, from one scandir."""
+    out: list[tuple[Path, float]] = []
+    try:
+        with os.scandir(run) as it:
+            for e in it:
+                if e.name.startswith("agent-") and e.name.endswith(".jsonl"):
+                    try:
+                        out.append((Path(e.path), e.stat().st_mtime))
+                    except OSError:
+                        continue
+    except OSError:
+        pass
+    return out
+
+
+def wf_journal(run: Path) -> dict:
+    """What a run's journal says: which agents have returned, and each one's label and phase.
+
+    `phases` is the order the phases first appear in, which is the order the script ran them.
+    Re-read only when the journal changes; it is a few hundred bytes per agent."""
+    jp = run / "journal.jsonl"
+    empty = {"done": set(), "label": {}, "phase": {}, "phases": []}
+    try:
+        st = jp.stat()
+    except OSError:
+        return empty
+    key = (st.st_mtime_ns, st.st_size)
+    hit = _wf_journal_cache.get(str(jp))
+    if hit and hit[0] == key:
+        return hit[1]
+    out = {"done": set(), "label": {}, "phase": {}, "phases": []}
+    try:
+        with jp.open("rb") as fh:
+            for raw in fh:
+                try:
+                    o = json.loads(raw)
+                except (ValueError, UnicodeDecodeError):
+                    continue            # a line still being written; the next read has it
+                if not isinstance(o, dict):
+                    continue
+                aid = str(o.get("agentId") or "")
+                if not aid:
+                    continue
+                if o.get("type") == "result":
+                    out["done"].add(aid)
+                if o.get("label"):
+                    out["label"][aid] = str(o["label"])
+                ph = str(o.get("phase") or "")
+                if ph:
+                    out["phase"][aid] = ph
+                    if ph not in out["phases"]:
+                        out["phases"].append(ph)
+    except OSError:
+        return empty
+    if len(_wf_journal_cache) >= _WF_CACHE_MAX:
+        _wf_journal_cache.pop(next(iter(_wf_journal_cache)), None)
+    _wf_journal_cache[str(jp)] = (key, out)
+    return out
+
+
+def agent_meta(f: Path) -> dict:
+    """An agent's `.meta.json`, written once at launch beside its transcript.
+
+    Every agent has one, a Task agent and a Workflow agent alike: `description` is the name it was
+    given, `agentType`, and for a Workflow agent `workflowPhase`. A Task agent's also says `model`."""
+    key = str(f)
+    got = _meta_cache.get(key)
+    if got is not None:
+        return got
+    try:
+        got = json.loads(f.with_name(f.stem + ".meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}                        # not written yet: ask again next time
+    if not isinstance(got, dict):
+        got = {}
+    if len(_meta_cache) >= _WF_CACHE_MAX:
+        _meta_cache.pop(next(iter(_meta_cache)), None)
+    _meta_cache[key] = got
+    return got
+
+
+def _wf_model(f: Path) -> str:
+    """The model a Workflow agent runs on, from its newest records. Found once, then remembered.
+
+    The rail's rows come from mtimes and carry no bill, so without this a live Workflow agent
+    showed no model at all — and "which model is it" is the first thing anyone asks of it."""
+    key = str(f)
+    got = _wf_model_cache.get(key)
+    if got:
+        return got
+    for raw in reversed(_tail_records(f, _ACT_RECORDS)):
+        if '"model"' not in raw:
+            continue
+        try:
+            o = json.loads(_scrub(raw))
+        except ValueError:
+            continue
+        m = str(((o.get("message") or {}) if isinstance(o, dict) else {}).get("model") or "")
+        if m and not m.startswith("<"):   # "<synthetic>" is the CLI's own message, not a model
+            if len(_wf_model_cache) >= _WF_CACHE_MAX:
+                _wf_model_cache.pop(next(iter(_wf_model_cache)), None)
+            _wf_model_cache[key] = m
+            return m
+    return ""
+
+
+def _wf_row(f: Path, run: Path, ended_at: float) -> dict:
+    """What is known about one Workflow agent without opening its transcript."""
+    aid = f.stem[len("agent-"):]
+    jr = wf_journal(run)
+    meta = agent_meta(f)
+    row = {
+        "agent_type": str(meta.get("agentType") or "workflow-subagent"),
+        "description": mission._clean(jr["label"].get(aid) or str(meta.get("description") or ""), 200),
+        "workflow": run.name,
+        "workflow_phase": jr["phase"].get(aid) or str(meta.get("workflowPhase") or ""),
+        # Dispatched by a background task and owed a result: a quiet one still counts.
+        "background": True,
+    }
+    if aid in jr["done"]:
+        row["status"] = "completed"
+    elif ended_at:
+        # The run ended and this agent never returned: skipped, failed or stopped with it.
+        row["status"] = "stopped"
+    return row
 
 
 # A FEW PARSED TAILS, no more. `_list_uncached` asks the same file for its ledger and then for
@@ -198,7 +401,7 @@ _TOUCHED_MAX = 512
 _touched_cache: dict = {}
 
 
-def touched(project_id: str, agent_id: str) -> dict:
+def touched(project_id: str, agent_id: str, path: Optional[Path] = None) -> dict:
     """The files a subagent edited and read — read once per version of its transcript.
 
     THE SAME 116 FILES `_ledger` READS, through a different door. The panel beside the
@@ -207,7 +410,8 @@ def touched(project_id: str, agent_id: str) -> dict:
     without them was already down to 0.10. Remembered against the file's own mtime and size, the
     same way and for the same reason — append-only means that key names its contents exactly.
     """
-    f = _file_for(project_id, agent_id)
+    # `path` when the caller already holds the file, which the list always does.
+    f = path or _file_for(project_id, agent_id)
     if not f:
         return {"edited": [], "read": [], "commands": 0}
     try:
@@ -300,6 +504,11 @@ def _epoch(iso: str) -> float:
 # moving, so this repeats no work rather than serving anything stale.
 _LEDGER_MAX = 512
 _ledger_cache: dict = {}
+# The parent transcript's scan position, kept across restarts (see `_summary_records`).
+_SCAN_DISK = perf.Cursor("parent_scan")
+# The same answers, kept on disk, so the first look at a project after a restart is not a re-read
+# of every agent transcript it owns. Keyed by path + size + date; see `_ledger`.
+_LEDGER_DISK = perf.DiskMemo("agent_ledgers", limit=4000)
 
 
 def _ledger(path: Path) -> dict:
@@ -311,7 +520,13 @@ def _ledger(path: Path) -> dict:
         return _ledger_read(path)
     got = _ledger_cache.get(key)
     if got is None:
-        got = _ledger_read(path)
+        # ...AND ACROSS RESTARTS. A finished agent's transcript never changes, so its bill never
+        # does either — but the memory cache died with the process, and the first look at a project
+        # read every agent transcript again. Measured on a workspace with 137 agents and 1.5 GB of
+        # them: 6.5 s, every restart, while somebody watched an empty pane. The size and date are
+        # in the key, so an agent still being written is re-read as before.
+        got = _LEDGER_DISK.get("%s|%d|%d" % (str(path), st.st_mtime_ns, st.st_size),
+                               lambda: _ledger_read(path))
         if len(_ledger_cache) >= _LEDGER_MAX:
             _ledger_cache.pop(next(iter(_ledger_cache)), None)   # oldest out, not everything
         _ledger_cache[key] = got
@@ -488,14 +703,18 @@ def detail(project_id: str, agent_id: str, limit: int = 400) -> dict:
                     events.append({"kind": "text", "ts": ts, "text": mission._clean_md(b["text"])})
                 elif bt == "tool_use":
                     events.append(mission._tool_event(b, ts))
-    row = _merge(_ledger(f), _summaries(project_id, {f.parent.parent.name}).get(agent_id) or {})
+    sess = _session_of(f)
+    base = _summaries(project_id, {sess}).get(agent_id) or {}
+    if f.parent.name.startswith("wf_") and f.parent.parent.name == "workflows":
+        base = _merge(_wf_row(f, f.parent, _wf_ended(f.parent)), base)
+    row = _merge(_ledger(f), base)
     row.update({
         "agent_id": agent_id,
         "running": time.time() - f.stat().st_mtime <= RUNNING_WINDOW
         and str(row.get("status") or "") != "completed",
         "started": started,
         "ended": ended,
-        "session": f.parent.parent.name,
+        "session": sess,
         "bytes": f.stat().st_size,
     })
     return {"ok": True, "agent": row, "lines": events[-limit:],
@@ -541,12 +760,26 @@ def _list_uncached(project_id: str, session: str = "", with_files: bool = False)
     for d in dirs:
         if session and d.parent.name != session:
             continue
-        for f in sorted(d.glob("agent-*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True):
+        files: list = [(f, f.stat().st_mtime, None, 0.0) for f in d.glob("agent-*.jsonl")]
+        # Workflow agents. A run still going shows every agent it has, the finished ones too, so
+        # "3 working, 1 done" reads as one run. A run that has ENDED shows here for half an hour
+        # and then only in the Workflows tab, which keeps the whole history: one earlier run on
+        # this machine had 202 agents, and reading 202 transcripts is a scan this poll must not do.
+        for run, ended_at in _wf_runs(d):
+            if ended_at and now - ended_at > OPEN_WINDOW:
+                continue
+            for f, mt in _wf_agent_files(run):
+                if ended_at and now - mt > OPEN_WINDOW:
+                    continue
+                files.append((f, mt, run, ended_at))
+        for f, mt, run, ended_at in sorted(files, key=lambda x: x[1], reverse=True):
             aid = f.stem[len("agent-"):]
             if aid in seen:
                 continue
-            mt = f.stat().st_mtime
-            row = _merge(_ledger(f), summaries.get(aid) or {})
+            base = summaries.get(aid) or {}
+            if run is not None:
+                base = _merge(_wf_row(f, run, ended_at), base)
+            row = _merge(_ledger(f), base)
             row["agent_id"] = aid
             # A launch record says the agent STARTED and never that it stopped, so a background
             # agent would look finished the moment it went quiet. Its own transcript is the only
@@ -576,7 +809,7 @@ def _list_uncached(project_id: str, session: str = "", with_files: bool = False)
                     row["activity"] = act
             row["session"] = d.parent.name
             if with_files:
-                row["touched"] = touched(project_id, aid)
+                row["touched"] = touched(project_id, aid, f)
             seen[aid] = row
     rows = sorted(seen.values(), key=lambda r: r.get("updated", 0), reverse=True)
     return {
@@ -713,6 +946,7 @@ def running(project_id: str, window: float = RUNNING_WINDOW) -> list:
     """
     cut = time.time() - window
     fresh: list[tuple[str, str, float]] = []          # (agent_id, session, mtime)
+    wf_fresh: list[tuple[Path, str, float, Path]] = []  # Workflow agents: (file, session, mtime, run)
     for d in _dirs(project_id):
         try:
             with os.scandir(d) as it:
@@ -727,10 +961,19 @@ def running(project_id: str, window: float = RUNNING_WINDOW) -> list:
                         fresh.append((e.name[6:-6], d.parent.name, mt))
         except OSError:
             continue
-    if not fresh:
+        # Workflow agents, one folder down. A run that has ended owes nothing, so it is not
+        # even listed; the rest is one scandir per run that is still going.
+        for run, ended_at in _wf_runs(d):
+            if ended_at:
+                continue
+            for f, mt in _wf_agent_files(run):
+                if mt > cut:
+                    wf_fresh.append((f, d.parent.name, mt, run))
+    if not fresh and not wf_fresh:
         return []
-    # Only the sessions that actually hold a live agent, and only their new bytes.
-    summaries = _summaries(project_id, {s for _, s, _ in fresh})
+    # Only the sessions that actually hold a live agent, and only their new bytes. Never an empty
+    # set: `_summaries` reads EVERY parent transcript when it is given none.
+    summaries = _summaries(project_id, {s for _, s, _ in fresh}) if fresh else {}
     seen: dict = {}
     for aid, sess, mt in sorted(fresh, key=lambda r: r[2], reverse=True):
         if aid in seen:
@@ -742,6 +985,18 @@ def running(project_id: str, window: float = RUNNING_WINDOW) -> list:
         if _finished(row, mt):
             continue
         row.update({"agent_id": aid, "session": sess, "updated": mt, "running": True})
+        seen[aid] = row
+    for f, sess, mt, run in sorted(wf_fresh, key=lambda r: r[2], reverse=True):
+        aid = f.stem[len("agent-"):]
+        if aid in seen:
+            continue
+        row = _wf_row(f, run, 0.0)
+        if _finished(row, mt):           # its "result" line is in the journal
+            continue
+        row.update({"agent_id": aid, "session": sess, "updated": mt, "running": True})
+        model = _wf_model(f)
+        if model:
+            row["model"] = model
         seen[aid] = row
     return list(seen.values())
 
@@ -841,6 +1096,15 @@ def _summary_records(path: Path) -> list:
     # The scan is milliseconds now, so serialising it costs nothing worth measuring.
     with _scan_lock:
         seen = _scan_cursor.get(key)
+        if seen is None:
+            # ...AND THE PLACE SURVIVES A RESTART. The cursor above dies with the process, so the
+            # first look at a project after one read the parent transcript from byte zero again:
+            # 1.6 s for a 1 GB session, while somebody waited for the chat to appear. The saved
+            # place is only trusted when the 64 bytes at its boundary are unchanged.
+            saved = _SCAN_DISK.get(key, size)
+            if saved:
+                seen = (saved[0], list(saved[1]))
+                _scan_cursor[key] = seen
         if seen and seen[0] <= size:
             pos, rows = seen[0], seen[1]
             if pos == size:
@@ -877,6 +1141,7 @@ def _summary_records(path: Path) -> list:
         _scan_cursor[key] = (pos, rows)
         if len(_scan_cursor) > _SCAN_MAX:
             _scan_cursor.pop(next(iter(_scan_cursor)), None)   # oldest out, never a full flush
+        _SCAN_DISK.put(key, pos, rows)
         return rows
 
 

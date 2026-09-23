@@ -7,14 +7,16 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  Bone, Box, ChevronDown, ChevronLeft, ChevronRight, Eye, EyeOff, Folder, Grid3x3, Hand, Layers,
-  Lock, RotateCcw, Sun, Trash2, Video, ZoomIn,
+  Bone, Box, ChevronDown, ChevronLeft, ChevronRight, Eye, EyeOff, FileCode, Folder, Grid3x3, Hand, Layers,
+  Loader2, Lock, Mountain, Search, Sprout, Sun, Trash2, Video, ZoomIn,
 } from "lucide-react";
 import { cls } from "../../ui";
-import type { BoneSpec, Clip, Mod, ParamSpec, ParamValue, WorldOverride } from "./kit";
-import { keyFrames, labelOf } from "./kit";
+import type { BoneSpec, Clip, Mod, WorldOverride } from "./kit";
+import { keyFrames } from "./kit";
 import type { Defects } from "./ops";
 import type { PartInfo, Stats } from "./world";
+import type { Brush, BrushKind, TerrainLayer, TerrainReport } from "./terrain";
+import { BRUSHES, type ScatterAsset } from "./terrainTool";
 
 // ------------------------------------------------------------------ number field
 interface NumProps {
@@ -180,9 +182,12 @@ export function Toolbar({ tools, open, onOpen }:
 }
 
 // ------------------------------------------------------------------ sections
-export function Section({ title, children, right, defaultOpen = true, dense }:
-  { title: string; children: React.ReactNode; right?: React.ReactNode; defaultOpen?: boolean; dense?: boolean }) {
+export function Section({ title, children, right, defaultOpen = true, dense, onOpen }:
+  { title: string; children: React.ReactNode; right?: React.ReactNode; defaultOpen?: boolean; dense?: boolean;
+    /** Told whether the section is open, so work only it shows can wait until it is. */
+    onOpen?: (open: boolean) => void }) {
   const [open, setOpen] = useState(defaultOpen);
+  useEffect(() => { onOpen?.(open); }, [open]);   // eslint-disable-line react-hooks/exhaustive-deps
   return (
     <div className="border-b border-line/70">
       <button onClick={() => setOpen((v) => !v)}
@@ -257,6 +262,18 @@ export function Outliner({ parts, selection, active, onSelect, onToggle, onFocus
                 {p.px}px
               </span>
             )}
+            {p.revealed && (
+              <span className="shrink-0 text-[9px] px-1 rounded bg-panel2 text-muted"
+                title="The game has switched this off right now, because it is far from the player. It is shown so the whole level can be edited; an edit reaches the game all the same.">
+                far
+              </span>
+            )}
+            {p.piece && (
+              <span className="shrink-0 text-[9px] px-1 rounded bg-brand/10 text-brand"
+                title="One object inside a mesh the game merged for speed. It moves on its own here, and the game gets the same move.">
+                piece
+              </span>
+            )}
             <span className="ml-auto shrink-0 text-[9px] text-muted/50 tabular-nums group-hover:hidden">
               {p.triangles ? (p.triangles > 999 ? (p.triangles / 1000).toFixed(1) + "k" : p.triangles) : ""}
             </span>
@@ -283,86 +300,9 @@ function TypeIcon({ type }: { type: string }) {
 }
 
 // ------------------------------------------------------------------ parameters
-export function ParamsPanel({ specs, values, onChange, onCommit, onReset, dirty, canSave, note }:
-  { specs: ParamSpec[]; values: Record<string, ParamValue>;
-    onChange(key: string, v: ParamValue): void; onCommit(): void; onReset(key: string): void;
-    dirty: Set<string>; canSave: boolean; note: string }) {
-  const groups = new Map<string, ParamSpec[]>();
-  for (const s of specs) {
-    const g = s.group || "";
-    if (!groups.has(g)) groups.set(g, []);
-    groups.get(g)!.push(s);
-  }
-  if (!specs.length) {
-    return (
-      <div className="px-2 py-3 text-[11px] text-muted leading-relaxed">
-        No parameters found. The editor reads the top-level constants of the source file, so
-        <span className="text-text font-mono"> const SAIL_HEIGHT = 0.9;</span> becomes a slider on its own,
-        and in a scene it reads what each placed asset was handed, so
-        <span className="text-text font-mono"> buildLizard(THREE, {"{ sailHeight: 1.2 }"})</span> gives that
-        lizard its own. Nothing in this file is written either way yet.
-      </div>
-    );
-  }
-  return (
-    <div>
-      {note && <div className="px-2 pt-2 text-[10px] text-warn leading-snug">{note}</div>}
-      {[...groups.entries()].map(([g, list]) => (
-        <div key={g} className="px-2 py-2 space-y-1.5 border-b border-line/50 last:border-0">
-          {g && <div className="text-[10px] uppercase tracking-wide text-muted/70">{labelOf(g)}</div>}
-          {list.map((s) => {
-            const v = values[s.key] ?? s.value;
-            const changed = dirty.has(s.key);
-            return (
-              <div key={s.key} className="flex items-center gap-1.5">
-                <div className="w-[42%] shrink-0 flex items-center gap-1">
-                  <span className={cls("text-[11px] truncate", changed ? "text-brand" : "text-muted")} title={s.key}>
-                    {s.label}
-                  </span>
-                  {changed && (
-                    <button onClick={() => onReset(s.key)} title="Back to the value in the file"
-                      className="text-muted hover:text-text shrink-0"><RotateCcw size={9} /></button>
-                  )}
-                </div>
-                <div className="flex-1 min-w-0">
-                  {s.kind === "number" && (
-                    <NumField value={Number(v)} min={s.min} max={s.max} step={s.step} bar
-                      decimals={s.step && s.step >= 1 ? 0 : 3}
-                      onChange={(n) => onChange(s.key, n)} onCommit={onCommit} />
-                  )}
-                  {s.kind === "bool" && (
-                    <button onClick={() => { onChange(s.key, !v); onCommit(); }}
-                      className={cls("w-full h-6 rounded border text-[11px]",
-                        v ? "border-brand/60 bg-brand/20 text-text" : "border-line bg-panel2 text-muted")}>
-                      {v ? "on" : "off"}
-                    </button>
-                  )}
-                  {s.kind === "color" && (
-                    <div className="flex items-center gap-1">
-                      <input type="color" value={String(v).startsWith("#") ? String(v) : "#ffffff"}
-                        onChange={(e) => onChange(s.key, e.target.value)} onBlur={onCommit}
-                        className="h-6 w-8 rounded border border-line bg-panel2 cursor-pointer" />
-                      <span className="text-[10px] font-mono text-muted">{String(v)}</span>
-                    </div>
-                  )}
-                  {s.kind === "text" && (
-                    <input value={String(v)} onChange={(e) => onChange(s.key, e.target.value)} onBlur={onCommit}
-                      className="w-full h-6 px-1.5 rounded bg-panel2 border border-line text-[11px] font-mono outline-none focus:border-brand/60" />
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      ))}
-      {!canSave && dirty.size > 0 && (
-        <div className="px-2 py-2 text-[10px] text-muted leading-snug">
-          These changes are live only. Open the asset from its source file to write them back.
-        </div>
-      )}
-    </div>
-  );
-}
+// The parameter panel lives in ConfigPanel.tsx now: sections that fold, a filter, the Advanced
+// switch, Reset all, and a real control per kind (slider and field, dropdown, switch, swatch),
+// plus a configurator asset's presets. It still uses NumField from this file.
 
 // ------------------------------------------------------------------ rig
 export function RigPanel({ bones, selected, active, mode, onSelect, onAdd, onRemove, onBind, onMode, onClearPose, hasPose, canAdd, weights, onWeights }:
@@ -757,20 +697,29 @@ function DragButton({ title, className, onDrag, children }:
   );
 }
 
-/** The keys, in one place, for the help popover. Blender's, where Blender has one. */
-export const KEYMAP: Array<[string, string]> = [
-  ["Orbit", "drag the axes · middle drag · Alt + left drag"],
-  ["Pan", "Shift + middle drag · Shift + wheel (up/down) · Alt + wheel (sideways)"],
-  ["Zoom", "wheel · Ctrl + middle drag · drag the zoom button"],
-  ["Views", "numpad 1 front · 3 right · 7 top · Ctrl for the opposite · 5 ortho · 0 camera"],
-  ["Frame", "Home everything · numpad . the selection"],
-  ["Select", "click · drag a box · Shift adds · A all · Alt+A none"],
-  ["Transform", "G move · R rotate · S scale, then X/Y/Z for an axis · Ctrl snaps · Shift is fine"],
-  ["Hide", "H hide · Alt+H show all"],
-  ["Shading", "Z cycles · Shift+Z wireframe"],
-  ["Pose", "Ctrl+Tab pose mode · I keyframe · Space play"],
-  ["Undo", "Ctrl+Z"],
-];
+/** The keys, in one place, for the help popover: Blender's where Blender has one, Unity's and
+ *  Godot's beside them, and the mouse as it is laid out in Settings. */
+export function keymapFor(unity: boolean, toCursor = true): Array<[string, string]> {
+  return [
+    ["Orbit", unity ? "Alt + left drag · drag the axes" : "middle drag · Alt + left drag · drag the axes"],
+    ["Pan", (unity ? "middle drag" : "Shift + middle drag") + " · Shift + wheel (up/down) · Alt + wheel (sideways)"],
+    ["Zoom", "wheel" + (toCursor ? ", toward the cursor" : "") + (unity ? " · Alt + right drag" : " · Ctrl + middle drag")
+      + " · drag the zoom button"],
+    ["Fly", "hold right · W A S D move · Q E down and up · Shift faster · the wheel sets the speed"],
+    ["Views", "numpad 1 front · 3 right · 7 top · Ctrl for the opposite · 5 ortho · 0 camera"],
+    ["Frame", "F or numpad . the selection · Home everything · double-click a row in the outliner"],
+    ["Select", "click · drag a box · Shift adds · A all · Alt+A none"],
+    ["Click again", "in a game: the next size up — one piece, the whole mesh, its group — then round again to the smallest"],
+    ["Tools", unity ? "Q select · W move · E rotate · R scale" : "Q select · W move · E rotate"],
+    ["Transform", (unity ? "G move · S scale" : "G move · R rotate · S scale")
+      + ", then X/Y/Z for an axis · Ctrl snaps · Shift is fine"],
+    ["Ground", "Page Down puts the selection down on the surface under it"],
+    ["Hide", "H hide · Alt+H show all"],
+    ["Shading", "Z cycles · Shift+Z wireframe"],
+    ["Pose", "Ctrl+Tab pose mode · I keyframe · Space play"],
+    ["Undo", "Ctrl+Z"],
+  ];
+}
 
 // ------------------------------------------------------------------ lights and cameras
 export function LightPanel({ light, onChange, onCommit }:
@@ -965,7 +914,12 @@ export function StatsBar({ stats, gridCell, mode, note, hint }:
       <span>{stats.triangles.toLocaleString()} tris</span>
       <span>{stats.objects} objects</span>
       <span>{stats.materials} materials</span>
-      <span>{stats.drawCalls} draws</span>
+      {/* Red when there are triangles and no draws: the one combination that means the picture is
+          lying. It used to read 0 whenever nothing was selected, so nobody could trust it. */}
+      <span className={stats.triangles > 0 && !stats.drawn ? "text-danger font-medium" : ""}>{stats.drawCalls} draws</span>
+      {stats.error
+        ? <span className="text-danger truncate" title={stats.error}>the viewport stopped drawing: {stats.error.split("\n")[0]}</span>
+        : stats.triangles > 0 && !stats.drawn && <span className="text-danger">nothing is drawn</span>}
       {stats.bbox && <span>{stats.bbox.map((n) => n.toFixed(2)).join(" × ")}</span>}
       <span>grid {gridCell >= 1 ? gridCell : gridCell.toFixed(gridCell >= 0.1 ? 1 : 3)}</span>
       {note && <span className="text-warn truncate">{note}</span>}
@@ -1031,6 +985,419 @@ export function Choice<T extends string>({ value, options, onChange }:
           {o.label}
         </button>
       ))}
+    </div>
+  );
+}
+
+// ------------------------------------------------------------------ terrain
+//
+// Four panels, in the order a person works: choose a brush, size it, choose what it paints, and
+// then read what the ground has actually become.
+//
+// The last of those is the one the other tools do not have. Unity shows you a heightmap and
+// leaves you to squint at it; Blender has no terrain at all. `report()` gives slope bands and
+// per-layer coverage as numbers, so "is this walkable" and "did I paint over all the grass" are
+// answered rather than eyeballed — and an agent driving the same field reads exactly the same
+// figures over HTTP.
+
+export function TerrainBrushes({ brush, onChange, onCommit, blocked, note }: {
+  brush: Brush;
+  onChange(patch: Partial<Brush>): void;
+  onCommit?(): void;
+  /** Non-empty when the brush needs something the palette has not given it yet. */
+  blocked?: string;
+  note?: string;
+}) {
+  return (
+    <div className="space-y-1.5">
+      {/* Three by three. The sculpting six first, then the three that put things ON the ground —
+          which is the order a piece of terrain is actually made in. */}
+      <div className="grid grid-cols-3 gap-1">
+        {BRUSHES.map((b) => (
+          <button key={b.kind} onClick={() => onChange({ kind: b.kind as BrushKind })}
+            title={b.hint + "   (" + b.key.toUpperCase() + ")"}
+            className={cls("h-7 rounded border text-[11px] flex items-center justify-center gap-1 transition-colors",
+              brush.kind === b.kind ? "border-brand/60 bg-brand/20 text-text" : "border-line bg-panel2 text-muted hover:text-text")}>
+            {b.label}
+            <span className="text-[9px] opacity-50 uppercase">{b.key}</span>
+          </button>
+        ))}
+      </div>
+
+      <NumField label="Radius" value={brush.radius} min={0.25} max={256} step={0.25} decimals={2} bar
+        onChange={(v) => onChange({ radius: v })} onCommit={onCommit} />
+      <NumField label="Strength" value={brush.strength} min={0} max={1} step={0.01} decimals={2} bar
+        onChange={(v) => onChange({ strength: v })} onCommit={onCommit} />
+      <NumField label="Falloff" value={brush.falloff} min={0} max={1} step={0.01} decimals={2} bar
+        onChange={(v) => onChange({ falloff: v })} onCommit={onCommit} />
+
+      {brush.kind === "scatter" && (
+        <>
+          <NumField label="Density" value={brush.density ?? 0.05} min={0.001} max={2} step={0.005} decimals={3} bar
+            onChange={(v) => onChange({ density: v })} onCommit={onCommit} />
+          <NumField label="Lean" value={brush.jitter ?? 0} min={0} max={0.6} step={0.01} decimals={2} bar
+            onChange={(v) => onChange({ jitter: v })} onCommit={onCommit} />
+        </>
+      )}
+
+      <div className="text-[10px] text-muted/70 leading-snug pt-0.5">
+        <span className="text-text">[</span> and <span className="text-text">]</span> resize ·
+        shift-drag sets strength · a letter picks a brush
+      </div>
+      {blocked && <div className="text-[10px] text-warn">{blocked}</div>}
+      {note && <div className="text-[10px] text-muted">{note}</div>}
+    </div>
+  );
+}
+
+/** The four paintable surfaces. Clicking one arms the paint brush with it — one click rather than
+ *  "choose paint, then choose a layer", because choosing the layer IS choosing to paint. */
+export function TerrainLayers({ layers, active, onPick, onChange }: {
+  layers: TerrainLayer[];
+  active: number;
+  onPick(i: number): void;
+  onChange(i: number, patch: Partial<TerrainLayer>): void;
+}) {
+  const [open, setOpen] = useState(-1);
+  return (
+    <div className="space-y-1">
+      {layers.slice(0, 4).map((l, i) => (
+        <div key={i} className={cls("rounded border", active === i ? "border-brand/60 bg-brand/10" : "border-line")}>
+          <div className="flex items-center gap-1.5 px-1 py-1">
+            <button onClick={() => onPick(i)} title={"Paint with " + l.name}
+              className="flex items-center gap-1.5 min-w-0 flex-1 text-left">
+              <span className="w-4 h-4 rounded-sm border border-black/30 shrink-0" style={{ background: l.colour }} />
+              <span className={cls("truncate text-[11px]", active === i ? "text-text" : "text-muted")}>{l.name}</span>
+            </button>
+            <span className="text-[9px] text-muted/60 tabular-nums shrink-0">{l.tiling}m</span>
+            <button onClick={() => setOpen(open === i ? -1 : i)} title="Rename, recolour, retile"
+              className="p-0.5 rounded text-muted hover:text-text shrink-0">
+              {open === i ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+            </button>
+          </div>
+          {open === i && (
+            <div className="px-1 pb-1.5 space-y-1">
+              <input value={l.name} onChange={(e) => onChange(i, { name: e.target.value })}
+                className="w-full h-6 px-1.5 rounded bg-panel2 border border-line text-[11px] text-text outline-none focus:border-brand/60"
+                placeholder="name" />
+              <div className="flex items-center gap-1">
+                <input type="color" value={/^#[0-9a-f]{6}$/i.test(l.colour) ? l.colour : "#808080"}
+                  onChange={(e) => onChange(i, { colour: e.target.value })}
+                  className="h-6 w-8 rounded bg-panel2 border border-line cursor-pointer" />
+                <div className="flex-1">
+                  <NumField label="Tiling" value={l.tiling} min={0.5} max={128} step={0.5} decimals={1}
+                    onChange={(v) => onChange(i, { tiling: v })} />
+                </div>
+              </div>
+              <input value={l.texture || ""} onChange={(e) => onChange(i, { texture: e.target.value })}
+                className="w-full h-6 px-1.5 rounded bg-panel2 border border-line text-[10px] font-mono text-text outline-none focus:border-brand/60"
+                placeholder="texture — a path in this project, or leave it flat" />
+            </div>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * What the scatter brush plants, taken from the project's own asset index.
+ *
+ * The rows are the Library's rows. There is no second list of trees anywhere in the Studio, and
+ * there must not be: a tree planted here has to be built by the same function the game calls, or
+ * the level is dressed with lookalikes that vanish the moment it runs for real.
+ */
+export function TerrainScatter({ palette, active, rows, busy, query, onQuery, onAdd, onPick, onDrop, counts }: {
+  palette: ScatterAsset[];
+  active: string;
+  /** Rows straight from /api/engine/assets, already filtered by the search box. */
+  rows: Array<{ id: string; name: string; type: string; file: string }>;
+  busy?: boolean;
+  query: string;
+  onQuery(q: string): void;
+  onAdd(id: string): void;
+  onPick(id: string): void;
+  onDrop(id: string): void;
+  /** How many of each are standing on the ground right now. */
+  counts: Record<string, number>;
+}) {
+  return (
+    <div className="space-y-1.5">
+      {palette.length > 0 && (
+        <div className="space-y-0.5">
+          {palette.map((a) => (
+            <div key={a.id} className={cls("flex items-center gap-1.5 px-1 py-1 rounded border",
+              active === a.id ? "border-brand/60 bg-brand/10" : "border-line")}>
+              <button onClick={() => onPick(a.id)} title={"Scatter " + a.name}
+                className="flex items-center gap-1.5 min-w-0 flex-1 text-left">
+                <Sprout size={12} className={active === a.id ? "text-brand" : "text-muted"} />
+                <span className={cls("truncate text-[11px]", active === a.id ? "text-text" : "text-muted")}>{a.name}</span>
+              </button>
+              <span className="text-[9px] text-muted/60 tabular-nums shrink-0">{counts[a.id] || 0}</span>
+              <button onClick={() => onDrop(a.id)} title="Take it off the palette"
+                className="p-0.5 rounded text-muted/60 hover:text-danger shrink-0"><Trash2 size={10} /></button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="relative">
+        <Search size={11} className="absolute left-1.5 top-1.5 text-muted/60 pointer-events-none" />
+        <input value={query} onChange={(e) => onQuery(e.target.value)}
+          placeholder="this project's own assets…"
+          className="w-full h-6 pl-6 pr-1.5 rounded bg-panel2 border border-line text-[11px] text-text outline-none focus:border-brand/60" />
+      </div>
+
+      <div className="max-h-40 overflow-auto -mx-0.5">
+        {/* A first scan of a project with 1,490 assets in it takes seconds, and an empty list with
+            nothing to explain it reads as "this project has none". */}
+        {busy && (
+          <div className="px-1.5 py-2 text-[10px] text-muted flex items-center gap-1.5">
+            <Loader2 size={11} className="animate-spin" /> Scanning this project…
+          </div>
+        )}
+        {!rows.length && !busy && <div className="px-1.5 py-2 text-[10px] text-muted">Nothing of that name in this project.</div>}
+        {rows.map((r) => (
+          <button key={r.id} onClick={() => onAdd(r.id)} title={r.file}
+            className="w-full text-left px-1.5 py-1 rounded hover:bg-panel2 flex items-center gap-1.5">
+            <Box size={11} className="text-muted shrink-0" />
+            <span className="truncate text-[11px] text-text">{r.name}</span>
+            <span className="ml-auto truncate text-[9px] text-muted/60 max-w-[6rem]">{r.file.split("/").slice(-1)[0]}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * What the ground IS, as numbers.
+ *
+ * Slope bands and per-layer coverage rather than a picture, because "is this walkable" and "how
+ * much of it is still grass" cannot be answered by looking, and because the same numbers go back
+ * over HTTP to an agent that has no eyes at all.
+ */
+export function TerrainStats({ report, drawn, hidden, chunks, instanced }: {
+  report: TerrainReport | null;
+  drawn?: number;
+  hidden?: number;
+  /** What the chunked viewport is actually drawing, or null when the field is one mesh. */
+  chunks?: { chunks: number; triangles: number; lods: number[]; note?: string } | null;
+  /** The scatter is being drawn as instances rather than as clones. */
+  instanced?: boolean;
+}) {
+  if (!report) return <div className="text-[11px] text-muted">No ground yet.</div>;
+  const BANDS = ["0-5°", "5-15°", "15-30°", "30-45°", "45°+"];
+  const pct = (n: number) => (n * 100).toFixed(n >= 0.1 ? 0 : 1) + "%";
+  return (
+    <div className="space-y-1.5 text-[11px]">
+      <div className="flex items-center justify-between text-muted">
+        <span>Height</span>
+        <span className="text-text tabular-nums">{report.lo.toFixed(1)} … {report.hi.toFixed(1)}</span>
+      </div>
+      <div className="flex items-center justify-between text-muted">
+        <span title="Share of the field a character could stand on">Walkable</span>
+        <span className={cls("tabular-nums", report.walkable < 0.3 ? "text-warn" : "text-text")}>{pct(report.walkable)}</span>
+      </div>
+      <div>
+        <div className="text-[10px] uppercase tracking-wide text-muted/70 mb-0.5">Slope</div>
+        <div className="flex h-2 rounded overflow-hidden border border-line">
+          {(report.slopes || []).map((s, i) => (
+            <div key={i} title={BANDS[i] + " — " + pct(s)} style={{ width: (s * 100) + "%" }}
+              className={["bg-ok/70", "bg-ok/40", "bg-warn/50", "bg-warn/80", "bg-danger/70"][i]} />
+          ))}
+        </div>
+      </div>
+      <div>
+        <div className="text-[10px] uppercase tracking-wide text-muted/70 mb-0.5">Coverage</div>
+        {(report.coverage || []).map((c) => (
+          <div key={c.layer} className="flex items-center justify-between text-muted">
+            <span className="truncate">{c.layer}</span>
+            <span className="text-text tabular-nums ml-2">{pct(c.share)}</span>
+          </div>
+        ))}
+      </div>
+      <div className="flex items-center justify-between text-muted pt-0.5 border-t border-line/60">
+        <span>Scattered</span>
+        <span className="text-text tabular-nums">{report.scatter}</span>
+      </div>
+      {!!hidden && (
+        <div className="text-[10px] text-warn leading-snug">
+          {drawn} of {report.scatter} drawn — the rest are in the field and in the saved file, just
+          not in this preview.
+        </div>
+      )}
+      {instanced && !hidden && !!report.scatter && (
+        <div className="text-[9px] text-muted/60 leading-snug">
+          drawn as instances — one draw call per asset, not one node per item
+        </div>
+      )}
+      <div className="flex items-center justify-between text-muted">
+        <span>Triangles</span>
+        <span className="text-text tabular-nums">{report.triangles.toLocaleString()}</span>
+      </div>
+      {chunks?.note && (
+        <div className="text-[10px] text-warn leading-snug">
+          chunking stopped and the field went back to one mesh — {chunks.note}
+        </div>
+      )}
+      {chunks && chunks.chunks > 0 && (
+        <>
+          <div className="flex items-center justify-between text-muted">
+            <span title="One mesh per square of the field, each culled and detailed on its own">Chunks</span>
+            <span className="text-text tabular-nums">
+              {chunks.chunks} · lod {chunks.lods.join(", ")}
+            </span>
+          </div>
+          <div className="flex items-center justify-between text-muted">
+            <span title="What the viewport is holding after the distant chunks were coarsened">In the viewport</span>
+            <span className={cls("tabular-nums", chunks.triangles < report.triangles ? "text-ok" : "text-text")}>
+              {chunks.triangles.toLocaleString()}
+            </span>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+/** No ground yet: one button, and the two numbers that decide everything after it. */
+export function TerrainStart({ size, res, onSize, onRes, onMake, busy }: {
+  size: number; res: number;
+  onSize(v: number): void; onRes(v: number): void;
+  onMake(): void; busy?: boolean;
+}) {
+  return (
+    <div className="space-y-1.5">
+      <div className="text-[11px] text-muted leading-snug">
+        A flat field to sculpt. It is saved beside the asset and leaves the editor as a builder the
+        game calls — not as a file only the Studio can read.
+      </div>
+      <NumField label="Metres across" value={size} min={16} max={4096} step={16} decimals={0}
+        onChange={(v) => onSize(Math.round(v))} />
+      <div>
+        <div className="text-[10px] uppercase tracking-wide text-muted/70 mb-0.5">Samples per side</div>
+        <div className="grid grid-cols-4 gap-1">
+          {[129, 257, 513, 1025].map((n) => (
+            <button key={n} onClick={() => onRes(n)}
+              title={n + " by " + n + " — " + ((n - 1) * (n - 1) * 2).toLocaleString() + " triangles at full detail"}
+              className={cls("h-6 rounded border text-[10px] tabular-nums",
+                res === n ? "border-brand/60 bg-brand/20 text-text" : "border-line bg-panel2 text-muted hover:text-text")}>
+              {n}
+            </button>
+          ))}
+        </div>
+        <div className="text-[9px] text-muted/60 mt-0.5 tabular-nums">
+          {(size / (res - 1)).toFixed(2)} m a sample · {((res - 1) * (res - 1) * 2).toLocaleString()} triangles
+        </div>
+      </div>
+      <button onClick={onMake} disabled={busy}
+        className="w-full h-7 rounded border border-brand/50 bg-brand/15 text-[11px] text-text hover:bg-brand/25 flex items-center justify-center gap-1.5">
+        <Mountain size={12} /> Make ground
+      </button>
+    </div>
+  );
+}
+
+/**
+ * THE BUTTON THIS WHOLE THING IS FOR.
+ *
+ * Everything else in Terrain mode makes a `.terrain.json` — the editor's own memory of the field,
+ * which the game cannot read and should not have to. This writes the OTHER file: a module the
+ * game imports, that imports nothing back, carrying the heights, the layers and the scatter as
+ * code. It is the one thing this Studio does that Unity and Godot do not, and until now nothing
+ * in the editor called it.
+ *
+ * Four things are decided here and each has a default that is right nearly always, so the common
+ * case is one click: where it goes, what the export is called, which engine it is for, and how
+ * finely the field is written.
+ */
+export function TerrainEmit({ path, name, engine, engineWhy, lod, res, size, scatter, running,
+                             busy, note, error, onPath, onEngine, onLod, onEmit }: {
+  path: string;
+  name: string;
+  engine: "three" | "playcanvas";
+  /** How the engine was decided, in plain words. */
+  engineWhy: string;
+  lod: number;
+  /** Samples per side the emit will actually write, after `lod`. */
+  res: number;
+  /** World units across, for the "a sample every N metres" line. */
+  size: number;
+  scatter: number;
+  /** The game is up in the shared browser right now. */
+  running?: boolean;
+  busy?: boolean;
+  note?: string;
+  error?: string;
+  onPath(v: string): void;
+  onEngine(v: "three" | "playcanvas"): void;
+  onLod(v: number): void;
+  onEmit(): void;
+}) {
+  const call = engine === "three" ? name + "(THREE)" : name + "Splat(pc, app)";
+  return (
+    <div className="space-y-1.5">
+      <div className="text-[11px] text-muted leading-snug">
+        The ground as the game's own code — heights, layers and everything standing on them, in one
+        module that imports nothing.
+      </div>
+
+      <div>
+        <div className="text-[10px] uppercase tracking-wide text-muted/70 mb-0.5">File</div>
+        <input value={path} onChange={(e) => onPath(e.target.value)} spellCheck={false}
+          className="w-full h-6 px-1.5 rounded border border-line bg-panel2 text-[10px] text-text font-mono" />
+        <div className="text-[9px] text-muted/60 mt-0.5 truncate" title={"export function " + name}>
+          exports <span className="text-text font-mono">{name}</span>
+        </div>
+      </div>
+
+      <div>
+        <div className="text-[10px] uppercase tracking-wide text-muted/70 mb-0.5">For</div>
+        <div className="grid grid-cols-2 gap-1">
+          {(["three", "playcanvas"] as const).map((k) => (
+            <button key={k} onClick={() => onEngine(k)}
+              className={cls("h-6 rounded border text-[10px]",
+                engine === k ? "border-brand/60 bg-brand/20 text-text" : "border-line bg-panel2 text-muted hover:text-text")}>
+              {k === "three" ? "three.js" : "PlayCanvas"}
+            </button>
+          ))}
+        </div>
+        {engineWhy && <div className="text-[9px] text-muted/60 mt-0.5">{engineWhy}</div>}
+      </div>
+
+      <div>
+        <div className="text-[10px] uppercase tracking-wide text-muted/70 mb-0.5">Detail</div>
+        <div className="grid grid-cols-3 gap-1">
+          {[1, 2, 4].map((n) => (
+            <button key={n} onClick={() => onLod(n)}
+              title={n === 1 ? "Every sample" : "Every " + n + (n === 2 ? "nd" : "th") + " sample — a quarter of the bytes at 2, a sixteenth at 4"}
+              className={cls("h-6 rounded border text-[10px] tabular-nums",
+                lod === n ? "border-brand/60 bg-brand/20 text-text" : "border-line bg-panel2 text-muted hover:text-text")}>
+              {n === 1 ? "full" : "1/" + n}
+            </button>
+          ))}
+        </div>
+        <div className="text-[9px] text-muted/60 mt-0.5 tabular-nums">
+          {res}² samples · {(size / Math.max(1, res - 1)).toFixed(2)} m a sample
+          {scatter > 0 && " · " + scatter.toLocaleString() + " scattered"}
+        </div>
+      </div>
+
+      <button onClick={onEmit} disabled={busy}
+        className="w-full h-7 rounded border border-brand/50 bg-brand/15 text-[11px] text-text hover:bg-brand/25 flex items-center justify-center gap-1.5 disabled:opacity-50">
+        {busy ? <Loader2 size={12} className="animate-spin" /> : <FileCode size={12} />}
+        {busy ? "Writing…" : "Emit builder"}
+      </button>
+
+      <div className="text-[9px] text-muted/60 leading-snug font-mono break-all">{call}</div>
+      {running && (
+        <div className="text-[9px] text-muted/70 leading-snug">
+          The game is running. A written file is on disk — the page has to load it again to show it.
+        </div>
+      )}
+      {note && <div className="text-[10px] text-ok leading-snug break-all">{note}</div>}
+      {error && <div className="text-[10px] text-warn leading-snug break-all">{error}</div>}
     </div>
   );
 }

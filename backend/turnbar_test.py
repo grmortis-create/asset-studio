@@ -121,5 +121,61 @@ check("a turn far too small to be a speed sample is still banked",
 check("a window with nothing in it finds nothing", turns.at(PROJ, 1, 2) is None)
 check("another project's turns are not this project's", turns.for_project("someone-else") == [])
 
+# ---------------------------------------------------------------- one answer, drawn once
+#
+# The feed is served from a thread pool, and two panes poll the same transcript at once. Both
+# extended the shared line index from the same offset, so a new answer was indexed twice and drawn
+# twice — same text, same timestamp — until the backend restarted.
+print("\nAn answer is drawn once, however many polls read it at the same moment")
+import json as _json         # noqa: E402
+import shutil as _shutil     # noqa: E402
+import tempfile as _tf       # noqa: E402
+import threading as _th      # noqa: E402
+
+_dir = Path(_tf.mkdtemp(prefix="feedrace-"))
+_p = _dir / "race.jsonl"
+
+
+def _line(i):
+    return _json.dumps({"type": "assistant", "uuid": "u%d" % i,
+                        "message": {"content": [{"type": "text", "text": "answer %d " % i + "x" * 200}]}}) + "\n"
+
+
+def _race(first, more, threads):
+    with open(_p, "w", encoding="utf-8") as f:
+        f.writelines(_line(i) for i in range(first))
+    mission._LINE_IDX.pop(str(_p), None)
+    mission._useful_lines(_p, _p.stat().st_size)
+    with open(_p, "a", encoding="utf-8") as f:
+        f.writelines(_line(i) for i in range(first, first + more))
+    size = _p.stat().st_size
+    bar = _th.Barrier(threads)
+
+    def go():
+        bar.wait()
+        mission._useful_lines(_p, size)
+    ts = [_th.Thread(target=go) for _ in range(threads)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    return [o for o, _n in mission._LINE_IDX[str(_p)]["lines"]]
+
+
+offs = _race(10, 20000, 8)
+check("eight polls on 20,000 new lines index each line once", len(offs) == 20010, len(offs))
+check("...in file order", all(a < b for a, b in zip(offs, offs[1:])))
+twice = 0
+for _ in range(40):          # the case that was seen: a thinking block and its answer, two panes
+    o2 = _race(10, 2, 2)
+    twice += len(o2) - len(set(o2))
+check("two polls on a two-line answer, forty times: never twice", twice == 0, twice)
+_st = mission._LINE_IDX[str(_p)]
+_st["lines"] = _st["lines"] + _st["lines"][-2:]      # the index the running server was holding
+_uu = [e.get("uuid") for e in mission._tail_entries(_p, kb=8)]
+check("an index that already repeats a line still reads it once", _uu and len(_uu) == len(set(_uu)), _uu)
+mission._LINE_IDX.pop(str(_p), None)
+_shutil.rmtree(_dir, ignore_errors=True)
+
 print("\n  %d passed, %d failed" % (ok, fail))
 raise SystemExit(0 if not fail else 2)

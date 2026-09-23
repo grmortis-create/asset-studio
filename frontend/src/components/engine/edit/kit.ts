@@ -6,9 +6,16 @@
 // every rewrite here is the narrowest possible edit: one number span replaced, nothing else
 // touched, and the file is byte-identical everywhere else.
 
+// A type-only import: erased at build, so this file stays free of ops.ts at runtime and
+// forge-ops.js keeps bundling on its own.
+import type { VertEdit } from "./ops";
+
+export type { VertEdit };
 export type V3 = [number, number, number];
 export type ParamValue = number | boolean | string;
-export type ParamKind = "number" | "bool" | "text" | "color";
+// "choice" is a string with a fixed list of values — a dropdown. Declared in a manifest with
+// `options: [...]` (see configurator.ts); it has no span, so it is never written into the source.
+export type ParamKind = "number" | "bool" | "text" | "color" | "choice";
 
 /** Where a value literally sits in the source text, so it can be replaced without a reformat. */
 export interface Span { start: number; end: number }
@@ -33,6 +40,10 @@ export interface ParamSpec {
   /** For a parameter read out of a CALL SITE: the name the scene gave that instance, when the
    *  code says so, so the panel can put the sliders beside the part they change. */
   part?: string;
+  /** kind "choice": the values the dropdown offers, in order. */
+  options?: string[];
+  /** Hidden until the panel's "Advanced" switch is on — the settings most people never touch. */
+  advanced?: boolean;
 }
 
 export interface PartOverride {
@@ -57,6 +68,11 @@ export interface PartOverride {
   near?: number;
   far?: number;
   zoom?: number;
+  /** A PIECE of a merged mesh (the key reads `mesh~t<first>-<end>`): where its middle was and how
+   *  many corners it has, in the mesh's own frame, when it was picked. The applier checks both
+   *  before it moves a vertex, so an edit to a mesh the code has since rebuilt differently is
+   *  reported instead of landing on some other object. See pieces.ts. */
+  piece?: { c: V3; n: number };
 }
 
 /** The numeric fields of an override that are not a transform: copied as-is by the applier. */
@@ -111,6 +127,9 @@ export interface Edits {
   pose: Record<string, V3>;
   clips: Clip[];
   mods: Mod[];
+  /** VERTICES THE HAND MOVED. Keyed by where the vertex was, never by its index, because the code
+   *  runs again and an index survives nothing. See VertEdit in ops.ts for why. */
+  verts?: VertEdit[];
   world?: WorldOverride;
   bakes?: Bake[];
   /** THINGS THE CODE DID NOT MAKE. A procedural game rebuilds its world every run, so an object
@@ -144,6 +163,10 @@ export interface PlacedRef {
   deps?: string[];
   /** True when this is one entry of a table rather than a whole exported builder. */
   spec?: boolean;
+  /** model: the nodes of the file a table entry names — the first is the one the game draws, the
+   *  rest its repaints — and the extra parts it always shows. */
+  nodes?: string[];
+  parts?: string[];
 }
 
 export interface PlacedItem {
@@ -206,7 +229,14 @@ export function normaliseEdits(raw: any, asset = ""): Edits {
       if (isV3(v?.pos)) o.pos = v.pos.slice(0, 3) as V3;
       if (isV3(v?.rot)) o.rot = v.rot.slice(0, 3) as V3;
       if (isV3(v?.scale)) o.scale = v.scale.slice(0, 3) as V3;
-      if (v?.hidden === true) o.hidden = true;
+      // Both values: `false` forces on something the game's code hides, and the scene API writes
+      // it for exactly that. Dropped here, the Edit tab's next save took the show back out.
+      if (typeof v?.hidden === "boolean") o.hidden = v.hidden;
+      // A piece of a merged mesh carries where its middle was and how many triangles it had; the
+      // runtime checks it before moving the piece, so the editor must not lose it on load.
+      if (v?.piece && isV3(v.piece.c) && typeof v.piece.n === "number" && isFinite(v.piece.n)) {
+        o.piece = { c: v.piece.c.slice(0, 3) as V3, n: v.piece.n };
+      }
       if (typeof v?.color === "string") o.color = v.color;
       if (typeof v?.shadow === "boolean") o.shadow = v.shadow;
       for (const f of OVERRIDE_NUMBERS) if (typeof v?.[f] === "number" && isFinite(v[f])) o[f] = v[f];
@@ -719,7 +749,10 @@ export function formatValue(spec: ParamSpec, v: ParamValue): string {
     // which the span already excludes, so only the characters between them change.
     return spec.literal === "quoted" ? "#" + hex : "0x" + hex;
   }
-  if (spec.kind === "text") return String(v);
+  // A choice is a string that happens to come from a list. It is NOT a number, even when one of
+  // its options looks like one: "1e3" must be written as "1e3", never as 1000, and "shop" must
+  // never fall through to the number branch below and quietly write back the old value.
+  if (spec.kind === "text" || spec.kind === "choice") return String(v);
   const n = Number(v);
   if (!isFinite(n)) return String(spec.value);
   // The shortest exact spelling, capped at six places. Two wrong answers were tempting here and
@@ -755,14 +788,17 @@ export function applyParams(src: string, values: Record<string, ParamValue>, spe
   return { source: out, changed: changed.reverse(), skipped };
 }
 
-/** Does the text at the span still say what the scan read there? */
-function sameLiteral(s: ParamSpec, text: string): boolean {
+/** Does the text at the span still say what the scan read there? Exported for the tests. */
+export function sameLiteral(s: ParamSpec, text: string): boolean {
   if (s.kind === "number") return parseFloat(text) === Number(s.value);
   if (s.kind === "bool") return (text === "true") === Boolean(s.value);
   if (s.kind === "color") {
     const a = text.replace(/^0x/, "").replace(/^#/, "").toLowerCase();
     return a === String(s.value).replace(/^#/, "").toLowerCase();
   }
+  // "text" and "choice" alike: the characters, exactly. A choice compared as a number would call
+  // "1.0" and "1" the same option and let a stale span through.
+  if (s.kind === "text" || s.kind === "choice") return text === String(s.value);
   return text === String(s.value);
 }
 
@@ -817,4 +853,26 @@ export function sidecarFor(assetPath: string, key = ""): string {
   // write to the same sidecar and the last one edited would be the only one kept.
   const tag = String(key || "").replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
   return base + (tag ? "." + tag : "") + ".edits.json";
+}
+
+/**
+ * The viewport's three, as a reference the loader endpoint may be handed — or "" if it is not one.
+ *
+ * The glTF loader has to import the EXACT module the viewport imported: module identity is the URL
+ * string, and a second copy of three makes materials the first one's renderer throws on. The
+ * server splices this into JavaScript, so it takes three shapes only: a path on this origin, our
+ * own absolute URL folded to its path, or a loopback dev server the viewport already imported
+ * from. Anything else is refused here, before it is sent.
+ */
+export function loaderThreeRef(url: string, base: string): string {
+  const u = String(url || "").trim();
+  if (!u) return "";
+  if (u.startsWith("/") && !u.startsWith("//")) return u;
+  try {
+    const a = new URL(u, base), b = new URL(base);
+    if (a.protocol !== "http:" && a.protocol !== "https:") return "";
+    if (a.origin === b.origin) return a.pathname + a.search;
+    if (["127.0.0.1", "localhost", "[::1]"].includes(a.hostname)) return a.href;
+    return "";
+  } catch { return ""; }
 }

@@ -31,6 +31,23 @@ export interface Toast {
   message: string;
 }
 
+/** One comment, on one line of one diff.
+ *
+ *  `code` is the line's own text and it is not optional: a feed diff of an Edit shows the diff of
+ *  two STRINGS, so its line numbers count from the start of the edit, not from the start of the
+ *  file. Quoting the line is the only reference that is true in both cases, which is why `line`
+ *  is only ever sent when `lineIsFile` says the number means what it looks like. */
+export interface DiffNote {
+  id: number;
+  projectId: string;
+  file: string;
+  code: string;
+  side: "add" | "del" | "ctx";
+  line?: number;
+  lineIsFile?: boolean;
+  note: string;
+}
+
 /** Every item the bottom bar can show, in the order it is offered. The bar's own list is a
  *  subset of these ids, so a build that adds an item does not disturb a saved arrangement — a
  *  new id is simply not in the saved list, and stays off until it is turned on. */
@@ -43,6 +60,7 @@ export const STATUS_ITEMS: { id: string; label: string }[] = [
   { id: "vram", label: "VRAM" },
   { id: "temp", label: "GPU temperature" },
   { id: "disk", label: "Disk" },
+  { id: "needs", label: "Who needs you" },
   { id: "cli", label: "Claude Code version" },
   { id: "engine", label: "Studio engine" },
   { id: "browser", label: "Headless browser" },
@@ -133,6 +151,25 @@ interface AppState {
   toast: (message: string, kind?: Toast["kind"]) => void;
   dismissToast: (id: number) => void;
 
+  // TEXT ON ITS WAY INTO A COMPOSER. Two features hand the agent something the user assembled
+  // by pointing rather than typing — a clicked page element, a batch of diff comments — and
+  // both must land in the box the user can still edit before sending. One channel for both, so
+  // there is one place to get the "which composer" rule right.
+  //
+  // The rule: the first composer of that project to see a NEW nonce takes it, tracked in a
+  // module variable rather than in the store, because clearing a store field from inside an
+  // effect does not stop a sibling's effect that is already queued for the same commit.
+  composerInsert: { projectId: string; text: string; nonce: number } | null;
+  insertIntoComposer: (projectId: string, text: string) => void;
+
+  // A comment written on one line of a diff, waiting to be sent. Kept in the store rather than
+  // in the diff component, because the diff is inside a feed that re-renders and unmounts as it
+  // scrolls, and a comment must survive that — it is the user's writing, not a view state.
+  diffNotes: DiffNote[];
+  addDiffNote: (n: Omit<DiffNote, "id">) => void;
+  dropDiffNote: (id: number) => void;
+  clearDiffNotes: (projectId: string) => void;
+
   handleEvent: (ev: WSEvent) => void;
   upsertJob: (job: Job) => void;
 
@@ -150,6 +187,7 @@ interface AppState {
 }
 
 let toastSeq = 1;
+let noteSeq = 1;
 
 const TAB_SLUGS: TabId[] = [
   "dashboard", "mission", "workspace", "workflows", "chat", "plans", "image", "studio2d", "studio3d", "texture", "rig",
@@ -320,6 +358,16 @@ export const useStore = create<AppState>((set, get) => ({
     setTimeout(() => get().dismissToast(id), 4200);
   },
   dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
+
+  composerInsert: null,
+  insertIntoComposer: (projectId, text) =>
+    set((s) => ({ composerInsert: { projectId, text, nonce: (s.composerInsert?.nonce || 0) + 1 } })),
+
+  diffNotes: [],
+  addDiffNote: (n) => set((s) => ({ diffNotes: [...s.diffNotes, { ...n, id: noteSeq++ }] })),
+  dropDiffNote: (id) => set((s) => ({ diffNotes: s.diffNotes.filter((n) => n.id !== id) })),
+  clearDiffNotes: (projectId) =>
+    set((s) => ({ diffNotes: s.diffNotes.filter((n) => n.projectId !== projectId) })),
 
   upsertJob: (job) => set((s) => ({ jobs: { ...s.jobs, [job.id]: job } })),
 

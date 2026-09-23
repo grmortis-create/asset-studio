@@ -115,8 +115,14 @@ ok("...inside ResultBlock",
    feed.indexOf("s.feedDetail") > feed.indexOf("function ResultBlock")
    && feed.indexOf("s.feedDetail") < feed.indexOf("function DiffView"),
    "it must sit between ResultBlock and DiffView");
-ok("DiffView takes no mode", /function DiffView\(\{ hunks, total \}/.test(feed),
-   "an edit's diff is the work, not a note about the work");
+// Read the parameter list rather than matching the whole signature: DiffView has since gained
+// the file and the project id, so that comments can be written on its lines, and a literal match
+// would have failed for a change that has nothing to do with the mode. The RULE is what is
+// checked — the detail mode is not one of its inputs.
+const diffSig = (feed.match(/function DiffView\(\{([^}]*)\}/) || ["", ""])[1];
+ok("DiffView takes no mode",
+   /hunks/.test(diffSig) && /total/.test(diffSig) && !/detail|mode/i.test(diffSig),
+   "an edit's diff is the work, not a note about the work: " + diffSig.trim());
 
 // ---------------------------------------------------------------- and you can change it
 

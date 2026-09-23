@@ -179,7 +179,31 @@ def _custom_agents() -> list[dict]:
     return out
 
 
+_LIST_TTL = None       # built on first use, so importing this module stays free
+
+
+def invalidate() -> None:
+    """Forget which CLIs are installed — called right after an install or an update."""
+    if _LIST_TTL is not None:
+        _LIST_TTL.drop()
+
+
 def list_agents() -> list[dict]:
+    """Which AI CLIs are installed, remembered for 30 seconds.
+
+    Every entry runs a PATH search (`shutil.which`, which tries each folder of PATH against each
+    extension) and Claude's own locator on top. Four parts of the window ask for this list, the
+    workspace switch asks again, and it was measured at 796 ms during a switch and 355 ms while
+    idle — for an answer that changes when you install something. An install calls `invalidate()`.
+    """
+    global _LIST_TTL
+    if _LIST_TTL is None:
+        from . import perf
+        _LIST_TTL = perf.Ttl(30.0, limit=4)
+    return _LIST_TTL.get("all", _list_agents_build)
+
+
+def _list_agents_build() -> list[dict]:
     out = []
     for a in AGENTS:
         try:

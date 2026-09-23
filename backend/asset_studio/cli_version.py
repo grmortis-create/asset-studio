@@ -180,6 +180,14 @@ def install(target: str = "") -> dict:
         out = ((r.stdout or "") + (r.stderr or "")).strip()
     except Exception as e:
         return {"ok": False, "error": str(e)}
+    # The binary on disk has just changed, so the two places that remember where it is must forget
+    # now rather than in thirty seconds: the resolved path, and the "which CLIs are installed" list.
+    try:
+        cc_session.invalidate_claude()
+        from . import agents as _agents
+        _agents.invalidate()
+    except Exception:
+        pass
     _do_check()                       # report the version that is now on disk, not the old one
     now = _read().get("version", "")
     return {"ok": _tuple(now) >= _tuple(tgt) if _VER_RE.search(tgt) else r.returncode == 0,

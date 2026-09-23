@@ -14,6 +14,7 @@ computed in parallel, and the whole overview is cached for a few seconds.
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import re
@@ -27,6 +28,7 @@ from typing import Any, Optional
 
 from pydantic import BaseModel
 
+from . import perf
 from .config import DATA_DIR, settings
 
 PROJECT_ACTIVE_WINDOW = 600   # s — project counted "active" if touched within
@@ -289,37 +291,119 @@ _LINE_IDX: dict[str, dict] = {}      # path -> {"at": bytes indexed, "lines": [(
 # rebuilt from nothing. An index is small (101 MB of transcript indexes to 15,225 useful lines),
 # so holding more of them costs almost nothing and holding fewer costs a rescan.
 _LINE_IDX_MAX = 64
+# One lock per transcript. The feed is a sync route, so it is served from a thread pool, and two
+# panes (or the rail and a pane) poll the same transcript at once. Both read `at`, both scanned
+# the same new bytes, and both appended them: an answer drawn twice with the same timestamp, until
+# the backend restarted, because the index never forgets a line. Eight threads on 20,010 new lines
+# indexed 160,010. Per file, so the first scan of a 500 MB transcript holds nobody else up.
+_LINE_LOCKS: dict[str, threading.Lock] = {}
+_LINE_LOCKS_GUARD = threading.Lock()
+
+
+def _line_lock(key: str) -> threading.Lock:
+    with _LINE_LOCKS_GUARD:
+        lk = _LINE_LOCKS.get(key)
+        if lk is None:
+            lk = _LINE_LOCKS[key] = threading.Lock()
+        return lk
 
 
 def _useful_lines(p: Path, size: int) -> list[tuple[int, int]]:
     """(offset, length) of every line worth parsing, built ONCE per file and then extended.
 
     Only the bytes appended since the last call are scanned, so an active session costs the size
-    of its new messages, not the size of its transcript."""
+    of its new messages, not the size of its transcript.
+
+    NO LONGER ON THE REQUEST PATH. Building it costs the whole file once — 1,418 ms for a 1 GB
+    transcript — and that bill came due again after every restart, which is what made the first
+    chat opened after one feel slow. `_tail_useful` reads the end instead. This is kept as the
+    reference the test compares that reader against, line for line.
+    """
     key = str(p)
-    st = _LINE_IDX.get(key)
-    if st is None or st["at"] > size:            # new file, or rotated/truncated → start over
-        st = {"at": 0, "lines": []}
-    if size > st["at"]:
-        try:
-            with open(p, "rb") as fh:
-                fh.seek(st["at"])
-                pos = st["at"]
-                for raw in fh:
-                    if not raw.endswith(b"\n"):
-                        break                    # half-written final line — re-read it next time
-                    n = len(raw)
-                    if raw.strip() and not _is_ballast(raw):
-                        st["lines"].append((pos, n))
-                    pos += n
-                st["at"] = pos
-        except OSError:
-            return st["lines"]
-    if key not in _LINE_IDX and len(_LINE_IDX) >= _LINE_IDX_MAX:
-        _LINE_IDX.pop(next(iter(_LINE_IDX)), None)     # oldest out, the rest keep their index
-    _LINE_IDX.pop(key, None)                           # re-insert so this one is now the newest
-    _LINE_IDX[key] = st
-    return st["lines"]
+    with _line_lock(key):
+        st = _LINE_IDX.get(key)
+        if st is None or st["at"] > size:            # new file, or rotated/truncated → start over
+            st = {"at": 0, "lines": []}
+        if size > st["at"]:
+            try:
+                with open(p, "rb") as fh:
+                    fh.seek(st["at"])
+                    pos = st["at"]
+                    for raw in fh:
+                        if not raw.endswith(b"\n"):
+                            break                    # half-written final line — re-read it next time
+                        n = len(raw)
+                        if raw.strip() and not _is_ballast(raw):
+                            st["lines"].append((pos, n))
+                        pos += n
+                    st["at"] = pos
+            except OSError:
+                return st["lines"]
+        with _LINE_LOCKS_GUARD:
+            if key not in _LINE_IDX and len(_LINE_IDX) >= _LINE_IDX_MAX:
+                _LINE_IDX.pop(next(iter(_LINE_IDX)), None)     # oldest out, the rest keep their index
+            _LINE_IDX.pop(key, None)                           # re-insert so this one is now the newest
+            _LINE_IDX[key] = st
+        return st["lines"]
+
+
+_TAIL_CHUNK = 1 << 20          # how much is read per step when walking backwards
+
+
+def _tail_useful(p: Path, size: int, budget: int) -> list[tuple[int, int]]:
+    """(offset, length) of the newest useful lines, read BACKWARDS until the budget is met.
+
+    This used to ask `_useful_lines`, which indexes the WHOLE file and then throws away everything
+    but the end. That is fine while the index lives, and it is why the chat felt instant after the
+    first look — but the index dies with the process. Measured after a restart: the first feed of a
+    project holding a 1 GB transcript took 6.6 s, because 1 GB was read to find the last 150 lines.
+    Reading from the end costs the tail and nothing else: the same answer, in milliseconds.
+
+    A half-written final line is skipped, exactly as the forward scan skipped it, so a line is only
+    ever shown once it is complete.
+    """
+    out: list[tuple[int, int]] = []
+    if size <= 0:
+        return out
+    total = 0
+    try:
+        with open(p, "rb") as fh:
+            end = size
+            tail = b""              # bytes already read that belong to a line not yet complete
+            tail_at = size          # the offset `tail` starts at
+            while end > 0:
+                start = max(0, end - _TAIL_CHUNK)
+                fh.seek(start)
+                buf = fh.read(end - start) + tail
+                tail_at = start
+                end = start
+                # Every complete line inside `buf`, newest first. `buf[:cut]` is the head of a line
+                # that began before this chunk: it is carried into the next (earlier) read. With no
+                # newline at all, the WHOLE chunk is such a head — cut must be its length, or the
+                # fragment would be read as a line of its own and its real start would be lost.
+                if start > 0:
+                    nl0 = buf.find(b"\n")
+                    cut = (nl0 + 1) if nl0 >= 0 else len(buf)
+                else:
+                    cut = 0
+                pos = len(buf)
+                while pos > cut:
+                    nl = buf.rfind(b"\n", cut, pos - 1)
+                    line_start = nl + 1 if nl >= 0 else cut
+                    raw = buf[line_start:pos]
+                    if raw.endswith(b"\n"):     # a line without its newline is still being written
+                        if raw.strip() and not _is_ballast(raw):
+                            out.append((tail_at + line_start, len(raw)))
+                            total += len(raw)
+                            if total >= budget:
+                                out.reverse()
+                                return out
+                    pos = line_start
+                tail = buf[:cut]
+    except OSError:
+        pass
+    out.reverse()
+    return out
 
 
 def _tail_entries(jsonl: Path, kb: int = 96) -> list[dict]:
@@ -334,16 +418,7 @@ def _tail_entries(jsonl: Path, kb: int = 96) -> list[dict]:
         size = jsonl.stat().st_size
     except OSError:
         return []
-    idx = _useful_lines(jsonl, size)
-    budget = kb * 1024
-    want: list[tuple[int, int]] = []
-    total = 0
-    for off, n in reversed(idx):
-        want.append((off, n))
-        total += n
-        if total >= budget:
-            break
-    want.reverse()
+    want = _tail_useful(jsonl, size, kb * 1024)
     out: list[dict] = []
     try:
         with open(jsonl, "rb") as fh:
@@ -482,7 +557,20 @@ def active_transcript(project_id: str, jsonls: list) -> Optional[Path]:
     return max(jsonls, key=lambda f: f.stat().st_mtime)
 
 
+_GIT_TTL = perf.Ttl(15.0, limit=128)
+
+
 def _git_info(path: str) -> dict:
+    """Branch, last commit and dirty count for one repo — three `git` processes.
+
+    Kept for 15 seconds per repo. The overview scan asks for every project it lists, so this was
+    three processes per repo per scan; the column it feeds does not change faster than that. The
+    source-control panel does its own, always-fresh, git calls — this is only the summary line.
+    """
+    return _GIT_TTL.get(str(path), lambda: _git_info_build(path))
+
+
+def _git_info_build(path: str) -> dict:
     if not path or not Path(path).exists() or not (Path(path) / ".git").exists():
         return {}
     branch = _git(path, ["rev-parse", "--abbrev-ref", "HEAD"])
@@ -516,6 +604,89 @@ def repair_cwd(project_id: str, cwd: str) -> str:
     except Exception:
         pass
     return cwd
+
+
+# --- the light index: which folders exist, and where each one lives ---------------------------
+#
+# WHY THIS EXISTS. `overview()` is the rich answer — git, summaries, phases, context — and it costs
+# 0.5-1.1 s for 52 projects. Three callers never wanted any of that: the explorer's path check, the
+# workspace list, and the graph watcher only need id -> folder. They called `overview()` anyway, its
+# cache is three seconds old, and so a full scan of every project ran about every three seconds for
+# as long as a window was open. Measured on the real UI, that is what made `/workspace/tree` take
+# 662 ms and `/workspace/changes` 680 ms during a workspace switch.
+#
+# This builds the same list with one directory read and a stat per transcript. The head of a
+# transcript — the only expensive part — is read once per project and re-read only when that
+# project's newest transcript changes.
+_IDX_ONE = perf.Memo(limit=512)
+_IDX_ALL = perf.Ttl(3.0)
+
+
+def _roots_stamp() -> int:
+    """Changes when the opened-folder list changes, so a renamed project is repaired, not cached."""
+    try:
+        return hash(tuple(settings.get("workspace_roots") or []))
+    except Exception:
+        return 0
+
+
+def _index_one(pdir: Path) -> Optional[dict]:
+    try:
+        jsonls = list(pdir.glob("*.jsonl"))
+    except OSError:
+        return None
+    last, newest = 0.0, None
+    for f in jsonls:
+        try:
+            mt = f.stat().st_mtime
+        except OSError:
+            continue
+        if mt > last:
+            last, newest = mt, f
+    stamp = (newest.name if newest else "", int(last * 1000), len(jsonls), _roots_stamp())
+
+    def build() -> dict:
+        meta = _meta_from_head(newest) if newest else {}
+        cwd = repair_cwd(pdir.name, meta.get("cwd", ""))
+        return {"id": pdir.name, "path": cwd, "name": (Path(cwd).name if cwd else pdir.name)}
+
+    row = dict(_IDX_ONE.get(str(pdir), stamp, build))
+    row["last_activity"] = last
+    row["sessions"] = len(jsonls)
+    return row
+
+
+def project_index(fresh: bool = False) -> list[dict]:
+    """Every Claude project folder as ``{id, path, name, last_activity, sessions}``, newest first.
+
+    The cheap half of :func:`overview`: no git, no transcript tails, no phases, no context. Callers
+    that only need to know WHERE a project is use this, so that no request can start a full scan.
+    `fresh=True` rebuilds now — used by the path check before it refuses a folder, so a project
+    opened one second ago is never called unknown.
+    """
+    def build() -> list[dict]:
+        root = claude_projects_dir()
+        rows: list[dict] = []
+        try:
+            pdirs = [d for d in root.iterdir() if d.is_dir()]
+        except OSError:
+            pdirs = []
+        for d in pdirs:
+            row = _index_one(d)
+            if row:
+                rows.append(row)
+        # Same dedupe rule as the overview: one folder, the liveliest record of it.
+        by: dict[str, dict] = {}
+        for r in rows:
+            k = (r["path"] or r["id"]).lower()
+            cur = by.get(k)
+            if cur is None or r["last_activity"] > cur["last_activity"]:
+                by[k] = r
+        return sorted(by.values(), key=lambda r: r["last_activity"], reverse=True)
+
+    if fresh:
+        _IDX_ALL.drop("all")
+    return _IDX_ALL.get("all", build)
 
 
 def _scan_one_project(pdir: Path) -> Optional[CCProject]:
@@ -559,7 +730,9 @@ def _scan_one_project(pdir: Path) -> Optional[CCProject]:
     )
 
     if newest:
-        tail = _tail_entries(newest)
+        # The cached reader: keyed on the transcript's own size and mtime, so an unchanged project
+        # is not re-read and re-parsed on every scan. Any write changes the key.
+        tail = _tail_entries_cached(newest, kb=96)
         st = _summary_and_todos(tail, proj.id, {f.stem for f in jsonls})
         proj.last_summary = st["summary"]
         proj.todos_total = st["todos_total"]
@@ -602,12 +775,18 @@ def _scan_agents(pdirs: list[Path], proj_by_id: dict[str, CCProject]) -> list[CC
                         continue
                 elif now - mt > AGENT_ACTIVE_WINDOW:
                     continue
-                label = ""
-                for o in _iter_head(ag, 30):
-                    if o.get("type") == "user":
-                        label = " ".join(_text_of(o).split())[:120]
-                        if label:
-                            break
+                # The name it was given, from the .meta.json beside it. Its first prompt is the
+                # fallback, and for a Workflow agent that is the harness preamble, not a name.
+                try:
+                    label = " ".join(str(subagents.agent_meta(ag).get("description") or "").split())[:120]
+                except Exception:
+                    label = ""
+                if not label:
+                    for o in _iter_head(ag, 30):
+                        if o.get("type") == "user":
+                            label = " ".join(_text_of(o).split())[:120]
+                            if label:
+                                break
                 pj = proj_by_id.get(pdir.name)
                 agents.append(CCAgent(
                     project_id=pdir.name,
@@ -790,6 +969,75 @@ def _overview_build() -> dict:
     }
     _CACHE.update(ts=time.time(), data=data)
     return data
+
+
+# ---------------------------------------------------------------------------
+# Who needs you
+# ---------------------------------------------------------------------------
+# Three states and no more, because a fourth one would have to be guessed. BLOCKED is the only
+# one that is a claim about the user: the last turn ended on a question, so nothing moves until
+# somebody answers. WORKING is the transcript being written, or a subagent of this project still
+# running. Everything else is IDLE — finished, or never started. "Just finished, come and look"
+# was left out on purpose: without a record of what you have already read it is indistinguishable
+# from "finished an hour ago", and a status line that cries wolf is worse than no status line.
+ATTENTION_STATES = ("blocked", "working", "idle")
+
+_ATTN = perf.Ttl(4.0, limit=2)
+
+
+def _attention_build() -> dict:
+    ov = overview()
+    now = time.time()
+    rows: list[dict] = []
+    idle = 0
+    agents = 0
+    for p in ov.get("projects") or []:
+        if not p.get("path"):
+            continue                       # a transcript folder whose project is gone
+        a = int(p.get("agents_active") or 0)
+        agents += a
+        if p.get("awaiting_input"):
+            state = "blocked"
+        elif p.get("working") or a > 0:
+            state = "working"
+        else:
+            idle += 1
+            continue                       # the quiet ones are a number, not a list
+        rows.append({
+            "id": p.get("id", ""),
+            "path": p.get("path", ""),
+            "name": p.get("name") or "",
+            "state": state,
+            "agents": a,
+            "since": max(0.0, now - float(p.get("last_activity") or now)),
+            "why": _oneline(p.get("last_summary") or "", 160),
+            "todo": _oneline(p.get("todo_in_progress") or "", 90),
+        })
+    # Blocked first, then whichever has been waiting longest — the order you would work through
+    # them. Sorting by name instead would put the same project at the top every day.
+    rows.sort(key=lambda r: (r["state"] != "blocked", -r["since"]))
+    return {
+        "ok": True,
+        "at": now,
+        "counts": {
+            "blocked": sum(1 for r in rows if r["state"] == "blocked"),
+            "working": sum(1 for r in rows if r["state"] == "working"),
+            "idle": idle,
+            "agents": agents,
+        },
+        "rows": rows[:24],
+    }
+
+
+def attention() -> dict:
+    """Who is blocked, who is working, and how many are quiet — across every project.
+
+    Built from the overview the Studio already keeps, so this starts NO scan of its own: it reads
+    the same cached answer Mission Control reads, and `overview()` serves that answer immediately
+    and catches up in the background. Its own four-second cache is what stops two windows, or two
+    panes, paying for the same walk twice.
+    """
+    return _ATTN.get("all", _attention_build)
 
 
 # ---------------------------------------------------------------------------
@@ -1368,7 +1616,25 @@ def _phase_dirs(project_id: str, session_ids: set) -> list:
     return sorted(dirs, key=lambda d: d.stat().st_mtime, reverse=True)
 
 
+_PHASES_MEMO = perf.Memo(limit=64)
+
+
 def _phases_from_store(d: Path, hook_ids: Optional[set] = None) -> tuple:
+    """The phase folder, parsed once per change.
+
+    Measured: this workspace's task folder holds more than 400 files, every one of them opened and
+    parsed on every call — and it is called by the phase list, by the header counter and by every
+    project of the overview scan. It was 13.9% of the backend's CPU on its own.
+
+    The stamp is the folder's own listing: how many files, and the newest date among them. Any
+    write to any task file moves it, so a stale answer is not possible. Callers treat the result as
+    read-only (they only read the rows); nothing here may be mutated in place.
+    """
+    key = (str(d), tuple(sorted(hook_ids)) if hook_ids else ())
+    return _PHASES_MEMO.get(key, perf.dir_stamp(d), lambda: _phases_from_store_build(d, hook_ids))
+
+
+def _phases_from_store_build(d: Path, hook_ids: Optional[set] = None) -> tuple:
     """<home>/tasks/<session>/N.json -- the live state the Task tools keep on disk.
 
     Only the latest run is returned; see :func:`_run_start`. The count of everything older is
@@ -1693,7 +1959,7 @@ def project_context(project_id: str) -> dict:
     if not jsonls:
         return {}
     newest = active_transcript(project_id, jsonls)   # context meter follows the pinned chat
-    tail = _tail_entries(newest, kb=128)
+    tail = _tail_entries_cached(newest, kb=128)
     info = _context_info(tail)
     awaiting = _awaiting_input(tail)
     info["awaiting_input"] = awaiting
@@ -1955,27 +2221,154 @@ def _active_agent_count(pdir: Path, project_id: str = "") -> int:
     return n
 
 
-def _count_spawns(path: Path) -> int:
-    """Agent/Task spawn calls recorded in one transcript. Pre-filters on raw bytes so only the
-    handful of lines that could hold a tool_use are ever JSON-parsed — these files run to
-    hundreds of KB each and this is called from the overview poll."""
-    n = 0
+def _spawns_in_line(raw: bytes) -> int:
+    """Agent/Task spawn calls in ONE transcript line. Pre-filters on raw bytes so only the handful
+    of lines that could hold a tool_use are ever JSON-parsed."""
+    if b'"tool_use"' not in raw or (b'"Agent"' not in raw and b'"Task"' not in raw):
+        return 0
     try:
-        with open(path, "rb") as fh:
-            for raw in fh:
-                if b'"tool_use"' not in raw or (b'"Agent"' not in raw and b'"Task"' not in raw):
-                    continue
-                try:
-                    o = json.loads(raw.decode("utf-8", "replace"))
-                except Exception:
-                    continue
-                c = (o.get("message") or {}).get("content")
-                if isinstance(c, list):
-                    n += sum(1 for b in c if isinstance(b, dict) and b.get("type") == "tool_use"
-                             and b.get("name") in ("Agent", "Task"))
+        o = json.loads(raw.decode("utf-8", "replace"))
+    except Exception:
+        return 0
+    c = (o.get("message") or {}).get("content")
+    if not isinstance(c, list):
+        return 0
+    return sum(1 for b in c if isinstance(b, dict) and b.get("type") == "tool_use"
+               and b.get("name") in ("Agent", "Task"))
+
+
+_SPAWN_LOCK = threading.Lock()
+_SPAWN_READ: dict = {}     # path -> (bytes counted, the 64 bytes before that point, the count)
+_SPAWN_EDGE = 64           # how much of the boundary is remembered; see below
+
+# THE COUNTS SURVIVE A RESTART, because the first click after one was the slow one.
+#
+# Measured on the real window: the first time a project is opened after the backend starts, the
+# context meter counts spawns across every transcript that project owns. One workspace here holds
+# 2.5 GB in 144 files (a 1 GB session plus ~140 agent transcripts), and reading them took about
+# five seconds — once, and then everything was instant. Keeping the offsets on disk means that
+# five seconds is paid once ever, not once per restart: after a restart only the bytes written
+# since the last save are read.
+#
+# Losing or corrupting this file costs one slow call, nothing else: every entry is still checked
+# against the file's length and the 64 bytes at its boundary before it is trusted.
+_SPAWN_FILE = DATA_DIR / "cache" / "spawn_counts.json"
+_SPAWN_MAX = 600           # entries kept; the oldest are dropped when a save runs
+_spawn_loaded = False
+_spawn_dirty = False
+_spawn_saved = 0.0
+_SPAWN_SAVE_EVERY = 20.0   # seconds between saves at most; the file is a few tens of KB
+
+
+def _spawn_load() -> None:
+    """Read the saved offsets once. Called with _SPAWN_LOCK held."""
+    global _spawn_loaded
+    if _spawn_loaded:
+        return
+    _spawn_loaded = True
+    if not perf.fast():
+        return
+    try:
+        raw = json.loads(_SPAWN_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(raw, dict):
+        return
+    for path, row in raw.items():
+        try:
+            off, edge_hex, count = row
+            if Path(path).exists():
+                _SPAWN_READ[path] = (int(off), bytes.fromhex(str(edge_hex)), int(count))
+        except (TypeError, ValueError, OSError):
+            continue
+
+
+def _spawn_save(force: bool = False) -> None:
+    """Write the offsets out, at most every _SPAWN_SAVE_EVERY seconds. Never raises."""
+    global _spawn_dirty, _spawn_saved
+    with _SPAWN_LOCK:
+        if not _spawn_dirty:
+            return
+        now = time.time()
+        if not force and (now - _spawn_saved) < _SPAWN_SAVE_EVERY:
+            return
+        rows = list(_SPAWN_READ.items())[-_SPAWN_MAX:]
+        _spawn_saved = now
+        _spawn_dirty = False
+    data = {p: [off, edge.hex(), n] for p, (off, edge, n) in rows}
+    try:
+        _SPAWN_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _SPAWN_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        tmp.replace(_SPAWN_FILE)
     except OSError:
         pass
-    return n
+
+
+atexit.register(lambda: _spawn_save(force=True))
+
+
+def _edge_bytes(path: Path, off: int, n: int = _SPAWN_EDGE) -> bytes:
+    """The n bytes that end at `off` — the proof that the file we counted is still this file."""
+    if off <= 0:
+        return b""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(max(0, off - n))
+            return fh.read(min(n, off))
+    except OSError:
+        return b""
+
+
+def _count_spawns(path: Path) -> int:
+    """Agent/Task spawn calls recorded in one transcript, counting every byte ONCE.
+
+    A transcript is append-only, so the count is kept beside the offset it was counted to and only
+    the NEW bytes are read. Measured before this: one call on this workspace's 386 MB transcript
+    took 0.5 s, the context meter asked for it again after every message, and the whole backend —
+    one interpreter, one lock — stopped for that half second. `/context` was seen taking 1,343 ms.
+
+    Three things make an incremental count safe here:
+      * only COMPLETE lines are counted; a half-written last line is left for the next call;
+      * a file SHORTER than the offset is counted again from zero (a rewind truncates);
+      * the 64 bytes before the offset are remembered and compared. An edit-message rewind
+        truncates and then writes different content, so the file can pass the length test with a
+        different history; a changed boundary means count again from zero.
+    """
+    key = str(path)
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return 0
+    start, count = 0, 0
+    if perf.fast():
+        with _SPAWN_LOCK:
+            _spawn_load()
+            prev = _SPAWN_READ.get(key)
+        if prev and 0 < prev[0] <= size and _edge_bytes(path, prev[0]) == prev[1]:
+            start, count = prev[0], prev[2]
+    consumed = start
+    try:
+        with open(path, "rb") as fh:
+            if start:
+                fh.seek(start)
+            for raw in fh:
+                if not raw.endswith(b"\n"):
+                    break                      # still being written — count it next time
+                consumed += len(raw)
+                count += _spawns_in_line(raw)
+    except OSError:
+        return count
+    global _spawn_dirty
+    edge = _edge_bytes(path, consumed)
+    with _SPAWN_LOCK:
+        if len(_SPAWN_READ) > _SPAWN_MAX * 2:
+            _SPAWN_READ.clear()
+        prev = _SPAWN_READ.get(key)
+        _SPAWN_READ[key] = (consumed, edge, count)
+        _spawn_dirty = _spawn_dirty or prev != (consumed, edge, count)
+    _spawn_save()
+    return count
 
 
 _SPAWN_CACHE: dict = {}

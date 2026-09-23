@@ -6,7 +6,7 @@
 import {
   applyParams, clipRange, countEdits, editsAsCode, emptyEdits, evalClip, formatValue, insertKey,
   isEmpty, keyFrames, labelOf, maskSource, normaliseEdits, rangeFor, removeKeysAt, sampleTrack,
-  scanParams, sidecarFor, type Clip, type ParamSpec, type V3,
+  loaderThreeRef, scanParams, sidecarFor, type Clip, type ParamSpec, type V3,
 } from "../src/components/engine/edit/kit";
 
 let pass = 0;
@@ -331,6 +331,38 @@ import { countEdits } from "../src/components/engine/edit/kit";
   ok("and makes the fog", /FogExp2\("#112233", 0\.02\)/.test(code), code);
   eq("fog off is kept as null", normaliseEdits({ world: { fog: null } }).world, { fog: null });
   eq("a colour that is not #rrggbb is dropped, and an empty world with it", normaliseEdits({ world: { background: "red" } }).world, undefined);
+}
+
+// ------------------------------------------------------------------------------------------
+// The glTF loader is bound to the three the viewport loaded, BY URL — and only a reference this
+// machine serves may be spliced into the JavaScript the server hands back.
+{
+  const base = "http://127.0.0.1:8777/engine";
+  eq("a path is a path", loaderThreeRef("/vendor/three/three.module.js", base), "/vendor/three/three.module.js");
+  eq("our own absolute URL folds to its path and query",
+     loaderThreeRef("http://127.0.0.1:8777/api/engine/module?project=C%3A%5CDino&engine_kind=three", base),
+     "/api/engine/module?project=C%3A%5CDino&engine_kind=three");
+  eq("a game's dev server on this machine is kept whole — the viewport imported from it, so may the loader",
+     loaderThreeRef("http://127.0.0.1:5179/node_modules/three/build/three.module.js", base),
+     "http://127.0.0.1:5179/node_modules/three/build/three.module.js");
+  eq("another host is refused", loaderThreeRef("https://cdn.example/three.module.js", base), "");
+  eq("a protocol-relative URL is refused", loaderThreeRef("//evil.example/three.js", base), "");
+  eq("a non-http scheme is refused", loaderThreeRef("javascript:alert(1)", base), "");
+  eq("nonsense is refused, not thrown", loaderThreeRef("http://", base), "");
+  eq("empty stays empty", loaderThreeRef("", base), "");
+}
+
+// ------------------------------------------------------------------------------------------
+// A CHOICE (configurator.ts) is a string from a list, and is written exactly like text. Before, it
+// fell through to the number branch: "shop" wrote back the OLD value and "1e3" became 1000.
+{
+  const ch: ParamSpec = { key: "k", label: "K", kind: "choice", value: "shop", options: ["shop", "1e3"], from: "detected",
+    span: { start: 9, end: 13 }, literal: "quoted" };
+  eq("a choice is formatted as its own string", formatValue(ch, "1e3"), "1e3");
+  eq("never through the number branch", formatValue(ch, "house"), "house");
+  const src = "const k=\"shop\";";
+  eq("and written between the quotes, nothing else moved", applyParams(src, { k: "1e3" }, [ch]).source, "const k=\"1e3\";");
+  ok("a choice span that no longer reads as scanned is refused", applyParams("const k=\"shed\";", { k: "1e3" }, [ch]).skipped.includes("k"));
 }
 
 // ------------------------------------------------------------------------------------------
