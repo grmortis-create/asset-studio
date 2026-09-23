@@ -89,6 +89,8 @@ Type: filesandordirs; Name: "{app}\runtime"
 Type: filesandordirs; Name: "{app}\bin"
 Type: filesandordirs; Name: "{app}\data\tools"
 Type: filesandordirs; Name: "{app}\data\logs"
+; the code graph graphify builds of the app's own folder when an agent asks about it
+Type: filesandordirs; Name: "{app}\graphify-out"
 
 [Code]
 function SetupFlags(): String;

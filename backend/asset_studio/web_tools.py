@@ -69,7 +69,7 @@ def _needed_browsers() -> list:
 
     ANY Chromium was not enough. The install pulled Playwright's build (chromium-1228) while the
     stealth tier runs on patchright, which wants its own (chromium-1234) - it worked on this PC
-    only because an older install had left that build in %LOCALAPPDATA%\ms-playwright."""
+    only because an older install had left that build in ms-playwright under %LOCALAPPDATA%."""
     try:
         sites = [_VENV / "Lib" / "site-packages"] + sorted((_VENV / "lib").glob("python3*/site-packages"))
         for sp in sites:

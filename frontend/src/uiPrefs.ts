@@ -42,23 +42,35 @@ function snapshot(): Record<string, string> {
   return out;
 }
 
-/** First start on a PC: take the preferences the settings brought with them. Once. */
-export async function seedUiPrefs(): Promise<void> {
+/** First start on a PC: take the preferences the settings brought with them. Once.
+ *
+ *  THE SEED WINS OVER WHAT THIS FIRST LOAD WROTE. initTheme() and initSkin() store the default
+ *  ("midnight", "studio") before this answer arrives, so "only fill what is missing" kept the
+ *  default theme on a new PC - found by installing the .exe into an empty profile: the fonts and
+ *  the status bar came across, the theme did not. Nothing else can be in this storage yet: a
+ *  window that already had preferences set SEEDED on its first run, before its mirror ever wrote
+ *  a ui_prefs for a seed to come from. Returns how many values it changed. */
+export async function seedUiPrefs(
+  load: () => Promise<any> = () => api.settings(),
+  store: Storage = localStorage,
+  reload: () => void = () => location.reload(),
+): Promise<number> {
   try {
-    if (localStorage.getItem(SEEDED)) return;
-    const st = await api.settings();
-    localStorage.setItem(SEEDED, "1");
+    if (store.getItem(SEEDED)) return 0;
+    const st = await load();
+    store.setItem(SEEDED, "1");
     const seed = st && typeof st.ui_prefs === "object" ? st.ui_prefs : null;
-    if (!seed) return;
+    if (!seed) return 0;
     let wrote = 0;
     for (const [k, v] of Object.entries(seed)) {
-      if (!isUiPref(k) || typeof v !== "string" || localStorage.getItem(k) !== null) continue;
-      localStorage.setItem(k, v);
+      if (!isUiPref(k) || typeof v !== "string" || store.getItem(k) === v) continue;
+      store.setItem(k, v);
       wrote++;
     }
     // The store read localStorage when it loaded, before this answer came back.
-    if (wrote) location.reload();
-  } catch { /* the next start tries again */ }
+    if (wrote) reload();
+    return wrote;
+  } catch { return 0; /* the next start tries again */ }
 }
 
 /** Keep settings.json's copy of them current - from the desktop app only. */

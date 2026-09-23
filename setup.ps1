@@ -285,7 +285,10 @@ print("MISSING_ROUTES " + ", ".join(missing) if missing else "IMPORT_OK %d route
         Write-Host $probe.Trim() -ForegroundColor Red
         Fail "The backend could not load (error above). Run this setup again; if it still fails, send me that red text."
     }
-    Good ("Backend loads cleanly - " + ($probe.Trim() -replace "IMPORT_OK ", "") + " served.")
+    # Only the probe's own line: Python warnings on stderr arrive in $probe too.
+    $routes = ""
+    if ($probe -match 'IMPORT_OK (\d+) routes') { $routes = $Matches[1] }
+    Good ("Backend loads cleanly - " + $routes + " routes served.")
 
     # 5) the UI: built here, or shipped built (the installer .exe) - then there is nothing to do.
     if ($SkipUiBuild) {

@@ -263,6 +263,23 @@ check("...and a first start writes them back before reloading once", "ui-prefs-s
 check("...started with the app", "seedUiPrefs();" in read("frontend/src/main.tsx") and "mirrorUiPrefs();" in read("frontend/src/main.tsx"))
 
 # ---------------------------------------------------------------------------------------------
+print("\nThe Python the installer ships")
+# The installer runs Python 3.12; this PC's venv may be older. 3.12 prints a SyntaxWarning for an
+# invalid escape like "\m" in any string - a docstring's "%LOCALAPPDATA%\ms-playwright" was one,
+# and its warning stood where setup prints the route count. A "\t" in a path would be a real TAB.
+import warnings                                                             # noqa: E402
+_bad = []
+for _p in sorted((ROOT / "backend" / "asset_studio").rglob("*.py")):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        try:
+            compile(_p.read_text(encoding="utf-8", errors="replace"), str(_p), "exec")
+        except (SyntaxWarning, DeprecationWarning, SyntaxError) as _e:
+            _bad.append("%s: %s" % (_p.name, str(_e)[:100]))
+check("no backend file has an invalid escape (Python 3.12 warns, a stray \\t is a TAB)", not _bad, _bad)
+check("setup prints its own probe line, not what Python wrote to stderr", "IMPORT_OK (\\d+) routes" in read("setup.ps1"))
+
+# ---------------------------------------------------------------------------------------------
 print("\nThe scripts")
 sp = read("setup.ps1")
 check("setup stops THIS copy only, found through its own venv",
@@ -296,6 +313,7 @@ check("it runs setup offline with the UI it ships, and reports a failure with th
       "-SkipUiBuild" in iss and "ResultCode <> 0" in iss and "data\\logs" in iss)
 check("uninstall removes the bin folder from PATH and keeps data\\",
       "RemoveFromUserPath" in iss and 'Name: "{app}\\data"' not in iss)
+check("...and the code graph graphify made of the app's own folder", 'Name: "{app}\\graphify-out"' in iss)
 check("the uninstaller stops this copy first", "stop-studio.ps1" in iss)
 # A brace comment in the [Code] section ends at the first closing brace - so one that names
 # {app} ended there, and the compiler read the rest of the line as code. Found by the compiler,
