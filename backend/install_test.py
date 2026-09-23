@@ -16,6 +16,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -296,6 +297,21 @@ check("it runs setup offline with the UI it ships, and reports a failure with th
 check("uninstall removes the bin folder from PATH and keeps data\\",
       "RemoveFromUserPath" in iss and 'Name: "{app}\\data"' not in iss)
 check("the uninstaller stops this copy first", "stop-studio.ps1" in iss)
+# A brace comment in the [Code] section ends at the first closing brace - so one that names
+# {app} ended there, and the compiler read the rest of the line as code. Found by the compiler,
+# minutes into a build; this finds it in seconds, compiling with no output against a tiny stage.
+_iscc = next((p for p in (Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Inno Setup 6" / "ISCC.exe",
+                          Path(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"),
+                          Path(r"C:\Program Files\Inno Setup 6\ISCC.exe")) if p.is_file()), None)
+if _iscc:
+    _st = TMP / "stage"
+    (_st / "frontend" / "electron").mkdir(parents=True)
+    shutil.copy2(ROOT / "frontend" / "electron" / "icon.ico", _st / "frontend" / "electron" / "icon.ico")
+    _r = subprocess.run([str(_iscc), "/O-", "/Q", "/DStageDir=" + str(_st), "/DAppVersion=0.0.1",
+                         str(ROOT / "installer" / "AssetStudio.iss")], capture_output=True, text=True, timeout=180)
+    check("Inno Setup compiles the installer script", _r.returncode == 0, (_r.stdout + _r.stderr)[-500:])
+else:
+    print("  SKIP  Inno Setup is not installed here: the installer script is not compiled")
 
 shutil.rmtree(TMP, ignore_errors=True)
 print("\n  %d passed, %d failed" % (ok, fail))
