@@ -38,8 +38,10 @@ from .routers import workspace as workspace_router
 from .routers import workflows as workflows_router
 from .routers import git as git_router
 from .routers import live as live_router
+from .routers import live_stream as live_stream_router
 from .routers import engine as engine_router
 from .routers import terminal as terminal_router
+from .routers import tools as tools_router
 from .routers import web as web_router
 from .routers import worktrees as worktrees_router
 from .routers import ws
@@ -62,7 +64,8 @@ for r in (system.router, providers.router, jobs.router, catalog.router,
           autolearn_router.router, models_router.router, models_router.bridge,
           plans_router.router, terminal_router.router,
           review_router.router, worktrees_router.router, git_router.router,
-          web_router.router, live_router.router, engine_router.router,
+          web_router.router, live_router.router, live_stream_router.router, engine_router.router,
+          tools_router.router,
           ws.router):
     app.include_router(r)
 
@@ -81,9 +84,22 @@ def _may_close_sessions() -> bool:
     """May this process close the live sessions on its way out?
 
     Only if it ever served a request. A backend that lost the race for the port adopted them and
-    never served anybody, so they were never its to close.
+    never served anybody, so they were never its to close. A SECONDARY backend never owns them.
     """
-    return _SERVED
+    return _SERVED and not SECONDARY
+
+
+# A SECOND BACKEND, FOR TESTING — `ASSET_STUDIO_SECONDARY=1` with its own `ASSET_STUDIO_PORT`.
+#
+# The way to prove a backend change without restarting the one the user works in is a second
+# process on another port. But start-up is written for THE backend: it adopts every live Claude
+# session (and kills the ones it cannot place), reaps the voice worker, sweeps review browsers,
+# marks the other process's running jobs as failed, and on the way out closes sessions and stops
+# managed services. A test backend doing any of that takes the user's conversations — or the very
+# agent that started it — away from the backend that owns them. So a secondary one does none of
+# it: it serves the API, runs its own headless browser in its own temporary profile, and leaves
+# everything shared alone, coming up and going down.
+SECONDARY = os.environ.get("ASSET_STUDIO_SECONDARY", "").strip().lower() not in ("", "0", "false", "no")
 
 
 @app.middleware("http")
@@ -274,6 +290,12 @@ async def _startup():
     background, because a startup event that takes ten seconds is ten seconds of an app that
     answers nothing and therefore looks broken."""
     boot = time.perf_counter()
+    if SECONDARY:
+        # See SECONDARY above: no adoption, no reaper, no sweeps, no job reconciliation, no
+        # warm-up that touches what the primary backend owns. Only the API and its own browser.
+        print(f"[startup] SECONDARY backend — shared state left alone; serving after "
+              f"{time.perf_counter() - boot:.2f}s")
+        return
     # Reap live claude streams orphaned by a previous backend (crash / hard restart) BEFORE
     # serving: a leftover duplicate on a project doubles its API calls and burns the rate limit
     # (429), which is what broke a workspace after a restart. This one genuinely cannot wait —
@@ -312,6 +334,16 @@ async def _shutdown():
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+    if SECONDARY:
+        # Its own browser only — the managed services, the sessions and the voice worker all
+        # belong to the primary backend. See SECONDARY.
+        try:
+            from . import review as _review
+            _review.shutdown()
+        except Exception:
+            pass
+        print("[shutdown] SECONDARY backend — shared state left alone")
+        return
     try:
         from .services import manager
         manager.stop_all_managed()
@@ -394,6 +426,14 @@ def _already_serving(host: str, port: int) -> bool:
 
 def main():
     import uvicorn
+
+    # Tools installed since the launcher started (by the installer, or by Settings) are on the
+    # PATH Windows holds, not on the one this process was given. Every agent inherits this PATH.
+    from .config import refresh_path
+    added = refresh_path()
+    if added:
+        print("[startup] PATH: added %d folder(s) Windows has and the launcher did not pass: %s"
+              % (len(added), "; ".join(added)))
 
     # env overrides let the desktop launcher flip LAN access on/off without editing settings
     host = os.environ.get("ASSET_STUDIO_HOST") or settings.get("host", "127.0.0.1")

@@ -36,7 +36,7 @@ import urllib.request
 from pathlib import Path
 from typing import Optional
 
-from .config import DATA_DIR, settings
+from .config import DATA_DIR, claude_home, settings
 
 _LOCK = threading.Lock()
 _DIR = DATA_DIR / "autolearn"
@@ -214,7 +214,7 @@ def _scan_file(path: Path, st: dict, out: list) -> None:
 
 def scan_all() -> int:
     """Harvest every project transcript incrementally. Returns new candidate count."""
-    root = Path.home() / ".claude" / "projects"
+    root = claude_home() / "projects"
     if not root.is_dir():
         return 0
     with _LOCK:

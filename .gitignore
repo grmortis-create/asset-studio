@@ -47,3 +47,14 @@ graphify-out/
 # stray pip/npm caches if a tool is run with the repo root as its working directory
 pip/
 .npm/
+
+# ── Made on each PC by setup.ps1 / carried by the installer .exe (never commit) ──
+# bin/ holds the graphify command setup puts on PATH; runtime/ is the installer's bundled
+# Python, its wheels and the settings seed.
+/bin/
+/runtime/
+
+# Pictures a test or a review wrote into backend/ itself (HUD shots, frame dumps). They are
+# a run's output, not the app: never committed, never staged into the installer.
+/backend/*.png
+/backend/run-real/

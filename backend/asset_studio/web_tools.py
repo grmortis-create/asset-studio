@@ -33,11 +33,16 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from .config import settings
+from .config import pip_attempts, settings, venv_has
 
 _NF = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _DATA = Path(__file__).resolve().parent.parent.parent / "data"
 _VENV = _DATA / "tools" / "scrapling-venv"
+# Where its browsers go - and where the worker must look. The install put Chromium here while the
+# worker ran with no PLAYWRIGHT_BROWSERS_PATH at all, so it looked in %LOCALAPPDATA%\ms-playwright:
+# on this PC an older copy happened to be there, on a new PC nothing is, and every stealth fetch
+# failed with "Executable doesn't exist".
+_BROWSERS = _DATA / "tools" / "ms-playwright"
 _WORKER = Path(__file__).resolve().parent / "tools" / "web_worker.py"
 
 # Install state, read by the Settings pane the same way graphify's is.
@@ -45,60 +50,125 @@ _INSTALL: dict = {"installing": False, "error": ""}
 _lock = threading.Lock()
 
 
+def _venv_py() -> Path:
+    return _VENV / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
 def _py() -> Optional[str]:
-    p = _VENV / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    return str(p) if p.exists() else None
+    """The venv's interpreter - only once scrapling is really in it. See `venv_has`."""
+    p = _venv_py()
+    return str(p) if p.exists() and venv_has(_VENV, "scrapling") else None
 
 
 def available() -> bool:
     return _py() is not None
 
 
+def _needed_browsers() -> list:
+    """The browser folders the stealth tier needs, read from patchright's own browsers.json.
+
+    ANY Chromium was not enough. The install pulled Playwright's build (chromium-1228) while the
+    stealth tier runs on patchright, which wants its own (chromium-1234) - it worked on this PC
+    only because an older install had left that build in %LOCALAPPDATA%\ms-playwright."""
+    try:
+        sites = [_VENV / "Lib" / "site-packages"] + sorted((_VENV / "lib").glob("python3*/site-packages"))
+        for sp in sites:
+            f = sp / "patchright" / "driver" / "package" / "browsers.json"
+            if f.is_file():
+                data = json.loads(f.read_text(encoding="utf-8"))
+                return ["%s-%s" % (b["name"].replace("-", "_"), b["revision"])
+                        for b in data.get("browsers", [])
+                        if b.get("installByDefault") and b.get("name") in ("chromium", "chromium-headless-shell")]
+    except (OSError, ValueError, KeyError):
+        pass
+    return []
+
+
+def browsers_ok() -> bool:
+    """Are the browsers the stealth tier needs where the worker looks? Without them the plain fetch
+    still works and the stealth fetch - the one that gets past a bot wall - does not."""
+    try:
+        need = _needed_browsers()
+        if need:
+            return all((_BROWSERS / d / "INSTALLATION_COMPLETE").is_file() for d in need)
+        return any((d / "INSTALLATION_COMPLETE").is_file() for d in _BROWSERS.glob("chromium-*"))
+    except OSError:
+        return False
+
+
+def _env() -> dict:
+    return dict(os.environ, PLAYWRIGHT_BROWSERS_PATH=str(_BROWSERS))
+
+
 def status() -> dict:
-    return {"available": available(), "installing": _INSTALL["installing"],
-            "error": _INSTALL["error"], "venv": str(_VENV)}
+    return {"available": available(), "browsers": browsers_ok(),
+            "installing": _INSTALL["installing"], "error": _INSTALL["error"],
+            "venv": str(_VENV), "browsers_dir": str(_BROWSERS)}
 
 
-def ensure_installed() -> dict:
-    """Create the venv, install scrapling, and pull its browsers. Safe to call repeatedly.
+def ensure_installed(block: bool = False, timeout: float = 1800.0) -> dict:
+    """Create the venv, install scrapling, and pull its browser. Safe to call repeatedly.
 
+    Each half is checked on its own: a PC that got the packages but lost its connection before
+    the browser came down gets only the browser on the next call, not the whole install again.
     Never raises: a failure is recorded so the UI can show it, rather than the feature silently
-    doing nothing — which is how a missing install reads to somebody who just wanted a web page.
+    doing nothing - which is how a missing install reads to somebody who just wanted a web page.
     """
     with _lock:
-        if available() or _INSTALL["installing"]:
-            return status()
-        _INSTALL["installing"] = True
-        _INSTALL["error"] = ""
+        if (available() and browsers_ok()) or _INSTALL["installing"]:
+            busy = _INSTALL["installing"]
+            start = False
+        else:
+            _INSTALL["installing"] = True
+            _INSTALL["error"] = ""
+            busy = start = True
+    if not start:
+        if busy and block:
+            end = time.time() + timeout
+            while _INSTALL["installing"] and time.time() < end:
+                time.sleep(1.0)
+        return status()
 
     def _work() -> None:
         try:
-            _VENV.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run([sys.executable, "-m", "venv", str(_VENV)],
-                           timeout=300, creationflags=_NF, capture_output=True)
+            if not available():
+                _VENV.parent.mkdir(parents=True, exist_ok=True)
+                if not _venv_py().exists():
+                    subprocess.run([sys.executable, "-m", "venv", str(_VENV)],
+                                   timeout=300, creationflags=_NF, capture_output=True)
+                py = str(_venv_py())
+                if not Path(py).exists():
+                    raise RuntimeError("could not create the scrapling venv")
+                r = None
+                for flags in pip_attempts():            # the bundled wheels first, then PyPI
+                    r = subprocess.run([py, "-m", "pip", "install", "--quiet", *flags,
+                                        "scrapling[fetchers]"],
+                                       timeout=1800, creationflags=_NF, capture_output=True, text=True)
+                    if r.returncode == 0:
+                        break
+                chk = subprocess.run([py, "-c", "from scrapling.fetchers import StealthyFetcher"],
+                                     timeout=120, creationflags=_NF, capture_output=True, text=True)
+                if chk.returncode != 0:
+                    raise RuntimeError(((r.stderr if r else "") or chk.stderr or "").strip()[-400:]
+                                       or "install failed")
             py = _py()
-            if not py:
-                raise RuntimeError("could not create the scrapling venv")
-            subprocess.run([py, "-m", "pip", "install", "--upgrade", "--quiet", "pip"],
-                           timeout=300, creationflags=_NF, capture_output=True)
-            r = subprocess.run([py, "-m", "pip", "install", "--prefer-binary", "--quiet",
-                                "scrapling[fetchers]"],
-                               timeout=1800, creationflags=_NF, capture_output=True, text=True)
-            chk = subprocess.run([py, "-c", "from scrapling.fetchers import StealthyFetcher"],
-                                 timeout=120, creationflags=_NF, capture_output=True, text=True)
-            if chk.returncode != 0:
-                raise RuntimeError((r.stderr or chk.stderr or "").strip()[:400] or "install failed")
-            # The browsers. Reuse the ones the headless browser already downloaded rather than
-            # fetching a second copy of Chromium.
-            env = dict(os.environ, PLAYWRIGHT_BROWSERS_PATH=str(_DATA / "tools" / "ms-playwright"))
-            subprocess.run([py, "-m", "scrapling", "install"],
-                           timeout=1800, creationflags=_NF, capture_output=True, env=env)
-        except Exception as e:                      # noqa: BLE001 — recorded, never raised
+            if py and not browsers_ok():
+                # The browser the stealth tier runs, into the folder the worker reads: patchright's
+                # own build (Chromium plus its headless shell), not Playwright's older one.
+                last = subprocess.run([py, "-m", "patchright", "install", "chromium"], timeout=1800,
+                                      creationflags=_NF, capture_output=True, text=True, env=_env())
+                if not browsers_ok():
+                    raise RuntimeError("the Chromium download failed: " + ((last.stderr or last.stdout or "")
+                                       .strip()[-300:] if last else "no output"))
+        except Exception as e:                      # noqa: BLE001 - recorded, never raised
             _INSTALL["error"] = str(e)[:400]
         finally:
             _INSTALL["installing"] = False
 
-    threading.Thread(target=_work, name="scrapling-install", daemon=True).start()
+    t = threading.Thread(target=_work, name="scrapling-install", daemon=True)
+    t.start()
+    if block:
+        t.join(timeout=timeout)
     return status()
 
 
@@ -110,7 +180,7 @@ def _run(req: dict, timeout: float) -> dict:
     try:
         p = subprocess.run([py, str(_WORKER)], input=json.dumps(req), text=True,
                            capture_output=True, timeout=timeout, creationflags=_NF,
-                           encoding="utf-8", errors="replace")
+                           encoding="utf-8", errors="replace", env=_env())
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "timed out after %ds" % int(timeout)}
     except Exception as e:

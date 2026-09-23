@@ -13,12 +13,13 @@ import os
 import re
 import shutil
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
 from . import mission
 from . import dev_server
-from .config import DATA_DIR, settings
+from .config import DATA_DIR, claude_home, claude_json, settings
 
 # directories we never expand/list (huge / noise)
 _SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist",
@@ -31,9 +32,18 @@ _MESH_EXT = {".obj", ".stl", ".ply", ".off"}   # converted to GLB on the fly so 
 _HTML_EXT = {".html", ".htm"}
 
 
-def _project_roots() -> list[Path]:
+def _project_roots(fresh: bool = False) -> list[Path]:
+    """The folders of every Claude project, for the path checks.
+
+    Reads `mission.project_index()`, NOT `mission.overview()`. The overview is the rich answer —
+    git, summaries, phases — it costs 0.5-1.1 s for 52 projects, and its cache is three seconds
+    old, so asking it here meant the explorer's one-second change poll kept a full rescan of every
+    project running for as long as a window was open. Measured on the real UI: `/workspace/tree`
+    662 ms and `/workspace/changes` 680 ms during a workspace switch, for a list of folders that
+    changes when you open one.
+    """
     roots = []
-    for p in mission.overview().get("projects", []):
+    for p in mission.project_index(fresh=fresh):
         path = p.get("path")
         if path:
             try:
@@ -45,6 +55,7 @@ def _project_roots() -> list[Path]:
     return roots
 
 
+@lru_cache(maxsize=4096)
 def _claude_id(path: str) -> str:
     """Encode a folder the way Claude Code names its ~/.claude/projects/<id> dir:
     EVERY non-alphanumeric char in the absolute path becomes '-' (so spaces, dots,
@@ -92,7 +103,9 @@ def _browse_roots(fresh: bool = False) -> list[Path]:
     now = time.time()
     if not fresh and _ROOTS_CACHE["val"] and (now - _ROOTS_CACHE["at"]) < _ROOTS_TTL:
         return _ROOTS_CACHE["val"]          # type: ignore[return-value]
-    val = _project_roots() + _extra_roots()
+    # `fresh` goes all the way down: a project opened one second ago must not be refused because
+    # the index behind this list is a few seconds old.
+    val = _project_roots(fresh=fresh) + _extra_roots()
     _ROOTS_CACHE.update(at=now, val=val)
     return val
 
@@ -149,7 +162,7 @@ def _check_create(parent: str) -> Path:
 def roots() -> list[dict]:
     out = []
     seen: set[str] = set()
-    for p in mission.overview().get("projects", []):
+    for p in mission.project_index():
         path = p.get("path")
         if not path:
             continue
@@ -192,7 +205,7 @@ _DISCOVER_DIRS = ("Desktop", "Documents", "Downloads", "Projects", "projects", "
 def _claude_registry_projects() -> list[Path]:
     out: list[Path] = []
     try:
-        cfg = Path.home() / ".claude.json"
+        cfg = claude_json()
         if cfg.is_file():
             data = json.loads(cfg.read_text(encoding="utf-8", errors="replace"))
             for k in (data.get("projects") or {}).keys():
@@ -1326,7 +1339,7 @@ def rename_root(path: str, new_name: str) -> dict:
             + " — close terminals/servers/editors running inside it and rename again")
     migrated = 0                           # 4) Claude Code transcript dir(s) → new slug
     new_id = _claude_id(str(new))
-    proj = Path.home() / ".claude" / "projects"
+    proj = claude_home() / "projects"
     if proj.is_dir():
         for d in proj.iterdir():
             try:

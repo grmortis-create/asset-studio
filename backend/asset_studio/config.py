@@ -33,6 +33,110 @@ DB_PATH = DATA_DIR / "catalog.db"
 SETTINGS_PATH = DATA_DIR / "settings.json"
 FRONTEND_DIST = ROOT_DIR / "frontend" / "dist"
 
+
+def claude_home() -> Path:
+    """Claude Code's own folder on THIS PC: CLAUDE_CONFIG_DIR when it is set, else ~/.claude.
+
+    One answer for every module. Half of them read CLAUDE_CONFIG_DIR and half assumed ~/.claude,
+    so on a PC where the variable is set the credentials, the usage meter, autolearn and the
+    project finder all looked in a folder Claude Code does not use."""
+    base = os.environ.get("CLAUDE_CONFIG_DIR")
+    return Path(base).expanduser() if base else Path.home() / ".claude"
+
+
+def claude_json() -> Path:
+    """Claude Code's global state file: inside CLAUDE_CONFIG_DIR when that is set and holds one,
+    else ~/.claude.json - the project registry the Studio reads to find a new PC's projects."""
+    base = os.environ.get("CLAUDE_CONFIG_DIR")
+    if base:
+        p = Path(base).expanduser() / ".claude.json"
+        if p.is_file():
+            return p
+    return Path.home() / ".claude.json"
+
+
+def wheelhouse() -> "Path | None":
+    """A folder of prebuilt wheels to install from with no internet, or None.
+
+    The installer .exe ships one (runtime/wheelhouse) so a new PC installs every Python package
+    offline; ASSET_STUDIO_WHEELHOUSE points anywhere else. pip tries it first, then PyPI."""
+    env = os.environ.get("ASSET_STUDIO_WHEELHOUSE")
+    for cand in ([Path(env)] if env else []) + [ROOT_DIR / "runtime" / "wheelhouse"]:
+        try:
+            if cand.is_dir() and any(cand.glob("*.whl")):
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def pip_attempts() -> "list[list[str]]":
+    """The pip install flags to try, in order: the bundled wheels alone, then PyPI (with the
+    wheels still preferred). A PC with no internet gets everything from the first; a wheelhouse
+    that lacks one package falls through to the second instead of failing."""
+    wh = wheelhouse()
+    if not wh:
+        return [["--prefer-binary"]]
+    return [["--no-index", "--find-links", str(wh)], ["--prefer-binary", "--find-links", str(wh)]]
+
+
+def venv_has(venv: Path, package: str) -> bool:
+    """Is `package` really installed in this venv? The venv folder exists the moment
+    `python -m venv` runs, long before pip has put anything in it - so a half-finished install
+    used to count as installed forever and was never retried."""
+    try:
+        sites = [venv / "Lib" / "site-packages"] + sorted((venv / "lib").glob("python3*/site-packages"))
+        return any((sp / package / "__init__.py").is_file() for sp in sites)
+    except OSError:
+        return False
+
+
+def registry_path() -> "list[str]":
+    """The PATH Windows holds NOW - the machine's, then the user's - with %VARIABLES% expanded."""
+    if os.name != "nt":
+        return []
+    import winreg
+    out: list[str] = []
+    for hive, sub in ((winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                      (winreg.HKEY_CURRENT_USER, "Environment")):
+        try:
+            with winreg.OpenKey(hive, sub) as k:
+                raw = str(winreg.QueryValueEx(k, "Path")[0] or "")
+        except OSError:
+            continue
+        for part in raw.split(";"):
+            part = winreg.ExpandEnvironmentStrings(part.strip()) if part.strip() else ""
+            if part:
+                out.append(part)
+    return out
+
+
+def refresh_path() -> "list[str]":
+    """Add to this process's PATH every folder Windows now has on PATH and this process lacks.
+
+    A process keeps the PATH it was started with. The installer starts the app from its last page,
+    before its own PATH changes reach anyone, and a restart from inside the app inherits the
+    launcher's old PATH - so a tool installed a minute ago (claude, graphify, gltf-transform, Node)
+    was invisible to the Studio and to every agent it started, until Windows was signed out of.
+    Appended, so nothing already on PATH changes its order. ASSET_STUDIO_REGISTRY_PATH=0 turns it
+    off (the fresh-PC rig does, because its registry PATH is this PC's)."""
+    if os.name != "nt" or os.environ.get("ASSET_STUDIO_REGISTRY_PATH") == "0":
+        return []
+    cur = os.environ.get("PATH", "")
+    have = {p.strip().rstrip("\\/").lower() for p in cur.split(os.pathsep) if p.strip()}
+    added: list[str] = []
+    try:
+        for p in registry_path():
+            k = p.rstrip("\\/").lower()
+            if k not in have and os.path.isdir(p):
+                have.add(k)
+                added.append(p)
+    except Exception:
+        return []
+    if added:
+        os.environ["PATH"] = cur.rstrip(os.pathsep) + os.pathsep + os.pathsep.join(added)
+    return added
+
 for _p in (DATA_DIR, ASSETS_DIR, JOBS_DIR):
     _p.mkdir(parents=True, exist_ok=True)
 
@@ -172,6 +276,42 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # forge endpoint refuses. ON: this is what the Studio is for.
     "cc_forge": True,
     "cc_ops": True,
+    # EDIT MODE. The editor's third mode: the vertices themselves, keyed by where the code
+    # put them so a hand move survives the next parameter change. Its own note and its own
+    # switch, because an agent that is only writing builder code never needs to be told.
+    "cc_vertedit": False,
+    # CODE TOOLS. A file's sha without its contents, a typecheck, a narrow edit that refuses when
+    # the file moved under you, and the test suites as a job. Off by default: an agent writing
+    # asset code never needs them, and they are the group with the widest reach into the repo.
+    "cc_code_tools": False,
+    # THE DEBUGGER. Stop asset code where it threw and read the variables in scope. Off by
+    # default because it pauses the shared page for a moment, which nothing else does.
+    "cc_debugger": False,
+    # ANIMATION REVIEW. Run a cycle and photograph it on one fixed camera, with the feet measured
+    # against a ground that does not move. Off by default: most assets do not animate, and an
+    # agent building a static prop never needs to be told this exists.
+    "cc_animate": False,
+    # Navigate: go to a place in the RUNNING game and look at it — a camera the Studio owns, a
+    # "where am I" with the named things in view, and `locate`, which turns a screenshot the user
+    # pasted into a camera pose by rendering candidate views and scoring them against it. Off by
+    # default like every other extra: an agent building an asset in the forge never needs it.
+    "cc_navigate": False,
+    # SCENE EDIT: the game's own objects as an agent's tools — list them with their keys, world
+    # bounds and the line of code that made them; move, turn, scale, hide, place and undo in the
+    # running game; save a change to studio.edits.json so the Edit tab and the next reload see it.
+    # Built because an agent could only move a thing with an `eval` it wrote itself, gone at the
+    # next reload. ON: it rides the live link, so a PC with the live link off never hears of it.
+    "cc_scene_edit": True,
+    # In a folder with no game yet, a short note that says a Studio-ready game can be started.
+    "cc_new_game": True,
+    # A NEW GAME, Studio-ready from the first minute: `window.__game`, the saved edits applied at
+    # start, review targets, builders with their feet on y = 0, a zero-dependency dev server. The
+    # last game started from an empty folder had sixty ad-hoc screenshots in its root — its agent
+    # had built its own tools. Engine, where it goes ("" = beside the current project) and whether
+    # to run `npm install` straight away.
+    "new_game_engine": "three",
+    "new_game_parent": "",
+    "new_game_install": True,
     # The resolution the game is judged at, shared by the engine window and the agents.
     #
     # A game built for 1920x1080 that an agent looks at in a 900px pane is not the game: the HUD
@@ -206,6 +346,23 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # move automation browser windows that open themselves off the main screen (the sweeper
     # re-reads this every tick, so the toggle takes effect without a restart)
     "sweep_browser_windows": True,
+    # answer from memory while the files behind an answer have not changed (asset_studio/perf.py).
+    # On: the project list, the phase files, the spawn count, the installed CLIs, the engine state
+    # and the browser count are each remembered until the thing they describe changes. Off: every
+    # request reads from disk again, which is slower but can never be stale. Read at each call, so
+    # the switch takes effect immediately, with no restart.
+    "perf_fast": True,
+    # One line at the top of the workspace: who is blocked on a question, who is working, and how
+    # many are quiet — across every project, not only the open one. Reads the overview the Studio
+    # already keeps, so it starts no scan of its own. Off: the line is not drawn and not polled.
+    "needs_you": True,
+    # Click an element in the running page and send what it is to the agent: the HTML, the
+    # computed CSS that applies and a cropped picture. Costs nothing until the Inspect tab is
+    # opened; needs the live game link, which has its own switch.
+    "live_pick": True,
+    # Write a comment on a line of a diff — in the feed or in a checkpoint — collect them, and
+    # hand the batch to the agent with the file and the code quoted. Costs nothing until used.
+    "diff_notes": True,
     # cost tracking ledger settings
     "currency": "USD",
     "web_size_budget_kb": 5000,
@@ -226,6 +383,22 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 }
 
 
+def first_run_seed() -> dict[str, Any]:
+    """Settings carried from another PC: runtime/seed-settings.json, which the installer .exe
+    ships (or ASSET_STUDIO_SEED_SETTINGS). Read ONLY when this PC has no settings.json yet, so a
+    new PC starts with the settings of the PC it was built on and every later change is its own."""
+    env = os.environ.get("ASSET_STUDIO_SEED_SETTINGS")
+    for cand in ([Path(env)] if env else []) + [ROOT_DIR / "runtime" / "seed-settings.json"]:
+        try:
+            if cand.is_file():
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+        except (OSError, ValueError):
+            continue
+    return {}
+
+
 class Settings:
     """Lazy JSON-backed settings store. Reloads from disk; writes atomically."""
 
@@ -234,6 +407,19 @@ class Settings:
         self._cache: dict[str, Any] | None = None
 
     def _load(self) -> dict[str, Any]:
+        # THE FIRST START ON A NEW PC takes the installer's seed, once, and writes it down - so
+        # the seed is never read again and every later change belongs to this PC.
+        if not self.path.exists():
+            seed = first_run_seed()
+            if seed:
+                merged = _deep_merge(DEFAULT_SETTINGS, seed)
+                try:
+                    tmp = self.path.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(merged, indent=2), encoding="utf-8")
+                    tmp.replace(self.path)
+                except OSError:
+                    pass
+                return merged
         # A damaged settings.json used to be swallowed into {} right here, and the very next
         # update() wrote the merged defaults straight back over it — every key the user had
         # set, gone, with no trace and nothing to restore from. Keep the bad bytes aside

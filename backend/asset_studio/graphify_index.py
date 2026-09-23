@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from .config import DATA_DIR
+from .config import DATA_DIR, claude_home, pip_attempts, venv_has
 
 _LOCK = threading.Lock()
 # workspace -> {"running", "pending": a build is in flight / queued
@@ -1057,8 +1057,14 @@ def _graphify_python() -> Optional[str]:
         home / "pipx" / "venvs" / "graphifyy" / "bin" / "python",
         home / ".local" / "pipx" / "venvs" / "graphifyy" / "bin" / "python",
     ]
+    studio_own = {_VENV_DIR / "Scripts" / "python.exe", _VENV_DIR / "bin" / "python"}
     for c in cands:
         try:
+            # THE STUDIO'S OWN VENV COUNTS ONLY WITH graphify IN IT. The folder exists the moment
+            # `python -m venv` runs; an install that stopped after that (no internet, a restart)
+            # used to read as installed for good, and every build then failed in silence.
+            if c in studio_own and not venv_has(_VENV_DIR, "graphify"):
+                continue
             if c.exists():
                 _GPY = str(c)
                 return _GPY
@@ -1091,12 +1097,51 @@ def install_status() -> dict:
     }
 
 
+def graphify_exe() -> Optional[str]:
+    """The `graphify` command that belongs to the interpreter the Studio uses."""
+    py = _graphify_python()
+    if py:
+        for name in ("graphify.exe", "graphify"):
+            c = Path(py).parent / name
+            if c.exists():
+                return str(c)
+    return shutil.which("graphify")
+
+
+def skill_installed() -> bool:
+    return (claude_home() / "skills" / "graphify" / "SKILL.md").is_file()
+
+
+def ensure_skill() -> bool:
+    """Write the /graphify Claude skill when this PC does not have it yet.
+
+    It used to be written only at the end of the Studio's own install - so a PC where graphify
+    arrived another way (pipx, a copy on PATH) had the package and never the skill, and /graphify
+    in Claude Code did nothing. Found on a fresh profile: graphify answered, the skill was absent."""
+    if skill_installed():
+        return True
+    exe = graphify_exe()
+    if not exe:
+        return False
+    try:
+        subprocess.run([exe, "install", "--platform", "claude"], timeout=120,
+                       creationflags=_NF, capture_output=True)
+    except Exception:
+        return False
+    return skill_installed()
+
+
 def ensure_installed(block: bool = False, timeout: float = 900.0) -> bool:
     """Make graphifyy importable by a Studio-controlled interpreter. If it isn't, install it into a
     dedicated venv under the data dir — no pipx, no PATH — so the toggle works on a fresh PC where
     setup couldn't install it. Idempotent; runs in the background by default."""
     if is_available():
         _INSTALL["done"] = True
+        if not skill_installed():
+            if block:
+                ensure_skill()
+            else:
+                threading.Thread(target=ensure_skill, name="graphify-skill", daemon=True).start()
         return True
     start_new = False
     with _LOCK:
@@ -1130,8 +1175,12 @@ def _do_install() -> None:
             raise RuntimeError("could not create the graphify venv")
         subprocess.run([str(py), "-m", "pip", "install", "--upgrade", "--quiet", "pip"],
                        timeout=180, creationflags=_NF, capture_output=True)
-        r = subprocess.run([str(py), "-m", "pip", "install", "--prefer-binary", "--quiet", "graphifyy"],
-                           timeout=900, creationflags=_NF, capture_output=True, text=True)
+        # The bundled wheels first (an installer .exe ships them), then PyPI.
+        for flags in pip_attempts():
+            r = subprocess.run([str(py), "-m", "pip", "install", "--quiet", *flags, "graphifyy"],
+                               timeout=900, creationflags=_NF, capture_output=True, text=True)
+            if r.returncode == 0:
+                break
         chk = subprocess.run([str(py), "-c", "import graphify"], timeout=60,
                              creationflags=_NF, capture_output=True, text=True)
         if chk.returncode != 0:

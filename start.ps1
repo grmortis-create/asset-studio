@@ -16,13 +16,10 @@ if (-not (Test-Path $venvPy)) {
 # Stop any previous instance FIRST, so launching always runs the LATEST code. Closing the
 # window leaves the backend + Vite dev server alive in the background; without this they keep
 # serving old code on relaunch (and lock files when you update). Matches only THIS install's
-# processes (frontend\node_modules path + the asset_studio module), so it won't touch VS Code.
-$feMods = Join-Path (Join-Path $root "frontend") "node_modules"
-$old = @()
-$old += Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -and $_.CommandLine.Contains("asset_studio") }
-$old += Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-    Where-Object { ($_.Name -eq "node.exe" -or $_.Name -eq "electron.exe") -and $_.CommandLine -and $_.CommandLine.Contains($feMods) }
+# processes (its backend\.venv and frontend\node_modules), so it won't touch VS Code or another
+# copy of the Studio. See studio-procs.ps1.
+. (Join-Path $root "studio-procs.ps1")
+$old = @(Get-StudioProcesses $root)
 if ($old.Count -gt 0) {
     Write-Host ("Stopping previous instance (" + $old.Count + " process)...") -ForegroundColor DarkGray
     foreach ($p in $old) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }

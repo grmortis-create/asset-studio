@@ -17,7 +17,7 @@ from pathlib import Path
 
 import httpx
 
-from .config import DATA_DIR
+from .config import DATA_DIR, claude_home
 
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 _CACHE: dict = {"ts": 0.0, "data": None}      # last response served (success or fallback)
@@ -41,7 +41,7 @@ def _load_good() -> None:
 
 def _creds() -> dict:
     try:
-        data = json.loads((Path.home() / ".claude" / ".credentials.json").read_text(encoding="utf-8"))
+        data = json.loads((claude_home() / ".credentials.json").read_text(encoding="utf-8"))
     except Exception:
         return {}
     return data.get("claudeAiOauth") or data

@@ -3,8 +3,9 @@ Write-Host ''
 Write-Host 'Restarting the Asset Studio backend (loading the new Workflows + login features)...' -ForegroundColor Cyan
 Write-Host ''
 
-# 1) stop the currently-running backend(s)
-$procs = Get-CimInstance Win32_Process -Filter "Name='python.exe'" | Where-Object { $_.CommandLine -like '*asset_studio.main*' }
+# 1) stop THIS copy's running backend (not another copy's - see studio-procs.ps1)
+. (Join-Path $PSScriptRoot 'studio-procs.ps1')
+$procs = @(Get-StudioProcesses $PSScriptRoot -BackendOnly)
 if ($procs) { foreach ($p in $procs) { Write-Host ('  stopping backend PID ' + $p.ProcessId); Stop-Process -Id $p.ProcessId -Force } }
 else { Write-Host '  (no running backend found)' }
 Start-Sleep -Seconds 2

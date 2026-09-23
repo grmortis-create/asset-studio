@@ -7,12 +7,10 @@ Write-Host 'Stopping Asset Studio (backend + frontend) so the files unlock...' -
 Write-Host ''
 
 # the backend (python -m asset_studio.main) + this install's Vite/Electron (node/electron under
-# frontend\node_modules). Only THIS install — won't touch VS Code or other Node/Electron apps.
-$procs = @()
-$procs += Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
-  Where-Object { $_.CommandLine -and $_.CommandLine.Contains('asset_studio') }
-$procs += Get-CimInstance Win32_Process |
-  Where-Object { ($_.Name -eq 'node.exe' -or $_.Name -eq 'electron.exe') -and $_.CommandLine -and $_.CommandLine.Contains($feMods) }
+# frontend\node_modules). Only THIS install — not another copy of the Studio, not VS Code or
+# other Node/Electron apps. See studio-procs.ps1.
+. (Join-Path $root 'studio-procs.ps1')
+$procs = @(Get-StudioProcesses $root)
 
 foreach ($p in $procs) { Write-Host ('  stopping ' + $p.Name + '  PID ' + $p.ProcessId); Stop-Process -Id $p.ProcessId -Force }
 Start-Sleep -Seconds 1

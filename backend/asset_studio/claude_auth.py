@@ -24,7 +24,8 @@ from typing import Optional
 _lock = threading.Lock()
 _fail: Optional[dict] = None            # observed auth failure, or None. {"reason","source","at"}
 _last_verify = [0.0]                    # throttle the background "is the token actually dead?" check
-_CREDS = Path.home() / ".claude" / ".credentials.json"
+from .config import claude_home as _claude_home    # noqa: E402 - stdlib-only config, no cycle
+_CREDS = _claude_home() / ".credentials.json"
 
 # strings that mark a genuine Claude auth failure (used to classify a turn's error result)
 AUTH_ERR_RE = re.compile(
