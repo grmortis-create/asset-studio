@@ -9,6 +9,8 @@
 //
 // Run: npm run test:uiprefs
 
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { isUiPref, seedUiPrefs } from "../src/uiPrefs";
 
 let pass = 0;
@@ -74,6 +76,14 @@ const SEED = {
   n = await seedUiPrefs(async () => { throw new Error("backend not up yet"); }, s, () => reloads++);
   ok("the backend not answering: nothing marked, so the next start tries again",
      n === 0 && s.getItem("ui-prefs-seeded") === null);
+
+  console.log("\nWhat only the desktop app does");
+  const src = (rel: string) => readFileSync(join(process.cwd(), "src", rel), "utf8");
+  ok("only the desktop app mirrors its preferences into settings.json",
+     /if \(!\(window as any\)\.studioBridge\) return;/.test(src("uiPrefs.ts")));
+  ok("only the desktop app opens the Claude login console by itself - never the headless browser",
+     /needs_login && autoRan\.current !== s\.since && \(window as any\)\.studioBridge/.test(src("components/ClaudeLoginModal.tsx")),
+     "the installed copy, opened headless on an empty profile, put a login console on the desktop");
 
   console.log("\n  " + pass + " passed, " + fails.length + " failed");
   for (const f of fails) console.log("  FAIL  " + f);

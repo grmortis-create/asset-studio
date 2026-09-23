@@ -40,7 +40,11 @@ export default function ClaudeLoginModal() {
         // The backend only reports needs_login for a REAL sign-out (a stale access token is
         // refreshed silently instead), so it's safe to open the login terminal automatically —
         // once per failure — rather than making the user click through it.
-        if (s.needs_login && autoRan.current !== s.since) {
+        // FROM THE DESKTOP APP ONLY. The Studio's own headless browser loads this page too (the
+        // reviews, the live link), and so does a phone on the LAN; each of those opened a login
+        // console on the PC's desktop - found when the installed copy was opened headless on an
+        // empty profile. Elsewhere the popup still offers the button.
+        if (s.needs_login && autoRan.current !== s.since && (window as any).studioBridge) {
           autoRan.current = s.since;
           login();
         }
