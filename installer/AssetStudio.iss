@@ -121,7 +121,8 @@ begin
   end;
 end;
 
-{ setup.ps1 puts {app}\bin on the user PATH for the graphify command; take it off again. }
+// setup.ps1 puts the app's bin folder on the user PATH for the graphify command; take it off again.
+// (A brace comment cannot say that: the brace of the app constant would end it.)
 procedure RemoveFromUserPath(Dir: String);
 var
   Paths, Probe: String;
