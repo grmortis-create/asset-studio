@@ -309,6 +309,10 @@ class LookBody(BaseModel):
     # "x0,y0,x1,y1" in 0..1 of the picture or in pixels. Both are remembered with the reference.
     ref_mask: str = ""
     ref_crop: str = ""
+    # CAMERA FROM THE REFERENCE: [{"at": [x, y, z] | {"part": "helmet", "where": "top"}, "px": [x, y]}, ...],
+    # px in the reference's own pixels, three or more. The camera is SOLVED from them and `snap` says
+    # how far each part must move to land on its pixel ("solve": false on an anchor = snap it only).
+    anchors: list = []
 
 
 
@@ -328,7 +332,7 @@ def look(body: LookBody):
                      exposure=body.exposure, lights=body.lights, shadows=body.shadows, ref_mask=body.ref_mask,
                      ref_crop=body.ref_crop, sweep=body.sweep,
                      width=body.width, height=body.height, frames=body.frames,
-                     facts=body.facts)
+                     facts=body.facts, anchors=body.anchors or None)
 
 
 class PicturesBody(BaseModel):
@@ -561,6 +565,10 @@ class AimBody(BaseModel):
     # "x0,y0,x1,y1" in 0..1 of the picture or in pixels. Both are remembered with the reference.
     ref_mask: str = ""
     ref_crop: str = ""
+    # CAMERA FROM THE REFERENCE: [{"at": [x, y, z] | {"part": "helmet", "where": "top"}, "px": [x, y]}, ...],
+    # px in the reference's own pixels, three or more. The camera is SOLVED from them and `snap` says
+    # how far each part must move to land on its pixel ("solve": false on an anchor = snap it only).
+    anchors: list = []
 
 
 
@@ -576,7 +584,7 @@ def aim(body: AimBody):
                     body.width, body.height, body.engine, ortho=body.ortho, light=body.light,
                     env=body.env, ambient=body.ambient, exposure=body.exposure,
                     lights=body.lights, shadows=body.shadows, ref_mask=body.ref_mask,
-                    ref_crop=body.ref_crop, facts=body.facts)
+                    ref_crop=body.ref_crop, facts=body.facts, anchors=body.anchors or None)
 
 
 class ForgeClearBody(BaseModel):

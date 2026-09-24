@@ -638,12 +638,17 @@ def _forge_note() -> str:
         "  1. AIM. POST /api/live/aim, no js once it is built: 36 angles swept, every silhouette"
         " scored against your reference, the best angle and where your proportions differ returned"
         " AS NUMBERS, no image. Set the target once with \"ref\":\"<image path>\"; it is"
-        " remembered; \"ref\":\"none\" leaves it out of ONE call, for a picture it has nothing"
-        " to say about. A SHEET of figures needs \"ref_crop\":\"x0,y0,x1,y1\" (0..1, or pixels)"
-        " so one is scored; clothes the colour of the backdrop take \"ref_mask\":\"<png>\".\n"
+        " remembered; \"ref\":\"none\" leaves it out of ONE call."
+        " A SHEET of figures needs \"ref_crop\":\"x0,y0,x1,y1\" (0..1, or pixels)"
+        " so one is scored; clothes the colour of the backdrop take \"ref_mask\":\"<png>\"."
+        # A silhouette is the same from the front and the back, and a sweep picked the wrong
+        # side of the goblin twice. Three named points on the reference fix the camera exactly.
+        " A silhouette cannot tell front from back: \"anchors\":[{\"at\":{\"part\":\"head\","
+        "\"where\":\"top\"},\"px\":[200,40]},…] (3+, reference pixels) SOLVES the camera, and"
+        " `snap` gives each part the move that puts it on its pixel.\n"
         "  2. MEASURE. \"numbers\":true on /forge — findings, every part's size in pixels, what"
         " touches the ground, how many surfaces the body is, the nodes you can move, and no sheet."
-        " Hundreds of tokens instead of thousands. Do it after every edit. With a \"ref\" you also"
+        " Do it after every edit. With a \"ref\" you also"
         " get `score.overlap`, `placement.parts` (0..1, y down), SINCE YOUR LAST SHOT — and, for a"
         " character, per part: COLOUR, SIZE, TONE (never gets dark = separate strands merge into"
         " one mass), BUSY / PLAIN (a seam the reference has not; a pocket it has), OFFSET (how far"
@@ -651,7 +656,7 @@ def _forge_note() -> str:
         " printed on a face), MESH (no normals, no-area faces, a vertex tint painted on before any"
         " lamp), UPSIDE DOWN / MIRRORED / COVERED.\n"
         "  3. THE STUDIO IS YOURS. \"ortho\":true for a turnaround reference — a perspective"
-        " render is a different picture and scores against a different projection."
+        " render scores against a different projection."
         " \"light\":\"studio\"|\"flat\"|\"reference\"|\"hard\", plus \"env\","
         " \"ambient\" and \"exposure\" as numbers and \"lights\":{\"key\":1,\"fill\":0.4,"
         "\"rim\":1.2}. Near-black cloth needs \"light\":\"reference\": the default rig renders"
@@ -687,13 +692,11 @@ def _forge_note() -> str:
         " BUILD counts your surfaces and the ones that interpenetrate — nothing is forbidden, but"
         " one soft skin is usually one implicit surface or a weld.\n"
         "  \"clear\":false ADDS to the bench instead of replacing it, so an asset can be built a"
-        " part at a time and looked at as it grows — and the Engine window follows the bench live,"
-        " so a person watches it happen.\n"
+        " part at a time and looked at as it grows — and the Engine window follows the bench live.\n"
         "  Label every run, and \"tags\" its subject (character, creature, prop, building, …),"
-        " so the Engine window shelves it where a person will look. One shared headless Chrome"
+        " so the Engine window can shelve it. One shared headless Chrome"
         " — never start your own.\n"
-        "  `POST %s/api/live/batch {calls:[…]}` runs several of these in ONE request; build,"
-        " measure, nudge, look is otherwise four round trips through you.\n"
+        "  `POST %s/api/live/batch {calls:[…]}` runs several of these in ONE request.\n"
         "  `curl %s/api/live/api` says what the library exports; `?name=Ops` is the exact"
         " contract of makeOps(THREE), `?name=bodies` every field of every call here with its"
         " default. A throw returns a real stack and console, errors first."
@@ -733,7 +736,16 @@ def _ops_note() -> str:
         " `skin(object)` (merge+weld+smooth: a pile of primitives becomes ONE surface), subsurf"
         " (Catmull-Clark, crease angle), bevel, unwrap, bakeAO/bakeNormalMap, heatWeights, remesh,"
         " relax, boolean, hull, blobs, weld, mirror, solidify. `check(object)` returns the defects"
-        f" as NUMBERS. Which to use when: `curl {base}/forge-ops.md`."
+        " as NUMBERS."
+        # The goblin A/B against Blender (data/ab/goblin/): what Blender had and the forge did not
+        # was this chain. An agent that is not told the chain exists writes its own, badly.
+        # OPTIONAL, said in so many words: the user's rule is that an agent picks what it thinks
+        # best, and plain code is a fine answer. The tools are there for when they save work.
+        " All optional: plain three.js code is always fine. Blender's chain, if you want it:"
+        " densify → sculpt(strokes) → decimate → unwrap →"
+        " bakeMaterial(low, \"rustySteel\", 1024, {high}) → applyMaps; bakeAtlas gives many parts"
+        " ONE texture set. hand + grip: a whole fist ON its handle. sweep, rim, reach."
+        f" Which to use when: `curl {base}/forge-ops.md`."
         f"\n  No browser needed: `{base}/api/tools/sidecar` reads a saved document,"
         f" `/sidecar/apply` puts it on a fresh build in node and says what bound."
     )
@@ -1034,7 +1046,7 @@ def agent_notes_catalog(cwd: str = "") -> dict:
          "tokens": size(lambda: _vertedit_note(cwd)), "why": "Move vertices, edges and faces by hand, and keep the move when the code runs again. Blender cannot do this: its mesh is stored, so it has nothing to rebuild against.",
          "needs": "a project with a mesh in it"},
         {"key": "cc_ops", "label": "Mesh ops and modelling tools", "group": "forge", "default": dflt("cc_ops", True),
-         "tokens": size(_ops_note), "why": "The library: skin, subsurf, bevel, unwrap, bakes, heat weights, remesh, booleans, check()."},
+         "tokens": size(_ops_note), "why": "The library: skin, subsurf, bevel, unwrap, bakes, heat weights, remesh, booleans, check(); Blender's chain in code (sculpt, decimate, smart materials in one texture set), whole hands on a grip, sweeps and rims."},
     ]
     total = 0
     for r in rows:

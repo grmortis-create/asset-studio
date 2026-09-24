@@ -8,6 +8,9 @@ const ops = m.makeOps(THREE);            // three.js: every op takes and returns
 const ops = m.makeOpsPc(pc, app.graphicsDevice);   // PlayCanvas: takes and returns a pc.Mesh
 ```
 
+**Everything here is optional.** Plain three.js code is always a fine way to build an asset; use a
+tool when it saves you work, or when you are asked to.
+
 Every op takes a geometry (or, where it says *object*, a whole Object3D / Entity tree, which it merges
 first) and returns a new geometry. Nothing is mutated. `check(object)` returns the defects as
 numbers — read it after every step; a render shows none of them.
@@ -27,6 +30,48 @@ Most game assets go through the same six steps. Do them in this order.
 
 Skip steps that do not apply: a stylized low-poly prop wants 1, 2, 5 and maybe 6; a smooth creature wants
 1, 2, 3 (no crease), 5, 6; a hard-surface machine wants 1, 2, 3 (creased), 4, 5, 6.
+
+## The high → low chain: what Blender did better, in code
+
+A goblin was built twice from one picture, once in Blender and once in the forge.
+Blender won on the face, the materials and the value range, and every one of those came from ONE
+chain: sculpt a dense surface, decimate it to a game budget, bake the sculpt and a painted material
+onto the low mesh, and give every part one texture set. That chain is here now, as calls:
+
+```js
+const m = await import('http://127.0.0.1:8777/forge-ops.js');
+const ops = m.makeOps(THREE);
+// 1 the mass, one closed surface
+let head = ops.blobs([{ p: [0, 0, 0], r: 0.12 }, { p: [0, -0.05, 0.06], r: 0.07 }], { res: 64 });
+// 2 vertices for the brushes to move: edges under a third of the smallest brush radius
+head = ops.densify(head, 0.004);
+// 3 the sculpt, as data, in order
+const high = ops.sculpt(head, [
+  { kind: 'clay',   path: [[0.03, 0.04, 0.10], [0.07, 0.035, 0.08]], radius: 0.02, depth: 0.006, mirror: 'x' },
+  { kind: 'crease', path: [[0.02, 0.00, 0.11], [0.06, -0.01, 0.09]], radius: 0.008, depth: -0.003, taper: [1, 0.2], mirror: 'x' },
+  { kind: 'noise',  radius: 0.2, depth: 0.0015, freq: 90 },             // no path: the whole surface
+]);
+// 4 the game budget: the silhouette stays, the detail moves into the normal map
+const low = ops.unwrap(ops.decimate(high, { target: 3000 }), { uv1: false });
+// 5 the paint, from curvature, occlusion and noise, with the sculpt baked on
+const maps = ops.bakeMaterial(low, ops.materials.skin({ color: '#c8a07a' }), 1024, { high });
+const mesh = new THREE.Mesh(low, ops.applyMaps(new THREE.MeshStandardMaterial(), maps));
+```
+
+For a character of many parts, give each part its material and let them share ONE texture set:
+
+```js
+const { geos, maps } = ops.bakeAtlas([
+  { geo: headLow,   mat: ops.materials.skin({ color: '#c8a07a' }), high: headHigh, weight: 3 },
+  { geo: helmetLow, mat: 'rustySteel', weight: 2 },
+  { geo: beltLow,   mat: 'leather' },
+], 2048);
+const mat = ops.applyMaps(new THREE.MeshStandardMaterial(), maps);
+geos.forEach((g) => root.add(new THREE.Mesh(g, mat)));   // one material, one draw call per part
+```
+
+`weight` is a part's share of the texels (the face gets the most). Vertex colours on a part ride
+through `atlas` into the geometries it returns.
 
 ## Which tool, for what
 
@@ -70,8 +115,119 @@ Skip steps that do not apply: a stylized low-poly prop wants 1, 2, 5 and maybe 6
 - `check(object)` — `holes` (open edges that survive a weld: a real hole), `inverted`, `volume`, `duplicates`, `nonManifoldEdges`, `degenerate`, and plain-sentence `notes`.
 - `sceneReport(root)` — lights, cameras, shadows, names used twice, what sits below the floor, what floats, what is paper-thin.
 
+**Sculpting** — see *Sculpt strokes* below
+- `densify(geo, maxEdge)` — split every edge longer than `maxEdge` metres. The surface does not move. Do it before `sculpt`.
+- `sculpt(geo, strokes, { angle })` — brush strokes as data: crease, ridge, inflate, pinch, smooth, flatten, noise, move, clay. Same triangles and uv, new positions.
+
+**A game budget**
+- `decimate(geo, { target | ratio, boundary, featureAngle, maxError })` — quadric edge collapse. Keeps creases, open borders, UV seams and vertex colours; `userData.error` is the worst move in metres. 255k → 7k in about a second.
+
+**Materials** — see *Smart materials* below
+- `bakeMaterial(geo, 'rustySteel' | ops.materials.x({...}) | yourLayers, size, { high })` — base colour, ORM and a normal map in the geometry's own uv.
+- `bakeAtlas([{ geo, mat, high?, weight? }], size)` — many parts, ONE texture set; returns `{ geos, maps }`.
+- `applyMaps(material, maps)` — onto a three material with the right colour spaces and the normal sign that makes the forge and the exported GLB agree.
+- `bake(geo, size, texel => [r, g, b])` — any colour function of the surface (point, normal, curvature, occlusion).
+- `atlas(geos, { weights })` — the atlas unwrap on its own.
+
+**Characters** — see *Hands that hold things* below
+- `hand({ side, pose, size, fingers, gripRadius, chunk }, res, { skin, nail })` — a whole stylised hand as ONE closed surface.
+- `grip(handMesh, { a, b, face })` — the hand ON a handle from `a` to `b`, knuckles toward `face`. Returns `wrist`, where the forearm must end.
+- `reach(shoulder, wrist, [upper, fore], pole)` — where the elbow goes so the arm ends exactly on the wrist.
+
+**Tubes and rims**
+- `sweep(path, { radius, sides, profile, closed, caps, smooth })` — a tube or any closed profile along a path, frames that never flip: straps, belts, cords, wrapped grips, horns.
+- `rim(shellGeo, { radius, inset, lift })` — a rolled tube along every open border of a shell: the rim of a helmet, a pauldron, a shield.
+- `borders(geo)` — the open borders as loops of points.
+
 **Modular assets** — a building whose width adds window bays, a fence that gains posts, a GLB kit pack
 - `kit(source)`, `facade(kit, opts, pick)`, `repeat(piece, at)`, `bays(length, bay)`, `perimeter(w, d, step)` — see *Modular kits* below.
+
+## Sculpt strokes
+
+A stroke is data, so a sculpt is code you can read, diff and run again:
+
+| kind | what it does | the numbers |
+| --- | --- | --- |
+| `crease` | a groove under `path`: wrinkles, eyelids, the line between plates | `depth` < 0 (default -0.35 × radius), `profile` 'v' (default), 'u' or 'round' |
+| `ridge` | a raised line: brows, veins, a rolled edge | `depth` > 0, `profile` 'u' by default |
+| `clay` | builds up to a flat top `depth` above the surface; strokes stack | brow masses, cheek pads, lips |
+| `inflate` / `pinch` | swell along the normals / pull toward the path | `strength` 0..1 for pinch |
+| `flatten` | toward the plane under the brush (or normal to `dir`) | helmet planes, a nose bridge |
+| `smooth` | lumps and grooves about the brush's size out, volume kept | `strength` 0..1 |
+| `noise` | coherent 3D noise along the normals; `dir` stretches it into streaks | skin, scruff, dents, hammered metal |
+| `move` | shifts the region by `dir` metres, fading out | pull an ear tip, a lip |
+
+Every stroke has `radius` (metres; nothing farther moves) and takes `path` (a polyline, laid onto
+the surface first), `at` (one dab), or neither (the whole surface: inflate, noise, smooth, move).
+`taper: [1, 0.2]` fades a wrinkle out along its path, `curve: true` follows a smooth curve through
+the points, `mirror: 'x'` does the other side too (exact only if the mesh is mirror-symmetric), and
+`mask(p, n)` weights it per vertex. Densify first: edges under a third of the smallest radius, or
+the groove is jagged. The sculpt is the `high` of a bake; do not ship it.
+
+## Smart materials
+
+`ops.materials` has `steel`, `rustySteel`, `paintedSteel`, `leather`, `wood`, `cloth`, `skin`,
+`bone`, `gold` and `stone`. Call one for options: every one takes `color`, `scale`, `seed`, `dirt`
+and (not skin) `wear`; `rustySteel` also `rust`, `paintedSteel` `paint` and `metal`, `skin` `flush`
+and `cavity`, `stone` `moss`. A name as a string is the preset with no options.
+
+A material of your own is layers over a base, each weighted by a mask:
+
+```js
+const rusty = { base: { color: '#8d8b86', roughness: 0.45, metal: 0.7 }, layers: [
+  { name: 'rust', color: '#7a3b1c', roughness: 0.9, metal: 0,
+    mask: { mul: [{ max: [{ ao: { lo: 0.4, hi: 0.8 } }, { curvature: { lo: -0.1, hi: -0.5 } }] }, { noise: { freq: 40 } }] } },
+  { name: 'edge wear', color: '#d8d6d2', roughness: 0.25, mask: { curvature: { lo: 0.15, hi: 0.5 } } },
+] };
+```
+
+Masks: `noise`, `voronoi` (spots or cracks), `streaks` (runs, grain), `curvature` (edges > 0,
+cavities < 0), `ao` (dirt in the occluded places), `up` (dust on top), `region(p, n)`; `mul` needs
+all, `max` takes any, `invert` flips. That is Substance's smart-material idea, baked on the CPU.
+**The darks are the point:** the forge goblin lost the value range to Blender because nothing put
+dark into its cavities. `ao` and `curvature` masks do exactly that.
+
+## Hands that hold things
+
+A hand made of spheres never closes on anything. `hand()` builds a whole hand — palm, three-segment
+fingers, thumb, knuckles, nails, a wrist stub — as one smooth closed surface, in a pose (`fist`,
+`grip`, `open`, `relaxed`, `point`), for either side, with 3 or 4 fingers. In `grip` the fingers
+close round a channel of `gripRadius`; `grip()` then puts that channel ON the handle:
+
+```js
+const hand = new THREE.Mesh(ops.hand({ side: 'R', pose: 'grip', size: 0.05, gripRadius: 0.012 }, 56,
+  { skin: '#c8a07a', nail: '#d9cfae' }), skinMat);
+const p = ops.grip(hand, { a: pommel, b: guard, face: [0, 0, 1] });   // a -> b: the blade leaves on the thumb side
+const arm = ops.reach(shoulder, p.wrist, [0.28, 0.26], [0.3, 1.0, -0.4]);   // elbow out and back
+```
+
+The hand frame: origin at the wrist, fingers along +Z when open, the back of the hand +Y, the palm
+-Y; a right hand's thumb is on +X, a left hand is the mirror image. `grip` answers `wrist` (where the
+forearm must end) and `forearm` (the way it must run for a straight wrist).
+
+## One picture to one model: the checklist
+
+What went wrong in the goblin test, each with the tool that catches it:
+
+1. **The camera.** A silhouette is the same from the front and the back; a sweep picked the wrong
+   side twice. Give `aim` three or more `anchors` — `{"at": {"part": "head", "where": "top"},
+   "px": [200, 40]}`, pixels on the reference — and the camera is SOLVED. `snap` in the answer is
+   the move that puts each part on its pixel.
+2. **Centred parts stay centred.** A belt, a buckle, a nose, a beard sit on x = 0. In a
+   three-quarter picture the buckle LOOKS off-centre; that is the view, not the model. If it misses
+   its pixel, the camera is wrong. `snap` moves a centred part up, down, forward or back — sideways
+   only back onto x = 0 — and SYMMETRY says when one has drifted.
+3. **Twins mirror.** Build one side and `mirror(geo, 0)` it, or build both from one function with
+   `side = ±1`. Name them `handL`/`handR` (or `hand_left`, `L_hand`): the detail review, `focus` and
+   SYMMETRY find twins by those names.
+4. **Hands close on what they hold.** `hand` + `grip` + `reach`, above. GAP says when a held prop
+   floats free of the hand.
+5. **Holes only where the design has them.** HOLE reports an open border you can see from outside;
+   a surface that ends inside another part is not reported.
+6. **The darks.** CONTRAST says when the render's darks or lights are much flatter than the
+   reference's: bake `ao` and cavity masks into the material (above).
+7. **Every side.** Look at `front`, `back`, `left` and `right` before you stop, not only the
+   reference's angle. The goblin's back had floating shoulder plates that its front never showed.
 
 ## Modular kits: bays are repeated, never stretched
 
@@ -424,6 +580,9 @@ is three lines of JSON.
 - `bevel` and `subsurf` recover quads from triangle pairs first; on a mesh that was never quads they still work, less regularly.
 - The isosurface is surface nets, not the marching-cubes table algorithm: same job, smoother output, no tables.
 - Bakes run on the CPU: 256² AO with 24 rays takes about a second; 512² about four.
+- `sculpt` on 200k triangles with 20 strokes takes about 0.3 s; `densify` 20k → 200k about 0.1 s; `decimate` 255k → 7k about 1 s. `densify` refuses past 20 million triangles.
+- `bakeMaterial` at 1024² with its high mesh (91k triangles onto 3k) takes about 3 s; `bakeAtlas` of three parts at 2048², about 7 s. Bake once, at the end.
+- `sculpt`, `densify` and `decimate` drop nothing silently: `decimate` carries uv and vertex colours, `sculpt` keeps both, `densify` keeps neither (densify before you unwrap or paint).
 
 ## Placing things a game's code did not make
 

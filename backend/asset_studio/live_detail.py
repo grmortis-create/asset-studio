@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from typing import Optional
 
 # The forge's preset cameras, in step with DIRS in live_forge.py.
@@ -139,6 +140,72 @@ def pick_targets(explicit: Optional[list], present: Optional[list], tags: Option
                 out.append(n)
                 break
     return out[:MAX_TARGETS]
+
+
+# ---------------------------------------------------------------- twins
+# ONE HAND IS NOT BOTH HANDS. The detail targets are words, and a word is a substring: `hand` found
+# handL AND handR (and, on the forge goblin, shieldHandle), so the review judged one merged box and
+# OFFSET read "39 px up and 60 px right" about a pair of fists nobody could place from it. A target
+# that reaches both sides of a pair is split into the two, each by its exact name.
+_SIDE_PATTERNS = (
+    (r"^(.*[a-z0-9])(Left|Right)$", 1, 2),                              # handLeft
+    (r"^(.+?)[_.\- ](left|right|Left|Right|LEFT|RIGHT)$", 1, 2),        # hand_left, Hand.Right
+    (r"^(.*[a-z0-9])([LR])$", 1, 2),                                    # handL, earR
+    (r"^(.+?)[_.\- ]([lLrR])$", 1, 2),                                  # hand_l, hand.R
+    (r"^(left|right)([A-Z0-9_].*)$", 2, 1),                             # leftHand
+    (r"^(left|right|Left|Right|LEFT|RIGHT)[_.\- ](.+)$", 2, 1),         # Left_Hand
+    (r"^([lLrR])[_.\- ](.+)$", 2, 1),                                   # L_hand
+)
+
+
+def side_key(name: str) -> Optional[tuple]:
+    """(stem, side) for a name that marks a side or a number - handL, hand_r, Hand.Left, leftHand,
+    L_hand, arm.001 - else None. Case decides it where it must: `girl` is not a left `gir`."""
+    s = str(name or "").strip()
+    for pat, stem_g, side_g in _SIDE_PATTERNS:
+        m = re.match(pat, s)
+        if m:
+            stem = m.group(stem_g).strip("_.- ").lower()
+            if stem:
+                return stem, m.group(side_g)[0].upper()
+    m = re.match(r"^(.+?)[_.\- ]?(\d{1,3})$", s)
+    if m and m.group(1).strip("_.- "):
+        return m.group(1).strip("_.- ").lower(), "#%d" % int(m.group(2))
+    return None
+
+
+def split_twins(targets: list, matches: dict, cap: int = 12) -> list:
+    """The targets, with every one that reaches a left AND a right (or exactly two numbered
+    copies) replaced by those two, as exact names ("=handL"). Order kept, at most `cap`."""
+    out = []
+    for t in targets or []:
+        names = [n for n in ((matches or {}).get(t) or []) if isinstance(n, str) and n.strip()]
+        groups: dict = {}
+        for n in names:
+            k = side_key(n)
+            if k:
+                groups.setdefault(k[0], {}).setdefault(k[1], n)
+        twins = []
+        for sides in groups.values():
+            if "L" in sides and "R" in sides:
+                twins += [sides["L"], sides["R"]]
+            elif len(sides) == 2 and all(s.startswith("#") for s in sides):
+                twins += [sides[s] for s in sorted(sides, key=lambda x: int(x[1:]))]
+        if twins:
+            out.extend("=" + n for n in twins)
+        else:
+            out.append(t)
+    seen, res = set(), []
+    for t in out:
+        if t.lower() not in seen:
+            seen.add(t.lower())
+            res.append(t)
+    return res[:cap]
+
+
+def label_of(q: str) -> str:
+    """What a person calls a target: the name, without the exact-match mark."""
+    return str(q)[1:] if str(q).startswith("=") else str(q)
 
 
 def bbox_of_mask(m) -> Optional[tuple]:
@@ -348,8 +415,11 @@ def verdict(n: Optional[dict]) -> str:
 
 
 def _texture_hint(tex: list, engine: str) -> str:
+    # A TEXTURE A glTF LOADER MADE is flipY:false by the glTF convention - its first row is v=0 on
+    # purpose - so "set flipY = true" would turn a right texture upside down. The page marks them
+    # (`gltf`: three's GLTFLoader stamps userData.mimeType; anything under a GLB the bench loaded).
     bad = [t for t in (tex or []) if isinstance(t, dict) and t.get("flipY") is False
-           and t.get("source") in ("canvas", "image", "bitmap")]
+           and t.get("source") in ("canvas", "image", "bitmap") and not t.get("gltf")]
     if not bad:
         return ""
     t = bad[0]
@@ -361,6 +431,33 @@ def _texture_hint(tex: list, engine: str) -> str:
                 % (name, t.get("source"), t.get("source")))
     return ("Its texture %s has flipY:false, so the image's first row sits at v=0. Set flipY = true "
             "(three's own default for images and canvases), or use v = 1 - v in its UVs." % name)
+
+
+# What can actually be stored the wrong way up: a picture the code made or loaded itself - a
+# canvas, an image, a bitmap, or texels it wrote (a DataTexture) - and never one a glTF file
+# brought, which is the right way up by definition.
+_FLIPPABLE = ("canvas", "image", "bitmap", "data")
+
+
+def flip_doubtful(row: dict) -> str:
+    """Why an "upside down" verdict cannot be about a texture, or "" when it can.
+
+    UPSIDE DOWN ONLY WHERE IT CAN BE TRUE. The goblin A/B produced four UPSIDE DOWN lines - legs, a
+    fist - on parts that carry no texture at all, only vertex colours: nothing on them could be
+    upside down, and the likelier cause was the reference search, which had settled on another
+    region of the picture. The textures are only looked up for a flagged part, so a row that never
+    had them looked up (`textures` absent) is left as it was."""
+    if not isinstance(row, dict) or row.get("verdict") != "upside_down" or "textures" not in row:
+        return ""
+    tex = [t for t in (row.get("textures") or []) if isinstance(t, dict)]
+    if any(t.get("source") in _FLIPPABLE and not t.get("gltf") for t in tex):
+        return ""
+    if tex and all(t.get("gltf") for t in tex):
+        return ("its textures came from a glTF file, which keeps them the right way up by "
+                "definition")
+    if tex:
+        return "none of its textures is a picture that could be stored the other way up"
+    return "it has no texture at all - its colour is the material's, or vertex colours"
 
 
 def _luma(h: str) -> float:
@@ -415,7 +512,16 @@ def findings(rows: list, engine: str, view: str) -> list:
     for r in rows:
         n = r.get("numbers") or {}
         t, v = r.get("target"), r.get("verdict")
-        if v == "upside_down":
+        why_not = flip_doubtful(r)
+        if why_not:
+            out.append("DETAIL: `%s` scores %.2f turned upside down against %.2f as built, seen "
+                       "from %s - but nothing on it can be stored upside down: %s. The likelier "
+                       "cause is the reference search, which settled on another region of the "
+                       "picture (a neighbouring part, or this one at another height); compare the "
+                       "two crops in `detail_sheet`. Only if the part itself is built inverted is "
+                       "it its rotation."
+                       % (t, n.get("upside_down", 0.0), n.get("match", 0.0), view, why_not))
+        elif v == "upside_down":
             hint = _texture_hint(r.get("textures") or [], engine)
             out.append("UPSIDE DOWN: `%s` matches the reference %.2f as built and %.2f turned upside "
                        "down, seen from %s - it is upside down. %s See `detail_sheet`."
@@ -924,6 +1030,7 @@ async def run(live, targets: list, view: str, margin: float, ref_path: str, mode
     if full:
         targets, dup = dedupe(targets, full)
     for t in targets:
+        # `t` is what the page is asked ("=handL" is that exact name); the row carries the name.
         png = await live.raw("__forge.view(%s,%s,0,%s)" % (json.dumps(view), float(margin), json.dumps(t)))
         close = L._decode_shot(png)
         cbox = await live.ask("__forge.boxOf(%s)" % json.dumps(t), depth=4)
@@ -936,7 +1043,7 @@ async def run(live, targets: list, view: str, margin: float, ref_path: str, mode
                 alone = L._decode_shot(await live.raw("__forge.shot()"))
         finally:
             await live.ask("__forge.solo(null)")
-        row = {"target": t, "shots": [], "numbers": {}}
+        row = {"target": label_of(t), "q": t, "shots": [], "numbers": {}}
         box = cbox.get("box") if isinstance(cbox, dict) else None
         if not box:
             row["missing"] = True
@@ -978,25 +1085,26 @@ async def run(live, targets: list, view: str, margin: float, ref_path: str, mode
                                        ref_subject, mask))
         row["verdict"] = verdict(row["numbers"])
         rows.append(row)
-    rows += [{"target": d, "same_as": twin, "shots": [], "numbers": {}, "verdict": ""}
+    rows += [{"target": label_of(d), "same_as": label_of(twin), "shots": [], "numbers": {}, "verdict": ""}
              for d, twin in dup.items()]
 
     want = angles_for(view, angles)
     pictured = [r for r in rows if r.get("shots") and not r.get("missing")
                 and (mode == "all" or r["verdict"])]
     for r in pictured:
+        q = r.get("q") or r["target"]
         for spec, lab in want[1:]:
             png = await live.raw("__forge.view(%s,%s,0,%s)"
-                                 % (json.dumps(spec), float(margin), json.dumps(r["target"])))
+                                 % (json.dumps(spec), float(margin), json.dumps(q)))
             im = L._decode_shot(png)
             if im is None:
                 continue
-            bx = await live.ask("__forge.boxOf(%s)" % json.dumps(r["target"]), depth=4)
+            bx = await live.ask("__forge.boxOf(%s)" % json.dumps(q), depth=4)
             if isinstance(bx, dict) and bx.get("box"):
                 im = crop_norm(im, bx["box"], SHOT_PAD) or im
             r["shots"].append((lab, im))
         if r["verdict"] in ("upside_down", "mirrored"):
-            r["textures"] = await live.ask("__forge.texFacts(%s)" % json.dumps(r["target"]), depth=6) or []
+            r["textures"] = await live.ask("__forge.texFacts(%s)" % json.dumps(q), depth=6) or []
     # Back on the whole subject, so the bench and the window following it show what the sheet did.
     await live.raw("__forge.view(%s,%s)" % (json.dumps(view), float(margin)))
     return {"rows": rows, "view": view, "pictured": [r["target"] for r in pictured],
@@ -1038,6 +1146,11 @@ def summary(rows: list) -> list:
     for r in rows or []:
         n = r.get("numbers") or {}
         row = {"target": r.get("target"), "verdict": r.get("verdict") or ""}
+        why_not = flip_doubtful(r)
+        if why_not:
+            # Not "upside_down": an agent reading the JSON acts on this word as well.
+            row["verdict"] = "doubtful_flip"
+            row["why"] = why_not
         row.update({k: n[k] for k in ("match", "upside_down", "mirrored", "seen") if k in n})
         if float(n.get("sym_v") or 0) >= SYMMETRY or float(n.get("sym_h") or 0) >= SYMMETRY:
             row["symmetric"] = True        # why no orientation verdict was given

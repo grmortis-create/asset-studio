@@ -767,8 +767,8 @@ export interface Ops {
   subsurf(geo: any, levels?: number, opts?: { creaseAngle?: number; sharpness?: number }): any;
   /** Round every edge sharper than `angle` degrees with `segments` steps of `width`. */
   bevel(geo: any, opts?: { width?: number; segments?: number; angle?: number }): any;
-  /** Smart projection unwrap: islands by facing, packed with a margin. Sets `uv` and `uv1`. */
-  unwrap(geo: any, opts?: { angle?: number; seamAngle?: number; margin?: number }): any;
+  /** Smart projection unwrap: islands by facing, packed with a margin. Sets `uv` and `uv1` (`uv1: false` leaves the second set out of the GLB). */
+  unwrap(geo: any, opts?: { angle?: number; seamAngle?: number; margin?: number; uv1?: boolean }): any;
   /** One even closed surface from anything closed, at `res` voxels across. */
   remesh(geo: any, opts?: { res?: number }): any;
   /** Taubin smoothing: jaggedness out, volume kept, boundary fixed. */
@@ -786,6 +786,42 @@ export interface Ops {
   noise: typeof noise3;
   fbm: typeof fbm;
   rng: typeof rng;
+  // ---- materials (material.ts, atlas.ts): Blender's shader nodes plus a Cycles bake ----
+  /** Any colour function of the surface (point, normal, curvature, occlusion) baked into the geometry's UVs; with `high`, read from the high mesh under each texel. */
+  bake(geo: any, size: number | [number, number], fn: (t: Texel) => [number, number, number, number?],
+    opts?: { high?: any; distance?: number; ao?: false | { rays?: number; distance?: number }; curvature?: boolean; dilate?: number; curvatureRadius?: number }): Baked;
+  /** A smart material (a name in `materials` or your own layers) into base colour, ORM and a normal map, in the geometry's UVs; `high` bakes a sculpt's detail on. */
+  bakeMaterial(geo: any, mat: SmartMaterial | string, size?: number | [number, number],
+    opts?: { high?: any; ao?: false | { rays?: number; distance?: number }; aoInColor?: number; distance?: number; curvatureRadius?: number; dilate?: number }): { baseColor: Baked; orm: Baked; normal: Baked };
+  /** Several geometries unwrapped into ONE atlas (`weights` scale a part's texel share); vertex colours are carried through. */
+  atlas(geos: any[], opts?: { margin?: number; angle?: number; weights?: Array<number | undefined> }): any[];
+  /** Every part with its own material into ONE texture set: the atlas geometries to draw, and the maps for one material. */
+  bakeAtlas(parts: Array<{ geo: any; mat: SmartMaterial | string; weight?: number; high?: any }>, size?: number,
+    opts?: { margin?: number; angle?: number; ao?: false | { rays?: number; distance?: number }; aoInColor?: number; distance?: number; curvatureRadius?: number; dilate?: number }): { geos: any[]; maps: { baseColor: Baked; orm: Baked; normal: Baked } };
+  /** Baked maps onto a material with the right colour spaces, filtering and normal-map sign, so the forge and the exported GLB agree. */
+  applyMaps(material: any, maps: { baseColor?: Baked; orm?: Baked; normal?: Baked }, opts?: { normalScale?: number; anisotropy?: number }): any;
+  /** Ready smart materials: steel, rustySteel, paintedSteel, leather, wood, cloth, skin, bone, gold, stone. */
+  materials: typeof MATERIALS;
+  // ---- characters (hands.ts) ----
+  /** A complete stylised hand (palm, fingers of three segments, thumb, wrist stub) as ONE smooth surface in a pose; `paint` puts skin and nail colours into vertex colours (three). */
+  hand(opts: HandOpts, res?: number, paint?: { skin?: string; nail?: string }): any;
+  /** Put a hand ON a handle from `a` to `b` (at `t` along it), knuckles toward `face`: moves and turns the object; `wrist` in the answer is where its forearm must end. */
+  grip(object: any, o: { a: V3; b: V3; t?: number; face: V3; aim?: V3; hand?: Hand }): GripPlacementResult;
+  // ---- sculpt, then a game budget (sculpt.ts, decimate.ts, sweep.ts): Blender's sculpt → decimate → bake, in code ----
+  /** Split every edge longer than `maxEdge` metres, so strokes have vertices to move; the surface does not move. uv is not carried: densify and sculpt BEFORE unwrap. */
+  densify(geo: any, maxEdge: number): any;
+  /** Brush strokes as data, applied in order (crease, ridge, inflate, pinch, smooth, flatten, noise, move, clay: see Stroke). Same triangles and uv, new positions; `angle` (default 80) keeps sharper edges hard. */
+  sculpt(geo: any, strokes: Stroke[], opts?: { angle?: number }): any;
+  /** Quadric edge collapse to `target` triangles (or `ratio`): creases, open borders, UV seams and vertex colours are kept. Keep the sculpt as the `high` of bakeMaterial. */
+  decimate(geo: any, opts?: DecimateOptions & { angle?: number }): any;
+  /** A tube, or any closed `profile`, swept along a path with frames that never flip: straps, belts, cords, grips, horns. */
+  sweep(path: V3[], opts?: SweepOptions): any;
+  /** A rolled tube along every open border of a shell, in its own space: the rim of a helmet, a pauldron, a shield. */
+  rim(geo: any, opts: { radius: number; sides?: number; inset?: number; lift?: number; relax?: number; tol?: number }): any;
+  /** The open borders of a mesh as loops of points; a closed surface has none. */
+  borders(geo: any, tol?: number): V3[][];
+  /** Two-bone reach: where the elbow goes so a chain of [upper, lower] from `root` ends exactly on `target` (a fist on its grip). */
+  reach: typeof reach;
   // ---- modular kits (see "modular kits" below: bayLayout, facadeSlots, perimeterSlots) ----
   /** Named pieces out of a GLB scene or a record of objects, measured, every pivot moved to one anchor so they snap on one grid. */
   kit(source: any, opts?: KitOptions): Kit;
@@ -864,6 +900,27 @@ export function makeOps(T: any): Ops {
   // How the modular-kit ops touch three: groups, clones, transforms, InstancedMesh. The layout
   // itself is engine-neutral and shared with makeOpsPc.
   const kitEngine = threeKitEngine(T);
+
+  // The bakes want arrays and the normals the geometry is DRAWN with, so what is painted is what
+  // the lamp sees. An object tree is merged first, like every other op here.
+  function bakeTarget(geo: any, what: string): { pos: Float32Array; idx: Uint32Array; uv: Float32Array; normal?: Float32Array } {
+    const g = geo?.isObject3D ? merge(geo) : geo;
+    const { pos, idx } = read(g);
+    const uv = g?.attributes?.uv?.array;
+    if (!uv) throw new Error(what + ": the geometry has no uv — unwrap it first (ops.unwrap, or ops.atlas for several parts)");
+    const n = g?.attributes?.normal?.array;
+    return { pos, idx, uv: uv instanceof Float32Array ? uv : Float32Array.from(uv), normal: n ? Float32Array.from(n) : undefined };
+  }
+  function highOf(high: any): { pos: Float32Array; idx: Uint32Array } | undefined {
+    if (!high) return undefined;
+    return read(high.isObject3D ? merge(high) : high);
+  }
+  function materialOf(mat: SmartMaterial | string): SmartMaterial {
+    if (typeof mat !== "string") return mat;
+    const make = MATERIALS[mat];
+    if (!make) throw new Error("no material '" + mat + "' — ops.materials has: " + Object.keys(MATERIALS).join(", "));
+    return make();
+  }
 
   const ops: Ops = {
     merge,
@@ -997,7 +1054,8 @@ export function makeOps(T: any): Ops {
       const r = unwrapArrays(pos, idx, opts);
       const g = write(T, r.pos, r.idx, normalsFor(r.pos, r.idx), r.uv);
       // Both names, because three reads lightmaps and ambient occlusion from the second set.
-      g.setAttribute("uv1", g.attributes.uv.clone());
+      // `uv1: false` leaves it out: exported, an unused second set is a TEXCOORD_1 of dead weight.
+      if ((opts as { uv1?: boolean }).uv1 !== false) g.setAttribute("uv1", g.attributes.uv.clone());
       g.userData = { ...(g.userData || {}), islands: r.islands };
       return g;
     },
@@ -1043,6 +1101,115 @@ export function makeOps(T: any): Ops {
       tex.needsUpdate = true;
       return tex;
     },
+    bake(geo, size, fn, opts = {}) {
+      return bakeFunction(bakeTarget(geo, "bake"), size, fn, { ...opts, high: highOf(opts.high) });
+    },
+    bakeMaterial(geo, mat, size = 1024, opts = {}) {
+      return bakeMaterial(bakeTarget(geo, "bakeMaterial"), materialOf(mat), size, { ...opts, high: highOf(opts.high) });
+    },
+    atlas(geos, opts = {}) {
+      const src = geos.map((g) => (g?.isObject3D ? merge(g) : g));
+      const out = atlasArrays(src.map((g, i) => {
+        const { pos, idx } = read(g);
+        const n = g?.attributes?.normal?.array;
+        return { pos, idx, weight: opts.weights?.[i], normal: n ? Float32Array.from(n) : undefined };
+      }), opts);
+      return out.map((r, i) => {
+        const g = write(T, r.pos, r.idx, r.normal, r.uv);
+        // Vertex colours ride through the island split: `map` says which input vertex each came from.
+        const col = src[i]?.attributes?.color;
+        if (col && r.map) {
+          const k = col.itemSize || 3, a = new Float32Array(r.map.length * k);
+          for (let v = 0; v < r.map.length; v++) for (let c = 0; c < k; c++) a[v * k + c] = col.array[r.map[v] * k + c];
+          g.setAttribute("color", new T.Float32BufferAttribute(a, k, !!col.normalized));
+        }
+        g.userData = { ...(g.userData || {}), atlas: true };
+        return g;
+      });
+    },
+    bakeAtlas(parts, size = 2048, opts = {}) {
+      const geos = ops.atlas(parts.map((p) => p.geo), { margin: opts.margin, angle: opts.angle, weights: parts.map((p) => p.weight) });
+      const arrays = geos.map((g, i) => ({ ...bakeTarget(g, "bakeAtlas"), mat: materialOf(parts[i].mat), high: highOf(parts[i].high) }));
+      return { geos, maps: bakeAtlas(arrays, size, opts) };
+    },
+    applyMaps(material, maps, opts = {}) {
+      return applyMaps(T, material, maps, opts);
+    },
+    materials: MATERIALS,
+    hand(opts, res = 56, paint) {
+      const h = handField(opts);
+      const s = handSurface(h, res);
+      const g = write(T, s.pos, s.idx, s.normal);
+      if (paint) {
+        // T.Color converts the hex from sRGB to the linear space vertex colours live in.
+        const skin = new T.Color(paint.skin || "#9f9c53"), nail = new T.Color(paint.nail || "#d9cfae");
+        const c = new Float32Array(s.pos.length);
+        for (let i = 0; i < s.pos.length; i += 3) {
+          const k = h.nail(s.pos[i], s.pos[i + 1], s.pos[i + 2]);
+          c[i] = skin.r + (nail.r - skin.r) * k; c[i + 1] = skin.g + (nail.g - skin.g) * k; c[i + 2] = skin.b + (nail.b - skin.b) * k;
+        }
+        g.setAttribute("color", new T.Float32BufferAttribute(c, 3));
+      }
+      // Not enumerable: a GLB export copies userData into extras, and a field of closures has no place there.
+      Object.defineProperty(g.userData, "hand", { value: h, enumerable: false, configurable: true });
+      return g;
+    },
+    grip(object, o) {
+      const hand: Hand | undefined = o.hand || object?.geometry?.userData?.hand || object?.userData?.hand;
+      if (!hand) throw new Error("grip: no hand — pass { hand } or a mesh whose geometry came from ops.hand");
+      const p = gripPlacement({ a: o.a, b: o.b, t: o.t, face: o.face, aim: o.aim, hand });
+      object.position.fromArray(p.position);
+      object.quaternion.fromArray(p.quaternion);
+      object.updateMatrix?.();
+      return p;
+    },
+    // The topology is kept as it came: a soup stays a soup, and smoothNormalsWelded shades across
+    // the copies within `angle`, so a crease an agent split on purpose stays hard.
+    densify(geo, maxEdge) {
+      const { pos, idx } = read(geo?.isObject3D ? merge(geo) : geo);
+      const r = densifyArrays(pos, idx, maxEdge);
+      const g = write(T, r.pos, r.idx, smoothNormalsWelded(r.pos, r.idx, 80));
+      g.userData = { triangles: r.idx.length / 3 };
+      return g;
+    },
+    sculpt(geo, strokes, opts = {}) {
+      const src = geo?.isObject3D ? merge(geo) : geo;
+      const { pos, idx } = read(src);
+      const p = sculptArrays(pos, idx, strokes);
+      const g = write(T, p, src?.index ? idx : null, smoothNormalsWelded(p, idx, opts.angle ?? 80));
+      // Same vertices in the same order, so every per-vertex attribute still fits.
+      for (const name of ["uv", "uv1", "color"]) if (src?.attributes?.[name]) g.setAttribute(name, src.attributes[name].clone());
+      g.userData = { triangles: idx.length / 3 };
+      return g;
+    },
+    decimate(geo, opts = {}) {
+      const src = geo?.isObject3D ? merge(geo) : geo;
+      const { pos, idx } = read(src);
+      const colA = src?.attributes?.color;
+      const r = decimateArrays(pos, idx, { ...opts, uv: opts.uv ?? attrFloats(src?.attributes?.uv), color: opts.color ?? attrFloats(colA) });
+      const g = write(T, r.pos, r.idx, smoothNormalsWelded(r.pos, r.idx, opts.angle ?? 60), r.uv);
+      if (r.color) g.setAttribute("color", new T.Float32BufferAttribute(r.color, r.color.length / (r.pos.length / 3)));
+      g.userData = { triangles: r.idx.length / 3, collapsed: r.collapsed, error: r.error };
+      return g;
+    },
+    sweep(path, opts = {}) {
+      const r = sweepArrays(path, opts);
+      const g = write(T, r.pos, r.idx, r.normal, r.uv);
+      g.userData = { triangles: r.idx.length / 3 };
+      return g;
+    },
+    rim(geo, opts) {
+      const { pos, idx } = read(geo?.isObject3D ? merge(geo) : geo);
+      const r = rimArrays(pos, idx, opts);
+      const g = write(T, r.pos, r.idx, r.normal, r.uv);
+      g.userData = { triangles: r.idx.length / 3 };
+      return g;
+    },
+    borders(geo, tol) {
+      const { pos, idx } = read(geo?.isObject3D ? merge(geo) : geo);
+      return boundaryLoops(pos, idx, tol);
+    },
+    reach,
     noise: noise3,
     fbm,
     rng,
@@ -1485,6 +1652,17 @@ export function fabrik(joints: V3[], target: V3, opts: { iterations?: number; to
 // The modelling tools live in model.ts and ride along in this bundle, so `forge-ops.js` is one
 // import for everything: subsurf, bevel, unwrap, the bakes, heat weights, remesh, relax.
 export * from "./model";
+// The Blender recipe in code, from the goblin A/B (data/ab/goblin/, 2026-09-24): smart materials
+// baked into one atlas with a correct normal map (material.ts, atlas.ts).
+export * from "./material";
+export * from "./atlas";
+// Complete stylised hands as one smooth surface, and the grip that puts a fist on a handle (hands.ts).
+export * from "./hands";
+// Sculpt as data (densify, then strokes), quadric decimation to a game budget, and swept tubes,
+// rolled rims and two-bone reach (sculpt.ts, decimate.ts, sweep.ts).
+export * from "./sculpt";
+export * from "./decimate";
+export * from "./sweep";
 
 // ------------------------------------------------------------------ a scene, by name
 //
@@ -1845,6 +2023,43 @@ import {
   type Baked,
 } from "./model";
 import { movePiece, parsePieceKey } from "./pieces";
+import { MATERIALS, applyMaps, bakeAtlas, bakeFunction, bakeMaterial, type SmartMaterial, type Texel } from "./material";
+import { atlasArrays } from "./atlas";
+import { gripPlacement, handField, type GripPlacementResult, type Hand, type HandOpts } from "./hands";
+import { densifyArrays, sculptArrays, type Stroke } from "./sculpt";
+import { decimateArrays, type DecimateOptions } from "./decimate";
+import { boundaryLoops, reach, rimArrays, sweepArrays, type SweepOptions } from "./sweep";
+import { smoothNormalsWelded } from "./atlas";
+
+/** A three attribute as plain floats, read through getX so a normalised or interleaved buffer comes
+ *  out in its real 0..1 values; undefined when there is none. */
+function attrFloats(a: any): Float32Array | undefined {
+  if (!a || !a.count || !a.itemSize) return undefined;
+  const k = a.itemSize, out = new Float32Array(a.count * k);
+  for (let i = 0; i < a.count; i++) {
+    out[i * k] = a.getX(i);
+    if (k > 1) out[i * k + 1] = a.getY(i);
+    if (k > 2) out[i * k + 2] = a.getZ(i);
+    if (k > 3) out[i * k + 3] = a.getW(i);
+  }
+  return out;
+}
+
+/** A hand's surface from its field: surface nets, then normals from the field's own gradient (they
+ *  read better than averaged face normals in the creases between fingers). */
+function handSurface(h: Hand, res: number): { pos: Float32Array; idx: Uint32Array; normal: Float32Array } {
+  const r = isosurfaceArrays(h.field, h.min, h.max, h.grid(res), 0);
+  const e = h.cell * 0.35, n = new Float32Array(r.pos.length);
+  for (let i = 0; i < r.pos.length; i += 3) {
+    const x = r.pos[i], y = r.pos[i + 1], z = r.pos[i + 2];
+    const gx = h.field(x + e, y, z) - h.field(x - e, y, z);
+    const gy = h.field(x, y + e, z) - h.field(x, y - e, z);
+    const gz = h.field(x, y, z + e) - h.field(x, y, z - e);
+    const l = Math.hypot(gx, gy, gz) || 1;
+    n[i] = gx / l; n[i + 1] = gy / l; n[i + 2] = gz / l;
+  }
+  return { pos: r.pos, idx: r.idx, normal: n };
+}
 
 /**
  * Move a piece of a merged three mesh by moving its corners, from the arrays the code built. The
@@ -3213,6 +3428,67 @@ export function makeOpsPc(pc: any, device: any): Ops {
       tex.unlock();
       return tex;
     },
+    bake(geo, size, fn, opts = {}) {
+      return bakeFunction(pcBakeTarget(geo, "bake"), size, fn, { ...opts, high: pcHighOf(opts.high) });
+    },
+    bakeMaterial(geo, mat, size = 1024, opts = {}) {
+      return bakeMaterial(pcBakeTarget(geo, "bakeMaterial"), pcMaterialOf(mat), size, { ...opts, high: pcHighOf(opts.high) });
+    },
+    atlas(geos, opts = {}) {
+      const src = geos.map((g) => (g?.getPositions ? g : merge(g)));
+      return atlasArrays(src.map((g, i) => { const { pos, idx } = read(g); return { pos, idx, weight: opts.weights?.[i] }; }), opts)
+        .map((r) => writeMesh(r.pos, r.idx, r.normal, r.uv));
+    },
+    bakeAtlas(parts, size = 2048, opts = {}) {
+      const geos = ops.atlas(parts.map((p) => p.geo), { margin: opts.margin, angle: opts.angle, weights: parts.map((p) => p.weight) });
+      const arrays = geos.map((g, i) => ({ ...pcBakeTarget(g, "bakeAtlas"), mat: pcMaterialOf(parts[i].mat), high: pcHighOf(parts[i].high) }));
+      return { geos, maps: bakeAtlas(arrays, size, opts) };
+    },
+    applyMaps() {
+      throw new Error("applyMaps is three-only; on PlayCanvas set material.diffuseMap = ops.texture(maps.baseColor), material.normalMap = ops.texture(maps.normal), material.aoMap = ops.texture(maps.orm) and call material.update()");
+    },
+    materials: MATERIALS,
+    hand(opts, res = 56) {
+      const h = handField(opts);
+      const s = handSurface(h, res);
+      const mesh = writeMesh(s.pos, s.idx, s.normal);
+      Object.defineProperty(mesh, "__hand", { value: h, enumerable: false, configurable: true });
+      return mesh;
+    },
+    grip(entity, o) {
+      const mi = entity?.render?.meshInstances?.[0] || entity?.model?.meshInstances?.[0];
+      const hand: Hand | undefined = o.hand || entity?.__hand || mi?.mesh?.__hand;
+      if (!hand) throw new Error("grip: no hand — pass { hand } or an entity whose mesh came from ops.hand");
+      const p = gripPlacement({ a: o.a, b: o.b, t: o.t, face: o.face, aim: o.aim, hand });
+      entity.setLocalPosition(p.position[0], p.position[1], p.position[2]);
+      entity.setLocalRotation(new pc.Quat(p.quaternion[0], p.quaternion[1], p.quaternion[2], p.quaternion[3]));
+      return p;
+    },
+    densify(geo, maxEdge) {
+      const { pos, idx } = read(geo?.getPositions ? geo : merge(geo));
+      const r = densifyArrays(pos, idx, maxEdge);
+      return writeMesh(r.pos, r.idx, smoothNormalsWelded(r.pos, r.idx, 80));
+    },
+    sculpt(geo, strokes, opts = {}) {
+      const src = geo?.getPositions ? geo : merge(geo);
+      const { pos, idx } = read(src);
+      const p = sculptArrays(pos, idx, strokes);
+      const U: number[] = [];
+      const uv = src?.getUvs && src.getUvs(0, U) && U.length ? Float32Array.from(U) : undefined;
+      return writeMesh(p, idx, smoothNormalsWelded(p, idx, opts.angle ?? 80), uv);
+    },
+    decimate(geo, opts = {}) {
+      const src = geo?.getPositions ? geo : merge(geo);
+      const { pos, idx } = read(src);
+      const U: number[] = [];
+      const uv = opts.uv ?? (src?.getUvs && src.getUvs(0, U) && U.length ? Float32Array.from(U) : undefined);
+      const r = decimateArrays(pos, idx, { ...opts, uv });
+      return writeMesh(r.pos, r.idx, smoothNormalsWelded(r.pos, r.idx, opts.angle ?? 60), r.uv);
+    },
+    sweep(path, opts = {}) { const r = sweepArrays(path, opts); return writeMesh(r.pos, r.idx, r.normal, r.uv); },
+    rim(geo, opts) { const { pos, idx } = read(geo?.getPositions ? geo : merge(geo)); const r = rimArrays(pos, idx, opts); return writeMesh(r.pos, r.idx, r.normal, r.uv); },
+    borders(geo, tol) { const { pos, idx } = read(geo?.getPositions ? geo : merge(geo)); return boundaryLoops(pos, idx, tol); },
+    reach,
     noise: noise3,
     fbm,
     rng,
@@ -3222,6 +3498,24 @@ export function makeOpsPc(pc: any, device: any): Ops {
     bays: bayLayout,
     perimeter: perimeterSlots,
   };
+  function pcBakeTarget(geo: any, what: string): { pos: Float32Array; idx: Uint32Array; uv: Float32Array; normal?: Float32Array } {
+    const g = geo?.getPositions ? geo : merge(geo);
+    const { pos, idx } = read(g);
+    const U: number[] = [], N: number[] = [];
+    if (!g?.getUvs || !g.getUvs(0, U) || !U.length) throw new Error(what + ": the mesh has no uv — unwrap it first (ops.unwrap, or ops.atlas for several parts)");
+    const hasN = !!(g.getNormals && g.getNormals(N) && N.length === pos.length);
+    return { pos, idx, uv: Float32Array.from(U), normal: hasN ? Float32Array.from(N) : undefined };
+  }
+  function pcHighOf(high: any): { pos: Float32Array; idx: Uint32Array } | undefined {
+    if (!high) return undefined;
+    return read(high.getPositions ? high : merge(high));
+  }
+  function pcMaterialOf(mat: SmartMaterial | string): SmartMaterial {
+    if (typeof mat !== "string") return mat;
+    const make = MATERIALS[mat];
+    if (!make) throw new Error("no material '" + mat + "' — ops.materials has: " + Object.keys(MATERIALS).join(", "));
+    return make();
+  }
   return ops;
 }
 

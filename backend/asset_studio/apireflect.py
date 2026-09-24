@@ -31,6 +31,16 @@ BUNDLE = FRONTEND / "dist" / "forge-ops.js"
 MODULES = [
     ("ops", "ops.ts", "forge-ops.js", True),
     ("vertedit", "vertedit.ts", "", False),
+    # Bundled into forge-ops.js by ops.ts's `export *`. model.ts was bundled and never listed, so its
+    # bakes and remesh were invisible here; the rest are the goblin A/B's tools (2026-09-24). A file
+    # not written yet is skipped, not an error.
+    ("model", "model.ts", "forge-ops.js", True),
+    ("material", "material.ts", "forge-ops.js", True),
+    ("atlas", "atlas.ts", "forge-ops.js", True),
+    ("sculpt", "sculpt.ts", "forge-ops.js", True),
+    ("decimate", "decimate.ts", "forge-ops.js", True),
+    ("sweep", "sweep.ts", "forge-ops.js", True),
+    ("hands", "hands.ts", "forge-ops.js", True),
 ]
 
 _IDENT = re.compile(r"[A-Za-z0-9_$]")
@@ -401,7 +411,13 @@ def reflect(q: str = "", name: str = "", base: str = "") -> dict:
         out["found"] = len(hits)
         return _mark_shipped(out, shipped)
 
+    bundled: dict = {}
     for m in mods:
+        if m["module"] not in ("ops", "vertedit"):
+            # The modules ops.ts re-exports: NAMES ONLY, so the default answer stays cheap. Their
+            # types and signatures are one ?name= away, like everything else.
+            bundled[m["module"]] = [f["name"] for f in m["functions"]] + [c["name"] for c in m["consts"]]
+            continue
         out[m["module"]] = {
             "file": m["file"],
             "served_as": m["served_as"] or "not served over HTTP — it is the editor's own module",
@@ -409,6 +425,8 @@ def reflect(q: str = "", name: str = "", base: str = "") -> dict:
             "consts": [c["name"] for c in m["consts"]],
             "types": [t["name"] for t in m["types"]],
         }
+    if bundled:
+        out["also_in_forge_ops"] = bundled
     out["how"] = "Add ?name=<X> for one entry in full, or ?q=<word> to search names and docs."
     return _mark_shipped(out, shipped)
 

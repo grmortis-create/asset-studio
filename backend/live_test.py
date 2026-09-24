@@ -133,7 +133,14 @@ check("it stays well under the review note", len(note) < 2900, len(note))
 ops = cc._ops_note()
 check("the toolbox is its own note, and names the operations", "forge-ops.js" in ops and "makeOps" in ops)
 check("with the catalogue one curl away", "forge-ops.md" in ops)
-check("and it stays short, because the catalogue carries the detail", len(ops) < 700, len(ops))
+# 700 -> 900 after the goblin A/B against Blender (data/ab/goblin/). What Blender had and the forge
+# did not was one chain: sculpt, decimate, bake a material onto the low mesh, one texture set for
+# every part. Every tool of it was built; a tool the agent is not told about is not used, and the
+# agent that lost wrote its own decimator and its own painter. One sentence names the chain.
+check("and it stays short, because the catalogue carries the detail", len(ops) < 900, len(ops))
+check("...and names the Blender recipe, in order",
+      all(w in ops for w in ("densify", "sculpt", "decimate", "bakeMaterial", "applyMaps", "bakeAtlas")))
+check("...and the hand that closes ON its handle", "grip" in ops and "hand" in ops)
 check("and the one call that turns primitives into a surface", "skin(object)" in ops)
 check("the forge is its own note, out of the live one", "/api/live/forge" not in note and "/api/live/forge" in cc._forge_note())
 # The note grew when it stopped being a list of flags and became the loop: aim, measure, look,
@@ -844,8 +851,12 @@ print("\nA silhouette cannot tell a front from a back")
 # `live_forge.py` to learn which one faced the clasp. Picking wrong photographs the back, which
 # is how the first chest ended up showing the open end of its own lid.
 check("aim says which way az points", "az=0 looks at the subject's front (+Z)" in _src)
+# Corrected 2026-09-24 (the goblin A/B): az=90 puts the camera at +X, and under glTF's convention -
+# facing +Z - a subject's own LEFT is +X. The old words said "right" and sent an agent to the wrong
+# side of a three-quarter reference.
 check("...naming all four quarters, so nothing has to be inferred",
-      "az=90 at its right side" in _src and "az=180 at its back" in _src)
+      "az=90 at its LEFT side" in _src and "az=180 at its back" in _src
+      and "az=270 at its right side" in _src)
 
 _az = live._az_of
 check("an azimuth is read out of a view spec", _az("az=330,el=30") == 330.0)

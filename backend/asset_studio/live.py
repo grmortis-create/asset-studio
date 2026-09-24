@@ -35,6 +35,7 @@ import asyncio
 import base64
 import errno
 import json
+import math
 import os
 import re
 import select
@@ -1093,8 +1094,11 @@ _VIEWS = ("3q", "front", "back", "side", "left", "top", "bottom", "low", "hero",
 # A PRESET IS A SHORTCUT, NOT THE SET OF ALLOWED ANGLES. Ten names cannot contain the angle a
 # particular photograph was taken from, and an agent asked to match a picture needs exactly that
 # angle. So a view is a name OR a spec: `az=35`, `az=35,el=12`, `az=35,el=12,zoom=2`. Azimuth 0
-# looks at the subject's front, 90 at its right side; elevation lifts the camera; zoom divides the
-# framing margin, so zoom=3 is a close-up of the whole subject.
+# looks at the subject's front (+Z), 90 at its LEFT side - glTF's convention: the subject faces +Z
+# and its own left is +X, where az=90 stands - 180 at its back, 270 at its right side. So the
+# preset `side` (+X) shows its left side and `left` (-X, your left as you face it) its right side.
+# Elevation lifts the camera; zoom divides the framing margin, so zoom=3 is a close-up of the whole
+# subject - and a written zoom is taken as a camera, never refitted (see dirOf in live_forge.py).
 _SPEC_RE = re.compile(r"^\s*(?:(?:az|azimuth|el|elev|elevation|zoom|z)\s*=\s*-?\d+(?:\.\d+)?"
                       r"\s*[,;\s]*)+$", re.I)
 
@@ -1510,6 +1514,19 @@ def _settles(fn):
 # re-run's hair carried 0.50 to 1.42 - a 2.8x range - and 47 separate strands rendered as one
 # glossy mass with no shadow between any two of them.
 TINT_WIDE = 2.0
+# ...and it is LIGHT painted in only where it brightens the material past its own colour. Baked
+# occlusion and painted albedo are multipliers at or under 1 and are exactly what a brief asks for:
+# the goblin A/B's forge build was told on every one of its parts that it carried "a vertex tint
+# 42.9 times lighter at its brightest than at its darkest" - one crease vertex against one white
+# one, min against max. The page now sends the 5th and 95th percentile instead (forge 21).
+TINT_LIGHT = 1.05
+
+
+def _num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
 
 
 def _health_finding(rows) -> list:
@@ -1528,19 +1545,317 @@ def _health_finding(rows) -> list:
         if bad and tris and bad >= max(4, tris * 0.005):
             out.append("MESH: `%s` has %d triangles with no area, of %d. They cost a draw and "
                        "show as black slivers where two of them touch." % (name, bad, tris))
-        tint = r.get("tint")
-        try:
-            tint = float(tint)
-        except (TypeError, ValueError):
-            tint = 0.0
+        tint = _num(r.get("tint")) or 0.0
+        lo, hi = _num(r.get("tint_p5")), _num(r.get("tint_p95"))
         # UNLIT parts are skipped: on MeshBasicMaterial the vertex colour IS the picture, and the
         # line fired six to eight times on every call of a deliberately painted tree.
-        if tint >= TINT_WIDE and not r.get("unlit"):
+        if r.get("unlit"):
+            continue
+        if lo is not None and hi is not None:
+            if hi > TINT_LIGHT and tint >= TINT_WIDE:
+                out.append("MESH: `%s` carries a vertex tint from %.2f to %.2f of its material's "
+                           "colour (5th to 95th percentile), %.1f times lighter at its brightest "
+                           "than at its darkest. Above 1.0 that is light painted on before any "
+                           "lamp, so no rig setting undoes it - and a mass whose own parts are "
+                           "already lit cannot show the shadow between them. Occlusion or albedo "
+                           "baked at 1.0 and under is never counted here." % (name, lo, hi, tint))
+        elif tint >= TINT_WIDE:
+            # A row from a page older than forge 21: min and max are all it carries.
             out.append("MESH: `%s` carries a vertex tint %.1f times lighter at its brightest than "
                        "at its darkest. That is painted on before any lamp, so no rig setting "
                        "undoes it - and a mass whose own parts are already lit cannot show the "
                        "shadow between them." % (name, tint))
     return out
+
+
+# ---------------------------------------------------------------------------
+# Holes a person can see, and contrast against the reference
+# ---------------------------------------------------------------------------
+def _checks_on() -> bool:
+    """HOLE, CONTRAST and SYMMETRY - the checks the goblin A/B added - behind ONE switch, read the
+    way forge_detail and forge_colours are: Settings → Studio engine, `forge_checks`. On unless
+    it is switched off, so a check that misbehaves costs the user one click, not a release."""
+    return _engine_pref("forge_checks") is not False
+
+
+def _hole_finding(got) -> list:
+    """HOLE lines for the open edge loops nothing covers. See F.holes in live_forge.py.
+
+    `ops.check` counts every open edge as a hole, so a surface that deliberately ends inside
+    another part (267 open edges inside the forge goblin's helmet) read the same as the real gap
+    three blind graders saw at the same goblin's sword wrist. Only a loop whose edge is not inside
+    another part, whose middle nothing fills, and that is not the rim of an open shell is named."""
+    rows = got.get("rows") if isinstance(got, dict) else got
+    out: list = []
+    seen = 0
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        for h in (r.get("holes") or []):
+            seen += 1
+            if len(out) >= 4:
+                continue
+            across = _num(h.get("across")) or 0.0
+            size = ("%.1f cm" % (across * 100.0)) if across < 1.0 else ("%.2f m" % across)
+            at = h.get("at") if isinstance(h.get("at"), list) and len(h.get("at")) == 3 else None
+            out.append("HOLE: `%s` has an open edge loop %s across that can be seen from outside%s "
+                       "- no other part covers its edge or fills its middle. Close it, or let the "
+                       "surface end inside its neighbour."
+                       % (r.get("part") or "?", size,
+                          (" (at %.2f, %.2f, %.2f)" % tuple(float(x) for x in at)) if at else ""))
+    more = seen - len(out)
+    if more > 0:
+        out.append("HOLE: %d more open loop%s like these - `holes` in the answer has them all."
+                   % (more, "" if more == 1 else "s"))
+    return out
+
+
+def _hole_summary(res: dict, got) -> None:
+    """The open-edge census as numbers beside the findings, only when anything is open at all:
+    how many loops end inside another part, are filled by one, continue as another part (one
+    surface cut in two), are narrower than a pixel, rim an open shell, or show."""
+    rows = got.get("rows") if isinstance(got, dict) else None
+    if not rows:
+        return
+    tot = {"open_edges": 0, "visible": 0, "hidden": 0, "plugged": 0, "seam": 0, "pinhole": 0,
+           "ground": 0, "shell": 0}
+    for r in rows:
+        if isinstance(r, dict):
+            for k in tot:
+                tot[k] += int(r.get(k) or 0)
+    tot["parts"] = [r for r in rows if isinstance(r, dict) and r.get("visible")][:8]
+    if got.get("partial"):
+        tot["partial"] = True          # the time budget ran out; later loops were not judged
+    res["holes"] = tot
+
+
+# ---------------------------------------------------------------------------
+# Symmetry: what a front view would show, without taking one (see F.symmetry in live_forge.py)
+# ---------------------------------------------------------------------------
+# Names that belong on the midline of a figure. A match is "part of the name": helmetDome is one.
+_CENTRED = ("belt", "buckle", "nose", "chin", "mouth", "beard", "breastplate", "chest", "spine",
+            "helmet", "head", "neck", "pelvis", "tail")
+# Things a figure HOLDS or carries: off the midline by nature. The goblin's sword crosses its body,
+# and its blade read "9.3 cm right of the middle". A part with such a name, or inside a group with
+# one (blade, grip and pommel under `sword`), is left out of the midline check.
+_PROPS = ("sword", "blade", "shield", "weapon", "prop", "staff", "spear", "axe", "bow", "arrow",
+          "gun", "rifle", "pistol", "club", "hammer", "mace", "dagger", "knife", "wand", "torch",
+          "lantern", "flag", "banner", "scabbard", "sheath", "hilt", "crossguard", "pommel")
+# Off the midline by more than this share of the figure's height is worth a line: 1.5 cm on a 1 m
+# goblin, whose buckle sat 4.6 cm off, its tassets 5.8 cm. Further off than SYM_FAR it is not a
+# midline part at all.
+SYM_OFF = 0.015
+SYM_FAR = 0.15
+# Twins whose sizes differ by more than this (linear, from surface area - which does not change
+# when an arm is posed, unlike its box) are named; a pair this far apart in height gets one note.
+SYM_SIZE = 0.15
+SYM_HEIGHT = 0.10
+
+
+def _name_hit(name: str, words) -> bool:
+    """Does this part name carry one of these words? A short word must be a whole token of the
+    name - camelCase or separated - so `bow` is not found in elbowL, nor `chin` in machine; a
+    longer one may sit inside a longer word (`sword` in greatsword)."""
+    s = str(name or "")
+    tokens = {t.lower() for t in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+", s)}
+    low = s.lower()
+    return any((w in tokens) if len(w) <= 4 else (w in low) for w in words)
+
+
+def _sym_twins(parts: list) -> list:
+    """[(left, right)] part rows that are one another's mirror by name: L/R, Left/Right, _l/_r, or
+    exactly two numbered copies."""
+    from .live_detail import side_key
+    sided: dict = {}
+    for p in parts:
+        k = side_key(p.get("name") or "")
+        if k:
+            sided.setdefault(k[0], {}).setdefault(k[1], p)
+    pairs = []
+    for sides in sided.values():
+        if "L" in sides and "R" in sides:
+            pairs.append((sides["L"], sides["R"]))
+        elif len(sides) == 2 and all(s.startswith("#") for s in sides):
+            a, b = [sides[s] for s in sorted(sides, key=lambda x: int(x[1:]))]
+            pairs.append((a, b))
+    return pairs
+
+
+def _cm(v: float) -> str:
+    v = abs(float(v))
+    return ("%.1f cm" % (v * 100.0)) if v < 1.0 else ("%.2f m" % v)
+
+
+def _symmetry_finding(sym) -> list:
+    """SYMMETRY lines from every part's world box and surface area: centred parts off the midline,
+    twins of different sizes, and at most one note on twins set unevenly in height.
+
+    The midline is x = 0 - the builder's own origin - whenever the asset straddles it, else the
+    middle of its box. Under glTF +x is the subject's own LEFT. Only a figure with at least one
+    left/right pair is judged for the midline: a prop or a scene has no midline to keep."""
+    if not isinstance(sym, dict):
+        return []
+    parts = [p for p in (sym.get("parts") or []) if isinstance(p, dict)
+             and isinstance(p.get("lo"), list) and isinstance(p.get("hi"), list)
+             and len(p["lo"]) == 3 and len(p["hi"]) == 3]
+    box = sym.get("box") or {}
+    try:
+        lo, hi = [float(v) for v in box["lo"]], [float(v) for v in box["hi"]]
+    except (KeyError, TypeError, ValueError):
+        return []
+    height = hi[1] - lo[1]
+    if not parts or height <= 1e-9:
+        return []
+    mid = 0.0 if lo[0] < 0.0 < hi[0] else (lo[0] + hi[0]) / 2.0
+    pairs = _sym_twins(parts)
+    out: list = []
+    if pairs:
+        twins = {p["name"] for pr in pairs for p in pr}
+        off = []
+        for p in parts:
+            name = str(p.get("name") or "")
+            if name in twins:
+                continue
+            held = [str(u) for u in (p.get("under") or [])] + [name]
+            if any(_name_hit(h, _PROPS) for h in held):
+                continue
+            lo_x, hi_x = float(p["lo"][0]), float(p["hi"][0])
+            cx = (lo_x + hi_x) / 2.0
+            centred = _name_hit(name, _CENTRED)
+            # A MIDLINE PART SLID OVER, not a side object that grazes the midline: 15% of its width
+            # or more on each side of it (the goblin's tassets: 24%), or a name that belongs there
+            # (the buckle, which slid clean off it) - and never further off than SYM_FAR of the
+            # figure. The cartoon tree's side bushes cross the midline by 4-6% of their width.
+            width = max(1e-9, hi_x - lo_x)
+            straddles = lo_x < mid < hi_x and min(mid - lo_x, hi_x - mid) >= 0.15 * width
+            if (centred or straddles) and SYM_OFF * height < abs(cx - mid) <= SYM_FAR * height:
+                off.append((abs(cx - mid), name, cx, centred))
+        off.sort(reverse=True)
+        for _d, name, cx, centred in off[:6]:
+            out.append("SYMMETRY: `%s`%s sits %s %s of the middle (x = %+.3f) - from the front it "
+                       "reads off-centre. A part on the midline stays on x = %g; if it misses its "
+                       "pixel in a three-quarter reference, the camera is wrong, not the part."
+                       % (name, ", a centred part," if centred else "", _cm(cx - mid),
+                          "left" if cx > mid else "right", cx, round(mid, 4)))
+    uneven = None
+    for a, b in pairs:
+        sa, sb = float(a.get("area") or 0.0), float(b.get("area") or 0.0)
+        if sa > 0 and sb > 0:
+            ra = math.sqrt(sa / sb)
+        else:                       # no area: the box diagonals, which a pose can change
+            da = math.dist(a["lo"], a["hi"])
+            db = math.dist(b["lo"], b["hi"])
+            ra = da / db if db > 0 else 1.0
+        big, small = (a, b) if ra >= 1.0 else (b, a)
+        pct = (max(ra, 1.0 / ra) - 1.0) * 100.0 if ra > 0 else 0.0
+        if pct > SYM_SIZE * 100.0:
+            out.append("SYMMETRY: `%s` is %d%% larger than `%s` - twins that should mirror each "
+                       "other. Measured on their surfaces, so a posed limb is not counted as a "
+                       "size." % (big["name"], round(pct), small["name"]))
+        dy = ((float(a["lo"][1]) + float(a["hi"][1])) - (float(b["lo"][1]) + float(b["hi"][1]))) / 2.0
+        if abs(dy) > SYM_HEIGHT * height and (uneven is None or abs(dy) > abs(uneven[0])):
+            uneven = (dy, a, b)
+    if uneven:
+        dy, a, b = uneven
+        hi_p, lo_p = (a, b) if dy > 0 else (b, a)
+        out.append("SYMMETRY: `%s` sits %s higher than `%s` - fine for a pose; worth a look if the "
+                   "reference holds them level." % (hi_p["name"], _cm(dy), lo_p["name"]))
+    return out
+
+
+def _gap_finding(got) -> list:
+    """GAP lines: pieces of the asset whose surface comes within 1% of the figure's height of
+    nothing in the largest piece (F.gaps). A held prop joins the body through the hand on its grip;
+    one the hand does not touch is named as that."""
+    rows = got.get("rows") if isinstance(got, dict) else None
+    out: list = []
+    for r in (rows or []):
+        if not isinstance(r, dict) or r.get("gap") is None:
+            continue
+        if len(out) >= 4:
+            break
+        parts = [str(p) for p in (r.get("parts") or []) if str(p)]
+        if not parts:
+            continue
+        group = str(r.get("group") or "")
+        if len(parts) == 1:
+            label = "`%s`" % parts[0]
+        else:
+            label = "`%s` (%s)" % (group or parts[0], ", ".join(parts[:6]))
+        prop = any(_name_hit(h, _PROPS) for h in parts + ([group] if group else []))
+        out.append("GAP: %s floats %s off every other part - %s"
+                   % (label, _cm(float(r["gap"])),
+                      "a held prop the hand does not touch" if prop
+                      else "from behind it reads as a gap"))
+    return out
+
+
+# Luminance levels the render's darks may sit above the reference's before it is worth a line, and
+# the share of the reference's spread it may lose. Three of four blind graders called the forge
+# goblin "paler and flatter" with "little ambient occlusion"; nothing on the bench said so.
+CONTRAST_DARK = 25.0
+CONTRAST_SPREAD = 0.70
+
+
+def _tone_spread(im, mask):
+    """[p5, p50, p95] of Rec.709 luminance over the subject's own pixels, or None."""
+    import numpy as np
+    a = np.asarray(im.convert("RGB"), dtype=np.float32)
+    m = np.asarray(mask, bool)
+    if m.shape != a.shape[:2]:
+        return None
+    try:
+        # Two pixels in from the outline: an edge pixel is half backdrop, and a dark backdrop
+        # would lend the render the very darks this is asking about.
+        from scipy import ndimage
+        inner = ndimage.binary_erosion(m, iterations=2)
+        if int(inner.sum()) >= 200:
+            m = inner
+    except Exception:
+        pass
+    lum = (0.2126 * a[..., 0] + 0.7152 * a[..., 1] + 0.0722 * a[..., 2])[m]
+    if lum.size < 200:
+        return None
+    return [round(float(np.percentile(lum, q)), 1) for q in (5, 50, 95)]
+
+
+def _contrast(render_im, ref_path: str, ref_mask: str = "") -> dict:
+    """The luminance spread of the lit render beside the reference's, subject pixels only."""
+    if render_im is None or not ref_path:
+        return {}
+    try:
+        from PIL import Image
+        tr = _tone_spread(render_im, _mask_of_photo(render_im))
+        ref = Image.open(ref_path).convert("RGB")
+        tf = _tone_spread(ref, _mask_of_reference(ref_path, ref_mask))
+    except Exception:
+        return {}
+    if not tr or not tf:
+        return {}
+    return {"render": tr, "reference": tf}
+
+
+def _contrast_finding(c: dict) -> str:
+    """CONTRAST, only when the gap is large: darks 25 levels lighter, or under 70% of the spread."""
+    r, f = (c or {}).get("render"), (c or {}).get("reference")
+    if not r or not f:
+        return ""
+    dark = r[0] - f[0]
+    sr, sf = r[2] - r[0], f[2] - f[0]
+    narrow = sf > 1.0 and sr < CONTRAST_SPREAD * sf
+    if dark <= CONTRAST_DARK and not narrow:
+        return ""
+    if dark > CONTRAST_DARK:
+        why = "the darks are missing (cavities, creases, under the brim)"
+    elif f[2] - r[2] > CONTRAST_DARK:
+        why = "the lights are missing (the tops and edges the key light catches)"
+    else:
+        why = "the whole range is squeezed toward the middle"
+    return ("CONTRAST: the render spans %d..%d where the reference spans %d..%d - %s. Luminance "
+            "over the subject's own pixels, 5th to 95th percentile, at the same view. Occlusion "
+            "baked into the colour and deeper creases bring the darks back; \"light\":"
+            "\"reference\" deepens the shadows but cannot add a cavity the mesh does not have."
+            % (round(r[0]), round(r[2]), round(f[0]), round(f[2]), why))
 
 
 def _detail_mode(detail) -> tuple:
@@ -2037,6 +2352,12 @@ async def _detail_pass(live, explicit: list, mode: str, tags, ref_path: str, vie
                                bool(ref_path))
     if not targets:
         return None
+    # ONE HAND IS NOT BOTH HANDS: a target that reaches handL and handR is judged as the two.
+    try:
+        matches = await live.ask("__forge.matches(%s)" % json.dumps(targets), depth=4)
+    except Exception:
+        matches = {}
+    targets = _ld.split_twins(targets, matches if isinstance(matches, dict) else {})
     try:
         return await _ld.run(live, targets, view, float(margin), ref_path, mode, views,
                              colours=_engine_pref("forge_colours") is not False)
@@ -2488,6 +2809,9 @@ def forge(project: str, js: str, views: Optional[list] = None, width: int = 0,
             return {"built": built, "ran": ran, "shots": shots, "stats": stats, "nodes": nodes,
                     "score_shot": score_shot, "detail": detail_got,
                     "health": await live.ask("__forge.health()", depth=4) or [],
+                    "holes": (await live.ask("__forge.holes()", depth=6) or {}) if _checks_on() else {},
+                    "symmetry": (await live.ask("__forge.symmetry()", depth=5) or {}) if _checks_on() else {},
+                    "gaps": (await live.ask("__forge.gaps()", depth=5) or {}) if _checks_on() else {},
                     # Where the camera finished, so a window that is following can stand there.
                     "at": await live.ask("__forge.at()", depth=4) or {}}
         finally:
@@ -2574,7 +2898,21 @@ def forge(project: str, js: str, views: Optional[list] = None, width: int = 0,
                 band = _band_finding(cmp)
                 if band:
                     res["findings"].append(band)
+                # THE DARKS, not only the outline - off the lit frame of the same first view,
+                # which was rendered for the numbers too and simply never shown.
+                shots0 = got.get("shots") or []
+                con = {} if not _checks_on() else _contrast(_decode_shot(shots0[0][1]) if shots0 else None, score_ref,
+                                got_ref.get("mask") or "")
+                if con:
+                    res["contrast"] = con
+                    cl = _contrast_finding(con)
+                    if cl:
+                        res["findings"].append(cl)
         res["findings"].extend(_health_finding(got.get("health")))
+        res["findings"].extend(_hole_finding(got.get("holes")))
+        _hole_summary(res, got.get("holes"))
+        res["findings"].extend(_symmetry_finding(got.get("symmetry")))
+        res["findings"].extend(_gap_finding(got.get("gaps")))
         res["numbers_only"] = True
         _detail_out(project, got.get("detail"), built.get("engine", ""), label, res)
         # Recorded WITHOUT a sheet, so a person watching sees this run happen. The code is here,
@@ -2649,7 +2987,18 @@ def forge(project: str, js: str, views: Optional[list] = None, width: int = 0,
                 band = _band_finding(cmp)
                 if band:
                     res["findings"].append(band)
+                # THE DARKS, not only the outline: the lit frame of the view that was scored.
+                con = _contrast(frames[1], ref_used, reference(project).get("mask") or "") if _checks_on() else {}
+                if con:
+                    res["contrast"] = con
+                    cl = _contrast_finding(con)
+                    if cl:
+                        res["findings"].append(cl)
     res["findings"].extend(_health_finding(got.get("health")))
+    res["findings"].extend(_hole_finding(got.get("holes")))
+    _hole_summary(res, got.get("holes"))
+    res["findings"].extend(_symmetry_finding(got.get("symmetry")))
+    res["findings"].extend(_gap_finding(got.get("gaps")))
     if place:
         # WHAT MOVED, first — ahead of everything else in the list. It is the only line that says
         # "you just made this worse", and it is worth nothing if it is read fourth.
@@ -3075,8 +3424,11 @@ def look(project: str, views: Optional[list] = None, orbit: Optional[list] = Non
          ortho=None, light: str = "", env=None, ambient=None, exposure=None,
          lights: Optional[dict] = None, shadows=None, ref_mask: str = "", ref_crop: str = "",
          sweep: int = 0, width: int = 0, height: int = 0, frames: bool = False,
-         facts: bool = False) -> dict:
+         facts: bool = False, anchors: Optional[list] = None) -> dict:
     """Look again at what is already built. No rebuild, no page load, no code run.
+
+    `anchors`, as `aim` takes them, solve the camera the reference was taken from first; with no
+    `views` that solved view is the one photographed, and `solved` and `snap` come back beside it.
 
     WHY THIS EXISTS. `forge` clears the scene and re-runs the code on every call, so a second
     angle cost a second build — and an agent given one picture per build takes one picture and
@@ -3099,6 +3451,12 @@ def look(project: str, views: Optional[list] = None, orbit: Optional[list] = Non
     if not e or not e.get("target"):
         return {"ok": False, "error": "nothing is open for this project. Build it once with "
                                       "/api/live/forge, then look at it as often as you like."}
+    anchor_specs, anchor_bad = _anchor_specs(anchors) if anchors else ([], [])
+    if anchors and len([s for s in anchor_specs if s["solve"]]) < _ANCHOR_MIN:
+        return {"ok": False,
+                "error": "ANCHORS: a camera needs at least %d anchors to solve from; got %d usable%s"
+                         % (_ANCHOR_MIN, len([s for s in anchor_specs if s["solve"]]),
+                            (" - " + "; ".join(anchor_bad[:4])) if anchor_bad else "")}
     if _mask_auto(ref_mask):
         ref_mask = ""                           # the ladder is the default; nothing to set
     if ref_mask or ref_crop:
@@ -3123,6 +3481,16 @@ def look(project: str, views: Optional[list] = None, orbit: Optional[list] = Non
     det_ref = score_ref or ("" if not det_mode or _ref_off(ref) else
                             ((reference(project, ref) if ref else reference(project)).get("reference") or ""))
 
+    ref_size = None
+    if anchor_specs:
+        try:
+            from PIL import Image as _Img
+            _rp = reference(project).get("reference") or ""
+            if _rp:
+                with _Img.open(_rp) as _im:
+                    ref_size = _im.size
+        except Exception:
+            ref_size = None
     # The size is sticky: a look that names one keeps it, one that does not gets the session's -
     # so an aim sweep (420x420) never leaves the next sheet at a size nobody asked for.
     canvas = (_canvas(e, width, height, "")
@@ -3157,6 +3525,16 @@ def look(project: str, views: Optional[list] = None, orbit: Optional[list] = Non
             # The angles to photograph. `views` wins; otherwise orbit or zoom from where the
             # camera is now, and with none of the three it is simply the same shot again.
             want = [w for w in (_view_ok(v) for v in (views or [])) if w]
+            solved = None
+            if anchor_specs:
+                # Edits first: an anchor is measured on the asset as it will be photographed.
+                if edit_list:
+                    applied.extend(await live.ask("__forge.apply(%s)" % json.dumps(edit_list),
+                                                  depth=6) or [])
+                    edit_list[:] = []
+                solved = await _anchor_pass(live, anchor_specs, float(margin), ref_size)
+                if solved.get("ok") and not want:
+                    want = [solved["view"]]
             if not want:
                 az = float(at.get("az") or 0) + float((orbit or [0, 0])[0] or 0)
                 el = float(at.get("el") or 0) + float((orbit or [0, 0, 0])[1] or 0) \
@@ -3193,8 +3571,16 @@ def look(project: str, views: Optional[list] = None, orbit: Optional[list] = Non
                     await live.ask("__forge.keyAt(%g)" % deg, depth=2)
                     shots.append(("key %+d\u00b0" % round(deg), await live.raw("__forge.shot()")))
                 await live.ask("__forge.keyAt(null)", depth=2)
+            # MEASURED THROUGH THE VIEW IT IS LABELLED WITH. After several views the camera stands
+            # at the last one, and `where` reads the camera that is set - so the numbers labelled
+            # with the first view described the last. The camera goes back where it was after.
+            refit = len(want) > 1 and not turn_steps
+            if refit:
+                await live.raw("__forge.view(%s,%s)" % (json.dumps(want[0]), float(margin)))
             placement = {"view": want[0],
                          "parts": await live.ask("__forge.where()", depth=6) or []}
+            if refit:
+                await live.raw("__forge.view(%s,%s)" % (json.dumps(want[-1]), float(margin)))
             for fname in focus_list:
                 shots.append(("focus: %s @ %s" % (fname, want[0]),
                               await live.raw("__forge.view(%s,%s,0,%s)"
@@ -3220,8 +3606,11 @@ def look(project: str, views: Optional[list] = None, orbit: Optional[list] = Non
                                                 want[0], float(margin), detail_views)
             return {"shots": shots, "stats": stats, "placement": placement,
                     "score_shot": score_shot, "detail": detail_got, "look": look_got,
-                    "reverted": reverted, "sized": sized,
+                    "reverted": reverted, "sized": sized, "solved": solved,
                     "health": await live.ask("__forge.health()", depth=4) or [],
+                    "holes": (await live.ask("__forge.holes()", depth=6) or {}) if _checks_on() else {},
+                    "symmetry": (await live.ask("__forge.symmetry()", depth=5) or {}) if _checks_on() else {},
+                    "gaps": (await live.ask("__forge.gaps()", depth=5) or {}) if _checks_on() else {},
                     "at": await live.ask("__forge.at()", depth=4) or {}}
         finally:
             await ws.close()
@@ -3305,8 +3694,11 @@ def look(project: str, views: Optional[list] = None, orbit: Optional[list] = Non
     # NEAR IT IS ENOUGH. Only the exact string once scored, so an agent choosing between el=18
     # and el=26 for a front reference got a score for one and silence for the other.
     view0 = labels[1] if has_ref and len(labels) > 1 else labels[0]
+    solved = got.get("solved") or {}
     rv = _ref_view(project) if score_ref else ""
-    if score_ref and rv and view0 != rv and not _near_view(view0, rv):
+    # A view the anchors solved IS the reference's angle, whatever an older build scored from.
+    if (score_ref and rv and view0 != rv and not _near_view(view0, rv)
+            and not (solved.get("ok") and view0 == solved.get("view"))):
         res.setdefault("notes", []).append(
             "no score: %s is more than %d degrees from the angle the reference is scored from (%s)"
             % (view0, int(NEAR_REF_DEG), rv))
@@ -3324,13 +3716,39 @@ def look(project: str, views: Optional[list] = None, orbit: Optional[list] = Non
             band = _band_finding(cmp)
             if band:
                 res["findings"].append(band)
+            if solved.get("ok") and view0 == solved.get("view"):
+                solved["overlap"] = cmp.get("overlap")
+        # THE DARKS, not only the outline: the lit render at the reference's own angle.
+        con = {} if not _checks_on() else _contrast(frames_list[1 if has_ref else 0], score_ref,
+                        reference(project).get("mask") or "")
+        if con:
+            res["contrast"] = con
+            cl = _contrast_finding(con)
+            if cl:
+                res["findings"].append(cl)
     # THE TARGET, AS NUMBERS. Off unless asked: interesting only while matching a reference.
     if facts:
         rp = (reference(project).get("reference") or "")
         if rp:
             res["reference"] = ref_facts(rp, reference(project).get("mask") or "")
     res["findings"].extend(_health_finding(got.get("health")))
+    res["findings"].extend(_hole_finding(got.get("holes")))
+    _hole_summary(res, got.get("holes"))
+    res["findings"].extend(_symmetry_finding(got.get("symmetry")))
+    res["findings"].extend(_gap_finding(got.get("gaps")))
     _detail_out(project, got.get("detail"), str(stats.get("engine") or ""), label or "look", res)
+    if anchor_specs:
+        # THE SOLVE LEADS: it is what this look was asked for.
+        if solved.get("ok"):
+            res["solved"] = _anchor_public(solved)
+            res["snap"] = solved.get("snap") or []
+            lines = _anchor_lines(solved)
+        else:
+            lines = [solved.get("error") or "ANCHORS: the camera could not be solved"]
+            lines.extend(solved.get("warnings") or [])
+        if anchor_bad:
+            lines.append("ANCHORS: ignored %s." % "; ".join(anchor_bad[:4]))
+        res["findings"][0:0] = lines
 
     from . import review as _review
     want_q = str(quality or _engine_pref("forge_quality")
@@ -3857,13 +4275,27 @@ def _placement_finding(placement: dict) -> str:
     if not parts:
         return ""
     big = sorted(parts, key=lambda q: -(q.get("tris") or 0))[:6]
-    bits = ", ".join("%s at (%.2f, %.2f)" % (q.get("name") or "?", q["at"][0], q["at"][1])
-                     for q in big if isinstance(q.get("at"), list) and len(q["at"]) == 2)
+
+    def spot(q):
+        # WHERE IT SHOWS, when the page measured that: the centre of the part's visible pixels
+        # (`px_at`, from a flat-colour id render). A projected box is not where a part is - the
+        # forge goblin's helmet box "starts well above the helmet".
+        p = q.get("px_at")
+        if isinstance(p, list) and len(p) == 2:
+            return p
+        return q["at"] if isinstance(q.get("at"), list) and len(q["at"]) == 2 else None
+
+    bits = ", ".join("%s at (%.2f, %.2f)" % (q.get("name") or "?", spot(q)[0], spot(q)[1])
+                     for q in big if spot(q) is not None)
     if not bits:
         return ""
+    pix = any(isinstance(q.get("px_at"), list) for q in big)
     return ("PLACED, in the %s view: %s. The reference panel is ruled in the same 0..1 — x from "
             "the left edge, y from the top — so read the target off it and subtract. The full "
-            "list is in `placement.parts`." % (placement.get("view") or "first", bits))
+            "list is in `placement.parts`%s."
+            % (placement.get("view") or "first", bits,
+               " - these are the centres of each part's VISIBLE pixels (`px_at`, `px_box`); "
+               "`at` and `box` stay the projected bounding box" if pix else ""))
 
 
 def _band_finding(cmp: dict) -> str:
@@ -3882,19 +4314,581 @@ def _band_finding(cmp: dict) -> str:
     return "; ".join(bits)
 
 
+# WHICH WAY AN ANGLE IS FACING, and it has to be true. The convention is written down in the
+# forge, and an agent had to go and read `live_forge.py` to find it before it dared use the number
+# `aim` gave it. Until 2026-09-24 this line said "az=90 at its right side" and "az=270 at its
+# left" - backwards under glTF, whose subject faces +Z with its OWN left at +X, which is where
+# az=90 stands. The goblin A/B's forge builder read it that way round: `az=22` put its camera on
+# the goblin's left while the sentence said right.
+FACING = ("FACING: az=0 looks at the subject's front (+Z), az=90 at its LEFT side (+X), "
+          "az=180 at its back, az=270 at its right side (-X) - glTF's convention: the subject "
+          "faces +Z and its own left is +X. So the preset `side` (az=90) shows its left side, and "
+          "`left` (az=270, on your left as you face it) shows its right side. el lifts the camera "
+          "above the horizon.")
+
+
+# ---------------------------------------------------------------------------
+# The camera, solved from points the picture shows
+#
+# A silhouette has no front and no back: the goblin A/B's forge builder got its top five `aim`
+# angles within 0.012 of each other and could not choose the side the picture was taken from. The
+# Blender builder solved its camera from three points it could see (helmet apex, nose, buckle) and
+# then moved ear tips, fists, shield and sword tip onto the picture's own pixels - "High for the
+# picture's angle". This is that, for the bench.
+#
+# THE MODEL IS THE BENCH'S OWN CAMERA. For `az=A,el=E,zoom=Z` the forge stands at the subject's
+# bounding centre plus the view direction times radius/tan(19 deg) * margin/Z, looks at the centre
+# with +Y up, and projects with a 38 degree vertical field of view (F.view - and a written zoom is
+# never refitted, so the camera solved is the camera rendered). The picture was taken with some
+# other lens and framed its own way, so the bench's image is carried onto the reference's pixels by
+# a SIMILARITY - one scale, one offset, no turn - solved in closed form for every candidate camera.
+# What that leaves over is the error, in the reference's own pixels.
+# ---------------------------------------------------------------------------
+_FOV = 38.0                     # the bench's vertical field of view (PerspectiveCamera(38, ...))
+_ANCHOR_WHERE = ("top", "bottom", "left", "right", "front", "back", "centre", "center",
+                 "+x", "-x", "+y", "-y", "+z", "-z")
+_ANCHOR_MIN = 3
+# Three anchors fix the angle and the framing and leave one equation over; perspective needs a
+# fourth. Below this many the zoom is held at the bench's own framing distance, zoom=1.
+_ANCHOR_ZOOM_FROM = 4
+# Degrees the answer moves per pixel of anchor error before the solve is called poorly
+# conditioned, and how thin the anchors may be across their own line before they are "in a line".
+_ANCHOR_SLOPPY = 3.0
+_ANCHOR_THIN = 0.08
+
+
+def _anchor_specs(anchors) -> tuple:
+    """(clean anchors, problems) out of what the caller sent.
+
+    An anchor is {"at": [x, y, z] | {"part": name, "where": top|bottom|left|right|front|back|
+    centre}, "px": [x, y]} with px in the reference's own pixels. "solve": false leaves it out of
+    the camera and only snaps it - the Blender builder's way: solve from trusted points, then move
+    the ear tips and the sword tip onto theirs."""
+    out, bad = [], []
+    for i, a in enumerate(anchors or []):
+        n = i + 1
+        if not isinstance(a, dict):
+            bad.append("anchor %d is not an object" % n)
+            continue
+        try:
+            px = [float(a["px"][0]), float(a["px"][1])]
+        except (KeyError, TypeError, ValueError, IndexError):
+            bad.append("anchor %d has no \"px\": [x, y] in the reference's own pixels" % n)
+            continue
+        at = a.get("at")
+        if isinstance(at, (list, tuple)):
+            try:
+                at = [float(at[0]), float(at[1]), float(at[2])]
+            except (TypeError, ValueError, IndexError):
+                bad.append("anchor %d: \"at\" is [x, y, z] or {\"part\": ..., \"where\": ...}" % n)
+                continue
+            label = "(%.3g, %.3g, %.3g)" % tuple(at)
+        elif isinstance(at, dict) and str(at.get("part") or "").strip():
+            where = str(at.get("where") or "centre").strip().lower() or "centre"
+            at = {"part": str(at["part"]).strip(), "where": where}
+            label = "%s %s" % (at["part"], where)
+        else:
+            bad.append("anchor %d: \"at\" is [x, y, z] or {\"part\": ..., \"where\": ...}" % n)
+            continue
+        out.append({"n": n, "at": at, "px": px, "solve": a.get("solve", True) is not False,
+                    "label": str(a.get("name") or label)})
+    return out, bad
+
+
+def _basis(az, el):
+    """The bench camera's unit axes for these angles (scalars or arrays): d from the subject toward
+    the camera, x to the right of the picture, y up it. three's lookAt, with +Y up."""
+    import numpy as np
+    a = np.radians(np.asarray(az, dtype=float))
+    e = np.radians(np.clip(np.asarray(el, dtype=float), -89.0, 89.0))
+    d = np.stack([np.sin(a) * np.cos(e), np.sin(e), np.cos(a) * np.cos(e)], -1)
+    x = np.stack([d[..., 2], np.zeros_like(d[..., 0]), -d[..., 0]], -1)
+    x = x / np.linalg.norm(x, axis=-1, keepdims=True)
+    return d, x, np.cross(d, x)
+
+
+def _cam_dist(radius, zoom, margin, ortho, fov=_FOV):
+    """How far F.view stands the camera from the subject's centre for this zoom."""
+    import numpy as np
+    if ortho:
+        return np.full(np.shape(zoom), radius * 4 + 0.001) if np.ndim(zoom) else radius * 4 + 0.001
+    return radius / math.tan(math.radians(fov) / 2.0) * (margin / np.asarray(zoom, dtype=float))
+
+
+def _cam_project(P, c, radius, az, el, zoom, margin, ortho, fov=_FOV):
+    """World points (N, 3) -> the bench camera's normalised image coordinates.
+
+    (u, v, depth, eye, (d, x, y)): u right and v up, x/-z and y/-z of the camera frame (x and y
+    under ortho), depth negative in front of the camera."""
+    import numpy as np
+    d, x, y = _basis(az, el)
+    eye = np.asarray(c, float) + d * float(_cam_dist(radius, zoom, margin, ortho, fov))
+    rel = np.asarray(P, float) - eye
+    xc, yc, zc = rel @ x, rel @ y, rel @ d
+    if ortho:
+        return xc, yc, zc, eye, (d, x, y)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return xc / -zc, yc / -zc, zc, eye, (d, x, y)
+
+
+def _similarity(q, r):
+    """(s, t) with s*q + t closest to r by least squares, s > 0; None when it cannot be."""
+    import numpy as np
+    qm, rm = q.mean(0), r.mean(0)
+    Q, R = q - qm, r - rm
+    den = float((Q * Q).sum())
+    if den <= 1e-18:
+        return None
+    s = float((Q * R).sum()) / den
+    if not s > 0:
+        return None
+    return s, rm - s * qm
+
+
+def _anchor_cost(P, R, c, radius, az, el, zoom, margin, ortho, fov=_FOV):
+    """Sum of squared pixel errors for G candidate cameras at once (arrays of length G)."""
+    import numpy as np
+    az, el, zoom = (np.atleast_1d(np.asarray(v, dtype=float)) for v in (az, el, zoom))
+    d, x, y = _basis(az, el)
+    dist = _cam_dist(radius, zoom, margin, ortho, fov)
+    eye = np.asarray(c, float)[None, :] + d * np.asarray(dist, float).reshape(-1, 1)
+    rel = P[None, :, :] - eye[:, None, :]
+    xc = np.einsum("gnk,gk->gn", rel, x)
+    yc = np.einsum("gnk,gk->gn", rel, y)
+    zc = np.einsum("gnk,gk->gn", rel, d)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        u, v = (xc, yc) if ortho else (xc / -zc, yc / -zc)
+        q = np.stack([u, -v], -1)
+        qm = q.mean(1, keepdims=True)
+        rm = R.mean(0)
+        Q, Rc = q - qm, R - rm
+        den = (Q * Q).sum((1, 2))
+        s = (Q * Rc[None]).sum((1, 2)) / np.where(den > 1e-18, den, np.nan)
+        t = rm[None, :] - s[:, None] * qm[:, 0, :]
+        e = s[:, None, None] * q + t[:, None, :] - R[None]
+        cost = (e * e).sum((1, 2))
+    bad = ~(s > 0) | ~np.isfinite(cost)
+    if not ortho:
+        bad |= (zc >= -1e-9).any(1)
+    cost[bad] = np.inf
+    return cost
+
+
+def _nelder_mead(f, x0, step, iters: int = 600):
+    """A small, deterministic Nelder-Mead: (best point, its value)."""
+    import numpy as np
+    x0 = np.asarray(x0, float)
+    n = len(x0)
+    pts = [x0] + [x0 + np.eye(n)[i] * step[i] for i in range(n)]
+    vals = [f(p) for p in pts]
+    for _ in range(iters):
+        order = np.argsort(vals)
+        pts, vals = [pts[i] for i in order], [vals[i] for i in order]
+        if (np.isfinite(vals[-1]) and vals[-1] - vals[0] <= 1e-13 * (1.0 + abs(vals[0]))
+                and max(float(np.abs(p - pts[0]).max()) for p in pts[1:]) < 1e-9):
+            break
+        c = np.mean(pts[:-1], 0)
+        xr = c + (c - pts[-1])
+        fr = f(xr)
+        if fr < vals[0]:
+            xe = c + 2.0 * (c - pts[-1])
+            fe = f(xe)
+            pts[-1], vals[-1] = (xe, fe) if fe < fr else (xr, fr)
+        elif fr < vals[-2]:
+            pts[-1], vals[-1] = xr, fr
+        else:
+            xc = c + 0.5 * (pts[-1] - c)
+            fc = f(xc)
+            if fc < vals[-1]:
+                pts[-1], vals[-1] = xc, fc
+            else:
+                pts = [pts[0]] + [pts[0] + 0.5 * (p - pts[0]) for p in pts[1:]]
+                vals = [vals[0]] + [f(p) for p in pts[1:]]
+    i = int(np.argmin(vals))
+    return pts[i], vals[i]
+
+
+def _view_gap(a1, e1, a2, e2) -> float:
+    """Degrees between two view directions."""
+    import numpy as np
+    d1, d2 = _basis(a1, e1)[0], _basis(a2, e2)[0]
+    return float(np.degrees(np.arccos(np.clip(float(np.dot(d1, d2)), -1.0, 1.0))))
+
+
+def _solve_anchors(facts: dict, specs: list, margin: float = 1.06, ref_size=None) -> dict:
+    """The bench camera that puts the anchors' world points on their pixels, and the snaps.
+
+    `facts` is what __forge.anchorFacts answered: the subject's bounding centre and radius (the
+    camera is placed from them), the field of view, ortho, the canvas size, and one row per anchor
+    with its world point. Pure: no page, no picture - the tests call it directly."""
+    import numpy as np
+    rows = {int(r.get("i", -1)): r for r in (facts.get("rows") or []) if isinstance(r, dict)}
+    items, missing, warnings = [], [], []
+    for k, s in enumerate(specs):
+        r = rows.get(k) or {}
+        at = r.get("at")
+        if r.get("found") and isinstance(at, list) and len(at) == 3:
+            items.append((k, s, r))
+        else:
+            missing.append("%s (%s)" % (s["label"], r.get("error") or "not found"))
+    use = [t for t in items if t[1]["solve"]]
+    if missing:
+        warnings.append("ANCHORS: left out %s." % "; ".join(missing[:6]))
+    if len(use) < _ANCHOR_MIN:
+        return {"ok": False, "warnings": warnings,
+                "error": "ANCHORS: a camera needs at least %d anchors it can find and solve from; "
+                         "%d of %d were usable.%s" % (_ANCHOR_MIN, len(use), len(specs),
+                                                      (" " + warnings[0]) if warnings else "")}
+    c = np.asarray(facts.get("c") or [0, 0, 0], float)
+    radius = float(facts.get("radius") or 1.0)
+    ortho = bool(facts.get("ortho"))
+    fov = float(facts.get("fov") or _FOV)
+    P = np.array([t[2]["at"] for t in use], float)
+    R = np.array([t[1]["px"] for t in use], float)
+    free = len(use) >= _ANCHOR_ZOOM_FROM and not ortho
+    n_par = 3 if free else 2
+
+    # A coarse sweep of the whole sphere first: least squares from one start finds the nearest
+    # basin, and the nearest basin is often the mirror image of the right answer.
+    ag, eg = np.meshgrid(np.arange(0.0, 360.0, 5.0), np.arange(-40.0, 86.0, 5.0), indexing="ij")
+    ag, eg = ag.ravel(), eg.ravel()
+    cand = []
+    for z in ((0.5, 0.7, 1.0, 1.4, 2.0, 2.8) if free else (1.0,)):
+        cost = _anchor_cost(P, R, c, radius, ag, eg, np.full(ag.shape, z), margin, ortho, fov)
+        for i in np.argsort(cost)[:60]:
+            if np.isfinite(cost[i]):
+                cand.append((float(cost[i]), float(ag[i]), float(eg[i]), z))
+    if not cand:
+        return {"ok": False, "warnings": warnings,
+                "error": "ANCHORS: no camera round the subject sees every anchor in front of it"}
+    cand.sort()
+    seeds = []
+    for cst, a, e, z in cand:
+        if all(_view_gap(a, e, s[1], s[2]) >= 15.0 for s in seeds):
+            seeds.append((cst, a, e, z))
+        if len(seeds) >= 6:
+            break
+
+    def f(p):
+        z = math.exp(p[2]) if free else 1.0
+        if not -89.0 <= p[1] <= 89.0 or not 0.25 <= z <= 4.0:
+            return float("inf")
+        return float(_anchor_cost(P, R, c, radius, p[0], p[1], z, margin, ortho, fov)[0])
+
+    sols = []
+    for _cst, a, e, z in seeds:
+        x0 = [a, e, math.log(z)] if free else [a, e]
+        x, v = _nelder_mead(f, x0, [4.0, 4.0, 0.2][:n_par])
+        x, v = _nelder_mead(f, x, [0.4, 0.4, 0.02][:n_par])
+        sols.append((v, x))
+    sols.sort(key=lambda t: t[0])
+    bv, bx = sols[0]
+    # ROUNDED TO THE VIEW STRING, and everything below is measured on THAT camera: the answer is a
+    # view an agent renders, so the errors and the snaps must be the ones that view has.
+    az = round(float(bx[0]) % 360.0, 2) % 360.0
+    el = round(float(bx[1]), 2)
+    zoom = round(math.exp(float(bx[2])), 3) if free else 1.0
+    view = "az=%g,el=%g,zoom=%g" % (az, el, zoom)
+
+    allP = np.array([t[2]["at"] for t in items], float)
+    allR = np.array([t[1]["px"] for t in items], float)
+    u, v, zc, eye, (dv, xv, yv) = _cam_project(allP, c, radius, az, el, zoom, margin, ortho, fov)
+    q = np.stack([u, -v], -1)
+    solve_mask = np.array([t[1]["solve"] for t in items])
+    sim = _similarity(q[solve_mask], allR[solve_mask])
+    if sim is None:
+        return {"ok": False, "warnings": warnings,
+                "error": "ANCHORS: the anchors land on one point in the bench's picture"}
+    s, tv = sim
+    err = np.linalg.norm(s * q + tv - allR, axis=1)
+    per = [None] * len(specs)
+    for j, (k, _s, _r) in enumerate(items):
+        per[k] = round(float(err[j]), 2)
+    used_err = err[solve_mask]
+    wj = int(np.argmax(np.where(solve_mask, err, -1.0)))
+    mean_px = round(float(used_err.mean()), 2)
+
+    # HOW WELL THE ANCHORS PIN IT: one pixel of error in an anchor moves the answer this much.
+    def resid(p):
+        z = math.exp(p[2]) if free else 1.0
+        uu, vv, *_ = _cam_project(P, c, radius, p[0], p[1], z, margin, ortho, fov)
+        qq = np.stack([uu, -vv], -1)
+        sm = _similarity(qq, R)
+        return None if sm is None else (sm[0] * qq + sm[1] - R).ravel()
+
+    p0 = np.array([az, el, math.log(zoom)] if free else [az, el], float)
+    sigma = {}
+    try:
+        cols = []
+        for k in range(n_par):
+            h = 0.01 if k < 2 else 0.001
+            dp = np.zeros(n_par)
+            dp[k] = h
+            rp, rn = resid(p0 + dp), resid(p0 - dp)
+            cols.append((rp - rn) / (2.0 * h))
+        J = np.stack(cols, 1)
+        cov = np.linalg.inv(J.T @ J)
+        sg = np.sqrt(np.clip(np.diag(cov), 0.0, None))
+        sigma = {"az": round(float(sg[0]), 2), "el": round(float(sg[1]), 2)}
+        if free:
+            sigma["zoom_pct"] = round(float((math.exp(sg[2]) - 1.0) * 100.0), 1)
+    except Exception:
+        sigma = {"az": float("inf"), "el": float("inf")}
+
+    def thin(pts):
+        pts = np.asarray(pts, float)
+        sv = np.linalg.svd(pts - pts.mean(0), compute_uv=False)
+        return float(sv[1] / sv[0]) if sv[0] > 1e-12 else 0.0
+
+    thin3, thin2 = thin(P), thin(R)
+    rms = lambda v: math.sqrt(max(0.0, v) / len(use))           # noqa: E731
+    second = None
+    for v_, x_ in sols[1:]:
+        if _view_gap(x_[0], x_[1], bx[0], bx[1]) >= 20.0 and np.isfinite(v_):
+            second = {"view": "az=%g,el=%g" % (round(float(x_[0]) % 360.0, 1), round(float(x_[1]), 1)),
+                      "mean_px": round(rms(v_), 2)}
+            break
+    dof = 2 * len(use) - (n_par + 3)
+
+    per_px = ("one pixel of error in an anchor moves the answer %.1f degrees in az and %.1f in el"
+              % (sigma.get("az", 0.0), sigma.get("el", 0.0)))
+    if thin3 < _ANCHOR_THIN:
+        warnings.append("ANCHORS: poorly conditioned - the anchors lie close to one line in the "
+                        "model (%.2f of their length across it), so the camera can turn about that "
+                        "line without moving them; %s. Add an anchor off it (an ear tip, a hand, "
+                        "a foot)." % (thin3, per_px))
+    elif thin2 < _ANCHOR_THIN:
+        warnings.append("ANCHORS: poorly conditioned - the anchors lie close to one line in the "
+                        "picture (%.2f of their length across it), so the side the camera stands "
+                        "on rests on a few pixels of offset between them; %s. Add an anchor well "
+                        "to the left or right of that line." % (thin2, per_px))
+    elif max(sigma.get("az", 0.0), sigma.get("el", 0.0)) > _ANCHOR_SLOPPY:
+        warnings.append("ANCHORS: poorly conditioned - %s. Add an anchor away from the others."
+                        % per_px)
+    if dof <= 0:
+        warnings.append("ANCHORS: no anchor to spare - with this many the fit is exact by "
+                        "construction, so its error says nothing. Add one more.")
+    if second and second["mean_px"] <= max(1.5 * rms(bv), rms(bv) + 1.0):
+        warnings.append("ANCHORS: a second camera fits almost as well - %s at %.1f px against "
+                        "%.1f px. Add an anchor only one of them can explain: one on the "
+                        "subject's own left or right, not on its centre line."
+                        % (second["view"], second["mean_px"], rms(bv)))
+    for k, sp, r in items:
+        nm = [x for x in (r.get("names") or []) if x]
+        if isinstance(sp["at"], dict) and len(set(nm)) > 1 and int(r.get("nodes") or 0) > 1:
+            warnings.append("ANCHORS: `%s` matched %s - an anchor is one point, so name one part."
+                            % (sp["at"]["part"], ", ".join(nm[:4])))
+        if isinstance(sp["at"], dict) and sp["at"]["where"] not in _ANCHOR_WHERE:
+            warnings.append("ANCHORS: where \"%s\" is none of top, bottom, left, right, front, back, "
+                            "centre (left is the subject's own left, +X) - the centre was used."
+                            % sp["at"]["where"])
+
+    # SNAP: the world move that puts each part's anchor on its pixel at the depth it has now.
+    #
+    # A CENTRED PART NEVER MOVES SIDEWAYS. Both goblin builders slid the buckle sideways onto the
+    # pixels of a three-quarter picture - where a centred buckle already sits right of the belt's
+    # screen centre - and the user saw it from the front. So a part on the midline (no twin, and
+    # either on it, straddling it, or named like one) is carried back onto it and then moved only
+    # in y and z: its pixel's ray is met where it crosses that plane. When that is a long way from
+    # where the part is, the camera is what is wrong, and the answer says so instead of a move.
+    from .live_detail import side_key
+    height = float(facts.get("height") or 0.0) or 2.0 * radius
+    mid = float(facts.get("mid") or 0.0)
+    snap = []
+    for j, (k, sp, r) in enumerate(items):
+        if not isinstance(sp["at"], dict):
+            continue
+        P0 = allP[j]
+        qs = (allR[j] - tv) / s
+        us, vs = float(qs[0]), float(-qs[1])
+        z_ = float(zc[j])
+        if ortho:
+            o_, rd = eye + xv * us + yv * vs, -dv
+            at_depth = o_ + dv * z_
+        else:
+            o_, rd = eye, xv * us + yv * vs - dv
+            at_depth = eye + rd * -z_
+        mv = at_depth - P0
+        entry = {"anchor": sp["n"], "part": sp["at"]["part"], "where": r.get("where") or sp["at"]["where"],
+                 "solve": sp["solve"], "error_px": round(float(err[j]), 2)}
+        name = sp["at"]["part"]
+        lo_, hi_ = r.get("lo"), r.get("hi")
+        has_box = isinstance(lo_, list) and isinstance(hi_, list) and len(lo_) == 3 and len(hi_) == 3
+        cx = (float(lo_[0]) + float(hi_[0])) / 2.0 if has_box else float(P0[0])
+        sided = bool(side_key(name)) or any(side_key(n) for n in (r.get("names") or []))
+        midline = not sided and not _name_hit(name, _PROPS) and (
+            abs(cx - mid) < 0.01 * height or _name_hit(name, _CENTRED)
+            or (has_box and float(lo_[0]) < mid < float(hi_[0])))
+        if midline:
+            off_mid = mid - cx
+            if sp["solve"] and abs(off_mid) > SYM_OFF * height:
+                warnings.append("ANCHORS: `%s` is a centred part sitting %s %s of the midline - as "
+                                "a camera anchor it pulls the camera toward that mistake. Put it back "
+                                "on x = %g first, or give it solve:false."
+                                % (name, _cm(off_mid), "left" if cx > mid else "right", round(mid, 4)))
+            # Back onto the midline only when it is off it by more than a hair (0.5% of the figure).
+            dx = off_mid if abs(off_mid) >= 0.005 * height else 0.0
+            reach = None
+            if abs(float(rd[0])) > 1e-9:
+                t = (float(P0[0]) + dx - float(o_[0])) / float(rd[0])
+                if t > 0:
+                    reach = o_ + rd * t - P0
+                    reach[0] = dx
+            yz = math.hypot(float(reach[1]), float(reach[2])) if reach is not None else float("inf")
+            entry["centred"] = True
+            # Within the midline plane a move is longer than the free one by 1/sin of the angle
+            # the plane is seen at - 2.7x from az=338 - so 4x the free move is still a y/z fix;
+            # past that, or past 8% of the figure, it is the camera that is wrong.
+            if reach is not None and yz <= max(4.0 * float(np.linalg.norm(mv)), 0.005 * height) \
+                    and yz <= 0.08 * height:
+                mv = reach
+            else:
+                # Seen from the camera: the part as it WOULD be, on the midline, against its pixel.
+                a_ = P0 + np.array([dx, 0.0, 0.0]) - eye
+                cosang = float(np.dot(a_, rd) / (np.linalg.norm(a_) * np.linalg.norm(rd) or 1.0))
+                deg = math.degrees(math.acos(max(-1.0, min(1.0, cosang))))
+                entry["camera_off_deg"] = round(deg, 1)
+                entry["note"] = ("the camera is off by ~%.1f° - solve it with anchors; do not move "
+                                 "a centred part sideways" % deg)
+                mv = np.array([dx, 0.0, 0.0])
+        entry["move"] = [round(float(x), 6) for x in mv]
+        snap.append(entry)
+    snap.sort(key=lambda x: -x["error_px"])
+
+    H = float((facts.get("canvas") or [640, 480])[1])
+    frame = {"scale": round(s, 3), "centre_px": [round(float(tv[0]), 2), round(float(tv[1]), 2)]}
+    if ref_size and not ortho:
+        frame["fov_deg"] = round(math.degrees(2.0 * math.atan(float(ref_size[1]) / 2.0 / s)), 2)
+    return {"ok": True, "view": view, "az": az, "el": el, "zoom": zoom,
+            "zoom_held": not free, "ortho": ortho, "margin": margin,
+            "error_px": per, "mean_px": mean_px,
+            "worst": {"anchor": items[wj][1]["n"], "label": items[wj][1]["label"],
+                      "px": round(float(err[wj]), 2)},
+            "used": len(use), "anchors": len(specs), "dof": dof, "frame": frame,
+            "sigma_deg_per_px": sigma, "thin": {"model": round(thin3, 3), "picture": round(thin2, 3)},
+            "second": second, "snap": snap, "warnings": warnings,
+            # For the page check, not for the caller: the found anchors, and where they should land.
+            "points": [list(map(float, p)) for p in allP],
+            "uv": [[float(a), float(b)] for a, b in zip(u, v)],
+            "canvas_h": H}
+
+
+def _anchor_check(sol: dict, got) -> Optional[float]:
+    """How far the page's own camera puts the anchors from where the solve says - pixels, worst."""
+    if not isinstance(got, dict) or not got.get("px"):
+        return None
+    try:
+        W, H = float(got["canvas"][0]), float(got["canvas"][1])
+    except (KeyError, TypeError, ValueError, IndexError):
+        return None
+    if sol.get("ortho"):
+        return None             # the ortho frame's half-height is the page's; not re-derived here
+    f = H / (2.0 * math.tan(math.radians(_FOV) / 2.0))
+    worst = 0.0
+    for (u, v), p in zip(sol.get("uv") or [], got["px"]):
+        if not p:
+            return None
+        worst = max(worst, math.hypot(W / 2.0 + u * f - float(p[0]), H / 2.0 - v * f - float(p[1])))
+    return round(worst, 4)
+
+
+async def _anchor_pass(live, specs: list, margin: float, ref_size=None) -> dict:
+    """Resolve the anchors in the page, solve, check the page's camera agrees, fetch the edits."""
+    facts = await live.ask("__forge.anchorFacts(%s)" % json.dumps([{"at": s["at"]} for s in specs]),
+                           depth=6)
+    if not isinstance(facts, dict) or not facts.get("ok"):
+        return {"ok": False, "error": "ANCHORS: %s" % ((facts or {}).get("error") if isinstance(facts, dict)
+                                                       else "the page could not resolve them")}
+    sol = _solve_anchors(facts, specs, margin, ref_size)
+    if not sol.get("ok"):
+        return sol
+    await live.raw("__forge.view(%s,%s)" % (json.dumps(sol["view"]), float(margin)))
+    got = await live.ask("__forge.project(%s)" % json.dumps(sol.get("points") or []), depth=6)
+    sol["check_px"] = _anchor_check(sol, got)
+    for sn in sol.get("snap") or []:
+        if all(abs(float(x)) < 1e-7 for x in sn["move"]):
+            continue                    # nothing to move: a centred part the camera must fix
+        ed = await live.ask("__forge.snapEdit(%s,%s)" % (json.dumps(sn["part"]), json.dumps(sn["move"])),
+                            depth=4)
+        found = int((ed or {}).get("found") or 0) if isinstance(ed, dict) else 0
+        if found == 1:
+            sn["edit"] = {"target": sn["part"], "move": ed.get("move")}
+        elif found > 1:
+            sn["note"] = ("`%s` moves %d nodes (%s) - name one" %
+                          (sn["part"], found, ", ".join(str(x) for x in (ed.get("names") or [])[:4])))
+    return sol
+
+
+def _anchor_public(sol: dict) -> dict:
+    """The solve as the caller gets it: no internals."""
+    keep = ("view", "az", "el", "zoom", "zoom_held", "ortho", "margin", "error_px", "mean_px",
+            "worst", "used", "anchors", "dof", "frame", "sigma_deg_per_px", "thin", "second",
+            "check_px", "overlap")
+    return {k: sol[k] for k in keep if k in sol}
+
+
+def _anchor_lines(sol: dict) -> list:
+    """The findings for a solved camera: the answer, which way it faces, what is doubtful, snaps."""
+    w = sol.get("worst") or {}
+    held = (" The zoom is held at 1, the bench's own framing distance: three anchors fix the angle "
+            "and the framing, and a fourth is what measures perspective."
+            if sol.get("zoom_held") and not sol.get("ortho") else "")
+    lines = ["SOLVED: the reference was taken from %s - %d anchor%s, %.1f px off on average in the "
+             "reference's own pixels, worst %.1f px (%s). Render it with views=[\"%s\"].%s"
+             % (sol["view"], sol["used"], "" if sol["used"] == 1 else "s", sol["mean_px"],
+                float(w.get("px") or 0.0), w.get("label") or "?", sol["view"], held),
+             FACING]
+    lines.extend(sol.get("warnings") or [])
+    shown = 0
+    for sn in sol.get("snap") or []:
+        if shown >= 6 or float(sn.get("error_px") or 0.0) < 1.0:
+            continue
+        mv = sn["move"]
+        head = "SNAP: `%s` %s is %.1f px from its pixel" % (sn["part"], sn.get("where") or "",
+                                                           float(sn["error_px"]))
+        if sn.get("camera_off_deg") is not None:
+            back = ""
+            if sn.get("edit") and abs(float(mv[0])) > 1e-4:
+                back = " edits:[%s] only puts it back on the midline." % json.dumps(sn["edit"])
+            lines.append("%s, and it is a centred part: %s.%s" % (head, sn["note"], back))
+        elif sn.get("edit"):
+            lines.append("%s; %sedits:[%s] puts it there%s (a world move of [%.4f, %.4f, %.4f] m)."
+                         % (head, "it is a centred part, so it stays on the midline and moves in y "
+                                  "and z only: " if sn.get("centred") else "",
+                            json.dumps(sn["edit"]), "" if sn.get("centred") else " at its present depth",
+                            mv[0], mv[1], mv[2]))
+        else:
+            lines.append("%s; %s (a world move of [%.4f, %.4f, %.4f] m)."
+                         % (head, sn.get("note") or "no single node to move", mv[0], mv[1], mv[2]))
+        shown += 1
+    return lines
+
+
 @_settles
-def aim(project: str, js: str, steps: int = 12, els: Optional[list] = None,
+def aim(project: str, js: str = "", steps: int = 12, els: Optional[list] = None,
         views: Optional[list] = None, ref: str = "", width: int = 420, height: int = 420,
         engine: str = "", background: str = "", ortho=None, light: str = "",
         env=None, ambient=None, exposure=None, lights: Optional[dict] = None, shadows=None,
-        ref_mask: str = "", ref_crop: str = "", facts: bool = False) -> dict:
+        ref_mask: str = "", ref_crop: str = "", facts: bool = False,
+        anchors: Optional[list] = None) -> dict:
     """Find the camera angle whose silhouette matches the reference best. Numbers only.
 
     Pass `views` to score exactly those angles instead of sweeping. That is how a coarse sweep is
-    refined: sweep once, then score a few angles either side of the winner."""
+    refined: sweep once, then score a few angles either side of the winner.
+
+    Pass `anchors` - [{"at": [x, y, z] | {"part": "helmet", "where": "top"}, "px": [x, y]}, ...],
+    px in the reference's own pixels, at least three - and the camera is SOLVED instead of swept:
+    az, el and zoom by least squares over the projected anchors, with `snap` moves that put each
+    named part's anchor on its pixel. A silhouette cannot tell a front from a back; points can."""
     bad = _guard(project, forge=True)
     if bad:
         return bad
+    anchor_specs, anchor_bad = _anchor_specs(anchors) if anchors else ([], [])
+    if anchors and len([s for s in anchor_specs if s["solve"]]) < _ANCHOR_MIN:
+        return {"ok": False,
+                "error": "ANCHORS: a camera needs at least %d anchors to solve from; got %d usable%s"
+                         % (_ANCHOR_MIN, len([s for s in anchor_specs if s["solve"]]),
+                            (" - " + "; ".join(anchor_bad[:4])) if anchor_bad else "")}
     # NO js MEANS THE BENCH THAT IS ALREADY THERE. `look` has always worked that way and `aim`
     # did not, so an agent that had just built something had to hand the same code over a second
     # time to find out which way to point the camera at it.
@@ -3912,16 +4906,26 @@ def aim(project: str, js: str, steps: int = 12, els: Optional[list] = None,
     if not ref_path:
         return {"ok": False,
                 "error": "no reference for this project. Pass ref=<image path> once; it is kept."}
-    if views:
+    ref_size = None
+    if anchor_specs:
+        cand = []
+        try:
+            from PIL import Image as _Img
+            with _Img.open(ref_path) as _im:
+                ref_size = _im.size
+        except Exception:
+            ref_size = None
+    elif views:
         cand = [w for w in (_view_ok(v) for v in views) if w]
     else:
         n = max(4, min(36, int(steps or 12)))
         el_list = [float(e) for e in (els or [-5, 10, 25])][:5]
         cand = ["az=%d,el=%g" % (round(360.0 * i / n), e) for e in el_list for i in range(n)]
-    if not cand:
+    if not cand and not anchor_specs:
         return {"ok": False, "error": "no angle to score"}
 
-    _doing(project, "aiming", "sweeping %d angles against the reference" % len(cand))
+    _doing(project, "aiming", ("solving the camera from %d anchors" % len(anchor_specs))
+           if anchor_specs else "sweeping %d angles against the reference" % len(cand))
     e = _entry(project)
     want_url = ""
     if _origin_gone(e):
@@ -3977,6 +4981,20 @@ def aim(project: str, js: str, steps: int = 12, els: Optional[list] = None,
                     got = json.loads(await live.raw(body) or "{}")
                     return got, got.get("e") or ""
                 ran = await _healing(live, e, opts, attempt, heal)
+            if anchor_specs:
+                if (ran or {}).get("e"):
+                    return {"built": built, "ran": ran}
+                # THE CAMERA, SOLVED - then one silhouette from it, so the answer still carries the
+                # overlap an agent is used to reading, and the camera is left on the answer.
+                sol = await _anchor_pass(live, anchor_specs, 1.06, ref_size)
+                sil = ""
+                if sol.get("ok"):
+                    await live.raw("__forge.setPass('silhouette')")
+                    sil = await live.raw("__forge.view(%s,1.06)" % json.dumps(sol["view"]))
+                    await live.raw("__forge.clearPass()")
+                    await live.raw("__forge.view(%s,1.06)" % json.dumps(sol["view"]))
+                stats = await live.ask("__forge.stats()", depth=8) or {}
+                return {"built": built, "ran": ran, "solved": sol, "sil": sil, "stats": stats}
             await live.raw("__forge.setPass('silhouette')")
             shots = []
             for v in cand:
@@ -4006,6 +5024,38 @@ def aim(project: str, js: str, steps: int = 12, els: Optional[list] = None,
     except Exception as ex:
         return {"ok": False, "error": "could not read the reference: %s" % str(ex)[:200]}
 
+    if anchor_specs:
+        sol = got.get("solved") or {}
+        if not sol.get("ok"):
+            out = {"ok": False, "error": sol.get("error") or "ANCHORS: the camera could not be solved"}
+            if sol.get("warnings"):
+                out["findings"] = list(sol["warnings"])
+            return out
+        sil = _decode_shot(got.get("sil") or "")
+        cmp = _compare_masks(_mask_of_render(sil), target) if sil is not None else None
+        if cmp:
+            sol["overlap"] = cmp["overlap"]
+        public = _anchor_public(sol)
+        res = {"ok": True, "reference": ref_path, "solved": public, "snap": sol.get("snap") or [],
+               "best": {"view": sol["view"], "overlap": (cmp or {}).get("overlap"),
+                        "width_ratio": (cmp or {}).get("width_ratio")},
+               "stats": {k: (got.get("stats") or {}).get(k)
+                         for k in ("triangles", "meshes", "materials", "solidity")}}
+        if ref_size:
+            res["reference_size"] = list(ref_size)
+        lines = _anchor_lines(sol)
+        if cmp:
+            lines.insert(1, "MATCH: from the solved camera the silhouette covers %.2f of the "
+                            "reference's - read beside the pixel error above, which is the number "
+                            "that decides the angle." % cmp["overlap"])
+        if anchor_bad:
+            lines.append("ANCHORS: ignored %s." % "; ".join(anchor_bad[:4]))
+        res["findings"] = _heal_finding(healed) + lines
+        if healed:
+            res["heal"] = healed
+        _done(project, "aimed", "solved %s, %.1f px" % (sol["view"], sol["mean_px"]))
+        return res
+
     from PIL import Image
     import io as _io
     scored = []
@@ -4034,10 +5084,7 @@ def aim(project: str, js: str, steps: int = 12, els: Optional[list] = None,
     lines = ["AIM: the best angle is %s - silhouette overlap %.2f of 1.00, and at the same height "
              "the subject is %.2f times the reference's width. Render it with views=[%s]."
              % (best["view"], best["overlap"], best["width_ratio"], json.dumps(best["view"]))]
-    # WHICH WAY THAT ANGLE IS FACING. The convention is written down in the forge, and an agent
-    # had to go and read `live_forge.py` to find it before it dared use the number above.
-    lines.append("FACING: az=0 looks at the subject's front (+Z), az=90 at its right side, "
-                 "az=180 at its back, az=270 at its left. el lifts the camera above the horizon.")
+    lines.append(FACING)
     twin = _mirror_finding(scored)
     if twin:
         lines.insert(1, twin)
@@ -4564,6 +5611,7 @@ def glb(project: str, path: str = "", name: str = "", clear: bool = True, width:
             await live.raw("(__forge.shot(), 0)")
             stats = await live.ask("__forge.stats()", depth=8) or {}
             return {"built": built, "glb": got, "stats": stats,
+                    "symmetry": (await live.ask("__forge.symmetry()", depth=5) or {}) if _checks_on() else {},
                     "at": await live.ask("__forge.at()", depth=4) or {}}
         finally:
             await ws.close()
@@ -4583,6 +5631,9 @@ def glb(project: str, path: str = "", name: str = "", clear: bool = True, width:
     _done(project, "loaded", p.name)
     return {"ok": True, "name": got.get("name"), "engine": built.get("engine"), "stats": stats,
             "file": str(p.resolve()),
+            # From boxes alone, before a single picture: a buckle off the midline reads wrong
+            # from the front whatever angle the next look is taken from.
+            "findings": _symmetry_finding(out.get("symmetry")),
             "next": "photograph it with /api/live/look — add \"detail\":true for the close-ups"}
 
 

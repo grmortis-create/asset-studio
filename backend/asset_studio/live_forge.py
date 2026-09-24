@@ -483,12 +483,25 @@ var nameOf = function (o) {
   return (m && m.name) || '';
 };
 
+/* A thing that draws: what `pick` hands back, and what a matching group brings with it. */
+var drawn = function (o) { return !!(o && (o.isMesh || o.isPoints || o.isLine)); };
+
 /* Case-insensitive substring, against the object's own name AND its material's, because an agent
-   names one or the other and hardly ever both. */
+   names one or the other and hardly ever both.
+
+   A GROUP, WHEN NO MESH MATCHES. This matched meshes only, so on the goblin A/B (2026-09-24)
+   `focus:["sword"]` - a `sword` group holding `blade`, `crossguard`, `grip` and `pommel`, none of
+   them named sword - matched nothing, and the close-up came back as the whole figure with no word
+   about why; `focus:["blade"]` worked. A GLB's parts arrive in groups the same way. Only as a
+   fallback: a word that finds meshes finds exactly the meshes it always found.
+
+   "=name" is EXACTLY that name (any case), groups included. A substring is right for "the claws"
+   and wrong for one hand: `hand` is handL, handR - and the goblin's shieldHandle. */
 var pick = function (want) {
   var q = String(want || '').toLowerCase().trim();
   var hits = [];
   if (!S || !q) return hits;
+  if (q.charAt(0) === '=') return exactNamed(q.slice(1).trim());
   if (S.kind === 'three') {
     S.root.traverse(function (o) {
       if (o === S.root) return;
@@ -498,6 +511,12 @@ var pick = function (want) {
       for (var i = 0; i < mats.length; i++) mn += ' ' + ((mats[i] && mats[i].name) || '');
       if (String(o.name || '').toLowerCase().indexOf(q) >= 0 ||
           mn.toLowerCase().indexOf(q) >= 0) hits.push(o);
+    });
+    if (hits.length) return hits;
+    var seen = new Set();
+    S.root.traverse(function (o) {
+      if (o === S.root || drawn(o) || String(o.name || '').toLowerCase().indexOf(q) < 0) return;
+      o.traverse(function (k) { if (k !== o && drawn(k) && !seen.has(k)) { seen.add(k); hits.push(k); } });
     });
     return hits;
   }
@@ -510,6 +529,59 @@ var pick = function (want) {
   return hits;
 };
 F.pick = function (q) { return pick(q).length; };
+
+/* Every drawn thing under a node whose own name is exactly `q` (lower case), the node included. */
+var exactNamed = function (q) {
+  var out = [];
+  if (!S || !q) return out;
+  if (S.kind === 'three') {
+    var seen = new Set();
+    var take = function (o) { if (!seen.has(o)) { seen.add(o); out.push(o); } };
+    S.root.traverse(function (o) {
+      if (o === S.root || String(o.name || '').toLowerCase() !== q) return;
+      if (drawn(o)) take(o);
+      else o.traverse(function (k) { if (k !== o && drawn(k)) take(k); });
+    });
+  } else {
+    var walk = function (e) {
+      if (e !== S.root && String(e.name || '').toLowerCase() === q) { out.push(e); return; }
+      var kids = e.children || [];
+      for (var j = 0; j < kids.length; j++) walk(kids[j]);
+    };
+    walk(S.root);
+  }
+  return out;
+};
+
+/* THE PART AN ANCHOR NAMES: exactly that name first, as `edits` does, then part of a name. An
+   anchor is ONE point, and on the forge goblin `head` by substring is also `headGroup`, whose
+   tusks stick out further forward than the nose the anchor meant. */
+var pickPart = function (want) {
+  var q = String(want || '').toLowerCase().trim().replace(/^=/, '');
+  var out = exactNamed(q);
+  return out.length ? out : pick(q);
+};
+
+/* WHICH NAMES A WORD REACHES: for each, the topmost nodes whose own name holds it. The detail
+   review asks, so it can split `hand` into handL and handR instead of judging one merged box. */
+F.matches = function (names) {
+  var out = {};
+  (names || []).forEach(function (n) {
+    var q = String(n || '').toLowerCase().trim(), got = [];
+    if (!S || !q) { out[n] = got; return; }
+    var walk = function (e) {
+      if (e !== S.root && String(e.name || '').toLowerCase().indexOf(q) >= 0) {
+        if (got.indexOf(String(e.name)) < 0 && got.length < 16) got.push(String(e.name));
+        return;
+      }
+      var kids = e.children || [];
+      for (var j = 0; j < kids.length; j++) walk(kids[j]);
+    };
+    walk(S.root);
+    out[n] = got;
+  });
+  return out;
+};
 
 /* World point -> pixel, in whatever camera is set right now. Returns null behind the camera. */
 var toPx = function (x, y, z) {
@@ -628,9 +700,10 @@ F.present = function (names) {
    Hidden per renderable (three: a layer the camera does not draw; PlayCanvas: the mesh instance),
    never per node, so a part parented under a hidden mesh still draws. F.solo() puts it all back. */
 var soloSaved = null;
-/* The object with EXACTLY this name, groups included. `pick` sees meshes only, by substring -
-   right for "the claw", wrong for a GLB loaded as one Group named '__B': nothing matched, nothing
-   was hidden, and /compare photographed both assets in both panels with identical scores. */
+/* The object with EXACTLY this name, groups included. `pick` matches by substring - right for
+   "the claw", wrong for a GLB loaded as one Group named '__B': when it saw meshes only, nothing
+   matched, nothing was hidden, and /compare photographed both assets in both panels with identical
+   scores. It takes groups now, but '__b' is still part of other names; an A/B needs the one root. */
 var byName = function (q) {
   if (!S || !q) return [];
   var o = null;
@@ -690,6 +763,18 @@ F.solo = function (q, invert, exact) {
    PlayCanvas texture defaults to flipY:false, which puts the canvas's TOP row at v=0 -- so a face
    drawn on a canvas and mapped with three.js's v-up UVs comes out with the mouth above the eyes.
    Measured on a real character; the render showed it and nothing in the answer said so. */
+/* A TEXTURE A glTF LOADER MADE IS THE RIGHT WAY UP BY DEFINITION. glTF keeps an image's top row at
+   v=0, and three's GLTFLoader sets flipY:false to match and stamps `userData.mimeType` on every
+   texture it makes. The advice "set flipY = true" turns such a texture upside down - the goblin A/B
+   got it for a baked atlas. Anything under a GLB this bench loaded (F.glb marks the root) counts
+   too, which is how a PlayCanvas container's textures are known. */
+var underGlb = function (o) {
+  for (var p = o; p; p = p.parent) {
+    if (p.__forgeGlb) return true;
+    if (p === (S && S.root)) break;
+  }
+  return false;
+};
 F.texFacts = function (q) {
   var out = [];
   if (!S || S.flat) return out;
@@ -708,7 +793,7 @@ F.texFacts = function (q) {
   var SLOTS = S.kind === 'three'
     ? ['map', 'emissiveMap', 'alphaMap', 'normalMap']
     : ['diffuseMap', 'emissiveMap', 'opacityMap', 'normalMap'];
-  var visitMat = function (m) {
+  var visitMat = function (m, owner) {
     if (!m) return;
     for (var i = 0; i < SLOTS.length; i++) {
       var t = m[SLOTS[i]];
@@ -718,8 +803,10 @@ F.texFacts = function (q) {
       try { src = S.kind === 'three' ? t.image : (t.getSource ? t.getSource() : null); } catch (e) {}
       var flip = null;
       try { flip = !!t.flipY; } catch (e) {}
+      var gl = !!owner;
+      try { if (t.userData && t.userData.mimeType) gl = true; } catch (e) {}
       out.push({ material: m.name || '(unnamed)', slot: SLOTS[i], flipY: flip, source: srcKind(src),
-                 size: src && src.width ? [src.width, src.height] : null });
+                 size: src && src.width ? [src.width, src.height] : null, gltf: gl });
     }
   };
   try {
@@ -728,12 +815,16 @@ F.texFacts = function (q) {
       if (q) meshes = pick(q);
       else S.root.traverse(function (o) { if (o.isMesh) meshes.push(o); });
       meshes.forEach(function (o) {
-        (Array.isArray(o.material) ? o.material : [o.material]).forEach(visitMat);
+        var own = underGlb(o);
+        (Array.isArray(o.material) ? o.material : [o.material]).forEach(function (m) {
+          visitMat(m, own);
+        });
       });
     } else {
       var walk = function (e) {
         var mi = (e.render && e.render.meshInstances) || (e.model && e.model.meshInstances) || [];
-        for (var k = 0; k < mi.length; k++) visitMat(mi[k].material);
+        var own = mi.length ? underGlb(e) : false;
+        for (var k = 0; k < mi.length; k++) visitMat(mi[k].material, own);
         var kids = e.children || [];
         for (var j = 0; j < kids.length; j++) walk(kids[j]);
       };
@@ -809,10 +900,110 @@ F.parts = function () {
    the TOP to 1 at the bottom, so they can be read straight off the ruled reference and
    subtracted. Measured against whatever camera is set right now, so the caller has to say which
    view it framed -- and `F.view` returns that name. */
+/* THE PARTS AS PIXELS. `where` used to report each part's world box projected onto the screen,
+   and a projected box is not where the part is: the goblin A/B's forge builder found "the
+   helmet's box starts well above the helmet", and wrote its own flat-colour ID render to place
+   the hands (forge/work/run_id.js). This is that render. Every mesh is painted one flat, unlit,
+   unique colour and drawn once into a render target with NO multisampling - so no edge pixel is
+   a blend of two ids that happens to spell a third - with the camera the picture was taken with.
+   Per name: the visible pixels' box, their centroid and their count. Hidden pixels are not
+   counted: a hand behind the shield is placed by what shows of it. three.js only; PlayCanvas
+   keeps the projected box. */
+var idPixels = function () {
+  if (!S || S.kind !== 'three' || S.flat || !S.canvas || !S.camera) return null;
+  var T = S.T, W = S.canvas.width, H = S.canvas.height;
+  var meshes = [];
+  var shown = function (o) {
+    for (var p = o; p; p = p.parent) {
+      if (p.visible === false) return false;
+      if (p === S.root) break;
+    }
+    return true;
+  };
+  S.root.traverse(function (o) { if (o.isMesh && shown(o)) meshes.push(o); });
+  if (!meshes.length || meshes.length > 60000) return null;
+  var saved = [], rt = null, sc = S.scene;
+  var was = { bg: sc.background, env: sc.environment, ov: sc.overrideMaterial, fog: sc.fog,
+              ground: S.ground ? S.ground.visible : null, target: S.renderer.getRenderTarget() };
+  var buf = null;
+  try {
+    meshes.forEach(function (o, i) {
+      var id = i + 1, m0 = Array.isArray(o.material) ? o.material[0] : o.material;
+      var m = new T.MeshBasicMaterial({ toneMapped: false, fog: false,
+                                        side: (m0 && m0.side !== undefined) ? m0.side : T.FrontSide });
+      /* Linear, straight into the working space: the id is written to the target as it is. */
+      m.color.setRGB(((id >> 16) & 255) / 255, ((id >> 8) & 255) / 255, (id & 255) / 255,
+                     T.LinearSRGBColorSpace);
+      saved.push([o, o.material]);
+      o.material = m;
+    });
+    rt = new T.WebGLRenderTarget(W, H, { depthBuffer: true });
+    sc.background = new T.Color(0, 0, 0);
+    sc.environment = null;
+    sc.overrideMaterial = null;
+    sc.fog = null;
+    if (S.ground) S.ground.visible = false;
+    S.renderer.setRenderTarget(rt);
+    S.renderer.clear();
+    S.renderer.render(sc, S.camera);
+    buf = new Uint8Array(W * H * 4);
+    S.renderer.readRenderTargetPixels(rt, 0, 0, W, H, buf);
+  } catch (e) {
+    buf = null;
+  } finally {
+    try { S.renderer.setRenderTarget(was.target || null); } catch (e2) {}
+    for (var s = 0; s < saved.length; s++) {
+      try { saved[s][0].material.dispose(); } catch (e3) {}
+      saved[s][0].material = saved[s][1];
+    }
+    sc.background = was.bg; sc.environment = was.env; sc.overrideMaterial = was.ov; sc.fog = was.fog;
+    if (S.ground && was.ground !== null) S.ground.visible = was.ground;
+    try { if (rt) rt.dispose(); } catch (e4) {}
+  }
+  if (!buf) return null;
+  var n = meshes.length;
+  var cnt = new Float64Array(n + 1), sx = new Float64Array(n + 1), sy = new Float64Array(n + 1);
+  var x0 = new Int32Array(n + 1).fill(1 << 30), y0 = new Int32Array(n + 1).fill(1 << 30);
+  var x1 = new Int32Array(n + 1).fill(-1), y1 = new Int32Array(n + 1).fill(-1);
+  for (var row = 0; row < H; row++) {
+    var y = H - 1 - row;                        /* GL reads bottom up; the picture is top down */
+    for (var x = 0; x < W; x++) {
+      var k = (row * W + x) * 4;
+      var id = (buf[k] << 16) | (buf[k + 1] << 8) | buf[k + 2];
+      if (id < 1 || id > n) continue;
+      cnt[id]++; sx[id] += x; sy[id] += y;
+      if (x < x0[id]) x0[id] = x;
+      if (x > x1[id]) x1[id] = x;
+      if (y < y0[id]) y0[id] = y;
+      if (y > y1[id]) y1[id] = y;
+    }
+  }
+  /* One entry per NAME, as `where` reports: every mesh with that name, merged. */
+  var by = {};
+  for (var i = 1; i <= n; i++) {
+    if (!cnt[i]) continue;
+    var nm = nameOf(meshes[i - 1]) || '(unnamed)', e = by[nm];
+    if (!e) e = by[nm] = { px: 0, sx: 0, sy: 0, x0: 1 << 30, y0: 1 << 30, x1: -1, y1: -1 };
+    e.px += cnt[i]; e.sx += sx[i]; e.sy += sy[i];
+    e.x0 = Math.min(e.x0, x0[i]); e.y0 = Math.min(e.y0, y0[i]);
+    e.x1 = Math.max(e.x1, x1[i]); e.y1 = Math.max(e.y1, y1[i]);
+  }
+  var out = {};
+  Object.keys(by).forEach(function (nm) {
+    var e = by[nm];
+    out[nm] = { px: e.px,
+                box: [r3(e.x0 / W), r3(e.y0 / H), r3((e.x1 + 1) / W), r3((e.y1 + 1) / H)],
+                at: [r3((e.sx / e.px + 0.5) / W), r3((e.sy / e.px + 0.5) / H)] };
+  });
+  return out;
+};
+
 F.where = function () {
   var out = [];
   if (!S || S.flat || !S.canvas) return out;
   var W = S.canvas.width || 1, H = S.canvas.height || 1;
+  var pix = null;
+  try { pix = idPixels(); } catch (e) { pix = null; }
   var rows = meshBoxes();
   var by = {}, order = [];
   for (var i = 0; i < rows.length; i++) {
@@ -834,12 +1025,20 @@ F.where = function () {
     var g = order[j];
     if (!g.lo) continue;
     var x0 = g.lo[0] / W, x1 = g.hi[0] / W, y0 = g.lo[1] / H, y1 = g.hi[1] / H;
-    out.push({
+    var row = {
       name: g.name, meshes: g.n, tris: Math.round(g.tris),
       box: [r3(x0), r3(y0), r3(x1), r3(y1)],
       at: [r3((x0 + x1) / 2), r3((y0 + y1) / 2)],
       size: [r3(x1 - x0), r3(y1 - y0)],
-    });
+    };
+    /* ...and, beside the projected box, what SHOWS of it: the visible pixels' box and centroid,
+       and how many there are - 0 when it is measured and hidden, or out of the frame. */
+    if (pix) {
+      var p = pix[g.name];
+      row.px = p ? p.px : 0;
+      if (p) { row.px_box = p.box; row.px_at = p.at; }
+    }
+    out.push(row);
   }
   /* Left to right, then top to bottom: the order a person reads a picture in, so the list can be
      compared against the reference by eye without sorting it first. */
@@ -858,13 +1057,31 @@ F.health = function () {
   var row = function (name) {
     var r = by[name];
     if (!r) {
-      r = by[name] = { part: name, tris: 0, normals: true, degenerate: 0, vlo: null, vhi: null,
-                       unlit: null };
+      r = by[name] = { part: name, tris: 0, normals: true, degenerate: 0, lum: [], unlit: null };
       out.push(r);
     }
     return r;
   };
-  var scan = function (r, pos, idx, nrm, col) {
+  /* THE TINT IS A MULTIPLIER ON THE MATERIAL'S COLOUR, so it is read as one. The first version took
+     the darkest and the brightest vertex, and a normalised byte colour wider than 1.5 was guessed
+     to be 0..255 per vertex: the goblin A/B's baked occlusion read "42.9 times lighter" on every
+     part, one near-black crease vertex against one white one. Percentiles do not care about one
+     vertex, and the scale now comes from the attribute itself - `normalized` and its array type -
+     with the item size read too, so an RGBA colour is not read three channels at a time. */
+  var colScale = function (arr, normalized) {
+    if (normalized) {
+      if (arr instanceof Uint8Array || arr instanceof Uint8ClampedArray) return 1 / 255;
+      if (arr instanceof Uint16Array) return 1 / 65535;
+      if (arr instanceof Int8Array) return 1 / 127;
+      if (arr instanceof Int16Array) return 1 / 32767;
+      return 1;
+    }
+    if (arr instanceof Float32Array || arr instanceof Float64Array) return 1;
+    /* Integers with no flag: a PlayCanvas stream or a hand-built array. Bytes if anything is. */
+    for (var i = 0; i < arr.length; i++) if (arr[i] > 1.5) return 1 / 255;
+    return 1;
+  };
+  var scan = function (r, pos, idx, nrm, col, csize, cscale) {
     if (nrm == null || !nrm.length) r.normals = false;
     var n = idx && idx.length ? idx.length : (pos ? pos.length / 3 : 0);
     var tri = 0;
@@ -878,14 +1095,12 @@ F.health = function () {
       if (cx * cx + cy * cy + cz * cz < 1e-16) r.degenerate++;
     }
     r.tris += tri;
-    if (col && col.length >= 3) {
-      /* Luma of every vertex colour, so one number says how wide the painted range is. */
-      var st = col.length > 60000 ? 12 : 3;
-      for (var k = 0; k + 2 < col.length; k += st) {
-        var s = (col[k] > 1.5 || col[k + 1] > 1.5 || col[k + 2] > 1.5) ? 1 / 255 : 1;
-        var L = (0.299 * col[k] + 0.587 * col[k + 1] + 0.114 * col[k + 2]) * s;
-        if (r.vlo === null || L < r.vlo) r.vlo = L;
-        if (r.vhi === null || L > r.vhi) r.vhi = L;
+    if (col && csize >= 3 && col.length >= csize) {
+      var nv = Math.floor(col.length / csize);
+      var step = Math.max(1, Math.ceil(nv / 20000));
+      for (var v = 0; v < nv; v += step) {
+        var k = v * csize;
+        r.lum.push((0.299 * col[k] + 0.587 * col[k + 1] + 0.114 * col[k + 2]) * cscale);
       }
     }
   };
@@ -899,13 +1114,29 @@ F.health = function () {
            before any lamp (the hair); on MeshBasicMaterial it is the painting itself. */
         var hr = row(nameOf(o) || '(unnamed)');
         var hm = Array.isArray(o.material) ? o.material : [o.material];
-        var basic = hm.length > 0;
-        for (var hi = 0; hi < hm.length; hi++) if (!(hm[hi] && hm[hi].isMeshBasicMaterial)) basic = false;
+        var basic = hm.length > 0, uses = false;
+        for (var hi = 0; hi < hm.length; hi++) {
+          if (!(hm[hi] && hm[hi].isMeshBasicMaterial)) basic = false;
+          if (hm[hi] && hm[hi].vertexColors) uses = true;
+        }
         hr.unlit = hr.unlit === null ? basic : (hr.unlit && basic);
+        /* A colour attribute the material does not read tints nothing. */
+        var ca = uses && at.color ? at.color : null;
+        var carr = null, csize = 0, cscale = 1;
+        if (ca && ca.isInterleavedBufferAttribute) {
+          /* getX() already turns a normalised value back into 0..1, so no scale on top of it. */
+          carr = [];
+          for (var ci = 0; ci < ca.count; ci++) carr.push(ca.getX(ci), ca.getY(ci), ca.getZ(ci));
+          csize = 3;
+        } else if (ca) {
+          carr = ca.array;
+          csize = ca.itemSize || 3;
+          cscale = colScale(ca.array, !!ca.normalized);
+        }
         scan(hr, at.position.array,
              g.index ? g.index.array : null,
              at.normal ? at.normal.array : null,
-             at.color ? at.color.array : null);
+             carr, csize, cscale);
       });
     } else {
       var walk = function (e) {
@@ -913,16 +1144,17 @@ F.health = function () {
         for (var i = 0; i < mis.length; i++) {
           var m = mis[i].mesh;
           if (!m || !m.getPositions) continue;
-          var pos = [], idx = [], nrm = [], col = [];
+          var pos = [], idx = [], nrm = [], col = [], cn = 0;
           try { m.getPositions(pos); } catch (e2) { continue; }
           try { m.getIndices(idx); } catch (e3) { idx = []; }
           try { m.getNormals(nrm); } catch (e4) { nrm = []; }
-          try { m.getVertexStream(S.pc.SEMANTIC_COLOR, col); } catch (e5) { col = []; }
+          try { cn = m.getVertexStream(S.pc.SEMANTIC_COLOR, col) || 0; } catch (e5) { col = []; }
           var pr0 = row(e.name || '(unnamed)');
           var pmat = mis[i].material;
           var pflat = !!(pmat && pmat.useLighting === false);
           pr0.unlit = pr0.unlit === null ? pflat : (pr0.unlit && pflat);
-          scan(pr0, pos, idx, nrm, col);
+          var csz = cn > 0 && col.length ? Math.round(col.length / cn) : 4;
+          scan(pr0, pos, idx, nrm, col, csz, col.length ? colScale(col, false) : 1);
         }
         var ch = e.children || [];
         for (var j = 0; j < ch.length; j++) walk(ch[j]);
@@ -930,16 +1162,124 @@ F.health = function () {
       walk(S.root);
     }
   } catch (e) { /* a measurement must never cost the picture */ }
+  var pct = function (sorted, p) {
+    return sorted[Math.min(sorted.length - 1, Math.max(0, Math.round(p * (sorted.length - 1))))];
+  };
   for (var q = 0; q < out.length; q++) {
     var r2 = out[q];
-    r2.tint = (r2.vlo !== null && r2.vhi !== null && r2.vlo > 0.001)
-      ? Math.round((r2.vhi / r2.vlo) * 100) / 100 : null;
-    delete r2.vlo;
-    delete r2.vhi;
+    r2.tint = null;
+    if (r2.lum.length >= 3) {
+      var ls = r2.lum.slice().sort(function (x, y) { return x - y; });
+      var p5 = pct(ls, 0.05), p95 = pct(ls, 0.95);
+      /* 5th and 95th percentile of the tint's luma, 1.0 = the material's own colour. */
+      r2.tint_p5 = Math.round(p5 * 1000) / 1000;
+      r2.tint_p95 = Math.round(p95 * 1000) / 1000;
+      r2.tint = p5 > 0.001 ? Math.round((p95 / p5) * 100) / 100 : null;
+    }
+    delete r2.lum;
     if (r2.unlit === null) r2.unlit = false;
   }
   out.sort(function (a, b) { return b.tris - a.tris; });
   return out.slice(0, 40);
+};
+
+/* ------------------------------------------------------------------ symmetry
+   WHAT A FRONT VIEW WOULD SHOW, WITHOUT TAKING ONE. The user looked at the forge goblin from the
+   front and saw the belt was not in the middle: the ring was centred, but `buckle` sat 4.6 cm to
+   the goblin's left, `tassets` 5.8 cm and `keeper` 3.9 cm the other way - and the Blender goblin's
+   buckle 6.6 cm. Both builders had moved centred parts SIDEWAYS to land them on the pixels of a
+   three-quarter picture, where a centred buckle already sits right of the belt's screen centre.
+   Nothing on the bench looked from the front unless asked. So every part's exact world box (its
+   vertices, not a transformed bounding box) and its surface area - which, unlike a box, does not
+   change when a twin is posed - go to the backend, which says what is off (live.py). */
+F.symmetry = function () {
+  var res = { parts: [], box: null };
+  if (!S || S.flat) return res;
+  var b = bounds();
+  if (!b) return res;
+  res.box = { lo: [b.c[0] - b.size[0] / 2, b.c[1] - b.size[1] / 2, b.c[2] - b.size[2] / 2],
+              hi: [b.c[0] + b.size[0] / 2, b.c[1] + b.size[1] / 2, b.c[2] + b.size[2] / 2] };
+  var by = {};
+  /* The groups a part sits in, so a blade under `sword` is known for a held prop. The root the
+     bench names after the file (F.glb) is not one of them: "knight_with_sword.glb" is a knight. */
+  var under = function (o) {
+    var names = [];
+    for (var p = o.parent; p && p !== S.root; p = p.parent) {
+      if (!p.__forgeGlb && p.name && names.length < 6) names.push(String(p.name));
+    }
+    return names;
+  };
+  var add = function (name, lo, hi, area, tris, ups) {
+    var e = by[name];
+    if (!e) {
+      e = by[name] = { name: name, meshes: 0, tris: 0, area: 0, lo: lo.slice(), hi: hi.slice(), under: [] };
+      res.parts.push(e);
+    }
+    e.meshes++; e.tris += tris; e.area += area;
+    for (var k = 0; k < 3; k++) { e.lo[k] = Math.min(e.lo[k], lo[k]); e.hi[k] = Math.max(e.hi[k], hi[k]); }
+    (ups || []).forEach(function (u) { if (e.under.indexOf(u) < 0 && e.under.length < 6) e.under.push(u); });
+  };
+  var one = function (name, P, idx, ups) {
+    var n = P.length / 3, lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (var i = 0; i < n; i++) {
+      for (var k = 0; k < 3; k++) {
+        var v = P[3 * i + k];
+        if (v < lo[k]) lo[k] = v;
+        if (v > hi[k]) hi[k] = v;
+      }
+    }
+    if (!(n > 0)) return;
+    var tris = idx ? Math.floor(idx.length / 3) : Math.floor(n / 3), area = 0;
+    for (var t = 0; t < tris && t < 400000; t++) {
+      var a = 3 * (idx ? idx[3 * t] : 3 * t), c1 = 3 * (idx ? idx[3 * t + 1] : 3 * t + 1),
+          c2 = 3 * (idx ? idx[3 * t + 2] : 3 * t + 2);
+      var ux = P[c1] - P[a], uy = P[c1 + 1] - P[a + 1], uz = P[c1 + 2] - P[a + 2];
+      var vx = P[c2] - P[a], vy = P[c2 + 1] - P[a + 1], vz = P[c2 + 2] - P[a + 2];
+      var cx = uy * vz - uz * vy, cy = uz * vx - ux * vz, cz = ux * vy - uy * vx;
+      area += Math.sqrt(cx * cx + cy * cy + cz * cz) / 2;
+    }
+    add(name, lo, hi, area, tris, ups);
+  };
+  try {
+    if (S.kind === 'three') {
+      S.root.updateMatrixWorld(true);
+      S.root.traverse(function (o) {
+        if (!o.isMesh || !o.geometry || !o.geometry.attributes || !o.geometry.attributes.position) return;
+        var pa = o.geometry.attributes.position, e = o.matrixWorld.elements;
+        var P = new Float64Array(pa.count * 3);
+        for (var i = 0; i < pa.count; i++) {
+          var x = pa.getX(i), y = pa.getY(i), z = pa.getZ(i);
+          P[3 * i] = e[0] * x + e[4] * y + e[8] * z + e[12];
+          P[3 * i + 1] = e[1] * x + e[5] * y + e[9] * z + e[13];
+          P[3 * i + 2] = e[2] * x + e[6] * y + e[10] * z + e[14];
+        }
+        one(nameOf(o) || '(unnamed)', P, o.geometry.index ? o.geometry.index.array : null, under(o));
+      });
+    } else {
+      (function walk(en) {
+        var mis = (en.render && en.render.meshInstances) || (en.model && en.model.meshInstances) || [];
+        for (var i = 0; i < mis.length; i++) {
+          var p = [], ix = [];
+          try { mis[i].mesh.getPositions(p); } catch (e1) { continue; }
+          try { mis[i].mesh.getIndices(ix); } catch (e2) { ix = []; }
+          var d = mis[i].node.getWorldTransform().data, P = new Float64Array(p.length);
+          for (var k = 0; k + 2 < p.length; k += 3) {
+            P[k] = d[0] * p[k] + d[4] * p[k + 1] + d[8] * p[k + 2] + d[12];
+            P[k + 1] = d[1] * p[k] + d[5] * p[k + 1] + d[9] * p[k + 2] + d[13];
+            P[k + 2] = d[2] * p[k] + d[6] * p[k + 1] + d[10] * p[k + 2] + d[14];
+          }
+          one(en.name || '(unnamed)', P, ix.length ? ix : null, under(en));
+        }
+        var kids = en.children || [];
+        for (var j = 0; j < kids.length; j++) walk(kids[j]);
+      })(S.root);
+    }
+  } catch (e) { /* a measurement must never cost the picture */ }
+  res.parts.forEach(function (p) {
+    p.lo = p.lo.map(r6); p.hi = p.hi.map(r6); p.area = r6(p.area);
+  });
+  res.box.lo = res.box.lo.map(r6); res.box.hi = res.box.hi.map(r6);
+  return res;
 };
 
 F.stance = function () {
@@ -992,6 +1332,11 @@ F.stance = function () {
   return out;
 };
 
+/* WHERE EACH PRESET STANDS - the direction from the subject to the camera. glTF's convention, which
+   is the forge's: the subject faces +Z and its OWN left is +X (face it, and its left hand is on your
+   right). So `front` stands at +Z; `side` stands at +X and shows the subject's LEFT side; `left`
+   stands at -X - on your left as you face the subject - and shows its RIGHT side. The names are
+   kept because agents already use them; this is what they show. */
 var DIRS = {
   '3q': [1, 0.62, 1.15], front: [0, 0, 1], back: [0, 0, -1], side: [1, 0, 0],
   left: [-1, 0, 0], top: [0, 1, 0.0001], bottom: [0, -1, 0.0001],
@@ -1090,16 +1435,21 @@ var sampleEmpty = function () {
    Ten names cannot contain the angle a particular photograph was taken from, and an agent asked
    to match a picture needs exactly that angle. So a view is either a preset name or a spec:
 
-     az=35            spin around the subject; 0 looks at its front (+Z), 90 at its right side
+     az=35            spin around the subject; 0 looks at its front (+Z), 90 at its LEFT side
+                      (+X, its own left under glTF), 180 at its back, 270 at its right side (-X)
      az=35,el=12      and lift the camera 12 degrees above the horizon
      az=35,el=12,zoom=2   fill twice as much of the panel with it
 
    zoom divides the framing margin, so zoom=3 is a close-up of the whole subject rather than of
-   one named part -- `focus` is still the right tool when the part has a name. */
+   one named part -- `focus` is still the right tool when the part has a name.
+
+   A WRITTEN ZOOM IS A CAMERA. Without one the fit below may back the camera off a subject that
+   touches the border; with one, the camera stands exactly where the numbers say, every time. The
+   anchor solve depends on that: the view it answers with has to be the camera it solved. */
 var dirOf = function (name) {
   var s = String(name || '');
-  if (s.indexOf('=') < 0) return { d: DIRS[s] || DIRS['3q'], zoom: 1 };
-  var az = 0, el = 0, zoom = 1;
+  if (s.indexOf('=') < 0) return { d: DIRS[s] || DIRS['3q'], zoom: 1, pinned: false };
+  var az = 0, el = 0, zoom = 1, pinned = false;
   /* A PRESET WITH MODIFIERS - "top,zoom=2.5". It fell through to az=0,el=0, a front view at the
      zoom asked for. The preset now sets the starting az and el, and the modifiers change them. */
   var first = s.split(/[,;\s]+/)[0];
@@ -1116,12 +1466,12 @@ var dirOf = function (name) {
     if (!isFinite(v)) return;
     if (k === 'az' || k === 'azimuth') az = v;
     else if (k === 'el' || k === 'elev' || k === 'elevation') el = v;
-    else if (k === 'zoom' || k === 'z') zoom = v;
+    else if (k === 'zoom' || k === 'z') { zoom = v; pinned = true; }
   });
   var a = az * Math.PI / 180;
   var e = Math.max(-89, Math.min(89, el)) * Math.PI / 180;
   return { d: [Math.sin(a) * Math.cos(e), Math.sin(e), Math.cos(a) * Math.cos(e)],
-           zoom: zoom > 0 ? Math.max(0.15, Math.min(20, zoom)) : 1 };
+           zoom: zoom > 0 ? Math.max(0.15, Math.min(20, zoom)) : 1, pinned: pinned && zoom > 0 };
 };
 
 /* THE LOOK OF THE STUDIO, PER CALL. The rig was fixed for the life of the page, and a bench
@@ -1281,6 +1631,8 @@ F.glb = async function (url, name, loaderUrl) {
       });
       var ent = asset.resource.instantiateRenderEntity();
       ent.name = name || 'glb';
+      /* A plain property, never userData: GLTFExporter writes userData into the file's extras. */
+      ent.__forgeGlb = true;
       S.root.addChild(ent);
       return { ok: true, name: ent.name, engine: 'playcanvas' };
     }
@@ -1290,6 +1642,7 @@ F.glb = async function (url, name, loaderUrl) {
     var obj = gltf.scene || (gltf.scenes && gltf.scenes[0]);
     if (!obj) return { ok: false, error: 'the file held no scene' };
     obj.name = name || 'glb';
+    obj.__forgeGlb = true;
     S.root.add(obj);
     return { ok: true, name: obj.name, engine: 'three' };
   } catch (e) { return { ok: false, error: String(e && e.message || e).slice(0, 300) }; }
@@ -1673,8 +2026,9 @@ F.view = function (name, margin, hold, focus) {
     if (hold > 0) { S.framed = 'held'; return F.shot(); }
     /* SO IS A ZOOM. The two loops below exist to guarantee that nothing is ever cropped by
        accident, and they would quietly undo a crop that was asked for on purpose. Someone who
-       wrote zoom=2.2 wants the frame filled and the edges cut. */
-    if (aim.zoom > 1.001) { S.framed = 'zoom'; return F.shot(); }
+       wrote zoom=2.2 wants the frame filled and the edges cut - and someone who wrote zoom=0.95
+       wants THAT camera: a solved view has to render as the camera that was solved. */
+    if (aim.zoom > 1.001 || aim.pinned) { S.framed = 'zoom'; return F.shot(); }
     for (var pass = 0; pass < 5; pass++) {
       F.shot();                            /* the projection needs current matrices */
       var w = worstNdc();
@@ -2529,6 +2883,764 @@ F.lock = function (name, margin, center, radius, groundY) {
   return F.shot();
 };
 
+/* ------------------------------------------------------------------ anchors
+   THE CAMERA, SOLVED FROM POINTS THE PICTURE SHOWS. A silhouette has no front and no back, so the
+   goblin A/B's forge builder got its top five angles within 0.012 of each other and could not
+   choose the side; the Blender builder solved its camera from three points instead (helmet apex,
+   nose, buckle) and then moved ear tips, fists and the sword tip onto the picture's own pixels.
+   The page's half of that is here: where each named point IS, in world space, and where the
+   current camera puts a world point. The least squares runs in the backend (live.py), against
+   exactly the camera F.view places for an `az=..,el=..,zoom=..` spec. */
+var r6 = function (n) { return Math.round(n * 1e6) / 1e6; };
+
+/* Every vertex of these parts, in world space, as one flat [x, y, z, ...] list. */
+var worldVerts = function (list) {
+  var out = [];
+  try {
+    if (S.kind === 'three') {
+      S.root.updateMatrixWorld(true);
+      list.forEach(function (o) {
+        var g = o.geometry, pa = g && g.attributes && g.attributes.position;
+        if (!pa) return;
+        var e = o.matrixWorld.elements;
+        for (var i = 0; i < pa.count; i++) {
+          var x = pa.getX(i), y = pa.getY(i), z = pa.getZ(i);
+          out.push(e[0] * x + e[4] * y + e[8] * z + e[12], e[1] * x + e[5] * y + e[9] * z + e[13],
+                   e[2] * x + e[6] * y + e[10] * z + e[14]);
+        }
+      });
+    } else {
+      var walk = function (en) {
+        var mis = (en.render && en.render.meshInstances) || (en.model && en.model.meshInstances) || [];
+        for (var i = 0; i < mis.length; i++) {
+          var p = [];
+          try { mis[i].mesh.getPositions(p); } catch (e1) { continue; }
+          var d = mis[i].node.getWorldTransform().data;
+          for (var k = 0; k + 2 < p.length; k += 3) {
+            var x = p[k], y = p[k + 1], z = p[k + 2];
+            out.push(d[0] * x + d[4] * y + d[8] * z + d[12], d[1] * x + d[5] * y + d[9] * z + d[13],
+                     d[2] * x + d[6] * y + d[10] * z + d[14]);
+          }
+        }
+        var kids = en.children || [];
+        for (var j = 0; j < kids.length; j++) walk(kids[j]);
+      };
+      list.forEach(walk);
+    }
+  } catch (e) { /* a part we could not read has no anchor, and says so */ }
+  return out;
+};
+
+/* `where` is the subject's own direction, glTF's: top +Y, front +Z, LEFT +X (its own left), so
+   `right` is -X. An extreme is the mean of every vertex within 1% of the part's extent of it -
+   the apex of a pointed helmet, the middle of a flat top - never one stray vertex. */
+var ANCHOR_AXES = { top: [1, 1], bottom: [1, -1], left: [0, 1], right: [0, -1], front: [2, 1],
+                    back: [2, -1], '+x': [0, 1], '-x': [0, -1], '+y': [1, 1], '-y': [1, -1],
+                    '+z': [2, 1], '-z': [2, -1] };
+var anchorOf = function (part, where) {
+  var list = pickPart(part);
+  if (!list.length) return { found: false, error: 'no part named ' + part };
+  var v = worldVerts(list);
+  if (v.length < 3) return { found: false, error: part + ' has no vertices to anchor on' };
+  var lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (var i = 0; i < v.length; i += 3) {
+    for (var k = 0; k < 3; k++) {
+      if (v[i + k] < lo[k]) lo[k] = v[i + k];
+      if (v[i + k] > hi[k]) hi[k] = v[i + k];
+    }
+  }
+  var w = String(where || 'centre').toLowerCase().trim(), ax = ANCHOR_AXES[w], at;
+  if (!ax) {
+    at = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2];
+    w = 'centre';
+  } else {
+    var a = ax[0], sg = ax[1], ext = sg > 0 ? hi[a] : lo[a];
+    var tol = Math.max(1e-7, (hi[a] - lo[a]) * 0.01), sum = [0, 0, 0], n = 0;
+    for (var j = 0; j < v.length; j += 3) {
+      if (sg > 0 ? v[j + a] >= ext - tol : v[j + a] <= ext + tol) {
+        sum[0] += v[j]; sum[1] += v[j + 1]; sum[2] += v[j + 2]; n++;
+      }
+    }
+    at = [sum[0] / n, sum[1] / n, sum[2] / n];
+  }
+  var names = [];
+  list.forEach(function (o) {
+    var nm = String(o.name || '');
+    if (names.indexOf(nm) < 0 && names.length < 4) names.push(nm);
+  });
+  return { found: true, at: at, where: w, meshes: list.length, names: names,
+           nodes: pickNodes(part).length, lo: lo, hi: hi };
+};
+
+/* Each anchor resolved to a world point, and the frame the solve needs: the subject's bounds (the
+   camera is placed from them), the field of view and the projection. */
+F.anchorFacts = function (list) {
+  if (!S || S.flat) return { ok: false, error: 'nothing is on the bench' };
+  try { if (S.kind === 'three') S.root.updateMatrixWorld(true); } catch (e) {}
+  var b = bounds();
+  if (!b) return { ok: false, error: 'the bench is empty' };
+  var rows = [];
+  (list || []).forEach(function (a, i) {
+    var at = a && a.at;
+    if (Array.isArray(at) && at.length === 3) {
+      rows.push({ i: i, found: true, at: [+at[0], +at[1], +at[2]], where: 'point' });
+      return;
+    }
+    if (at && typeof at === 'object' && at.part) {
+      var got = anchorOf(String(at.part), at.where);
+      got.i = i;
+      got.part = String(at.part);
+      got.asked = String(at.where || 'centre');
+      rows.push(got);
+      return;
+    }
+    rows.push({ i: i, found: false, error: 'at is [x, y, z] or {part, where}' });
+  });
+  /* The midline and the height, so a snap can keep a centred part centred: x = 0, the builder's
+     own origin, whenever the asset straddles it; otherwise the middle of its box. */
+  var lx = b.c[0] - b.size[0] / 2, hx = b.c[0] + b.size[0] / 2;
+  return { ok: true, c: b.c, radius: b.radius, fov: 38, ortho: !!S.ortho,
+           canvas: [S.canvas.width, S.canvas.height], engine: S.kind, rows: rows,
+           mid: (lx < 0 && hx > 0) ? 0 : b.c[0], height: b.size[1] };
+};
+
+/* Where the camera that is set NOW puts these world points, in canvas pixels. */
+F.project = function (pts) {
+  if (!S || !S.canvas) return null;
+  var out = [];
+  (pts || []).forEach(function (p) {
+    var q = Array.isArray(p) && p.length === 3 ? toPx(+p[0], +p[1], +p[2]) : null;
+    out.push(q ? [r6(q[0]), r6(q[1])] : null);
+  });
+  return { canvas: [S.canvas.width, S.canvas.height], px: out, view: S.view || '' };
+};
+
+/* THE EDIT THAT MAKES A WORLD MOVE. `edits` move a node in its PARENT's space, so a part inside a
+   scaled or turned group - the forge goblin's head sits in a head space scaled 1.3x - moves by
+   something else. The solve's world move is carried into that frame here. */
+F.snapEdit = function (part, move) {
+  var hit = pickNodes(part);
+  var m = [+(move && move[0]) || 0, +(move && move[1]) || 0, +(move && move[2]) || 0];
+  if (!hit.length) return { target: String(part || ''), found: 0 };
+  var o = hit[0], loc = m.slice();
+  try {
+    if (S.kind === 'three') {
+      if (o.parent) {
+        o.parent.updateMatrixWorld(true);
+        var M3 = new S.T.Matrix3().setFromMatrix4(o.parent.matrixWorld).invert();
+        var v = new S.T.Vector3(m[0], m[1], m[2]).applyMatrix3(M3);
+        loc = [v.x, v.y, v.z];
+      }
+    } else if (o.parent && o.parent.getWorldTransform) {
+      var inv = o.parent.getWorldTransform().clone().invert();
+      var v2 = new S.pc.Vec3(m[0], m[1], m[2]);
+      inv.transformVector(v2, v2);
+      loc = [v2.x, v2.y, v2.z];
+    }
+  } catch (e) { /* the world move is still the answer */ }
+  return { target: String(part), found: hit.length, names: nodeNames(hit),
+           move: [r6(loc[0]), r6(loc[1]), r6(loc[2])] };
+};
+
+/* -------------------------------------------------------------------- holes
+   AN OPEN EDGE IS NOT A HOLE UNTIL SOMEBODY CAN SEE IT. `ops.check` counts every open edge, so a
+   surface that deliberately ends INSIDE another part - 267 open edges inside the forge goblin's
+   helmet - reads exactly like a real gap, and the blind graders saw a real one at the same
+   goblin's sword wrist. So each open boundary loop gets two questions, answered by ray parity
+   (three axis rays, a majority of odd crossings = inside) against the asset's OTHER meshes:
+     hidden   its edge points lie inside another part: the surface ends in there
+     plugged  another part fills its middle: an arm through a sleeve, a head under a helmet
+   What is left is either the rim of an open shell - a pauldron, a cape, a leaf, whose opening is
+   a large share of its own area - or a HOLE somebody can look into from outside.
+
+   Two more are not holes, both found on the goblins' own GLBs:
+     seam     the loop IS another mesh's open loop: one surface split into two named parts - both
+              builders cut leg and foot apart at the ankle, and the leg read "a 19 cm hole"
+     pinhole  narrower than 1.5% of the subject's radius (a centimetre on a 1 m figure): the pole
+              of a radial grid, a sliver where a lathe closes - never a clear fault, so never said */
+var HOLE_SHEET = 0.35;
+var HOLE_MIN = 0.015;
+var holesMemo = null;
+
+var soupOf = function () {
+  var list = [];
+  var shown = function (o) {
+    for (var p = o; p; p = p.parent) {
+      if (p.visible === false) return false;
+      if (p === S.root) break;
+    }
+    return true;
+  };
+  var ups = function (o) {
+    var names = [];
+    for (var p = o.parent; p && p !== S.root; p = p.parent) {
+      if (!p.__forgeGlb && p.name && names.length < 6) names.push(String(p.name));
+    }
+    return names;
+  };
+  try {
+    if (S.kind === 'three') {
+      S.root.updateMatrixWorld(true);
+      S.root.traverse(function (o) {
+        if (!o.isMesh || !o.geometry || !o.geometry.attributes || !o.geometry.attributes.position) return;
+        if (!shown(o)) return;
+        var pa = o.geometry.attributes.position;
+        list.push({ o: o, name: nameOf(o) || '(unnamed)', count: pa.count, under: ups(o),
+                    key: o.uuid + ':' + (o.geometry.uuid || '') + ':' + (pa.version || 0) + ':' +
+                         Array.prototype.join.call(o.matrixWorld.elements, ',') });
+      });
+    } else {
+      (function walk(e) {
+        if (e.enabled === false) return;
+        var mis = (e.render && e.render.meshInstances) || (e.model && e.model.meshInstances) || [];
+        for (var i = 0; i < mis.length; i++) {
+          list.push({ mi: mis[i], name: e.name || '(unnamed)', count: 0, under: ups(e),
+                      key: (e.getGuid ? e.getGuid() : e.name) + ':' + i + ':' +
+                           Array.prototype.join.call(mis[i].node.getWorldTransform().data, ',') });
+        }
+        var kids = e.children || [];
+        for (var j = 0; j < kids.length; j++) walk(kids[j]);
+      })(S.root);
+    }
+  } catch (e) {}
+  return list;
+};
+
+var meshOf = function (it) {
+  /* One mesh as world-space triangles, with every triangle's box for the ray cull. */
+  var pos, idx = null;
+  if (it.o) {
+    var g = it.o.geometry, pa = g.attributes.position, e = it.o.matrixWorld.elements;
+    pos = new Float32Array(pa.count * 3);
+    for (var i = 0; i < pa.count; i++) {
+      var x = pa.getX(i), y = pa.getY(i), z = pa.getZ(i);
+      pos[3 * i] = e[0] * x + e[4] * y + e[8] * z + e[12];
+      pos[3 * i + 1] = e[1] * x + e[5] * y + e[9] * z + e[13];
+      pos[3 * i + 2] = e[2] * x + e[6] * y + e[10] * z + e[14];
+    }
+    if (g.index) idx = g.index.array;
+  } else {
+    var p = [], ix = [];
+    it.mi.mesh.getPositions(p);
+    try { it.mi.mesh.getIndices(ix); } catch (e2) { ix = []; }
+    var d = it.mi.node.getWorldTransform().data;
+    pos = new Float32Array(p.length);
+    for (var k = 0; k + 2 < p.length; k += 3) {
+      pos[k] = d[0] * p[k] + d[4] * p[k + 1] + d[8] * p[k + 2] + d[12];
+      pos[k + 1] = d[1] * p[k] + d[5] * p[k + 1] + d[9] * p[k + 2] + d[13];
+      pos[k + 2] = d[2] * p[k] + d[6] * p[k + 1] + d[10] * p[k + 2] + d[14];
+    }
+    if (ix.length) idx = ix;
+  }
+  var tris = idx ? Math.floor(idx.length / 3) : Math.floor(pos.length / 9);
+  var tb = new Float32Array(tris * 6), area = 0;
+  var lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (var t = 0; t < tris; t++) {
+    var a = 3 * (idx ? idx[3 * t] : 3 * t), b = 3 * (idx ? idx[3 * t + 1] : 3 * t + 1),
+        c = 3 * (idx ? idx[3 * t + 2] : 3 * t + 2);
+    for (var q = 0; q < 3; q++) {
+      var mn = Math.min(pos[a + q], pos[b + q], pos[c + q]), mx = Math.max(pos[a + q], pos[b + q], pos[c + q]);
+      tb[6 * t + q] = mn; tb[6 * t + 3 + q] = mx;
+      if (mn < lo[q]) lo[q] = mn;
+      if (mx > hi[q]) hi[q] = mx;
+    }
+    var ux = pos[b] - pos[a], uy = pos[b + 1] - pos[a + 1], uz = pos[b + 2] - pos[a + 2];
+    var vx = pos[c] - pos[a], vy = pos[c + 1] - pos[a + 1], vz = pos[c + 2] - pos[a + 2];
+    var cx = uy * vz - uz * vy, cy = uz * vx - ux * vz, cz = ux * vy - uy * vx;
+    area += Math.sqrt(cx * cx + cy * cy + cz * cz) / 2;
+  }
+  return { name: it.name, pos: pos, idx: idx, tris: tris, tb: tb, lo: lo, hi: hi, area: area };
+};
+
+/* The open boundary loops of one mesh, welded by position: a UV seam or a hard edge splits
+   vertices, and without the weld every seam would read as two open edges. */
+var loopsOf = function (M) {
+  var pos = M.pos, nv = pos.length / 3;
+  var dg = Math.sqrt(Math.pow(M.hi[0] - M.lo[0], 2) + Math.pow(M.hi[1] - M.lo[1], 2) +
+                     Math.pow(M.hi[2] - M.lo[2], 2)) || 1;
+  var qd = dg * 1e-5, ids = new Int32Array(nv), map = new Map(), rep = [];
+  for (var v = 0; v < nv; v++) {
+    var key = Math.round(pos[3 * v] / qd) + '_' + Math.round(pos[3 * v + 1] / qd) + '_' +
+              Math.round(pos[3 * v + 2] / qd);
+    var id = map.get(key);
+    if (id === undefined) { id = rep.length; map.set(key, id); rep.push(v); }
+    ids[v] = id;
+  }
+  var nw = rep.length, cnt = new Map();
+  var ek = function (a, b) { return a < b ? a * nw + b : b * nw + a; };
+  /* The connected pieces of the mesh, and each one's area: a loop is the rim of an open shell or
+     a hole in a surface by the piece it belongs to - six foliage flaps in one mesh are six shells,
+     not one surface with six holes (the cartoon pine read "20 holes" before this). */
+  var par = new Int32Array(nw);
+  for (var i0 = 0; i0 < nw; i0++) par[i0] = i0;
+  var fnd = function (x) { while (par[x] !== x) { par[x] = par[par[x]]; x = par[x]; } return x; };
+  var tri3 = [];
+  for (var t = 0; t < M.tris; t++) {
+    var a = ids[M.idx ? M.idx[3 * t] : 3 * t], b = ids[M.idx ? M.idx[3 * t + 1] : 3 * t + 1],
+        c = ids[M.idx ? M.idx[3 * t + 2] : 3 * t + 2];
+    if (a === b || b === c || a === c) continue;
+    var k1 = ek(a, b), k2 = ek(b, c), k3 = ek(c, a);
+    cnt.set(k1, (cnt.get(k1) || 0) + 1);
+    cnt.set(k2, (cnt.get(k2) || 0) + 1);
+    cnt.set(k3, (cnt.get(k3) || 0) + 1);
+    var ra = fnd(a), rb = fnd(b), rc = fnd(c);
+    if (ra !== rb) par[ra] = rb;
+    rc = fnd(c); rb = fnd(b);
+    if (rc !== rb) par[rc] = rb;
+    tri3.push(a, b, c);
+  }
+  var areaBy = new Float64Array(nw);
+  for (var q = 0; q < tri3.length; q += 3) {
+    var pa3 = 3 * rep[tri3[q]], pb3 = 3 * rep[tri3[q + 1]], pc3 = 3 * rep[tri3[q + 2]];
+    var ux = pos[pb3] - pos[pa3], uy = pos[pb3 + 1] - pos[pa3 + 1], uz = pos[pb3 + 2] - pos[pa3 + 2];
+    var vx = pos[pc3] - pos[pa3], vy = pos[pc3 + 1] - pos[pa3 + 1], vz = pos[pc3 + 2] - pos[pa3 + 2];
+    var cx = uy * vz - uz * vy, cy = uz * vx - ux * vz, cz = ux * vy - uy * vx;
+    areaBy[fnd(tri3[q])] += Math.sqrt(cx * cx + cy * cy + cz * cz) / 2;
+  }
+  var adj = new Map(), open = 0;
+  var link = function (a, b) { var l = adj.get(a); if (!l) { l = []; adj.set(a, l); } l.push(b); };
+  cnt.forEach(function (n, k) {
+    if (n !== 1) return;
+    open++;
+    var a = Math.floor(k / nw), b = k - a * nw;
+    link(a, b); link(b, a);
+  });
+  var used = new Set(), loops = [], areas = [];
+  adj.forEach(function (nb, s) {
+    for (var i = 0; i < nb.length; i++) {
+      var k0 = ek(s, nb[i]);
+      if (used.has(k0)) continue;
+      used.add(k0);
+      var ring = [s], cur = nb[i], guard = 0;
+      while (cur !== s && guard++ < 500000) {
+        ring.push(cur);
+        var nn = adj.get(cur) || [], nxt = -1;
+        for (var j = 0; j < nn.length; j++) {
+          var k2b = ek(cur, nn[j]);
+          if (!used.has(k2b)) { used.add(k2b); nxt = nn[j]; break; }
+        }
+        if (nxt < 0) break;
+        cur = nxt;
+      }
+      if (ring.length >= 3) {
+        loops.push(ring.map(function (w) { var p = rep[w]; return [pos[3 * p], pos[3 * p + 1], pos[3 * p + 2]]; }));
+        areas.push(areaBy[fnd(ring[0])]);
+      }
+    }
+  });
+  return { open: open, loops: loops, areas: areas };
+};
+
+/* Crossings of the ray from p along +axis with one mesh's triangles. */
+var crossings = function (M, p, a) {
+  var b = (a + 1) % 3, c = (a + 2) % 3, pos = M.pos, tb = M.tb, n = 0;
+  var pa = p[a], pb = p[b], pc = p[c];
+  for (var t = 0; t < M.tris; t++) {
+    var o6 = 6 * t;
+    if (tb[o6 + 3 + a] < pa || tb[o6 + b] > pb || tb[o6 + 3 + b] < pb ||
+        tb[o6 + c] > pc || tb[o6 + 3 + c] < pc) continue;
+    var i0 = 3 * (M.idx ? M.idx[3 * t] : 3 * t), i1 = 3 * (M.idx ? M.idx[3 * t + 1] : 3 * t + 1),
+        i2 = 3 * (M.idx ? M.idx[3 * t + 2] : 3 * t + 2);
+    var x0 = pos[i0 + b] - pb, y0 = pos[i0 + c] - pc, x1 = pos[i1 + b] - pb, y1 = pos[i1 + c] - pc,
+        x2 = pos[i2 + b] - pb, y2 = pos[i2 + c] - pc;
+    var w0 = x1 * y2 - x2 * y1, w1 = x2 * y0 - x0 * y2, w2 = x0 * y1 - x1 * y0;
+    if (!((w0 > 0 && w1 > 0 && w2 > 0) || (w0 < 0 && w1 < 0 && w2 < 0))) continue;
+    var h = (w0 * pos[i0 + a] + w1 * pos[i1 + a] + w2 * pos[i2 + a]) / (w0 + w1 + w2);
+    if (h > pa) n++;
+  }
+  return n;
+};
+
+var insideOf = function (M, p, jit) {
+  var q = [p[0] + jit[0], p[1] + jit[1], p[2] + jit[2]];
+  for (var k = 0; k < 3; k++) if (q[k] < M.lo[k] || q[k] > M.hi[k]) return false;
+  var odd = 0;
+  for (var ax = 0; ax < 3; ax++) {
+    if (crossings(M, q, ax) % 2 === 1) odd++;
+    if (odd >= 2) return true;
+    if (ax === 1 && odd === 0) return false;
+  }
+  return odd >= 2;
+};
+
+/* The asset as world-space triangles, built once per state of the scene and shared by holes and
+   gaps: the signature is every mesh's id, geometry version and world matrix, so an edit that
+   moves a part is a new soup and a second look at the same bench is free. */
+var soupMemo = null;
+var soupNow = function () {
+  var list = soupOf();
+  var sig = list.map(function (it) { return it.key; }).join('|');
+  if (soupMemo && soupMemo.sig === sig) return soupMemo;
+  var soup = [], total = 0;
+  list.forEach(function (it) {
+    if (total > 600000) return;
+    try {
+      var M = meshOf(it);
+      M.under = it.under || [];
+      total += M.tris;
+      if (M.tris) soup.push(M);
+    } catch (e) {}
+  });
+  soupMemo = { sig: sig, soup: soup };
+  return soupMemo;
+};
+
+F.holes = function (budgetMs) {
+  var res = { rows: [], partial: false, meshes: 0, ms: 0 };
+  if (!S || S.flat) return res;
+  var t0 = performance.now(), budget = +budgetMs > 0 ? +budgetMs : 900;
+  var sn = soupNow(), sig = sn.sig, soup = sn.soup;
+  if (holesMemo && holesMemo.sig === sig) return holesMemo.res;
+  res.meshes = soup.length;
+  var b = bounds();
+  var R = b ? b.radius : 1;
+  var jd = R * 1e-6, jit = [0.37 * jd, 0.61 * jd, 0.83 * jd];
+  var insideOther = function (M, p) {
+    for (var i = 0; i < soup.length; i++) {
+      if (soup[i] !== M && insideOf(soup[i], p, jit)) return true;
+    }
+    return false;
+  };
+  var every = function (ring, k) {
+    var n = ring.length, m = Math.min(k, n), out = [];
+    for (var i = 0; i < m; i++) out.push(ring[Math.floor(i * n / m)]);
+    return out;
+  };
+  /* Every mesh's open loops first, and every open-edge point in one hash, so a loop can ask
+     whether another mesh's open edge runs along it - a surface cut in two, not a hole. */
+  var loopsAll = soup.map(function (M) {
+    try { return loopsOf(M); } catch (e) { return { open: 0, loops: [] }; }
+  });
+  var tol = Math.max(1e-7, R * 1e-4), grid = new Map();
+  var cellOf = function (x, y, z) {
+    return Math.floor(x / tol) + ',' + Math.floor(y / tol) + ',' + Math.floor(z / tol);
+  };
+  loopsAll.forEach(function (L, mi) {
+    L.loops.forEach(function (ring) {
+      ring.forEach(function (p) {
+        var k = cellOf(p[0], p[1], p[2]), l = grid.get(k);
+        if (!l) { l = []; grid.set(k, l); }
+        l.push([mi, p[0], p[1], p[2]]);
+      });
+    });
+  });
+  var onOtherEdge = function (mi, p) {
+    var cx = Math.floor(p[0] / tol), cy = Math.floor(p[1] / tol), cz = Math.floor(p[2] / tol);
+    for (var dx = -1; dx <= 1; dx++) for (var dy = -1; dy <= 1; dy++) for (var dz = -1; dz <= 1; dz++) {
+      var l = grid.get((cx + dx) + ',' + (cy + dy) + ',' + (cz + dz));
+      if (!l) continue;
+      for (var i = 0; i < l.length; i++) {
+        if (l[i][0] === mi) continue;
+        var ex = l[i][1] - p[0], ey = l[i][2] - p[1], ez = l[i][3] - p[2];
+        if (ex * ex + ey * ey + ez * ez <= tol * tol) return true;
+      }
+    }
+    return false;
+  };
+  for (var mi = 0; mi < soup.length; mi++) {
+    var M = soup[mi];
+    var L = loopsAll[mi];
+    if (!L.open) continue;
+    var row = { part: M.name, open_edges: L.open, loops: L.loops.length, seam: 0, pinhole: 0,
+                ground: 0, hidden: 0, plugged: 0, shell: 0, visible: 0, holes: [] };
+    for (var li = 0; li < L.loops.length; li++) {
+      if (performance.now() - t0 > budget) { res.partial = true; break; }
+      var ring = L.loops[li];
+      var c = [0, 0, 0];
+      ring.forEach(function (p) { c[0] += p[0]; c[1] += p[1]; c[2] += p[2]; });
+      c = [c[0] / ring.length, c[1] / ring.length, c[2] / ring.length];
+      var sam = every(ring, 48), across = 0;
+      for (var i = 0; i < sam.length; i++) {
+        for (var j = i + 1; j < sam.length; j++) {
+          var dx = sam[i][0] - sam[j][0], dy = sam[i][1] - sam[j][1], dz = sam[i][2] - sam[j][2];
+          across = Math.max(across, Math.sqrt(dx * dx + dy * dy + dz * dz));
+        }
+      }
+      var va = [0, 0, 0];
+      for (var r = 0; r < ring.length; r++) {
+        var p0 = ring[r], p1 = ring[(r + 1) % ring.length];
+        var ax0 = p0[0] - c[0], ay0 = p0[1] - c[1], az0 = p0[2] - c[2];
+        var ax1 = p1[0] - c[0], ay1 = p1[1] - c[1], az1 = p1[2] - c[2];
+        va[0] += ay0 * az1 - az0 * ay1; va[1] += az0 * ax1 - ax0 * az1; va[2] += ax0 * ay1 - ay0 * ax1;
+      }
+      var cap = Math.sqrt(va[0] * va[0] + va[1] * va[1] + va[2] * va[2]) / 2;
+      /* `var` does not reset per iteration: every flag is set here, every time. */
+      var rim = every(ring, 12), inRim = 0, onEdge = 0, state = '';
+      for (var ri = 0; ri < rim.length; ri++) if (onOtherEdge(mi, rim[ri])) onEdge++;
+      /* Flat and at the floor: it faces the ground, and nobody sees under a thing that stands. */
+      var vn = Math.sqrt(va[0] * va[0] + va[1] * va[1] + va[2] * va[2]) || 1;
+      var atFloor = b && Math.abs(va[1] / vn) > 0.8 && c[1] - (b.c[1] - b.size[1] / 2) < b.size[1] * 0.02;
+      if (across < R * HOLE_MIN) {
+        state = 'pinhole';
+      } else if (onEdge >= Math.ceil(rim.length * 0.75)) {
+        state = 'seam';
+      } else if (atFloor) {
+        state = 'ground';
+      } else {
+        for (var rj = 0; rj < rim.length; rj++) if (insideOther(M, rim[rj])) inRim++;
+        /* Half is enough: an open shell round it defeats parity for some of the points (the
+           cartoon pine's core, buried in six open cones, read 6 of 10). A real hole reads 0. */
+        if (inRim >= Math.ceil(rim.length * 0.5)) {
+          state = 'hidden';
+        } else {
+          var capPts = [c], quarter = every(ring, 4), inCap = 0;
+          for (var qi = 0; qi < quarter.length; qi++) {
+            var qp = quarter[qi];
+            capPts.push([(c[0] + qp[0]) / 2, (c[1] + qp[1]) / 2, (c[2] + qp[2]) / 2]);
+          }
+          for (var ci = 0; ci < capPts.length; ci++) if (insideOther(M, capPts[ci])) inCap++;
+          var piece = (L.areas && L.areas[li]) || M.area;
+          if (inCap >= 3) state = 'plugged';
+          else if (piece > 0 && cap / piece >= HOLE_SHEET) state = 'shell';
+          else state = 'hole';
+        }
+      }
+      if (state === 'hole') {
+        row.visible++;
+        if (row.holes.length < 4) {
+          row.holes.push({ across: Math.round(across * 10000) / 10000,
+                           at: [r3(c[0]), r3(c[1]), r3(c[2])],
+                           share: Math.round(cap / Math.max(1e-12, (L.areas && L.areas[li]) || M.area) * 1000) / 1000,
+                           rim_inside: inRim + '/' + rim.length });
+        }
+      } else row[state]++;
+    }
+    res.rows.push(row);
+    if (res.partial) break;
+  }
+  res.ms = Math.round(performance.now() - t0);
+  holesMemo = { sig: sig, res: res };
+  return res;
+};
+
+/* --------------------------------------------------------------------- gaps
+   A PART THAT FLOATS. Blind graders looked at the forge goblin from BEHIND and saw "pauldron
+   shells floating with gaps" that nobody had seen from the picture's angle. So: every part joined
+   to every part its surface comes within 1% of the figure's height of (sampled vertices against
+   the other's triangles, both ways), and whatever is not joined to the largest piece is floating.
+   A held sword is joined through the hand that holds its grip; one the hand misses is not - which
+   is the fault. A piece hidden inside another part is left out. */
+var gapsMemo = null;
+/* Squared distance from a point to one triangle of M (Ericson, Real-Time Collision Detection 5.1.5). */
+var triD2 = function (px, py, pz, M, t) {
+  var P = M.pos;
+  var ia = 3 * (M.idx ? M.idx[3 * t] : 3 * t), ib = 3 * (M.idx ? M.idx[3 * t + 1] : 3 * t + 1),
+      ic = 3 * (M.idx ? M.idx[3 * t + 2] : 3 * t + 2);
+  var ax = P[ia], ay = P[ia + 1], az = P[ia + 2];
+  var abx = P[ib] - ax, aby = P[ib + 1] - ay, abz = P[ib + 2] - az;
+  var acx = P[ic] - ax, acy = P[ic + 1] - ay, acz = P[ic + 2] - az;
+  var apx = px - ax, apy = py - ay, apz = pz - az;
+  var d1 = abx * apx + aby * apy + abz * apz, d2 = acx * apx + acy * apy + acz * apz;
+  var qx, qy, qz;
+  if (d1 <= 0 && d2 <= 0) { qx = ax; qy = ay; qz = az; }
+  else {
+    var bpx = px - P[ib], bpy = py - P[ib + 1], bpz = pz - P[ib + 2];
+    var d3 = abx * bpx + aby * bpy + abz * bpz, d4 = acx * bpx + acy * bpy + acz * bpz;
+    var cpx = px - P[ic], cpy = py - P[ic + 1], cpz = pz - P[ic + 2];
+    var d5 = abx * cpx + aby * cpy + abz * cpz, d6 = acx * cpx + acy * cpy + acz * cpz;
+    var vc = d1 * d4 - d3 * d2, vb = d5 * d2 - d1 * d6, va = d3 * d6 - d5 * d4;
+    if (d3 >= 0 && d4 <= d3) { qx = P[ib]; qy = P[ib + 1]; qz = P[ib + 2]; }
+    else if (vc <= 0 && d1 >= 0 && d3 <= 0) {
+      var v = d1 / (d1 - d3); qx = ax + v * abx; qy = ay + v * aby; qz = az + v * abz;
+    } else if (d6 >= 0 && d5 <= d6) { qx = P[ic]; qy = P[ic + 1]; qz = P[ic + 2]; }
+    else if (vb <= 0 && d2 >= 0 && d6 <= 0) {
+      var w = d2 / (d2 - d6); qx = ax + w * acx; qy = ay + w * acy; qz = az + w * acz;
+    } else if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) {
+      var u = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+      qx = P[ib] + u * (P[ic] - P[ib]); qy = P[ib + 1] + u * (P[ic + 1] - P[ib + 1]);
+      qz = P[ib + 2] + u * (P[ic + 2] - P[ib + 2]);
+    } else {
+      var dn = 1 / (va + vb + vc), vv = vb * dn, ww = vc * dn;
+      qx = ax + abx * vv + acx * ww; qy = ay + aby * vv + acy * ww; qz = az + abz * vv + acz * ww;
+    }
+  }
+  var dx = px - qx, dy = py - qy, dz = pz - qz;
+  return dx * dx + dy * dy + dz * dz;
+};
+/* Points ON a part's surface to test with: its vertices and its triangles' centres, at most `k`
+   of each. Centres matter for low-poly parts: a grip run through a box fist crosses the fist's
+   faces with no vertex of either anywhere near the other. */
+var samplesOf = function (M, k) {
+  M.samp = M.samp || {};
+  if (M.samp[k]) return M.samp[k];
+  var out = [], P = M.pos, nv = P.length / 3;
+  var sv = Math.max(1, Math.floor(nv / k)), st = Math.max(1, Math.floor(M.tris / k));
+  for (var v = 0; v < nv; v += sv) out.push(P[3 * v], P[3 * v + 1], P[3 * v + 2]);
+  for (var t = 0; t < M.tris; t += st) {
+    var ia = 3 * (M.idx ? M.idx[3 * t] : 3 * t), ib = 3 * (M.idx ? M.idx[3 * t + 1] : 3 * t + 1),
+        ic = 3 * (M.idx ? M.idx[3 * t + 2] : 3 * t + 2);
+    out.push((P[ia] + P[ib] + P[ic]) / 3, (P[ia + 1] + P[ib + 1] + P[ic + 1]) / 3,
+             (P[ia + 2] + P[ib + 2] + P[ic + 2]) / 3);
+  }
+  M.samp[k] = out;
+  return out;
+};
+/* The nearest approach of two parts' surfaces, no further than `cap` (sampled points of each
+   against the other's triangles, both ways). Stops as soon as it is within `touch`. */
+var partGap = function (A, B, cap, touch) {
+  var best = cap;
+  var side = function (P, Q) {
+    var sp = samplesOf(P, 500);
+    for (var v = 0; v + 2 < sp.length; v += 3) {
+      var px = sp[v], py = sp[v + 1], pz = sp[v + 2];
+      var bx = Math.max(0, Q.lo[0] - px, px - Q.hi[0]), by = Math.max(0, Q.lo[1] - py, py - Q.hi[1]),
+          bz = Math.max(0, Q.lo[2] - pz, pz - Q.hi[2]);
+      if (bx * bx + by * by + bz * bz >= best * best) continue;
+      for (var t = 0; t < Q.tris; t++) {
+        var o6 = 6 * t, tb = Q.tb;
+        var ex = Math.max(0, tb[o6] - px, px - tb[o6 + 3]), ey = Math.max(0, tb[o6 + 1] - py, py - tb[o6 + 4]),
+            ez = Math.max(0, tb[o6 + 2] - pz, pz - tb[o6 + 5]);
+        if (ex * ex + ey * ey + ez * ez >= best * best) continue;
+        var d2 = triD2(px, py, pz, Q, t);
+        if (d2 < best * best) {
+          best = Math.sqrt(d2);
+          if (best <= touch) return true;
+        }
+      }
+    }
+    return false;
+  };
+  if (side(A, B)) return best;
+  side(B, A);
+  return best;
+};
+var boxGap = function (A, B) {
+  var s = 0;
+  for (var k = 0; k < 3; k++) {
+    var d = Math.max(0, A.lo[k] - B.hi[k], B.lo[k] - A.hi[k]);
+    s += d * d;
+  }
+  return Math.sqrt(s);
+};
+/* Triangles of M by cell, built once per mesh and cell size, so "is any triangle within `touch`
+   of this point" looks at a handful of triangles and not all of them. */
+var gridOf = function (M, cell) {
+  if (M.grid && M.gridCell === cell) return M.grid;
+  var map = new Map(), big = [], tb = M.tb;
+  for (var t = 0; t < M.tris; t++) {
+    var o6 = 6 * t;
+    var x0 = Math.floor(tb[o6] / cell), x1 = Math.floor(tb[o6 + 3] / cell);
+    var y0 = Math.floor(tb[o6 + 1] / cell), y1 = Math.floor(tb[o6 + 4] / cell);
+    var z0 = Math.floor(tb[o6 + 2] / cell), z1 = Math.floor(tb[o6 + 5] / cell);
+    if ((x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > 64) { big.push(t); continue; }
+    for (var x = x0; x <= x1; x++) for (var y = y0; y <= y1; y++) for (var z = z0; z <= z1; z++) {
+      var k = x + ',' + y + ',' + z, l = map.get(k);
+      if (!l) { l = []; map.set(k, l); }
+      l.push(t);
+    }
+  }
+  M.grid = { map: map, big: big };
+  M.gridCell = cell;
+  return M.grid;
+};
+/* Does any part of A's surface come within `touch` of B's, or B's of A's - or pass inside it?
+   `jit` is the ray parity's jitter, from the subject's own size. */
+var touches = function (A, B, touch, jit) {
+  var t2 = touch * touch;
+  var near = function (px, py, pz, Q, t) {
+    var o6 = 6 * t, tb = Q.tb;
+    var ex = Math.max(0, tb[o6] - px, px - tb[o6 + 3]), ey = Math.max(0, tb[o6 + 1] - py, py - tb[o6 + 4]),
+        ez = Math.max(0, tb[o6 + 2] - pz, pz - tb[o6 + 5]);
+    return ex * ex + ey * ey + ez * ez <= t2 && triD2(px, py, pz, Q, t) <= t2;
+  };
+  var side = function (P, Q) {
+    var dg = Math.sqrt(Math.pow(Q.hi[0] - Q.lo[0], 2) + Math.pow(Q.hi[1] - Q.lo[1], 2) +
+                       Math.pow(Q.hi[2] - Q.lo[2], 2));
+    var cell = Math.max(touch, dg / 40), G = gridOf(Q, cell);
+    var sp = samplesOf(P, 3000);
+    for (var v = 0; v + 2 < sp.length; v += 3) {
+      var px = sp[v], py = sp[v + 1], pz = sp[v + 2];
+      if (px < Q.lo[0] - touch || px > Q.hi[0] + touch || py < Q.lo[1] - touch ||
+          py > Q.hi[1] + touch || pz < Q.lo[2] - touch || pz > Q.hi[2] + touch) continue;
+      var x0 = Math.floor((px - touch) / cell), x1 = Math.floor((px + touch) / cell);
+      var y0 = Math.floor((py - touch) / cell), y1 = Math.floor((py + touch) / cell);
+      var z0 = Math.floor((pz - touch) / cell), z1 = Math.floor((pz + touch) / cell);
+      for (var x = x0; x <= x1; x++) for (var y = y0; y <= y1; y++) for (var z = z0; z <= z1; z++) {
+        var l = G.map.get(x + ',' + y + ',' + z);
+        if (!l) continue;
+        for (var i = 0; i < l.length; i++) if (near(px, py, pz, Q, l[i])) return true;
+      }
+      for (var j = 0; j < G.big.length; j++) if (near(px, py, pz, Q, G.big[j])) return true;
+    }
+    return false;
+  };
+  if (side(A, B) || side(B, A)) return true;
+  /* THROUGH IT, not near it: a neck tube pushed into a torso crosses the torso's face where
+     neither has a vertex, so no vertex is near the other surface - but some are INSIDE it. */
+  if (boxGap(A, B) > 0 || !jit) return false;
+  var inside = function (P, Q) {
+    var sp = samplesOf(P, 24);
+    for (var v = 0; v + 2 < sp.length; v += 3) {
+      if (insideOf(Q, [sp[v], sp[v + 1], sp[v + 2]], jit)) return true;
+    }
+    return false;
+  };
+  return inside(A, B) || inside(B, A);
+};
+
+F.gaps = function (budgetMs) {
+  var res = { rows: [], pieces: 0, partial: false, ms: 0 };
+  if (!S || S.flat) return res;
+  var t0 = performance.now(), budget = +budgetMs > 0 ? +budgetMs : 900;
+  var sn = soupNow(), soup = sn.soup;
+  if (gapsMemo && gapsMemo.sig === sn.sig) return gapsMemo.res;
+  var b = bounds();
+  var H = b ? b.size[1] : 1, touch = H * 0.01;
+  var jd = (b ? b.radius : 1) * 1e-6, jit = [0.37 * jd, 0.61 * jd, 0.83 * jd];
+  var n = soup.length, up = [];
+  for (var i = 0; i < n; i++) up.push(i);
+  var find = function (i) { while (up[i] !== i) { up[i] = up[up[i]]; i = up[i]; } return i; };
+  for (var a = 0; a < n && !res.partial; a++) {
+    for (var c = a + 1; c < n; c++) {
+      if (find(a) === find(c)) continue;
+      if (boxGap(soup[a], soup[c]) > touch) continue;
+      if (touches(soup[a], soup[c], touch, jit)) up[find(a)] = find(c);
+      if (performance.now() - t0 > budget) { res.partial = true; break; }
+    }
+  }
+  var groups = {};
+  for (var m = 0; m < n; m++) { var r = find(m); (groups[r] = groups[r] || []).push(m); }
+  var keys = Object.keys(groups), mainKey = null, mainArea = -1;
+  keys.forEach(function (k) {
+    var ar = groups[k].reduce(function (s, j) { return s + soup[j].area; }, 0);
+    if (ar > mainArea) { mainArea = ar; mainKey = k; }
+  });
+  res.pieces = keys.length;
+  keys.forEach(function (k) {
+    if (k === mainKey || res.rows.length >= 12) return;
+    var g = groups[k], lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    g.forEach(function (j) {
+      for (var q = 0; q < 3; q++) { lo[q] = Math.min(lo[q], soup[j].lo[q]); hi[q] = Math.max(hi[q], soup[j].hi[q]); }
+    });
+    var ctr = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2];
+    for (var s = 0; s < n; s++) {
+      if (g.indexOf(s) < 0 && insideOf(soup[s], ctr, jit)) return;     /* hidden inside a part */
+    }
+    var gap = Infinity, near = '';
+    groups[mainKey].forEach(function (j) {
+      g.forEach(function (i2) {
+        if (boxGap(soup[i2], soup[j]) >= gap) return;
+        var d = partGap(soup[i2], soup[j], Math.min(gap, H * 0.5), 0);
+        if (d < gap) { gap = d; near = soup[j].name; }
+      });
+    });
+    var names = [], under = null;
+    g.forEach(function (j) {
+      if (names.indexOf(soup[j].name) < 0 && names.length < 8) names.push(soup[j].name);
+      var u = soup[j].under || [];
+      under = under === null ? u.slice() : under.filter(function (x) { return u.indexOf(x) >= 0; });
+    });
+    var tris = g.reduce(function (s2, j) { return s2 + soup[j].tris; }, 0);
+    res.rows.push({ parts: names, group: (under && under.length) ? under[0] : '', meshes: g.length,
+                    tris: tris, gap: isFinite(gap) ? Math.round(gap * 10000) / 10000 : null,
+                    nearest: near, at: [r3(ctr[0]), r3(ctr[1]), r3(ctr[2])] });
+  });
+  res.rows.sort(function (x, y) { return (y.gap || 0) - (x.gap || 0); });
+  res.ms = Math.round(performance.now() - t0);
+  gapsMemo = { sig: sn.sig, res: res };
+  return res;
+};
+
 F.ready = function () { return { built: !!S, engine: S ? S.kind : '' }; };
 
 /* ------------------------------------------------------------ the import heal
@@ -2651,5 +3763,9 @@ IMPORT_MAP_AT_START = r"""
 # 18: solo(q, invert, exact) for compare; export without the bench wrapper; health `unlit`;
 #     stats.textures counts the asset's own textures.
 # 19: dirOf reads a preset with modifiers ("top,zoom=2.5"); dispose() frees the GL context.
-FORGE_VERSION = 20
+# 21: the goblin A/B bench. pick() falls back to groups and takes "=name"; a written zoom pins the
+#     camera; texFacts marks glTF textures; health reports tint percentiles; where() adds each
+#     part's visible pixels (px, px_box, px_at) from an id render; matches, anchorFacts, project,
+#     snapEdit, holes and symmetry.
+FORGE_VERSION = 21
 FORGE = FORGE.replace("__FORGE_VERSION__", str(FORGE_VERSION))

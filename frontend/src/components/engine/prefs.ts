@@ -85,6 +85,10 @@ export interface EnginePrefs {
    *  reference's is in the same place, and how tall and wide it is as a share of the figure.
    *  This is the swatch strip and the ratio ladder an agent used to write its own scripts for. */
   forge_colours: boolean;
+  /** The checks the goblin A/B added: a centred part (a belt, a buckle, a nose) that sits off the
+   *  midline, a hole a person can see, a gap where two parts should touch, and a part whose light
+   *  and dark are much flatter than the reference's. Read by the backend as `forge_checks`. */
+  forge_checks: boolean;
   /** A picture with every scene change: an agent's edit or place answers with before beside after,
    *  framed on the object, so it SEES the move instead of reading numbers about it. */
   scene_look: boolean;
@@ -110,6 +114,7 @@ export const ENGINE_DEFAULTS: EnginePrefs = {
   live_sidecar: true, forge_quality: "normal", forge_views: ["3q"], forge_margin: 1.06,
   forge_detail: true,
   forge_colours: true,
+  forge_checks: true,
   scene_look: true,
   live_watch_fps: 8, live_watch_quality: 70, live_watch_width: 1280,
   browser_idle_min: 10,
@@ -157,6 +162,7 @@ export function mergePrefs(raw: any): EnginePrefs {
     forge_margin: num(r.forge_margin, D.forge_margin, 1, 2.5),
     forge_detail: bool(r.forge_detail, D.forge_detail),
     forge_colours: bool(r.forge_colours, D.forge_colours),
+    forge_checks: bool(r.forge_checks, D.forge_checks),
     scene_look: bool(r.scene_look, D.scene_look),
     live_watch_fps: num(r.live_watch_fps, D.live_watch_fps, 1, 30),
     live_watch_quality: num(r.live_watch_quality, D.live_watch_quality, 30, 95),
