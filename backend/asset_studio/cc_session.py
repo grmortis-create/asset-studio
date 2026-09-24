@@ -1791,6 +1791,13 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
             args += ["--settings", str(_btw_settings_file(project_id))]
         except Exception:
             pass
+    # The Studio engine as MCP tools, beside the notes (see mcp_engine.py). One small file per
+    # project names the stdio server; the CLI starts it for this session and every subagent.
+    if project_id and _mcp_on():
+        try:
+            args += ["--mcp-config", str(_mcp_config_file(project_id, cwd))]
+        except Exception:
+            pass
     if session_id:
         args += ["--resume", session_id]
         if fork:
@@ -2743,6 +2750,10 @@ def _spawn_live(project_id: str, args: list[str], cwd: str, sig: tuple) -> "_Liv
     # --append-subagent-system-prompt is gated behind this flag in the CLI; without it the
     # subagent instruction is silently ignored.
     env = {**os.environ, "ASSET_STUDIO_CC": "1", "CLAUDE_CODE_ENABLE_APPEND_SUBAGENT_PROMPT": "1"}
+    # A forge build through the Studio's MCP tool can take minutes; the CLI's own tool timeout
+    # would cut it off first. Only when the MCP server is on, and never over the user's own value.
+    if _mcp_on() and "MCP_TOOL_TIMEOUT" not in env:
+        env["MCP_TOOL_TIMEOUT"] = "900000"
     # The phase tools (TaskCreate/TaskUpdate) ship to Haiku only by default — measured on 2.1.235,
     # an Opus 5 or Sonnet 5 session is handed no phase tool of any kind, which is why the Phases
     # panel sat empty on every workspace. This flag restores them for every model (verified: opus
@@ -3408,6 +3419,37 @@ def _btw_wrap(message: str) -> str:
 # the note into the RUNNING turn as additionalContext (btw_hook.py). Cost with no note:
 # one `cmd /c if exist` per tool call — no Python spawn.
 _BTW_DIR = DATA_DIR / "btw"
+_MCP_DIR = DATA_DIR / "mcp"
+
+
+def _mcp_on() -> bool:
+    """Settings -> Studio engine -> "Studio tools over MCP". On unless switched off."""
+    return settings.get("cc_mcp", True) is not False
+
+
+def _mcp_config_file(project_id: str, cwd: str = "") -> Path:
+    """(Re)write the --mcp-config file naming the Studio's own stdio server for one project.
+
+    The server is a plain script under this backend's Python (standard library only), told where
+    the backend is and which folder the session works in. What it lists is decided by the backend
+    at /api/mcp/catalog, with the same switches as the notes, so this file never changes shape."""
+    _MCP_DIR.mkdir(parents=True, exist_ok=True)
+    script = Path(__file__).resolve().parent / "mcp_engine.py"
+    cfg = {"mcpServers": {"studio": {
+        "type": "stdio", "command": sys.executable, "args": [str(script)],
+        "env": {"STUDIO_BASE": _base_url(), "STUDIO_CWD": str(cwd or ""), "PYTHONIOENCODING": "utf-8"},
+    }}}
+    path = _MCP_DIR / f"{project_id}.json"
+    text = json.dumps(cfg, indent=1)
+    try:
+        if path.read_text(encoding="utf-8") == text:
+            return path
+    except OSError:
+        pass
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+    return path
 
 
 def _btw_note_file(project_id: str) -> Path:

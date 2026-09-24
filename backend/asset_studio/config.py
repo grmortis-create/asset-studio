@@ -276,6 +276,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # forge endpoint refuses. ON: this is what the Studio is for.
     "cc_forge": True,
     "cc_ops": True,
+    # THE SAME ENGINE OVER MCP. Every Studio session is handed the Studio's own stdio MCP server
+    # (mcp_engine.py): the forge, the live link, scene edit and the rest as tools, gated by the
+    # same switches as the notes above. It adds nothing an agent is not already told about, and
+    # it never replaces curl — a tool is the same call. ON: typed arguments, no shell quoting of
+    # JavaScript, and a render's picture in the same answer.
+    "cc_mcp": True,
     # EDIT MODE. The editor's third mode: the vertices themselves, keyed by where the code
     # put them so a hand move survives the next parameter change. Its own note and its own
     # switch, because an agent that is only writing builder code never needs to be told.

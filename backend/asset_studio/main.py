@@ -44,6 +44,7 @@ from .routers import terminal as terminal_router
 from .routers import tools as tools_router
 from .routers import web as web_router
 from .routers import worktrees as worktrees_router
+from .routers import mcp as mcp_router
 from .routers import ws
 from .system_stats import collect
 
@@ -65,7 +66,7 @@ for r in (system.router, providers.router, jobs.router, catalog.router,
           plans_router.router, terminal_router.router,
           review_router.router, worktrees_router.router, git_router.router,
           web_router.router, live_router.router, live_stream_router.router, engine_router.router,
-          tools_router.router,
+          tools_router.router, mcp_router.router,
           ws.router):
     app.include_router(r)
 
