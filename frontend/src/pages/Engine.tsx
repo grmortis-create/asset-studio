@@ -40,6 +40,10 @@ interface BenchState {
   meshes: number;
   /** The engine that built it — "" from a backend older than the field. */
   engine: string;
+  /** When the agent last changed it, in epoch seconds (0 when the backend did not say). */
+  ts: number;
+  /** The GLB files /glb put on the bench; the code only names them in a comment. */
+  models: { name: string; path: string; v?: number }[];
 }
 
 /** PlayCanvas code, by what only PlayCanvas code calls. The fallback when a bench carries no
@@ -95,6 +99,25 @@ function modelCode(name: string, file: string, url: string): string {
   return `// ${name} — ${file}\n`
     + `const obj = await loadGLB(${JSON.stringify(url)});\n`
     + `if (!obj) throw new Error("the model loaded but held no scene");\nadd(obj);\n`;
+}
+
+/**
+ * THE GLB FILES ON THE BENCH, as code the editor runs.
+ *
+ * `/api/live/glb` leaves only `/* GLB: orc.glb *\/` in the bench's code, so the live view rebuilt
+ * an empty scene while the agent judged its own export and the person watching saw nothing. Each
+ * file is opened the way the Library opens one, in a block of its own so two of them do not both
+ * declare `obj`. `v` is the file's time: a GLB written again under the same name is fetched again.
+ */
+function benchModelCode(models: { name: string; path: string; v?: number }[]): string {
+  return models.map((m) => "{\n" + modelCode(m.name, m.path,
+    api.engineModelPath(m.path) + (m.v ? "&v=" + m.v : "")) + "}\n").join("");
+}
+
+/** A bench whose code is nothing but the comments `/glb` leaves: every part of it is a file. */
+function onlyGlbComments(code: string): boolean {
+  return !code.replace(/\/\* GLB: [^*]*\*\//g, "").replace(/\/\/ ---- and then ----/g, "")
+    .replace(/[{}\s]/g, "");
 }
 
 export default function Engine() {
@@ -488,12 +511,45 @@ export default function Engine() {
           view: b.at?.view || "",
           tris: b.stats?.triangles || 0, meshes: b.stats?.meshes || 0,
           engine: b.engine || "",
+          ts: b.ts || 0,
+          models: Array.isArray(b.models) ? b.models.filter((m) => m && m.path) : [],
         });
       })
       .catch(() => { /* the tab may have been reaped; the next poll will say so */ });
     const stop = pollWhileVisible(load, 1200);
     return () => { dead = true; stop(); };
   }, [follow, selProject]);   // eslint-disable-line react-hooks/exhaustive-deps
+
+  // SHOW THE BENCH WHILE AN AGENT WORKS. The bench is drawn only on the Edit tab, and the window
+  // opens on Runs, whose empty viewport said "Pick a generation" while an agent built an orc one
+  // tab away: the person saw nothing live. So the first live bench of this window takes an EMPTY
+  // Runs view to the 3D viewport, once. A person who picked a run, opened a file or is on another
+  // tab stays where they are; the live chip takes them there on a click. "Working" is any agent
+  // still running — one that is quiet is thinking through a long turn, not stopped — or a bench
+  // changed in the last ten minutes; an old bench with nobody at it does not pull the window over.
+  const benchShown = useRef(false);
+  useEffect(() => {
+    if (!follow || !bench?.code || benchShown.current) return;
+    const working = (state?.agents || []).length > 0;
+    const recent = bench.ts > 0 && Date.now() / 1000 - bench.ts < 600;
+    if (!working && !recent) return;
+    if (mode !== "asset" || selected || editFile || liveProject) return;
+    benchShown.current = true;
+    setMode("edit");
+  }, [follow, bench?.sig, bench?.ts, state?.agents, mode, selected, editFile, liveProject]);  // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** The live chip: to the bench when it is not on screen, else watching on and off as before. */
+  const onLiveChip = () => {
+    if (follow && bench?.code && (mode !== "edit" || editFile || liveProject)) {
+      // An explicit click on "live" means the bench: a file or a mirrored game open in the
+      // editor would otherwise stay in front of it.
+      setEditFile(null);
+      setLiveProject("");
+      setMode("edit");
+      return;
+    }
+    setFollow((v) => !v);
+  };
 
   // WHICH GAME OWNS WHAT. A workspace here holds rot-haul on 5178 and rot-rush on 5179. Opening
   // one of rot-rush's four hundred assets means asking 5179; asking the workspace's first server
@@ -615,8 +671,15 @@ export default function Engine() {
   // The bench's own engine list. The bench can belong to another project than the selected run,
   // so it cannot borrow `moduleUrls`: a PlayCanvas bench beside a three.js run found no
   // PlayCanvas to build with.
-  const benchEngine: EngineKind = bench?.engine === "playcanvas" || bench?.engine === "three"
+  // A bench of GLB files only is THREE'S whatever the project is built with: a model belongs to
+  // no engine, and the viewport's own loader opens it (the rule the Library already follows).
+  const benchGlbOnly = !!bench?.models?.length && onlyGlbComments(bench.code);
+  const benchEngine: EngineKind = benchGlbOnly ? "three"
+    : bench?.engine === "playcanvas" || bench?.engine === "three"
     ? bench.engine : (bench?.code && PC_CODE.test(bench.code) ? "playcanvas" : "three");
+  // A string, so the source below is rebuilt when the FILES change and not on every poll. A
+  // PlayCanvas bench builds in a hidden PlayCanvas app, which has no loadGLB; its code is kept.
+  const benchGlbCode = benchEngine === "three" && bench?.models?.length ? benchModelCode(bench.models) : "";
   const benchUrls = useMemo(() => {
     if (!bench?.project) return moduleUrls;
     const urls: string[] = [];
@@ -722,7 +785,8 @@ export default function Engine() {
     // of a moment that has already passed; the bench is what the agent has in front of it.
     if (bench?.code) {
       return {
-        kind: "generation", code: bench.code, path: "", project: bench.project,
+        // The GLB files first: the code of a `clear:false` build was run on top of them.
+        kind: "generation", code: benchGlbCode + bench.code, path: "", project: bench.project,
         label: bench.label + " · live", devUrl: genDev || "", moduleUrls: benchUrls,
         // The engine that BUILT it, not a guess. "three" was hard-coded here, so every
         // PlayCanvas bench asked the viewport for a three module and was refused.
@@ -737,7 +801,7 @@ export default function Engine() {
     }
     return null;
   }, [editFile, gen, genDev, moduleUrls, selP, detail, projects, liveProject, workGames, basesFor,
-      bench?.sig, bench?.code, bench?.project, bench?.label, benchEngine, benchUrls]);
+      bench?.sig, bench?.code, bench?.project, bench?.label, benchEngine, benchUrls, benchGlbCode]);
 
   // The Game tab into the Edit tab: open the game in the shared live tab, and if it is a three.js
   // game whose scene the shim can reach, mirror that scene in the editor.
@@ -881,8 +945,10 @@ export default function Engine() {
         <div className="ml-auto flex items-center gap-2 text-[11px] text-muted">
           <span className="chip">{games} game{games === 1 ? "" : "s"}</span>
           <span className="chip">{total} generation{total === 1 ? "" : "s"}</span>
-          <button onClick={() => setFollow((v) => !v)}
-            title="Watch the agent work: every run it makes opens here the moment it happens, in the 3D viewport, where you can orbit it"
+          <button onClick={onLiveChip}
+            title={bench?.code && (mode !== "edit" || editFile || liveProject)
+              ? "An agent's bench is live: click to watch it in the 3D viewport, where you can orbit it"
+              : "Watch the agent work: every run it makes opens here the moment it happens, in the 3D viewport, where you can orbit it. Click to stop or start watching."}
             className={cls("chip transition-colors", follow ? "text-ok border-ok/40 bg-ok/10" : "hover:text-text")}>
             <Radio size={11} /> {bench ? "live · " + (bench.tris ? bench.tris.toLocaleString() + " tris" : "empty")
               : follow ? "watching" : "watch agent"}

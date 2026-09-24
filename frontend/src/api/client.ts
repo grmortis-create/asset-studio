@@ -324,6 +324,8 @@ export const api = {
     req<{
       ok: boolean; open: boolean; sig: string; code: string; label?: string; ts?: number;
       project?: string; engine?: string;
+      /** The GLB files on the bench since the last clear; `v` is the file's time. */
+      models?: { name: string; path: string; v?: number }[];
       at?: { view?: string; az?: number; el?: number; zoom?: number; framed?: string };
       stats?: { triangles?: number; meshes?: number; materials?: number };
       error?: string;

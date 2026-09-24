@@ -3344,13 +3344,30 @@ def _scoped(code: str) -> str:
     return ("{\n" + code + "\n}") if code else ""
 
 
-def _bench_put(project: str, code: str, clear: bool, at: dict, stats: dict, label: str) -> None:
-    """Record what the page now holds. `clear=False` appends, because that is what it did."""
+def _bench_put(project: str, code: str, clear: bool, at: dict, stats: dict, label: str,
+               model: str = "") -> None:
+    """Record what the page now holds. `clear=False` appends, because that is what it did.
+
+    `model` is the absolute path of a GLB that /glb has just put on the bench."""
     k = key_for(project)
+    # THE MODEL FILES, BESIDE THE CODE. A GLB on the bench left only a comment in `code`, so the
+    # Engine window rebuilt an empty scene from it and the person watching saw nothing while the
+    # agent judged its own export. The files are kept here and the window loads them itself. `v`
+    # is the file's time, so a GLB written again under the same name is a new scene.
+    v = 0
+    if model:
+        try:
+            v = int(Path(model).stat().st_mtime)
+        except OSError:
+            pass
     with _lock:
         cur = _bench.get(k) or {}
         old = str(cur.get("code") or "")
         code = str(code or "")
+        models = [] if clear else [dict(m) for m in (cur.get("models") or [])]
+        if model:
+            models = [m for m in models if m.get("path") != model]
+            models.append({"name": Path(model).name, "path": model, "v": v})
         # EACH CHUNK IN ITS OWN BLOCK. The forge runs every call inside its own async function,
         # so two calls may both declare `const mat` and neither knows about the other. Pasted end
         # to end into one scope that is a SyntaxError, and a viewport rebuilding from it shows
@@ -3363,11 +3380,13 @@ def _bench_put(project: str, code: str, clear: bool, at: dict, stats: dict, labe
             full = (old + "\n\n// ---- and then ----\n" + chunk)[-_BENCH_MAX:]
         else:
             full = old
+        ident = (full, tuple((m["path"], m["v"]) for m in models)) if models else full
         _bench[k] = {
             "project": str(Path(project)),
             "code": full,
+            "models": models,
             # A cheap identity for the scene. A mirror rebuilds when this changes and only then.
-            "sig": "%d:%d" % (len(full), hash(full) & 0xFFFFFFF),
+            "sig": "%d:%d" % (len(full), hash(ident) & 0xFFFFFFF),
             "at": dict(at or cur.get("at") or {}),
             "stats": {x: (stats or {}).get(x) for x in ("triangles", "meshes", "materials")},
             # WHICH ENGINE BUILT IT. A window that mirrors the bench has to build the same code,
@@ -5627,7 +5646,8 @@ def glb(project: str, path: str = "", name: str = "", clear: bool = True, width:
     if not got.get("ok"):
         return {"ok": False, "error": got.get("error") or "the file did not load"}
     stats = out.get("stats") or {}
-    _bench_put(project, "/* GLB: %s */" % p.name, clear, out.get("at") or {}, stats, p.stem)
+    _bench_put(project, "/* GLB: %s */" % p.name, clear, out.get("at") or {}, stats, p.stem,
+               model=str(p.resolve()))
     _done(project, "loaded", p.name)
     return {"ok": True, "name": got.get("name"), "engine": built.get("engine"), "stats": stats,
             "file": str(p.resolve()),
@@ -5889,9 +5909,15 @@ def forge_clear(project: str, dispose: bool = False) -> dict:
             await ws.close()
 
     try:
-        return {"ok": True, "disposed" if dispose else "cleared": bool(_run(go))}
+        done = bool(_run(go))
     except Exception as ex:
         return {"ok": False, "error": str(ex)}
+    if done:
+        # The page is empty now, so the bench is too. Kept, it went on showing the Engine window
+        # the old scene, and the next `clear:false` build was drawn there on top of parts the page
+        # no longer had.
+        _bench_put(project, "", True, {}, {}, "")
+    return {"ok": True, "disposed" if dispose else "cleared": done}
 
 
 def close(project: str = "") -> dict:
