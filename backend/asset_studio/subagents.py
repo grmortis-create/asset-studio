@@ -30,6 +30,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from . import agent_usage
 from . import mission
 from . import perf
 from . import pricing
@@ -508,7 +509,9 @@ _ledger_cache: dict = {}
 _SCAN_DISK = perf.Cursor("parent_scan")
 # The same answers, kept on disk, so the first look at a project after a restart is not a re-read
 # of every agent transcript it owns. Keyed by path + size + date; see `_ledger`.
-_LEDGER_DISK = perf.DiskMemo("agent_ledgers", limit=4000)
+# v2: the first one holds the old line sums (every call counted two or three times) and would
+# go on serving them for every finished agent, because a finished file never changes its key.
+_LEDGER_DISK = perf.DiskMemo("agent_ledgers_v2", limit=4000)
 
 
 def _ledger(path: Path) -> dict:
@@ -538,96 +541,170 @@ def _ledger(path: Path) -> dict:
     return out
 
 
-def _ledger_read(path: Path) -> dict:
-    """Duration, tokens and tool counts, read out of one subagent's own transcript."""
-    first = last = 0.0
-    tokens = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "cache_write_1h": 0}
-    # What the agent STARTED with, and how full it ever got.
-    #
-    # An agent's first request already carries a context: the system prompt, the tool schemas and
-    # whatever the parent handed it. A `Task` agent inherits only its prompt and lands around
-    # 13-17k here; a `/subtask`, which is given the parent's whole conversation, lands far higher.
-    # That one number is the difference between the two, and nothing else on the card shows it.
-    #
-    # `peak` is the largest single request the agent made — how close its own window came to
-    # filling. Summing usage across turns cannot answer either question, because every turn
-    # re-sends the same growing prefix and the sum counts it again each time.
-    inherited = peak = 0
-    stats = {"read": 0, "search": 0, "bash": 0, "edits": 0, "added": 0, "removed": 0, "other": 0}
-    tools = 0
-    model = ""
-    turns = 0
-    for o in _entries(path, records=_TAIL_RECORDS):
-        t = _epoch(o.get("timestamp") or "")
-        if t:
-            first = first or t
-            last = t
-        m = o.get("message") or {}
-        if m.get("model"):
-            model = str(m["model"])
-        u = m.get("usage") or {}
-        if u:
-            turns += 1
-            tokens["input"] += int(u.get("input_tokens") or 0)
-            tokens["output"] += int(u.get("output_tokens") or 0)
-            tokens["cache_read"] += int(u.get("cache_read_input_tokens") or 0)
-            tokens["cache_write"] += int(u.get("cache_creation_input_tokens") or 0)
-            # The 1-hour cache TTL bills at twice the 5-minute one. The split is only in the
-            # nested `cache_creation` object; without it the bill is short by that difference.
-            cc = u.get("cache_creation")
-            if isinstance(cc, dict):
-                tokens["cache_write_1h"] += int(cc.get("ephemeral_1h_input_tokens") or 0)
-            ctx = (int(u.get("input_tokens") or 0)
-                   + int(u.get("cache_read_input_tokens") or 0)
-                   + int(u.get("cache_creation_input_tokens") or 0))
-            if turns == 1:
-                inherited = ctx
-            peak = max(peak, ctx)
-        c = m.get("content")
-        if not isinstance(c, list):
+# ---------------------------------------------------------------------------
+# ONE TRANSCRIPT, READ FRONT TO BACK ONCE - THEN ONLY WHAT WAS APPENDED.
+#
+# The bill used to come from the last 400 records, added up line by line, and both halves were
+# wrong. A long agent's first calls were never counted (the v3.1 tree agent: 94 of its 115 tool
+# calls, and a duration that started halfway), and the lines of one call were counted two or three
+# times (see agent_usage). Reading the whole file every time it grows would be the third mistake:
+# that agent's transcript reached 17.8 MB, and the card polls every few seconds. So each transcript
+# keeps a scan that remembers where it stopped; an append-only file makes that exact.
+_SCANS: dict = {}
+_SCANS_MAX = 256
+_SCAN_LOCK = threading.Lock()
+_CHUNK = 4 * 1024 * 1024
+
+
+class _Scan:
+    __slots__ = ("pos", "calls", "tool_ids", "tools", "stats", "first", "last", "model")
+
+    def __init__(self) -> None:
+        self.pos = 0
+        self.calls = agent_usage.Calls()
+        self.tool_ids: set = set()
+        self.tools = 0
+        self.stats = {"read": 0, "search": 0, "bash": 0, "edits": 0, "added": 0, "removed": 0,
+                      "other": 0}
+        self.first = 0.0
+        self.last = 0.0
+        self.model = ""
+
+
+def _scan_line(s: _Scan, raw: bytes) -> None:
+    """One record. Only the first one and the model's own answers are parsed: a tool result can be
+    a 600 KB screenshot, and nothing on the card comes from one."""
+    if not raw.strip():
+        return
+    if s.first and b'"usage"' not in raw and b'"tool_use"' not in raw:
+        return
+    try:
+        o = json.loads(_scrub(raw.decode("utf-8", "ignore")))
+    except ValueError:
+        return
+    if not isinstance(o, dict):
+        return
+    t = _epoch(str(o.get("timestamp") or ""))
+    if t:
+        s.first = s.first or t
+        s.last = max(s.last, t)
+    m = o.get("message")
+    if not isinstance(m, dict):
+        return
+    # Claude Code writes "type": "assistant"; an older or hand-made record says it in the message.
+    if o.get("type") != "assistant" and m.get("role") != "assistant":
+        return
+    model = str(m.get("model") or "")
+    if model and not model.startswith("<"):        # "<synthetic>" is the CLI's own message
+        s.model = model
+    u = m.get("usage")
+    if isinstance(u, dict) and u:
+        s.calls.add(agent_usage.call_key(o), u)
+    c = m.get("content")
+    if not isinstance(c, list):
+        return
+    for b in c:
+        if not isinstance(b, dict) or b.get("type") != "tool_use":
             continue
-        for b in c:
-            if not isinstance(b, dict) or b.get("type") != "tool_use":
+        tid = str(b.get("id") or "")
+        if tid:
+            if tid in s.tool_ids:
                 continue
-            tools += 1
-            name = b.get("name") or ""
-            inp = b.get("input") or {}
-            if name in _EDIT_TOOLS:
-                stats["edits"] += 1
-                if name == "Write":
-                    stats["added"] += len(str(inp.get("content") or "").split("\n"))
-                elif name == "MultiEdit":
-                    for e in inp.get("edits") or []:
-                        a, r, _h = mission._diff_stat(e.get("old_string", ""), e.get("new_string", ""))
-                        stats["added"] += a
-                        stats["removed"] += r
-                else:
-                    a, r, _h = mission._diff_stat(inp.get("old_string", ""), inp.get("new_string", ""))
-                    stats["added"] += a
-                    stats["removed"] += r
-            elif name in ("Read", "NotebookRead"):
-                stats["read"] += 1
-            elif name in _SEARCH_TOOLS:
-                stats["search"] += 1
-            elif name in ("Bash", "PowerShell"):
-                stats["bash"] += 1
+            s.tool_ids.add(tid)
+        s.tools += 1
+        name = b.get("name") or ""
+        inp = b.get("input") or {}
+        st = s.stats
+        if name in _EDIT_TOOLS:
+            st["edits"] += 1
+            if name == "Write":
+                st["added"] += len(str(inp.get("content") or "").split("\n"))
+            elif name == "MultiEdit":
+                for e in inp.get("edits") or []:
+                    a, r, _h = mission._diff_stat(e.get("old_string", ""), e.get("new_string", ""))
+                    st["added"] += a
+                    st["removed"] += r
             else:
-                stats["other"] += 1
+                a, r, _h = mission._diff_stat(inp.get("old_string", ""), inp.get("new_string", ""))
+                st["added"] += a
+                st["removed"] += r
+        elif name in ("Read", "NotebookRead"):
+            st["read"] += 1
+        elif name in _SEARCH_TOOLS:
+            st["search"] += 1
+        elif name in ("Bash", "PowerShell"):
+            st["bash"] += 1
+        else:
+            st["other"] += 1
+
+
+def _scan(path: Path) -> _Scan:
+    """This transcript's scan, brought up to date. Call with _SCAN_LOCK held."""
+    key = str(path)
+    s = _SCANS.pop(key, None)                 # taken out and put back: the dict order is the LRU
+    try:
+        size = path.stat().st_size
+    except OSError:
+        size = -1
+    if s is None or 0 <= size < s.pos:        # new, or rewritten shorter: from the start
+        s = _Scan()
+    if size > s.pos:
+        try:
+            with path.open("rb") as fh:
+                fh.seek(s.pos)
+                base, carry = s.pos, b""
+                while True:
+                    chunk = fh.read(_CHUNK)
+                    if not chunk:
+                        break
+                    data = carry + chunk
+                    end = data.rfind(b"\n")
+                    if end < 0:
+                        carry = data
+                        continue
+                    for raw in data[:end].split(b"\n"):
+                        _scan_line(s, raw)
+                    base += end + 1
+                    carry = data[end + 1:]
+                # A last line still being written is left for the next pass.
+                s.pos = base
+        except OSError:
+            pass
+    _SCANS[key] = s
+    if len(_SCANS) > _SCANS_MAX:
+        _SCANS.pop(next(iter(_SCANS)), None)
+    return s
+
+
+def _ledger_read(path: Path) -> dict:
+    """Duration, tokens and tool counts of one subagent, from ALL of its own transcript."""
+    with _SCAN_LOCK:
+        s = _scan(path)
+        t = s.calls.totals()
+        stats = dict(s.stats)
+        tools, first, last, model = s.tools, s.first, s.last, s.model
+        calls, inherited, peak = len(s.calls), s.calls.first, s.calls.peak
     return {
         "ms": int(max(0.0, last - first) * 1000),
         "tools": tools,
-        "turns": turns,
+        # API calls, each once. It used to be the number of lines, two or three per call.
+        "turns": calls,
         "model": model,
-        "usage": tokens,
-        # The same arithmetic the CLI uses for `totalTokens`: everything that crossed the wire.
-        # cache_write_1h is a SUBSET of cache_write, so it must not be counted a second time.
-        "tokens": sum(v for k, v in tokens.items() if k != "cache_write_1h"),
+        "usage": t,
+        # THE HEADLINE: what the agent really added - input it had not sent before, and what it
+        # wrote. The same context read again from the cache on every call is `usage.cache_read`,
+        # shown apart: counted in, it made a 747k agent read as 33.6M.
+        "tokens": agent_usage.new_tokens(t),
+        # Everything that crossed the wire, cache reads included - for whoever wants that sum.
+        "wire": agent_usage.wire_tokens(t),
+        # What it STARTED with, and how full it ever got. Summing usage across calls cannot answer
+        # either question: every call re-sends the same growing prefix.
         "inherited": inherited,
         "peak": peak,
         "ctx_max": mission.model_window(model),
-        # List price for this agent's own tokens. Not what a Max plan is charged — the UI says
-        # so — but the only figure that makes two agents or two models comparable.
-        "cost": pricing.cost(model, tokens),
+        # List price for this agent's own tokens. Not what a Max plan is charged - the UI says
+        # so - but the only figure that makes two agents or two models comparable.
+        "cost": pricing.cost(model, t),
         "stats": stats,
     }
 
@@ -818,7 +895,9 @@ def _list_uncached(project_id: str, session: str = "", with_files: bool = False)
         # Quiet but not finished. Counted apart from `running` so the UI can say "working" and
         # "dispatched, quiet for 5m" differently instead of showing nothing for both.
         "open": sum(1 for r in rows if r.get("open") and not r.get("running")),
+        # New tokens, and the cache reads apart - the same split the card shows.
         "tokens": sum(int(r.get("tokens") or 0) for r in rows),
+        "cache_read": sum(int((r.get("usage") or {}).get("cache_read") or 0) for r in rows),
     }
 
 
@@ -1151,7 +1230,6 @@ def _record(o: dict) -> Optional[dict]:
     if not isinstance(tr, dict) or not tr.get("agentId"):
         return None
     st = tr.get("toolStats") or {}
-    us = tr.get("usage") or {}
     content = tr.get("content")
     row = {
         "agent_id": str(tr["agentId"]),
@@ -1167,8 +1245,9 @@ def _record(o: dict) -> Optional[dict]:
     }
     if tr.get("totalDurationMs"):
         row["ms"] = int(tr["totalDurationMs"])
-    if tr.get("totalTokens"):
-        row["tokens"] = int(tr["totalTokens"])
+    # NOT `totalTokens`, and NOT `usage` below. Both are the agent's LAST call - `totalTokens` is
+    # that call's usage added up, which is the size of its context at the end. Laid over the
+    # agent's own figures they made a 24-call agent show one call: 5,430 written of 19,444.
     if tr.get("totalToolUseCount"):
         row["tools"] = int(tr["totalToolUseCount"])
     if st:
@@ -1180,15 +1259,6 @@ def _record(o: dict) -> Optional[dict]:
             "added": int(st.get("linesAdded") or 0),
             "removed": int(st.get("linesRemoved") or 0),
             "other": int(st.get("otherToolCount") or 0),
-        }
-    if us:
-        # The real bill. `totalTokens` hides that nearly all of it is usually a cache READ,
-        # which costs about a tenth of writing those same tokens fresh.
-        row["usage"] = {
-            "input": int(us.get("input_tokens") or 0),
-            "output": int(us.get("output_tokens") or 0),
-            "cache_read": int(us.get("cache_read_input_tokens") or 0),
-            "cache_write": int(us.get("cache_creation_input_tokens") or 0),
         }
     return row
 

@@ -84,7 +84,10 @@ export function SubAgentCard({ agent, cli, onOpen, compact }: {
               value={fmtMs(a.ms)} label="" title="wall clock" />}
             {!!a.tokens && <Stat icon={<Coins size={11} className="text-muted/60" />}
               value={fmtTok(a.tokens)} label="tok"
-              title={`${a.tokens.toLocaleString()} tokens across the wire — input, output and cache`} />}
+              title={`${a.tokens.toLocaleString()} new tokens: ${(u.input + u.cache_write).toLocaleString()} `
+                + `input and ${u.output.toLocaleString()} output, each API call counted once.`
+                + (u.cache_read ? ` Another ${u.cache_read.toLocaleString()} were the same context read `
+                  + "again from the cache, at a small part of the price — open the card to see them." : "")} />}
             {!!a.cost && <Stat value={fmtUsd(a.cost)} label="" tone="text-warn/90"
               title={"API list price of this agent's own tokens, at the CLI's own rate card. "
                 + "Your Max plan is not charged this — it is here so two agents, two models or "
@@ -117,7 +120,7 @@ export function SubAgentCard({ agent, cli, onOpen, compact }: {
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-muted">
               {a.model && <Stat value={a.model} label="" title="the model actually served" />}
               {!!a.agent_type && <Stat value={a.agent_type} label="agent" />}
-              {!!a.turns && <Stat value={String(a.turns)} label="turns" title="API round trips" />}
+              {!!a.turns && <Stat value={String(a.turns)} label="calls" title="API calls, each counted once" />}
               {!!a.status && <Stat value={a.status} label=""
                 tone={a.status === "completed" ? "text-ok" : "text-warn"} />}
             </div>
@@ -159,18 +162,26 @@ export function SubAgentCard({ agent, cli, onOpen, compact }: {
               </div>
             )}
 
-            {/* The bill, broken out. `tokens` alone hides that nearly all of it is usually a
-                cache READ, which costs about a tenth of writing those tokens fresh. */}
+            {/* The bill, in two lines. The first is what `tokens` above adds up: what the agent
+                wrote and the input it had not sent before. The second is the same context sent
+                again on every call, served by the cache at a small part of the price - far the
+                largest number, and the reason it is not the headline. */}
             {!!a.tokens && (
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
                 <Stat value={fmtTok(u.output)} label="written" tone="text-brand"
                   title={`${u.output.toLocaleString()} output tokens`} />
-                <Stat value={fmtTok(u.cache_read)} label="cache read" tone="text-ok"
-                  title={`${u.cache_read.toLocaleString()} read from cache — about a tenth of the price`} />
-                <Stat value={fmtTok(u.cache_write)} label="cache write"
-                  title={`${u.cache_write.toLocaleString()} written to cache`} />
-                <Stat value={fmtTok(u.input)} label="fresh in"
-                  title={`${u.input.toLocaleString()} uncached input tokens`} />
+                <Stat value={fmtTok(u.input + u.cache_write)} label="new input"
+                  title={`${u.cache_write.toLocaleString()} written to the cache for the next calls, `
+                    + `${u.input.toLocaleString()} not cached`} />
+              </div>
+            )}
+            {!!u.cache_read && (
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                <Stat value={fmtTok(u.cache_read)} label="read again from the cache" tone="text-ok"
+                  title={`${u.cache_read.toLocaleString()} tokens: every call sends the whole context again, `
+                    + "and the cache serves it at a small part of the input price. Not in the tokens above."} />
+                {!!a.wire && <Stat value={fmtTok(a.wire)} label="all together"
+                  title={`${a.wire.toLocaleString()} — new tokens and cache reads added up: everything that crossed the wire`} />}
               </div>
             )}
 

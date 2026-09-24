@@ -1334,19 +1334,26 @@ def _is_working(entries: list[dict], last_mtime: float, awaiting: bool, project_
 def _turn_tokens(entries: list[dict]) -> int:
     """Output tokens generated in the current/last turn (sum of assistant message
     usage back to the user prompt that started it) — a live-ish counter like the
-    VS Code extension's 'N tokens'."""
-    total = 0
+    VS Code extension's 'N tokens'.
+
+    One figure per API CALL: every block of an answer is its own line, each line repeats the call's
+    usage, and the early lines carry the output count as it stood then (see agent_usage). The
+    largest count of a call is its real one."""
+    from . import agent_usage
+    per_call: dict = {}
     for o in reversed(entries):
         typ = o.get("type")
         m = o.get("message") or {}
         if typ == "assistant":
-            total += int((m.get("usage") or {}).get("output_tokens", 0) or 0)
+            key = agent_usage.call_key(o) or str(id(o))
+            out = int((m.get("usage") or {}).get("output_tokens", 0) or 0)
+            per_call[key] = max(per_call.get(key, 0), out)
         elif typ == "user":
             c = m.get("content")
             is_tr = isinstance(c, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c)
             if not is_tr:
                 break  # reached the user prompt that began this turn
-    return total
+    return sum(per_call.values())
 
 
 _PROV_WIN: tuple[float, dict[str, int]] = (0.0, {})

@@ -341,7 +341,7 @@ export const api = {
     req<{ ok: boolean; sent?: number; error?: string }>(
       "/api/live/input", { method: "POST", body: JSON.stringify({ project, events }), timeoutMs: 30_000 }),
   subagents: (projectId: string, files = false) =>
-    req<{ agents: SubAgent[]; running: number; open: number; tokens: number }>(
+    req<{ agents: SubAgent[]; running: number; open: number; tokens: number; cache_read?: number }>(
       `/api/mission/projects/${encodeURIComponent(projectId)}/subagents${files ? "?files=true" : ""}`),
   subagent: (projectId: string, agentId: string) =>
     req<SubAgentDetail>(

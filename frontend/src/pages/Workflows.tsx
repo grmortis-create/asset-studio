@@ -331,7 +331,8 @@ function WorkflowView({ d, onAgent }: { d: WorkflowDetail; onAgent: (a: Workflow
           {/* stat chips */}
           <div className="flex items-center gap-2 mt-3 flex-wrap">
             <Stat icon={Bot} label="agents" value={`${Math.round(agentsDone)}/${d.agentCount}`} tone="brand" />
-            <Stat icon={Zap} label="tokens" value={fmtTok(Math.round(tok))} tone="accent" />
+            <Stat icon={Zap} label="new tokens" value={fmtTok(Math.round(tok))} tone="accent"
+              title={"New tokens: the input each agent had not sent before, and what it wrote. Every API call counted once; the cache reads (the same context sent again on each call) are not in it."} />
             <Stat icon={Wrench} label="tool calls" value={String(Math.round(tools))} tone="ok" />
             <Stat icon={Layers} label="phases" value={String(d.phaseCount)} tone="muted" />
             <Stat icon={Clock} label={d.live ? "elapsed" : "took"} value={fmtDur(elapsed)} tone={d.live ? "ok" : "muted"} />
@@ -393,9 +394,9 @@ function StatusBadge({ status, live }: { status: string; live: boolean }) {
   );
 }
 
-function Stat({ icon: Icon, label, value, tone }: { icon: any; label: string; value: string; tone: Tone }) {
+function Stat({ icon: Icon, label, value, tone, title }: { icon: any; label: string; value: string; tone: Tone; title?: string }) {
   return (
-    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-panel/60 backdrop-blur ring-1 ring-line">
+    <span title={title} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-panel/60 backdrop-blur ring-1 ring-line">
       <Icon size={13} className={TONE[tone].text} />
       <span className="font-mono font-semibold text-[13px] text-text">{value}</span>
       <span className="text-[10px] text-muted/80 uppercase tracking-wide">{label}</span>
@@ -540,7 +541,7 @@ function AgentCard({ a, idx, onClick }: { a: WorkflowAgent; idx: number; onClick
         </p>
       )}
       <div className="flex items-center gap-2 mt-1.5 pl-1 text-[10px] text-muted/80">
-        <span className="inline-flex items-center gap-0.5"><Zap size={9} />{fmtTok(a.tokens)}</span>
+        <span className="inline-flex items-center gap-0.5" title={"New tokens: the input each agent had not sent before, and what it wrote. Every API call counted once; the cache reads (the same context sent again on each call) are not in it."}><Zap size={9} />{fmtTok(a.tokens)}</span>
         <span className="inline-flex items-center gap-0.5"><Wrench size={9} />{a.toolCalls}</span>
         {a.durationMs > 0 && <span className="inline-flex items-center gap-0.5"><Clock size={9} />{fmtDur(a.durationMs)}</span>}
         {a.model && <span className="ml-auto truncate opacity-60 max-w-[80px]">{modelShort(a.model)}</span>}
@@ -639,7 +640,7 @@ function AgentDrawer({ agent, pid, rid, onClose }: { agent: WorkflowAgent; pid: 
             <div className="text-[11px] text-muted mt-0.5 flex flex-wrap gap-x-2">
               {agent.phaseTitle && <span>{agent.phaseTitle}</span>}
               {agent.model && <span>· {modelShort(agent.model)}</span>}
-              <span>· {fmtTok(agent.tokens)} tok</span>
+              <span title={"New tokens: the input each agent had not sent before, and what it wrote. Every API call counted once; the cache reads (the same context sent again on each call) are not in it."}>· {fmtTok(agent.tokens)} new tok</span>
               <span>· {agent.toolCalls} tools</span>
               {agent.durationMs > 0 && <span>· {fmtDur(agent.durationMs)}</span>}
             </div>
@@ -683,7 +684,7 @@ function AgentDrawer({ agent, pid, rid, onClose }: { agent: WorkflowAgent; pid: 
               <>
                 <div className="grid grid-cols-2 gap-1.5">
                   {[["model", agent.model ? modelShort(agent.model) : "—"],
-                    ["tokens", fmtTok(agent.tokens)],
+                    ["new tokens", fmtTok(agent.tokens)],
                     ["tool calls", String(agent.toolCalls)],
                     ["active for", agent.durationMs > 0 ? fmtDur(agent.durationMs) : "—"]].map(([k, v]) => (
                     <div key={k} className="rounded-lg border border-line bg-panel2/40 px-2 py-1.5">

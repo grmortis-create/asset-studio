@@ -1652,7 +1652,8 @@ function TurnBar({ e }: { e: FeedEvent }) {
   else if (t.wall_s) rows.push(["took", fmtSecs(t.wall_s), t.wall_from === "cli" ? "" : "first to last event"]);
   if (t.agents) {
     rows.push(["subagents", String(t.agents), t.agent_tools ? `${t.agent_tools} tool calls` : ""]);
-    if (t.agent_tokens) rows.push(["their tokens", t.agent_tokens.toLocaleString(), "of the turn above, not extra"]);
+    if (t.agent_tokens) rows.push(["their new tokens", t.agent_tokens.toLocaleString(),
+      "input + output, each call once; part of the cost above, not extra"]);
     if (t.agent_s) rows.push(["their time", fmtSecs(t.agent_s), "summed; they overlap"]);
   }
 

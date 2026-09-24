@@ -429,9 +429,13 @@ export interface SubAgent {
   session?: string;
   /** wall clock, ms */
   ms?: number;
-  /** everything that crossed the wire: input + output + cache read + cache write */
+  /** NEW tokens: input + cache writes + output, every API call counted once. The same context
+   *  read again from the cache on every call is `usage.cache_read`, apart - counted in, it made a
+   *  747k agent read as 33.6M (and adding transcript lines counted each call two or three times). */
   tokens?: number;
-  /** API round trips */
+  /** new tokens and cache reads added up: everything that crossed the wire */
+  wire?: number;
+  /** API calls, each counted once */
   turns?: number;
   tools?: number;
   updated?: number;

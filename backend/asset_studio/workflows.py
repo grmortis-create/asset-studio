@@ -270,8 +270,19 @@ _USAGE_CACHE: dict[str, tuple] = {}      # path -> (mtime, size, tokens, tool_ca
 _USAGE_CACHE_MAX = 400
 
 
+def _real_tokens(af: Path) -> int:
+    """An agent's NEW tokens (input, cache writes, output; each API call once), from the same
+    ledger as the subagent card - so a card, a pill and this tab never disagree about one agent.
+    See agent_usage for why neither the journal's figure nor a sum over lines is that number."""
+    try:
+        from . import subagents
+        return int(subagents._ledger(af).get("tokens") or 0)
+    except Exception:
+        return 0
+
+
 def _agent_usage(af: Path) -> tuple[int, int, str, str, dict, dict, float, float]:
-    """(output tokens, tool calls, the FULL prompt) read from one agent's transcript.
+    """(new tokens, tool calls, the FULL prompt) read from one agent's transcript.
 
     The consolidated journal — which is where per-agent tokens normally come from — is only
     written when a run FINISHES. So while a run was live, every agent reported 0 tokens: exactly
@@ -314,9 +325,6 @@ def _agent_usage(af: Path) -> tuple[int, int, str, str, dict, dict, float, float
                 msg = o.get("message") or {}
                 if not model and msg.get("model"):
                     model = str(msg["model"])      # what is ACTUALLY serving this agent
-                u = msg.get("usage") or {}
-                if u.get("output_tokens"):
-                    tokens += int(u.get("output_tokens") or 0)
                 for b in (msg.get("content") or []):
                     if isinstance(b, dict) and b.get("type") == "tool_use":
                         tools += 1
@@ -330,6 +338,10 @@ def _agent_usage(af: Path) -> tuple[int, int, str, str, dict, dict, float, float
                                 files[str(fp)] = files.get(str(fp), 0) + 1
     except OSError:
         return (0, 0, prompt, "", {}, {}, 0.0, 0.0)
+    # It added up `output_tokens` line by line: output only, and the partial counts of a call's
+    # early lines on top. The Workflows tab then said one thing while a run was live and another
+    # (the journal's context size) once it had finished.
+    tokens = _real_tokens(af)
     if len(_USAGE_CACHE) >= _USAGE_CACHE_MAX:
         _USAGE_CACHE.clear()
     val = (tokens, tools, prompt, model, counts, files, first_ts, last_ts)
@@ -480,6 +492,25 @@ def _agents_from_dir(ad: Path, now: float, since: float = 0.0,
     return agents
 
 
+def _overlay_real_tokens(agents: list[dict], agent_dir: Optional[Path]) -> Optional[int]:
+    """Replace each agent's journal `tokens` with what its own transcript says it used.
+
+    The journal's figure is Claude Code's `totalTokens`: the usage of the agent's LAST call added
+    up, which is the size of its context when it stopped - 533k for the v3.1 tree agent, whose new
+    tokens were 747k and whose calls moved 33.6M in all. Returns the run's total, or None when no
+    transcript is on disk (then the journal's figures stay, for want of anything better)."""
+    if agent_dir is None or not agents:
+        return None
+    total, found = 0, False
+    for a in agents:
+        f = agent_dir / ("agent-%s.jsonl" % a.get("agentId"))
+        if f.is_file():
+            a["tokens"] = _real_tokens(f)
+            found = True
+        total += int(a.get("tokens") or 0)
+    return total if found else None
+
+
 def _summarize(pid: str, pdir: Path, jp: Path, agent_dir: Optional[Path], full: bool = False) -> Optional[dict]:
     """Summary from the consolidated journal, with live state overlaid from the agent transcripts
     when the run is still in flight (a journal can be written before the run truly finishes)."""
@@ -495,6 +526,7 @@ def _summarize(pid: str, pdir: Path, jp: Path, agent_dir: Optional[Path], full: 
         mtime = 0.0
     now = time.time()
     agents = _agents_from_progress(d.get("workflowProgress") or [])
+    real_total = _overlay_real_tokens(agents, agent_dir)
     phases = _phases(d, agents)
     done = sum(1 for a in agents if a["state"] == "done")
     err = sum(1 for a in agents if a["state"] == "error")
@@ -520,7 +552,7 @@ def _summarize(pid: str, pdir: Path, jp: Path, agent_dir: Optional[Path], full: 
         "agentCount": int(d.get("agentCount") or len(agents)),
         "done": done, "error": err, "running": running,
         "phaseCount": len(phases), "curPhase": cur_phase,
-        "totalTokens": int(d.get("totalTokens") or 0),
+        "totalTokens": real_total if real_total is not None else int(d.get("totalTokens") or 0),
         "totalToolCalls": int(d.get("totalToolCalls") or 0),
         "durationMs": int(d.get("durationMs") or 0),
         "startMs": _start_ms(d),
@@ -766,7 +798,10 @@ def list_workflows(limit: int = 80) -> dict:
             if cached and cached[0] == mt and not recent:
                 s = cached[1]
             else:
-                s = _summarize(pid, pdir, jp, ad if recent else None, full=False)
+                # The agent folder always: the run's tokens come from its agents' transcripts
+                # (read once, then remembered on disk). A finished run's status stops the live
+                # overlay from touching it; the cache above keeps it from being re-derived.
+                s = _summarize(pid, pdir, jp, ad, full=False)
                 if s is None:
                     continue
                 _sum_cache[key] = (mt, s)

@@ -8,8 +8,9 @@ import { cls, pollWhileVisible } from "./ui";
 
 // The bottom-bar read-out for delegated work.
 //
-// A subagent can outspend the conversation that sent it — one in this project ran for ten
-// minutes and moved 15.5 million tokens — and until now none of that was visible anywhere. This
+// A subagent can outspend the conversation that sent it, and until now none of that was visible
+// anywhere. (The "15.5 million tokens" once quoted here was the old line sum - every API call
+// counted two or three times, cache reads included; see agent_usage.py.) This
 // says how many are working, what they have cost in total, and the one thing that actually goes
 // wrong with parallel agents: two of them writing the same file.
 
@@ -25,6 +26,7 @@ export function SubAgentPill({ compact }: { compact?: boolean }) {
   // stays on screen instead of vanishing and reading as dead.
   const [openCount, setOpenCount] = useState(0);
   const [total, setTotal] = useState(0);
+  const [cacheRead, setCacheRead] = useState(0);
   const [clashes, setClashes] = useState<SubAgentClash[]>([]);
   const [err, setErr] = useState("");
 
@@ -38,6 +40,7 @@ export function SubAgentPill({ compact }: { compact?: boolean }) {
       setRunning(r.running || 0);
       setOpenCount(r.open || 0);
       setTotal(r.tokens || 0);
+      setCacheRead(r.cache_read || 0);
       setErr("");
       if ((r.running || 0) > 1) {
         const c = await api.subagentClashes(projectId, rootPath).catch(() => ({ collisions: [] }));
@@ -83,8 +86,13 @@ export function SubAgentPill({ compact }: { compact?: boolean }) {
             <div className="flex items-center gap-2 px-3 py-2 border-b border-line">
               <Bot size={14} className="text-accent" />
               <span className="font-medium text-text">Subagents</span>
-              <span className="text-muted font-mono">
-                {agents.length} · {fmtTok(total)} tokens all told
+              <span className="text-muted font-mono"
+                title={"New tokens: the input each agent had not sent before, and what it wrote — "
+                  + "every API call counted once."
+                  + (cacheRead ? ` The ${cacheRead.toLocaleString()} cache reads are the same context `
+                    + "sent again on every call, at a small part of the price." : "")}>
+                {agents.length} · {fmtTok(total)} new tokens
+                {!!cacheRead && <span className="text-muted/60"> · {fmtTok(cacheRead)} from cache</span>}
               </span>
               <button className="ml-auto p-0.5 rounded text-muted hover:text-text"
                 onClick={() => setOpen(false)}><X size={14} /></button>
@@ -161,7 +169,7 @@ export function SubAgentPill({ compact }: { compact?: boolean }) {
                           {a.activity?.phase === "generating" ? "thinking" : "quiet"} {fmtMs((a.idle_s || 0) * 1000)}
                         </span>
                       )}
-                      {!!a.turns && <span>{a.turns} turns</span>}
+                      {!!a.turns && <span title="API calls, each counted once">{a.turns} calls</span>}
                       {!!a.tools && <span>{a.tools} tools</span>}
                       {!!st?.edits && (
                         <span className="flex items-center gap-1 text-warn/80">
