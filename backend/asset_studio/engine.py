@@ -659,15 +659,22 @@ def module_path(project: str, engine: str = "", file: str = "") -> Optional[Path
         for kind in kinds:
             pkg, rel = _MODULES[kind]
             pkg_dir = base / "node_modules" / pkg
-            cand = pkg_dir / (file or rel)
-            try:
-                if not cand.exists() or not cand.is_file():
+            cands = [pkg_dir / (file or rel)]
+            # module_source names a sibling as the import wrote it: `./three.core.js` inside
+            # build/three.module.js becomes file=three.core.js, which lives in build/, not at the
+            # package root. Found only at the root, every npm three from r163 on answered a 404
+            # here, hidden by the viewport falling back to the Studio's own copy.
+            if file:
+                cands.append(pkg_dir / Path(rel).parent / file)
+            for cand in cands:
+                try:
+                    if not cand.exists() or not cand.is_file():
+                        continue
+                    # Confined to the package, so `file` can never walk out of it.
+                    if cand.resolve().is_relative_to(pkg_dir.resolve()):
+                        return cand.resolve()
+                except Exception:
                     continue
-                # Confined to the package, so `file` can never walk out of it.
-                if cand.resolve().is_relative_to(pkg_dir.resolve()):
-                    return cand.resolve()
-            except Exception:
-                continue
     # Nothing installed. Try a build kept beside the page, confined to the folder it was found in
     # exactly as the package case is confined to its package.
     for base in roots:

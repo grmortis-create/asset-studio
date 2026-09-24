@@ -197,8 +197,13 @@ try:
             left = _re.findall(r"""\bfrom\s*['"]\.{1,2}/""", text)
             check("the sibling import is rewritten to this endpoint", True, p["name"])
             check("and no relative import is left to 404 on", not left, left[:3])
+            # The sibling's path is whatever the rewrite named: `build/three.core.js` in an npm
+            # install, `three.core.js` in a folder that vendors three beside its index.html.
+            import urllib.parse as _up
+            _m = _re.search(r"file=([^&'\"]+)", text)
+            _sib = _up.unquote(_m.group(1)) if _m else "build/three.core.js"
             check("the sibling itself is served",
-                  engine.module_source(p["path"], "three", "build/three.core.js") is not None)
+                  engine.module_source(p["path"], "three", _sib) is not None, _sib)
 
     print("\nWhat is happening now")
     st = engine.state()
