@@ -199,6 +199,26 @@ def _query_schema(fn: Callable) -> dict:
     return out
 
 
+def _body_model(body_field: Any) -> Any:
+    """The Pydantic model of a route's body, whichever FastAPI holds it.
+
+    0.115 (this PC) names it `body_field.type_`; 0.141 (a new PC's wheels) dropped `type_` and
+    keeps it at `body_field.field_info.annotation`. Read the old way only, every POST tool of the
+    installed Studio had an empty schema, so nothing filled `project` and each call was a 422."""
+    if body_field is None:
+        return None
+    for get in (lambda b: getattr(b, "type_", None),
+                lambda b: getattr(getattr(b, "field_info", None), "annotation", None),
+                lambda b: getattr(b, "annotation", None)):
+        try:
+            model = get(body_field)
+        except Exception:
+            model = None
+        if model is not None and hasattr(model, "model_json_schema"):
+            return model
+    return None
+
+
 def _body_schema(model: Any) -> dict:
     """A POST endpoint's body model as a self-contained schema."""
     try:
@@ -212,12 +232,31 @@ def _body_schema(model: Any) -> dict:
 
 
 def _route_index(app: Any) -> dict:
+    """(METHOD, path) -> APIRoute, for every route the app serves.
+
+    NESTED ROUTERS ARE WALKED. FastAPI up to 0.11x copies every included router's routes into
+    app.routes. 0.141 - the version a new PC's wheels bring - keeps ONE `_IncludedRouter` per
+    include_router call instead: the router itself in `original_router`, any extra prefix in
+    `include_context`. Read flat, that app had 2 routes and the installed Studio offered 0 tools
+    while this PC offered 32. Found by installing the release into an empty profile (2026-09-25)."""
     from fastapi.routing import APIRoute
     idx: dict = {}
-    for r in getattr(app, "routes", []):
-        if isinstance(r, APIRoute):
-            for m in r.methods or ():
-                idx[(m.upper(), r.path)] = r
+
+    def walk(routes, prefix: str, depth: int) -> None:
+        if depth > 8:
+            return
+        for r in routes or ():
+            if isinstance(r, APIRoute):
+                for m in r.methods or ():
+                    idx.setdefault((m.upper(), prefix + r.path), r)
+                continue
+            inner = getattr(r, "original_router", None)
+            if inner is not None:
+                ctx = getattr(r, "include_context", None)
+                walk(getattr(inner, "routes", None), prefix + str(getattr(ctx, "prefix", "") or ""),
+                     depth + 1)
+
+    walk(getattr(app, "routes", None), "", 0)
     return idx
 
 
@@ -234,8 +273,7 @@ def catalog(app: Any, cwd: str = "") -> dict:
         if method == "GET":
             schema = _query_schema(r.endpoint)
         else:
-            body = getattr(r, "body_field", None)
-            model = getattr(body, "type_", None) if body is not None else None
+            model = _body_model(getattr(r, "body_field", None))
             schema = _body_schema(model) if model is not None else {"type": "object", "properties": {}}
         props = schema.setdefault("properties", {})
         # `project` (and the graph's `root`) are filled in from the session's folder by the server

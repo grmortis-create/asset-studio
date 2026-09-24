@@ -104,6 +104,53 @@ finally:
         setattr(cc, "_%s_on" % k, fn)
     settings.get = orig_get
 
+# FastAPI 0.141 (what a new PC's wheels install) keeps each include_router as ONE nested object
+# holding the router, where 0.115 (this PC) copied the routes into app.routes. The installed Studio
+# then offered 0 tools. The same shape, built by hand, so this PC's FastAPI tests it too.
+print("\nRoutes inside nested routers (FastAPI 0.141)")
+from types import SimpleNamespace  # noqa: E402
+from fastapi import APIRouter  # noqa: E402
+_r = APIRouter(prefix="/api/live")
+
+
+@_r.post("/forge")
+def _fake_forge():
+    return {}
+
+
+_inner = APIRouter(prefix="/api/deep")
+
+
+@_inner.get("/thing")
+def _fake_thing():
+    return {}
+
+
+_nested = SimpleNamespace(routes=[SimpleNamespace(original_router=_inner, include_context=SimpleNamespace(prefix="/x"))])
+fake_app = SimpleNamespace(routes=[
+    SimpleNamespace(original_router=_r, include_context=SimpleNamespace(prefix="")),
+    SimpleNamespace(original_router=_nested, include_context=SimpleNamespace(prefix="")),
+])
+idx = mcp_catalog._route_index(fake_app)
+ok("a route inside an included router is found, with its full path", ("POST", "/api/live/forge") in idx, sorted(idx))
+ok("...and one nested two deep keeps the include's prefix", ("GET", "/x/api/deep/thing") in idx, sorted(idx))
+ok("the real app's index still holds every tool's route", all(
+    (m, p) in mcp_catalog._route_index(app) for _, m, p, _, _ in mcp_catalog._TOOLS))
+# 0.141 also moved a route's body model: no `type_`, it is at field_info.annotation. Missed, every
+# POST tool had an empty schema and `project` was never filled - a 422 on every call.
+from pydantic import BaseModel  # noqa: E402
+
+
+class _FakeBody(BaseModel):
+    project: str
+    views: list = []
+
+
+new_style = SimpleNamespace(field_info=SimpleNamespace(annotation=_FakeBody))
+ok("a body model is found where FastAPI 0.141 keeps it", mcp_catalog._body_model(new_style) is _FakeBody)
+ok("...and where 0.115 keeps it", mcp_catalog._body_model(SimpleNamespace(type_=_FakeBody)) is _FakeBody)
+ok("...and none is made up from a field that has no model", mcp_catalog._body_model(SimpleNamespace(type_=str)) is None)
+
 # ---------------------------------------------------------------- the route
 print("\nThe route")
 from fastapi.testclient import TestClient  # noqa: E402
@@ -264,6 +311,17 @@ ok("an unknown method is -32601", r11 and r11.get("error", {}).get("code") == -3
 proc.stdin.close()
 proc.wait(timeout=10)
 ok("the server ends cleanly when the CLI closes its stdin", proc.returncode == 0, proc.returncode)
+
+# A client that sends a call and closes its end at once still gets the answer: the server waits
+# for the calls in flight before it leaves. The release check lost a `look` this way.
+p3 = subprocess.run([sys.executable, str(script)], input=(json.dumps(
+    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n" + json.dumps(
+    {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+     "params": {"name": "look", "arguments": {"slow": True, "picture": False}}}) + "\n").encode(),
+    capture_output=True, env=env, timeout=60)
+got3 = {m.get("id"): m for m in (json.loads(x) for x in p3.stdout.decode().splitlines() if x.strip())}
+ok("a call still running when stdin closes is answered before the server leaves",
+   2 in got3 and got3[2]["result"]["isError"] is False, sorted(got3))
 
 print("\nA backend that is down")
 env2 = {**env, "STUDIO_BASE": "http://127.0.0.1:9", "STUDIO_MCP_DOWN_WAIT": "1"}

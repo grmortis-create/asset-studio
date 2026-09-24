@@ -200,6 +200,7 @@ def _handle(msg: dict) -> None:
 
 def main() -> None:
     _log("serving %s for %s" % (BASE, CWD))
+    running: list = []
     for raw in sys.stdin.buffer:
         line = raw.decode("utf-8", "replace").strip()
         if not line:
@@ -211,9 +212,18 @@ def main() -> None:
             continue
         # Calls run side by side: a forge build must not hold up a bench read the agent sent with it.
         if isinstance(msg, dict) and msg.get("method") == "tools/call":
-            threading.Thread(target=_handle, args=(msg,), daemon=True).start()
+            t = threading.Thread(target=_handle, args=(msg,), daemon=True)
+            t.start()
+            running = [x for x in running if x.is_alive()] + [t]
         elif isinstance(msg, dict):
             _handle(msg)
+    # THE END OF STDIN IS NOT "DROP THE WORK". A client that sends its calls and closes its end - a
+    # script, a pipe, a person who types a call and ends the input - still reads the answers, and
+    # leaving here with a call in flight lost its answer without a word (found by the release
+    # check of 2026-09-25). A client that wants the server gone kills it; that is not delayed.
+    deadline = time.time() + 900
+    for t in running:
+        t.join(max(0.0, deadline - time.time()))
 
 
 if __name__ == "__main__":
