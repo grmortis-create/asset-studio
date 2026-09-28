@@ -2992,7 +2992,10 @@ export class EditWorld {
 
     // The passes that answer a question the lit render cannot, each drawn over the top and only
     // over the subject: rendering the whole scene again would redraw the floor four times.
-    if (this.overlays.outline && this.selection.size && this.shading !== "wire") {
+    // NOT IN EDIT MODE, which is Blender's rule too: there the corners and edges ARE the selection,
+    // and an object outline drawn over them hid the dots — while a click on empty space cleared
+    // only the corners, so the orange stayed and the selection looked impossible to drop.
+    if (this.overlays.outline && this.selection.size && this.shading !== "wire" && this.mode !== "edit") {
       const sel = [...this.selection].map((k) => this.objs.get(k)).filter(Boolean);
       const activeObj = this.objs.get(this.active);
       for (const o of sel) {

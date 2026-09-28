@@ -17,7 +17,7 @@
 // Vertex editing is deliberately absent. It would fight the medium and lose.
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { X, Image as ImageIcon, Boxes, Trash2, CopyPlus, Plus,
+import { X, Image as ImageIcon, Boxes, BoxSelect, Trash2, CopyPlus, Plus,
   AlertTriangle, ArrowDownToLine, Box, Bone as BoneIcon, CircleHelp, Diamond, Eye, EyeOff, FileCode, Focus, Grid3x3, Layers, Link2, Loader2,
   Map as MapIcon, Maximize2, Mountain, Move, MousePointer2, PanelRight, PersonStanding, Play, Radio, Redo2, RefreshCw, RotateCw, Ruler, Save, Scaling,
   Shapes, Sliders, Sparkles, Sprout, Sun, Undo2, Video,
@@ -152,6 +152,24 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
   const [overlays, setOverlays] = useState<Overlays>({
     ...DEFAULT_OVERLAYS, grid: P.grid, axes: P.axes, outline: P.outline, bones: P.bones, extras: P.extras,
   });
+  // THE SELECTION OUTLINE: one switch in three places — the toolbar, the Overlays menu and the
+  // Settings page — and remembered. Someone who turns it off does not want it back at the next
+  // asset, so this writes the Settings page's own "Selection outline" preference. Only the
+  // outline: it hides a line, never the selection, and the gizmo stays where it is.
+  const setOutline = useCallback((v: boolean) => {
+    setOverlays((o) => ({ ...o, outline: v }));
+    api.updateSettings({ engine: { outline: v } }).catch(() => { /* this session keeps the choice */ });
+  }, []);
+  // ONE DESELECT for the places that offer it — the header chip and the empty outliner, beside
+  // Esc, Alt+A and a click on empty space. It drops what can be SEEN selected: the corners too,
+  // in edit mode, where they are the selection.
+  const deselectEverything = () => {
+    const w = world.current;
+    if (!w) return;
+    if (mode === "edit") w.selectElems([], false);
+    w.deselectAll();
+    bump();
+  };
   const [mode, setMode] = useState<Mode>("object");
   // Which element one click selects. Not what gets stored -- the document is always corners.
   const [elem, setElem] = useState<ElemKind>("vert");
@@ -1330,6 +1348,8 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
         if (mode === "object") {
           const keys = w.pickMany(ndcOf(e), b.shift);
           if (keys.length) w.select(keys, b.shift);
+          // Nothing under the handle: the same click on empty space that deselects everywhere else.
+          else if (!b.shift) w.deselectAll();
         }
         return;
       }
@@ -1530,7 +1550,13 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
       setElem(kind); w.setElem(kind); bump();
       return stop();
     }
-    if (k === "Escape") { w.deselectAll(); return stop(); }
+    // Esc drops what you can SEE selected: in edit mode that is the corners as well.
+    if (k === "Escape") {
+      if (mode === "edit") w.selectElems([], false);
+      w.deselectAll();
+      bump();
+      return stop();
+    }
   };
 
   const lastNdc = useRef({ x: 0, y: 0 });
@@ -2209,6 +2235,11 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
     { id: "xray", icon: overlays.xray ? <EyeOff size={14} /> : <Eye size={14} />, sep: true,
       label: "X-ray — see through the surface", active: overlays.xray,
       onClick: () => setOverlays((o) => ({ ...o, xray: !o.xray })) },
+    { id: "outline", icon: <BoxSelect size={14} />,
+      label: overlays.outline
+        ? "Selection outline is on — click to hide the orange line. The selection stays; Esc drops it."
+        : "Selection outline is off — click to show the orange line round what is selected",
+      active: overlays.outline, onClick: () => setOutline(!overlays.outline) },
     { id: "wire", icon: <Grid3x3 size={14} />, label: "Wireframe over the surface", key: "Shift+Z",
       active: overlays.wireframe, onClick: () => setOverlays((o) => ({ ...o, wireframe: !o.wireframe })) },
     { id: "faces", icon: <Shapes size={14} />, label: "Face orientation — blue is front, red is back",
@@ -2303,6 +2334,17 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
             : <Sparkles size={11} className="inline mr-1 -mt-0.5" />}
           {source.label}
         </span>
+        {/* WHAT IS SELECTED, with the way out beside it. Esc, Alt+A and a click on empty space all
+            deselect, but none of them can be seen, and "I cannot deselect it" was the result. */}
+        {selection.length > 0 && mode !== "terrain" && (
+          <button onClick={deselectEverything} title="Deselect  (Esc · Alt+A · a click on empty space)"
+            className="chip flex items-center gap-1 max-w-[12rem]">
+            <span className="truncate">
+              {selection.length > 1 ? selection.length + " selected" : (parts.find((p) => p.key === active)?.name || active)}
+            </span>
+            <X size={11} className="shrink-0" />
+          </button>
+        )}
         {source.kind === "live" && (
           <button onClick={resnap} title="Take the game's scene again. The game keeps running while you edit; this catches up with it."
             className="chip flex items-center gap-1"><RefreshCw size={11} /> refresh</button>
@@ -2383,7 +2425,8 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
             <Check label="X-ray" on={overlays.xray} onChange={(v) => setOverlays((o) => ({ ...o, xray: v }))}
               hint="See through the surface, to reach a bone or check a limb inside a body." />
             <div className="text-[10px] uppercase tracking-wide text-muted/70 px-1.5 pt-1.5">Objects</div>
-            <Check label="Outline selected" on={overlays.outline} onChange={(v) => setOverlays((o) => ({ ...o, outline: v }))} />
+            <Check label="Outline selected" on={overlays.outline} onChange={setOutline}
+              hint="The orange line round what is selected. Off keeps the selection and hides only the line; remembered." />
             <Check label="Bones" on={overlays.bones} onChange={(v) => setOverlays((o) => ({ ...o, bones: v }))} />
             <Check label="Bones in front" on={overlays.bonesInFront} onChange={(v) => setOverlays((o) => ({ ...o, bonesInFront: v }))} />
             <Check label="Sizes on screen" on={overlays.sizes} onChange={(v) => setOverlays((o) => ({ ...o, sizes: v }))}
@@ -2598,6 +2641,7 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
           <div className="h-[42%] min-h-0 border-b border-line">
             <Outliner parts={parts} selection={selSet} active={active} filter={filter} onFilter={setFilter}
               onSelect={(k, add) => { w?.select([k], add); }}
+              onClear={deselectEverything}
               onFocus={(k) => { w?.select([k]); w?.frameSelected(); }}
               onToggle={(k, on) => {
                 w?.setVisible(k, on);

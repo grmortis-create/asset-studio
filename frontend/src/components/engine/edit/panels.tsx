@@ -224,10 +224,13 @@ export function Vec3Field({ label, value, onChange, onCommit, step = 0.01, decim
 }
 
 // ------------------------------------------------------------------ outliner
-export function Outliner({ parts, selection, active, onSelect, onToggle, onFocus, filter, onFilter }:
+export function Outliner({ parts, selection, active, onSelect, onToggle, onFocus, filter, onFilter, onClear }:
   { parts: PartInfo[]; selection: Set<string>; active: string;
     onSelect(key: string, additive: boolean): void; onToggle(key: string, on: boolean): void;
-    onFocus(key: string): void; filter: string; onFilter(v: string): void }) {
+    onFocus(key: string): void; filter: string; onFilter(v: string): void;
+    /** A click on the empty list below the rows: deselect everything, as Blender's and Unity's
+     *  outliners both do. Optional, so a caller that never passes it keeps the old list. */
+    onClear?(): void }) {
   const shown = filter
     ? parts.filter((p) => p.name.toLowerCase().includes(filter.toLowerCase()) || p.key.toLowerCase().includes(filter.toLowerCase()))
     : parts;
@@ -239,7 +242,8 @@ export function Outliner({ parts, selection, active, onSelect, onToggle, onFocus
           className="flex-1 min-w-0 h-6 px-1.5 rounded bg-panel2 border border-line text-[11px] outline-none focus:border-brand/60" />
         <span className="text-[10px] text-muted tabular-nums shrink-0">{shown.length}</span>
       </div>
-      <div className="flex-1 min-h-0 overflow-y-auto py-0.5">
+      <div className="flex-1 min-h-0 overflow-y-auto py-0.5"
+        onClick={(e) => { if (onClear && e.target === e.currentTarget && selection.size) onClear(); }}>
         {!shown.length && <div className="px-3 py-4 text-[11px] text-muted">Nothing here yet.</div>}
         {shown.map((p) => (
           <div key={p.key}
@@ -708,7 +712,7 @@ export function keymapFor(unity: boolean, toCursor = true): Array<[string, strin
     ["Fly", "hold right · W A S D move · Q E down and up · Shift faster · the wheel sets the speed"],
     ["Views", "numpad 1 front · 3 right · 7 top · Ctrl for the opposite · 5 ortho · 0 camera"],
     ["Frame", "F or numpad . the selection · Home everything · double-click a row in the outliner"],
-    ["Select", "click · drag a box · Shift adds · A all · Alt+A none"],
+    ["Select", "click · drag a box · Shift adds · A all · Alt+A, Esc or a click on empty space: none"],
     ["Click again", "in a game: the next size up — one piece, the whole mesh, its group — then round again to the smallest"],
     ["Tools", unity ? "Q select · W move · E rotate · R scale" : "Q select · W move · E rotate"],
     ["Transform", (unity ? "G move · S scale" : "G move · R rotate · S scale")
