@@ -17,7 +17,7 @@
     "build:ops": "esbuild src/components/engine/edit/ops.ts --bundle --format=esm --platform=browser --outfile=dist/forge-ops.js --log-level=warning",
     "test:model": "esbuild tests/model.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/model.test.mjs --log-level=warning && node ../data/tmp/model.test.mjs",
     "test:ops": "esbuild tests/ops.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/ops.test.mjs --log-level=warning && node ../data/tmp/ops.test.mjs",
-    "test": "npm run test:edit && npm run test:ops && npm run test:model && npm run test:open && npm run test:shading && npm run test:forgescript && npm run test:feedscroll && npm run test:dropfolder && npm run test:openmodel && npm run test:pollshare && npm run test:settingsswitches && npm run test:feeddetail && npm run test:verts && npm run test:terraintool && npm run test:terrain && npm run test:diffnotes && npm run test:needsyou && npm run test:presets && npm run test:handles && npm run test:nav && npm run test:models && npm run test:livemirror && npm run test:runtime && npm run test:uiprefs && npm run test:agenttokens && npm run test:material && npm run test:opswire && npm run test:hands && npm run test:sculpt",
+    "test": "npm run test:edit && npm run test:ops && npm run test:model && npm run test:open && npm run test:shading && npm run test:forgescript && npm run test:feedscroll && npm run test:dropfolder && npm run test:openmodel && npm run test:pollshare && npm run test:settingsswitches && npm run test:feeddetail && npm run test:verts && npm run test:terraintool && npm run test:terrain && npm run test:diffnotes && npm run test:needsyou && npm run test:presets && npm run test:handles && npm run test:nav && npm run test:models && npm run test:livemirror && npm run test:runtime && npm run test:uiprefs && npm run test:agenttokens && npm run test:material && npm run test:opswire && npm run test:hands && npm run test:sculpt && npm run test:paint",
     "test:agenttokens": "esbuild tests/agenttokens.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/agenttokens.test.mjs --log-level=warning && node ../data/tmp/agenttokens.test.mjs",
     "test:uiprefs": "esbuild tests/uiprefs.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/uiprefs.test.mjs --log-level=warning && node ../data/tmp/uiprefs.test.mjs",
     "build:three": "node scripts/copy-three.mjs",
@@ -45,7 +45,8 @@
     "test:material": "esbuild tests/material.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/material.test.mjs --log-level=warning && cross-env MATERIAL_PERF=0 node ../data/tmp/material.test.mjs",
     "test:opswire": "esbuild tests/opswire.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/opswire.test.mjs --log-level=warning && node ../data/tmp/opswire.test.mjs",
     "test:hands": "esbuild tests/hands.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/hands.test.mjs --log-level=warning && node ../data/tmp/hands.test.mjs",
-    "test:sculpt": "esbuild tests/sculpt.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/sculpt.test.mjs --log-level=warning && node ../data/tmp/sculpt.test.mjs"
+    "test:sculpt": "esbuild tests/sculpt.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/sculpt.test.mjs --log-level=warning && node ../data/tmp/sculpt.test.mjs",
+    "test:paint": "esbuild tests/paint.test.ts --bundle --format=esm --platform=node --outfile=../data/tmp/paint.test.mjs --log-level=warning && node ../data/tmp/paint.test.mjs"
   },
   "dependencies": {
     "@google/model-viewer": "^4.0.0",

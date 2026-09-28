@@ -20,7 +20,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { X, Image as ImageIcon, Boxes, BoxSelect, Trash2, CopyPlus, Plus,
   AlertTriangle, ArrowDownToLine, Box, Bone as BoneIcon, CircleHelp, Diamond, Eye, EyeOff, FileCode, Focus, Grid3x3, Layers, Link2, Loader2,
   Map as MapIcon, Maximize2, Mountain, Move, MousePointer2, PanelRight, PersonStanding, Play, Radio, Redo2, RefreshCw, RotateCw, Ruler, Save, Scaling,
-  Shapes, Sliders, Sparkles, Sprout, Sun, Undo2, Video,
+  Shapes, Sliders, Sparkles, Sprout, Sun, Undo2, Video, FlipHorizontal, Paintbrush,
 } from "lucide-react";
 import { api } from "../../../api/client";
 import { cls, useSticky as useLocal } from "../../ui";
@@ -35,6 +35,11 @@ import { type PlacedRef, type PlacedItem,
 import { dirOf, joinPath, loadFileAsset, mergeSpecs, type FileAsset, type PcEngine } from "./load";
 import { boneFromObject, uniqueBoneName } from "./rig";
 import { type ElemKind } from "./vertedit";
+import { DabPlacer, TOOL_DEFAULTS, clamp, paintDocPath, paintKey, parsePaintDoc, pressureOf, pushRecent,
+  type BrushSettings, type Dab, type PaintKeyAction, type PaintPreset, type PaintTool, type Projection } from "./paintCore";
+import type { ScreenDab, StrokeOptions } from "./paintGpu";
+import { PaintBrush, PaintColour, PaintKeys, PaintLayers, PaintStroke, PaintTexture, PaintTools, TOOL_INFO, toolIcon,
+  type LayerActions, type PaintInfo } from "./PaintPanel";
 import { DEFAULT_OVERLAYS, EditWorld, type Mode, type Overlays, type PartInfo, type Shading, type SolidColor, type SolidLight, type Stats, type TerrainViewEnv } from "./world";
 import { deserialize as terrainRead, emitBuilder, makeTerrain, report as terrainReport, serialize as terrainWrite,
   type Brush, type TerrainData, type TerrainLayer, type TerrainReport } from "./terrain";
@@ -94,6 +99,17 @@ interface Props {
 
 type Phase = "idle" | "engine" | "build" | "ready" | "error";
 const BACKDROP = "#1a1e26";
+
+/** Each paint tool's brush as it was last left, over the defaults: a soft eraser stays soft. */
+function loadBrushes(): Record<PaintTool, BrushSettings> {
+  const out = { ...TOOL_DEFAULTS } as Record<PaintTool, BrushSettings>;
+  try {
+    const raw = JSON.parse(localStorage.getItem("paint.brushes") || "{}");
+    for (const k of Object.keys(out) as PaintTool[]) if (raw && raw[k]) out[k] = { ...out[k], ...raw[k] };
+  } catch { /* first visit, or private mode */ }
+  return out;
+}
+const toScreen = (d: Dab): ScreenDab => ({ x: d.x, y: d.y, size: d.size, alpha: d.alpha, angle: d.angle, seed: d.seed });
 const UNDO_MAX = 60;
 
 export default function Editor({ source, notice, prefs, aim }: Props) {
@@ -171,6 +187,28 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
     bump();
   };
   const [mode, setMode] = useState<Mode>("object");
+  // ---- paint mode (paintCore.ts, paintGpu.ts, PaintPanel.tsx) ---------------------------
+  const [paintTool, setPaintTool] = useState<PaintTool>("brush");
+  const [brushes, setBrushes] = useState<Record<PaintTool, BrushSettings>>(loadBrushes);
+  const [paintColor, setPaintColor] = useState(() => { try { return localStorage.getItem("paint.color") || "#c0392b"; } catch { return "#c0392b"; } });
+  const [paintColor2, setPaintColor2] = useState(() => { try { return localStorage.getItem("paint.color2") || "#ffffff"; } catch { return "#ffffff"; } });
+  const [recent, setRecent] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem("paint.recent") || "[]"); } catch { return []; } });
+  const [projection, setProjection] = useState<Projection>("view");
+  const [frontOnly, setFrontOnly] = useState(true);
+  const [mirror, setMirror] = useState<0 | 1 | 2 | 3>(0);
+  const [fillIsland, setFillIsland] = useState(false);
+  const [paintInfo, setPaintInfo] = useState<PaintInfo | null>(null);
+  const [paintDirty, setPaintDirty] = useState(false);
+  const [paintNote, setPaintNote] = useState("");
+  const [paintLoadTick, setPaintLoadTick] = useState(0);
+  // The sidecar has been read (or found missing): the saved paint waits for it, see below.
+  const [sidecarReady, setSidecarReady] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [exportNote, setExportNote] = useState("");
+  const placer = useRef<DabPlacer | null>(null);
+  const pendingPaint = useRef<any>(null);
+  const lastExport = useRef("");
+  const cursorRef = useRef<HTMLDivElement>(null);
   // Which element one click selects. Not what gets stored -- the document is always corners.
   const [elem, setElem] = useState<ElemKind>("vert");
   const [gizmoMode, setGizmoMode] = useState<GizmoMode>("move");
@@ -550,7 +588,7 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
   const [showTimeline, setShowTimeline] = useState(false);
 
   const box = useRef({
-    dragging: false, mode: "" as "" | "nav" | "gizmo" | "box" | "click" | "terrain" | "fly",
+    dragging: false, mode: "" as "" | "nav" | "gizmo" | "box" | "click" | "terrain" | "fly" | "paint",
     x0: 0, y0: 0, x1: 0, y1: 0, moved: false, shift: false,
   });
   /** Where the pointer was on the last move of a flight, for a browser that would not lock it. */
@@ -699,6 +737,13 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
     w.applyOverrides(edits);
     setModErrors(applyMeshEdits(w).errors);
     if (edits.bones.length) w.buildRigFrom(edits.bones, w.rig?.mode || "parts", edits.pose);
+    // Paint follows the rebuild: the same pixels where the texture layout is unchanged, the strokes
+    // painted again where it changed.
+    const ps = w.paintScan();
+    if (ps && (ps.replayed || ps.relaid)) {
+      setPaintNote(ps.replayed ? "the texture layout changed; paint was redrawn from its strokes"
+        : "the texture layout changed and this paint has no strokes to redraw from; it may not line up");
+    }
     if (why !== "params") {
       // A mirrored game opens through its own camera: what the player sees is the view to edit
       // in, not a frame around the whole island that makes every dino a dot. Orbit out of it, or
@@ -930,6 +975,7 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
       else {
         if ("log" in run) setLog((run as { log: string[] }).log.slice(0, 20));
         setModErrors(applyMeshEdits(w).errors);
+        w.paintScan();
         if (!(source.kind === "live" && w.lookThroughGameCamera())) {
           if (!(aimRef.current && w.aimSpec(aimRef.current))) {
             if (hero) w.setView("3q");
@@ -961,7 +1007,9 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
   // ---- the sidecar ---------------------------------------------------------------------
   useEffect(() => {
     sidecarOnDisk.current = false;
+    setSidecarReady(false);
     if (!source || source.kind === "generation" || (source.kind === "file" && !source.path)) {
+      setSidecarReady(true);
       // A recorded run has no sidecar, but it still starts CLEAN. Leaving `saved` empty made the
       // status bar say "unsaved" the moment the editor opened, before anything had been touched.
       const e = emptyEdits("");
@@ -982,6 +1030,19 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
     setTerrainDirty(false);
     setTerrainNote("");
     setTerrainTick((n) => n + 1);
+    // The paint beside the asset. It goes on once the asset has built (see the effect below the
+    // frame loop), because its layers are laid onto textures the build makes.
+    pendingPaint.current = null;
+    setPaintDirty(false);
+    setPaintInfo(null);
+    setPaintNote("");
+    api.wsFile(paintDocPath(p))
+      .then((f) => {
+        if (dead) return;
+        const doc = parsePaintDoc(f.text || "");
+        if (doc && doc.targets.length) { pendingPaint.current = doc; setPaintLoadTick((n) => n + 1); }
+      })
+      .catch(() => { /* no paint beside this asset, which is the normal case */ });
     if (prefsRef.current.terrain) api.wsFile(terrainSidecarPath(p))
       .then((f) => {
         if (dead) return;
@@ -1005,6 +1066,7 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
         setEdits(e);
         setSaved(JSON.stringify(e));
         setDocTick((n) => n + 1);
+        setSidecarReady(true);
         undo.current = [];
         // A live game gets its saved edits back the moment the editor opens on it, so the tab
         // and the sidecar agree from the first frame.
@@ -1015,9 +1077,34 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
         const e = emptyEdits(source.path);
         setEdits(e);
         setSaved(JSON.stringify(e));
+        setSidecarReady(true);
       });
     return () => { dead = true; };
   }, [source?.path, source?.kind, source?.project]);   // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ---- paint that was saved beside the asset --------------------------------------------
+  useEffect(() => {
+    if (phase !== "ready" || !pendingPaint.current || !sidecarReady) return;
+    // The saved document goes on first: its slider values decide the texture layout the paint was
+    // saved on. Laid on the file's defaults instead, a changed layout was redrawn from strokes, and
+    // redrawn again when the document's values arrived — close, but not the texels that were saved.
+    if (countEdits(editsRef.current) && docBuilt.current !== docTick) return;
+    const w0 = world.current;
+    if (!w0) return;
+    const doc = pendingPaint.current;
+    pendingPaint.current = null;
+    const eng = w0.ensurePaint();
+    eng.onChange = () => setPaintInfo(eng.info() as PaintInfo);
+    eng.scan();
+    void eng.loadDoc(doc).then((r) => {
+      setPaintInfo(eng.info() as PaintInfo);
+      setPaintDirty(false);
+      const bits = [r.loaded + " texture" + (r.loaded === 1 ? "" : "s") + " of paint loaded"];
+      if (r.replayed) bits.push(r.replayed + " redrawn from strokes (the layout changed)");
+      if (r.missing) bits.push(r.missing + " kept aside (their texture is not in this build)");
+      setPaintNote(bits.join(" · "));
+    }).catch((e: any) => setPaintNote("the saved paint could not be read: " + String(e?.message || e).slice(0, 120)));
+  }, [phase, paintLoadTick, sidecarReady, docTick, stats]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   // ---- the frame loop ------------------------------------------------------------------
   useEffect(() => {
@@ -1112,8 +1199,19 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
     world.current?.setMode(mode);
     // Leaving mid-stroke: drop the open stroke rather than push half of one.
     if (mode !== "terrain") { tool.current.cancel(); setReadout(""); }
+    // Paint: the engine tells the panel when anything changes; leaving drops an open stroke.
+    const eng = world.current?.paint;
+    if (mode === "paint" && eng) {
+      eng.onChange = () => setPaintInfo(eng.info() as PaintInfo);
+      setPaintInfo(eng.info() as PaintInfo);
+      if (shading === "wire") setShading("material");
+    } else {
+      eng?.cancel();
+      placer.current = null;
+      if (cursorRef.current) cursorRef.current.style.display = "none";
+    }
     bump();
-  }, [mode, bump]);
+  }, [mode, bump]);   // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { world.current?.setGizmoMode(gizmoMode); }, [gizmoMode]);
   useEffect(() => {
     const w = world.current;
@@ -1208,7 +1306,7 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
     // Alt+left orbits — except in Terrain mode with Blender's mouse, where Alt+click is the
     // eyedropper below and the middle button orbits. It used to orbit there too, so the eyedropper
     // could never be reached.
-    if (w.nav.down(e.nativeEvent, mode !== "terrain" || w.nav.scheme === "unity")) { box.current.mode = "nav"; return; }
+    if (w.nav.down(e.nativeEvent, (mode !== "terrain" && mode !== "paint") || w.nav.scheme === "unity")) { box.current.mode = "nav"; return; }
     // Hold the right button to fly: look with the mouse, W A S D to move — the way Unity, Godot
     // and Unreal all move through a level. The pointer is locked, so a turn never stops at the edge
     // of the screen; a browser that refuses flies on the cursor's own movement instead.
@@ -1253,6 +1351,32 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
       return;
     }
 
+    // PAINT. A press starts a stroke; Alt takes a colour (or, with the clone brush, where to copy
+    // from); the picker and the fill act on one click.
+    if (mode === "paint") {
+      const eng = w.ensurePaint();
+      if (!eng.onChange) eng.onChange = () => setPaintInfo(eng.info() as PaintInfo);
+      if (e.altKey || paintTool === "picker") {
+        const h = eng.hit(n);
+        if (!h) { setPaintNote("no painted surface under the cursor"); return; }
+        if (e.altKey && paintTool === "clone") { eng.setCloneSource(h); setPaintNote(eng.note); return; }
+        const c = eng.pick(h);
+        if (c) { chooseColor(c); setPaintNote("took " + c); }
+        return;
+      }
+      if (paintTool === "fill") {
+        const h = eng.hit(n);
+        if (!h) { setPaintNote("click a textured part to fill it"); return; }
+        if (eng.fill(h, strokeOpts(), fillIsland)) { setPaintDirty(true); setRecent((r) => pushRecent(r, paintColor)); }
+        return;
+      }
+      if (!eng.begin(strokeOpts())) { setPaintNote(eng.note); return; }
+      placer.current = new DabPlacer(brushes[paintTool], (Date.now() & 0xffff) + 1);
+      eng.dabs(placer.current.begin({ x: n.px, y: n.py, pressure: pressureOf(e.nativeEvent) }).map(toScreen));
+      box.current = { dragging: true, mode: "paint", x0: n.px, y0: n.py, x1: n.px, y1: n.py, moved: false, shift: e.shiftKey };
+      return;
+    }
+
     const axis = w.gizmo.hover(n, w.camera);
     if (axis) {
       w.beginDrag();
@@ -1279,6 +1403,31 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
       flyLast.current = { x: e.clientX, y: e.clientY };
       w.flyLook(dx, dy);
       return;
+    }
+
+    // The brush circle follows the pointer in paint mode, button down or not, so its size is seen
+    // before it touches anything. A held stroke reads every pointer sample the browser coalesced:
+    // a pen reports far more often than a frame, and each sample carries its own pressure.
+    if (mode === "paint") {
+      const c = cursorRef.current;
+      if (c) {
+        const s = brushes[paintTool].size;
+        c.style.display = paintTool === "fill" || paintTool === "picker" ? "none" : "block";
+        c.style.width = s + "px"; c.style.height = s + "px";
+        c.style.left = (n.px - s / 2) + "px"; c.style.top = (n.py - s / 2) + "px";
+      }
+      if (b.mode === "paint") {
+        const eng = w.paint;
+        const pl = placer.current;
+        if (eng && pl) {
+          const evs: any[] = (e.nativeEvent as any).getCoalescedEvents?.() || [];
+          const list = evs.length ? evs : [e.nativeEvent];
+          const out: Dab[] = [];
+          for (const ce of list) { const q = ndcOf(ce); out.push(...pl.moveTo({ x: q.px, y: q.py, pressure: pressureOf(ce) })); }
+          if (out.length) eng.dabs(out.map(toScreen));
+        }
+        return;
+      }
     }
 
     // The ring follows the cursor whether or not the button is down: seeing the size of the
@@ -1329,6 +1478,12 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
       return;
     }
     if (b.mode === "nav") { w.nav.up(); box.current.mode = ""; return; }
+    if (b.mode === "paint") {
+      if (w.paint?.end(TOOL_INFO[paintTool].label.toLowerCase())) { setPaintDirty(true); setRecent((r) => pushRecent(r, paintColor)); }
+      placer.current = null;
+      box.current = { ...b, dragging: false, mode: "", moved: false };
+      return;
+    }
     if (b.mode === "terrain") {
       if (tool.current.up(terrain.current)) { setTerrainDirty(true); scheduleReport(); tbump(); }
       w.terrain?.syncScatter();
@@ -1429,6 +1584,17 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
       }
       if (w.gizmo.key(k)) return stop();
       return;
+    }
+
+    // PAINT'S KEYS COME FIRST in paint mode, for the reason Terrain's do: several of them are
+    // letters the object modes have spent (E, R, S, X, G), and none of those means anything here.
+    // P opens paint mode from any other mode.
+    if (mode === "paint") {
+      const a = paintKey(e);
+      if (a) { applyPaintKey(a); return stop(); }
+    } else if ((k === "p" || k === "P") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      setMode("paint");
+      return stop();
     }
 
     // TERRAIN'S KEYS COME FIRST, because several of them are letters the object modes have
@@ -2135,6 +2301,109 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
   }, [active, edits.placed, push, source, livePlace]);
 
   // ---- saving --------------------------------------------------------------------------
+  // ---- paint actions ---------------------------------------------------------------------
+  const strokeOpts = (): StrokeOptions => ({ tool: paintTool, color: paintColor, brush: brushes[paintTool], projection, frontOnly, mirror });
+  const chooseColor = (hex: string) => {
+    setPaintColor(hex);
+    try { localStorage.setItem("paint.color", hex); } catch { /* private mode */ }
+  };
+  const swapColors = () => {
+    const a = paintColor, b2 = paintColor2;
+    chooseColor(b2);
+    setPaintColor2(a);
+    try { localStorage.setItem("paint.color2", a); } catch { /* private mode */ }
+  };
+  const setBrush = (patch: Partial<BrushSettings>) => {
+    setBrushes((all) => {
+      const next = { ...all, [paintTool]: { ...all[paintTool], ...patch } };
+      try { localStorage.setItem("paint.brushes", JSON.stringify(next)); } catch { /* private mode */ }
+      return next;
+    });
+  };
+  const applyPreset = (pr: PaintPreset) => { setPaintTool(pr.tool); setBrushes((all) => {
+    const next = { ...all, [pr.tool]: { ...all[pr.tool], ...pr.brush } };
+    try { localStorage.setItem("paint.brushes", JSON.stringify(next)); } catch { /* private mode */ }
+    return next;
+  }); };
+  const paintUndo = () => { const l = world.current?.paint?.undo(); if (l) { setPaintDirty(true); setPaintNote("undid the " + l); } };
+  const paintRedo = () => { const l = world.current?.paint?.redo(); if (l) { setPaintDirty(true); setPaintNote("redid the " + l); } };
+  const applyPaintKey = (a: PaintKeyAction) => {
+    const cur = brushes[paintTool];
+    switch (a.kind) {
+      case "tool": setPaintTool(a.tool); break;
+      case "size": setBrush({ size: clamp(Math.round(cur.size * a.factor) || 1, 1, 400) }); break;
+      case "hardness": setBrush({ hardness: clamp(Math.round((cur.hardness + a.delta) * 100) / 100, 0, 1) }); break;
+      case "opacity":
+        if (paintTool === "smudge" || paintTool === "blur" || paintTool === "clone") setBrush({ strength: a.value });
+        else setBrush({ opacity: a.value });
+        break;
+      case "flow": setBrush({ flow: a.value }); break;
+      case "swap": swapColors(); break;
+      case "defaults": chooseColor("#000000"); setPaintColor2("#ffffff"); break;
+      case "mirror": setMirror((m) => (m ? 0 : 1)); break;
+      case "undo": paintUndo(); break;
+      case "redo": paintRedo(); break;
+      case "leave": setMode("object"); break;
+    }
+  };
+  const layerActions: LayerActions = {
+    add: () => { world.current?.ensurePaint().addLayer(); setPaintDirty(true); },
+    remove: (id) => { world.current?.paint?.removeLayer(id); setPaintDirty(true); },
+    clear: (id) => { world.current?.paint?.clearLayer(id); setPaintDirty(true); },
+    merge: (id) => { world.current?.paint?.mergeDown(id); setPaintDirty(true); },
+    move: (id, dir) => { world.current?.paint?.moveLayer(id, dir); setPaintDirty(true); },
+    set: (id, props) => { world.current?.paint?.setLayer(id, props); setPaintDirty(true); },
+    pick: (id) => { world.current?.paint?.setActive(id); },
+  };
+  const makeTexture = (key: string) => {
+    const eng = world.current?.ensurePaint();
+    if (!eng) return;
+    const why = eng.makeTexture(key);
+    setPaintNote(why || "texture made for " + key + " — paint away");
+    if (!why) setPaintDirty(true);
+  };
+  /** The model with its painted textures as a .glb beside the asset, for Godot, Unity, Unreal
+   *  or Blender. The asset's own nodes go out (not the editor's holder), with any animation clips. */
+  const exportGlb = async () => {
+    const w0 = world.current;
+    if (!w0 || !source) return;
+    setExporting(true);
+    setExportNote("");
+    try {
+      const loader = w0.loaderUrl || api.engineLoaderUrl(source.project || "");
+      const url = loader.includes("name=") ? loader.replace(/name=[^&]*/, "name=GLTFExporter.js") : loader + (loader.includes("?") ? "&" : "?") + "name=GLTFExporter.js";
+      const mod: any = await import(/* @vite-ignore */ url);
+      const Exporter = mod.GLTFExporter || mod.default;
+      if (!Exporter) throw new Error("the exporter did not load from " + url);
+      const clips: any[] = [];
+      w0.subject.traverse((o: any) => { if (Array.isArray(o.animations)) for (const c of o.animations) if (c && !clips.includes(c)) clips.push(c); });
+      const restore = w0.paint ? w0.paint.exportSwap() : () => {};
+      let buf: ArrayBuffer;
+      try {
+        const kids = w0.subject.children.slice();
+        buf = await new Promise<ArrayBuffer>((res, rej) => new Exporter().parse(kids.length === 1 ? kids[0] : kids, res, rej, { binary: true, animations: clips }));
+      } finally {
+        restore();
+      }
+      const dir = source.path ? dirOf(source.path) : (source.project || "");
+      const base = (source.path ? String(source.path.split(/[\\/]/).pop()) : (source.label || "asset")).replace(/\.(glb|gltf|m?[jt]sx?)$/i, "");
+      const name = base + ".painted.glb";
+      if (lastExport.current) await api.wsDelete(lastExport.current).catch(() => { /* already gone */ });
+      const fd = new FormData();
+      fd.append("dest_dir", dir);
+      fd.append("file", new Blob([buf], { type: "model/gltf-binary" }), name);
+      const res = await fetch("/api/workspace/upload-file", { method: "POST", body: fd });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok || !j?.path) throw new Error(j?.detail || "the file could not be written");
+      lastExport.current = j.path;
+      setExportNote("exported " + j.path + " (" + Math.round(buf.byteLength / 1024) + " KB" + (clips.length ? ", " + clips.length + " animation clip" + (clips.length === 1 ? "" : "s") : "") + ")");
+    } catch (e: any) {
+      setExportNote("export failed: " + String(e?.message || e).slice(0, 220));
+    } finally {
+      setExporting(false);
+    }
+  };
+
   const save = async () => {
     if (!source || !canWrite) return;
     setSaving(true);
@@ -2188,6 +2457,15 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
         await api.wsWrite(terrainSidecarPath(sidecarPathOf(source)), body);
         setTerrainDirty(false);
         notes.push("terrain saved beside the asset (" + Math.round(body.length / 1024) + " KB)");
+      }
+      // Paint gets a file of its own too, for the same reason: layers are PNGs, megabytes of them.
+      const eng = world.current?.paint;
+      if (eng && paintDirty) {
+        const doc = await eng.toDoc(assetId);
+        const pbody = JSON.stringify(doc);
+        await api.wsWrite(paintDocPath(sidecarPathOf(source)), pbody);
+        setPaintDirty(false);
+        notes.push("paint saved beside the asset (" + Math.round(pbody.length / 1024) + " KB)");
       }
       setSaved(JSON.stringify(edits));
       setSaveNote(notes.join(" · ") || "nothing to write");
@@ -2260,6 +2538,17 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
       label: "Terrain — sculpt and paint the ground", key: "T", active: mode === "terrain",
       onClick: () => setMode(mode === "terrain" ? "object" : "terrain") }] : []),
   ];
+  // In paint mode the toolbar holds the pens instead of the transform tools.
+  const paintTools: Tool[] = [
+    ...(Object.keys(TOOL_INFO) as PaintTool[]).map((t) => ({
+      id: "paint-" + t, icon: toolIcon(t), label: TOOL_INFO[t].hint, key: TOOL_INFO[t].key,
+      active: paintTool === t, onClick: () => setPaintTool(t),
+    })),
+    { id: "paint-mirror", icon: <FlipHorizontal size={14} />, sep: true, key: "M",
+      label: mirror ? "Mirror is on: each stroke lands on the other side too" : "Mirror is off: click to paint both sides at once",
+      active: !!mirror, onClick: () => setMirror((m) => (m ? 0 : 1)) },
+    { id: "frameAll", icon: <Maximize2 size={14} />, label: "Frame everything", key: "Home", sep: true, onClick: () => { w?.frameAll(); noteFramed(); } },
+  ];
 
   if (!source) {
     return (
@@ -2284,6 +2573,7 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
             { v: "object" as Mode, label: "Object", hint: "Move, rotate and scale the parts" },
             { v: "pose" as Mode, label: "Pose", hint: "Pose the armature (Ctrl+Tab)" },
             { v: "edit" as Mode, label: "Edit", hint: "Move the mesh itself: vertices, edges and faces (Tab)" },
+            { v: "paint" as Mode, label: "Paint", hint: "Paint on the model's textures with brushes, layers and an eraser (P)" },
             ...(P.terrain ? [{ v: "terrain" as Mode, label: "Terrain", hint: "Sculpt and paint the ground (T)" }] : []),
           ]} />
 
@@ -2372,7 +2662,7 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
         <div className="ml-auto flex items-center gap-1.5">
           <Follow signal={readoutSig}>{() => readoutRef.current
             && <span className="chip text-brand border-brand/40 bg-brand/10 font-mono">{readoutRef.current}</span>}</Follow>
-          {(dirty || terrainDirty) && (
+          {(dirty || terrainDirty || paintDirty) && (
             <button onClick={save} disabled={saving || !canWrite}
               title={canWrite ? "Write the parameters into the file and the edits beside it"
                 : "A recorded run has no file to write to. Open the source to save."}
@@ -2392,6 +2682,14 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
               <button onClick={() => terrainStep(true)} disabled={!tool.current.history.redoDepth}
                 title="Redo  (Ctrl+Shift+Z)"
                 className={cls("chip", tool.current.history.redoDepth ? "" : "opacity-40")}><Redo2 size={11} /></button>
+            </>
+          ) : mode === "paint" ? (
+            <>
+              <button onClick={paintUndo} disabled={!paintInfo?.undo}
+                title={paintInfo?.undo ? "Undo the " + paintInfo.undoLabel + "  (Ctrl+Z)" : "Nothing to undo"}
+                className={cls("chip", paintInfo?.undo ? "" : "opacity-40")}><Undo2 size={11} /></button>
+              <button onClick={paintRedo} disabled={!paintInfo?.redo} title="Redo  (Ctrl+Shift+Z)"
+                className={cls("chip", paintInfo?.redo ? "" : "opacity-40")}><Redo2 size={11} /></button>
             </>
           ) : (
             <button onClick={stepBack} disabled={!undo.current.length} title="Undo (Ctrl+Z)"
@@ -2503,14 +2801,16 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
           <div className="flex-1 min-h-0 relative overflow-hidden">
             <div ref={canvasBox} className="absolute inset-0"
               onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
-              onPointerLeave={() => world.current?.terrain?.setCursor(null)}
+              onPointerLeave={() => { world.current?.terrain?.setCursor(null); if (cursorRef.current) cursorRef.current.style.display = "none"; }}
               onPointerCancel={onPointerUp} onWheel={onWheel} onContextMenu={(e) => e.preventDefault()} />
+            <div ref={cursorRef} aria-hidden className="absolute rounded-full pointer-events-none border border-white/90"
+              style={{ display: "none", boxShadow: "0 0 0 1px rgba(0,0,0,0.65)" }} />
 
             {/* The hidden PlayCanvas studio lives here when the asset is PlayCanvas: a real
                 application on a real (invisible) canvas, because a mesh needs a graphics device. */}
             <div ref={pcHost} aria-hidden className="absolute left-0 top-0 w-16 h-16 opacity-0 pointer-events-none overflow-hidden" />
 
-            <Toolbar tools={tools} open={toolsOpen} onOpen={setToolsOpen} />
+            <Toolbar tools={mode === "paint" ? paintTools : tools} open={toolsOpen} onOpen={setToolsOpen} />
 
             {paletteOpen && (
               <Palette project={source.project} root={source.assetRoot || ""} onClose={() => setPaletteOpen(false)}
@@ -2711,6 +3011,36 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
                 {terrainNote && <div className="text-[10px] text-warn mt-1">{terrainNote}</div>}
               </Section>
             ))}
+            {mode === "paint" && (
+              <>
+                <Section title="Paint" defaultOpen right={<Paintbrush size={11} className="text-muted" />}>
+                  <PaintTools tool={paintTool} onTool={setPaintTool} brush={brushes[paintTool]} onPreset={applyPreset} />
+                </Section>
+                <Section title={TOOL_INFO[paintTool].label} defaultOpen>
+                  <PaintBrush tool={paintTool} brush={brushes[paintTool]} onBrush={setBrush} />
+                </Section>
+                <Section title="Colour" defaultOpen>
+                  <PaintColour color={paintColor} color2={paintColor2} recent={recent} onColor={chooseColor} onSwap={swapColors} />
+                </Section>
+                <Section title="Stroke" defaultOpen>
+                  <PaintStroke tool={paintTool} projection={projection} onProjection={setProjection} frontOnly={frontOnly}
+                    onFrontOnly={setFrontOnly} mirror={mirror} onMirror={setMirror} fillIsland={fillIsland}
+                    onFillIsland={setFillIsland} cloneSet={!!paintInfo?.cloneSource} />
+                </Section>
+                <Section title="Layers" defaultOpen right={<Layers size={11} className="text-muted" />}>
+                  <PaintLayers info={paintInfo} actions={layerActions} />
+                </Section>
+                <Section title="Texture" defaultOpen>
+                  <PaintTexture info={paintInfo} untextured={w?.paint ? w.paint.untextured() : []} onMake={makeTexture}
+                    onScale={(id, sc) => { w?.paint?.setScale(id, sc); setPaintDirty(true); }}
+                    onExport={exportGlb} exporting={exporting} exportNote={exportNote} canWrite={!!source?.path || !!source?.project} />
+                </Section>
+                <div className="px-2 py-1.5 space-y-1">
+                  <PaintKeys />
+                  {(paintNote || paintInfo?.note) && <div className="text-[10px] text-muted">{paintNote || paintInfo?.note}</div>}
+                </div>
+              </>
+            )}
             <Section title="Transform" defaultOpen>
               {activeObj ? (
                 <>

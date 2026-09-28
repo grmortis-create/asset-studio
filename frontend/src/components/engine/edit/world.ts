@@ -23,6 +23,7 @@ import { Gizmo, project, type Axis, type DragDelta, type GizmoMode } from "./giz
 import type { HandleSpec, ParamHandleCallbacks } from "./configurator";
 import { clipPlanes, defaultFlySpeed, FLY_CODES, flyLook, flySpeedAfterWheel, flyStep, targetFromEye, zoomToward } from "./navmath";
 import { describeObject } from "./objectLabel";
+import { PaintEngine } from "./paintGpu";
 import { ParamHandleLayer, type HandleInfo } from "./handles";
 import {
   buildTopology, elemGroups, groupAt, groupRest, groupsInBox, nearestEdge, nearestGroup,
@@ -39,7 +40,7 @@ export type SolidLight = "studio" | "matcap" | "flat";
 export type SolidColor = "material" | "single";
 /** Object moves a part, pose moves a bone, edit moves the mesh itself. Blender's three — and
  *  terrain, which is the one Blender does not have and Unity keeps in a component inspector. */
-export type Mode = "object" | "pose" | "edit" | "terrain";
+export type Mode = "object" | "pose" | "edit" | "terrain" | "paint";
 
 export interface Overlays {
   grid: boolean;
@@ -436,12 +437,40 @@ export class EditWorld {
   /** A mirror of a running game. Keys are then taken from the game's own Scene, not from the
    *  editor's holder around it, so a key written here is the key `applyEdits` finds in the game. */
   isLive = false;
+  /** Paint on the model's textures (paintGpu.ts). Made the first time paint mode opens, or when a
+   *  saved paint file is loaded, and kept for the asset's life: the painted look is part of the
+   *  asset in every mode, not only while the brush is out. */
+  paint: PaintEngine | null = null;
 
   /** The object whose children own the keys: the game's own root when live (a three Scene, or
    *  the mirror of a PlayCanvas root), else the holder. */
   keyRoot(): any {
     const kids = this.subject.children;
     return this.isLive && kids.length === 1 ? kids[0] : this.subject;
+  }
+
+  /** The paint engine, made on first use and bound to this viewport. */
+  ensurePaint(): PaintEngine {
+    if (this.paint) return this.paint;
+    this.paint = new PaintEngine({
+      T: this.T,
+      renderer: this.renderer,
+      camera: () => this.camera,
+      viewport: () => this.size,
+      subject: () => this.subject,
+      mirrorRoot: () => this.keyRoot(),
+      keyOf: (o: any) => this.keys.get(o) || "",
+      objOf: (k: string) => this.objs.get(k) || null,
+      materialsChanged: () => this.dropSolidMats(),
+    });
+    return this.paint;
+  }
+
+  /** Find the painted textures again: after a rebuild AND its modifier stack, because a step such
+   *  as Unwrap changes the very UVs the paint sits on. Nothing happens while nobody has painted. */
+  paintScan(): ReturnType<PaintEngine["scan"]> | null {
+    if (!this.paint) return null;
+    try { return this.paint.scan(); } catch { return null; }
   }
 
   /**
@@ -2403,6 +2432,8 @@ export class EditWorld {
 
   private placeGizmo() {
     const T = this.T;
+    // A brush in the hand: the move arrows would sit in the middle of what is being painted.
+    if (this.mode === "paint") { this.gizmo.show(false); return; }
     if (this.mode === "edit") {
       // On the middle of what is chosen, in world space, exactly as a multi-part selection does.
       if (!this.topo || !this.editObj || !this.vsel.size) { this.gizmo.show(false); return; }
@@ -2765,6 +2796,7 @@ export class EditWorld {
     // The ring belongs to Terrain mode alone. Left on, it hangs over the object viewport
     // circling ground nobody is sculpting.
     if (want !== "terrain") this.terrain?.setCursor(null);
+    if (want === "paint") { try { this.ensurePaint().scan(); } catch { /* the panel says what failed */ } }
     this.placeGizmo();
   }
 
@@ -2984,6 +3016,9 @@ export class EditWorld {
       }
     });
 
+    // The painted textures are brought up to date before anything samples them this frame. A
+    // failure here costs the paint, never the frame.
+    if (this.paint) { try { this.paint.frame(); } catch (e) { this.paint.note = "paint could not draw: " + String((e as any)?.message || e).slice(0, 160); } }
     const base = this.subjectMaterialFor();
     this.swap(base);
     r.autoClear = true;
@@ -2995,7 +3030,7 @@ export class EditWorld {
     // NOT IN EDIT MODE, which is Blender's rule too: there the corners and edges ARE the selection,
     // and an object outline drawn over them hid the dots — while a click on empty space cleared
     // only the corners, so the orange stayed and the selection looked impossible to drop.
-    if (this.overlays.outline && this.selection.size && this.shading !== "wire" && this.mode !== "edit") {
+    if (this.overlays.outline && this.selection.size && this.shading !== "wire" && this.mode !== "edit" && this.mode !== "paint") {
       const sel = [...this.selection].map((k) => this.objs.get(k)).filter(Boolean);
       const activeObj = this.objs.get(this.active);
       for (const o of sel) {
@@ -3151,6 +3186,8 @@ export class EditWorld {
   dispose() {
     this.handleLayer?.dispose();
     this.handleLayer = null;
+    try { this.paint?.dispose(); } catch { /* the context may be gone already */ }
+    this.paint = null;
     this.clearRig();
     this.terrain?.dispose();
     this.terrain = null;
