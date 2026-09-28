@@ -712,6 +712,14 @@ def leave(v: _Viewer) -> None:
             c.empty_since = time.monotonic()
 
 
+def watched_keys() -> set:
+    """The tabs somebody is watching right now: a viewer on their screencast. The tab reaper leaves
+    these open (live.reap_idle_tabs): a person looking at a quiet game is not an agent using it,
+    but closing the tab would pull the picture away from under them."""
+    with _reg:
+        return {k for k, c in _casts.items() if c.viewers}
+
+
 def jpeg_frames(v: _Viewer) -> Iterator[bytes]:
     """One viewer's frames, as JPEG bytes; b"" is an empty tick. Sync on purpose: each step runs in
     the threadpool, and the wait is a threading.Condition, so the backend's event loop never waits

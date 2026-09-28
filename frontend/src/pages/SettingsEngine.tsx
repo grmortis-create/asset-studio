@@ -435,6 +435,10 @@ export function EnginePane() {
           <Num value={p.browser_idle_min} min={1} max={1440} step={1} unit="min"
             onChange={(n) => setPref({ browser_idle_min: Math.round(n) }, "The browser closes after " + Math.round(n) + " idle minutes.", true)} />
         </Row>
+        <Row label="Close a game tab after" hint="A game tab no agent has called for this long is closed, so a finished agent's game stops running and no longer shows as in use. A tab you are watching in the Game tab stays open.">
+          <Num value={p.live_tab_idle_min} min={1} max={1440} step={1} unit="min"
+            onChange={(n) => setPref({ live_tab_idle_min: Math.round(n) }, "A game tab closes after " + Math.round(n) + " minutes with no agent call.", true)} />
+        </Row>
       </Section>
 
       {!!saved && <div className="text-xs text-ok">{saved}</div>}

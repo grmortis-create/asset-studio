@@ -1924,6 +1924,7 @@ const FIND: Find[] = [
   { label: "Review quality", pane: "engine", also: "draft normal high contact sheet", what: "The render quality of a visual review." },
   { label: "Use the GPU", pane: "engine", also: "software rendering driver headless chrome", what: "Off renders in software: slower, but it works with no graphics driver." },
   { label: "Close the browser after", pane: "engine", also: "idle minutes memory chrome reap", what: "A browser nobody has used for this long is closed to free memory." },
+  { label: "Close a game tab after", pane: "engine", also: "live tab idle minutes in use old agents engine reap", what: "A game tab no agent has called for this long is closed, so a finished agent's game stops running and no longer shows as in use." },
   { label: "Tell subagents too", pane: "engine", also: "fan out review note tokens", what: "Whether every subagent also carries the visual-review note." },
 
   { label: "Command output", pane: "general", also: "chat feed minimal normal full shell bash lines truncate show more verbose quiet",

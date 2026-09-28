@@ -9,6 +9,7 @@ import type { EngineGame, EngineGen, EngineProject, LibraryAsset } from "../type
 import { cls, pollWhileVisible, useSticky } from "../components/ui";
 import { fmtTok } from "../components/SubAgentCard";
 import { GameRail, normPath } from "../components/engine/GameRail";
+import { engineInUse, tabInUse } from "../components/engine/inUse";
 import { AssetViewport, type LiveInfo, type Replay } from "../components/engine/Viewport";
 import { GameFrame, type ProjectDetail } from "../components/engine/GameFrame";
 import { Inspector, type GenDetail } from "../components/engine/Inspector";
@@ -831,8 +832,11 @@ export default function Engine() {
     : gen && genDev === null ? { text: "finding the project's dev server…" }
     : null;
   const games = projects.filter((p) => p.game).length;
-  const busy = !!state?.busy;
-  const tabNames = (state?.tabs || []).map((t) => t.project.split(/[\\/]/).filter(Boolean).pop() || t.project);
+  // IN USE means an agent called the tab lately, not that the tab is still open. Every open tab used
+  // to be named here, so games whose agents had stopped a day earlier were listed as "in use".
+  const busy = engineInUse(state);
+  const tabNames = (state?.tabs || []).filter(tabInUse)
+    .map((t) => t.project.split(/[\\/]/).filter(Boolean).pop() || t.project);
 
   return (
     <div className="h-full w-full flex flex-col bg-bg text-text">

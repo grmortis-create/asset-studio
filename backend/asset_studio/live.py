@@ -5965,3 +5965,106 @@ def status() -> dict:
                 for e in _tabs.values()]
     return {"ok": True, "enabled": enabled(), "available": ok, "why": "" if ok else why,
             "tabs": tabs}
+
+
+# ---------------------------------------------------------------------------
+# Tabs no agent uses any more
+# ---------------------------------------------------------------------------
+# A tab is opened by an agent's first call and kept on purpose: going back to a live page keeps the
+# game exactly as the agent left it. But nothing ever closed one. The browser closes after ten idle
+# minutes only when ALL of it is idle, so one agent at work kept every finished agent's game running
+# behind it: four PlayCanvas games were found open at once, two of them from agents that had
+# stopped 26 and 38 hours earlier, each still rendering, and the Engine window named every one of
+# them as "in use". A tab now closes on the browser's own rule, but on its own clock.
+_TAB_IDLE_MIN = 10.0
+# With no browser running, the tabs died with it and only their records are left. A record this
+# fresh belongs to a call that is starting the browser right now, so it is left for that call.
+_NO_BROWSER_GRACE_S = 60.0
+
+
+def _tab_idle_limit() -> float:
+    """Seconds with no agent call before a tab is closed (Settings → Studio engine)."""
+    try:
+        m = float(_engine_pref("live_tab_idle_min", _TAB_IDLE_MIN) or 0)
+    except (TypeError, ValueError):
+        m = 0.0
+    return (m if m > 0 else _TAB_IDLE_MIN) * 60.0
+
+
+def _idle_tab_keys(tabs: dict, now: float, limit_s: float, keep: set) -> list:
+    """The tabs to close: no agent call for `limit_s`, and not in `keep`.
+
+    `seen` moves on every agent call and never for someone watching (see live_stream), so a person
+    looking at a quiet game is not an agent using it. That person's tab is in `keep` instead,
+    because closing it would pull the picture away from under them; so is a tab a call is working
+    in this second."""
+    out = []
+    for k, e in tabs.items():
+        if k in keep:
+            continue
+        seen = float(e.get("seen") or e.get("opened") or 0)
+        if now - seen > limit_s:
+            out.append(k)
+    return out
+
+
+def _running_browser_ws() -> str:
+    """The shared browser's endpoint while it runs, else "". Never starts it and never counts as a
+    use of it: `review._ensure_browser` does both, and a reaper that called it would keep alive the
+    very browser it is meant to let go."""
+    try:
+        from . import review
+        proc = review._state.get("proc")
+        if proc is not None and proc.poll() is None:
+            return str(review._state.get("ws") or "")
+    except Exception:
+        pass
+    return ""
+
+
+def reap_idle_tabs(now: Optional[float] = None) -> dict:
+    """Close every tab no agent has called for the idle limit. The browser's reaper calls this.
+
+    An agent that comes back later still gets its answer: `_session` opens a fresh tab for it."""
+    now = time.time() if now is None else now
+    keep: set = set()
+    try:
+        from . import live_stream
+        keep |= set(live_stream.watched_keys())
+    except Exception:
+        pass
+    for row in list(_ACTIVITY.values()):          # a call is working in this tab right now
+        if not row.get("ended") and now - float(row.get("since") or now) < _ACTIVITY_STALE:
+            keep.add(key_for(str(row.get("project") or "")))
+    ws_url = _running_browser_ws()
+    limit = _tab_idle_limit() if ws_url else _NO_BROWSER_GRACE_S
+    with _lock:
+        keys = _idle_tab_keys(_tabs, now, limit, keep)
+        gone = [e for e in (_tabs.pop(k, None) for k in keys) if e is not None]
+    if not gone:
+        return {"closed": 0, "forgotten": 0, "projects": []}
+    targets = [e["target"] for e in gone if e.get("target")]
+    closed = 0
+    if ws_url and targets:
+        async def go():
+            from . import review
+            ws = await _connect(ws_url)
+            try:
+                cdp = review._Cdp(ws)
+                n = 0
+                for t in targets:
+                    try:
+                        await cdp.call("Target.closeTarget", {"targetId": t})
+                        n += 1
+                    except Exception:
+                        pass
+                return n
+            finally:
+                await ws.close()
+
+        try:
+            closed = int(_run(go) or 0)
+        except Exception:
+            closed = 0
+    return {"closed": closed, "forgotten": len(gone) - closed,
+            "projects": [str(e.get("project") or "") for e in gone]}

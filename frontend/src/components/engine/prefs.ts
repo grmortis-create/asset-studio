@@ -98,6 +98,9 @@ export interface EnginePrefs {
   live_watch_quality: number;
   live_watch_width: number;
   browser_idle_min: number;
+  /** A game tab no agent has called for this many minutes is closed (a watched one stays). Read by
+   *  the backend as `live_tab_idle_min`. */
+  live_tab_idle_min: number;
 }
 
 export const ENGINE_DEFAULTS: EnginePrefs = {
@@ -118,6 +121,7 @@ export const ENGINE_DEFAULTS: EnginePrefs = {
   scene_look: true,
   live_watch_fps: 8, live_watch_quality: 70, live_watch_width: 1280,
   browser_idle_min: 10,
+  live_tab_idle_min: 10,
 };
 
 const num = (v: any, d: number, lo: number, hi: number) => {
@@ -168,6 +172,7 @@ export function mergePrefs(raw: any): EnginePrefs {
     live_watch_quality: num(r.live_watch_quality, D.live_watch_quality, 30, 95),
     live_watch_width: num(r.live_watch_width, D.live_watch_width, 320, 1920),
     browser_idle_min: num(r.browser_idle_min, D.browser_idle_min, 1, 24 * 60),
+    live_tab_idle_min: num(r.live_tab_idle_min, D.live_tab_idle_min, 1, 24 * 60),
   };
 }
 

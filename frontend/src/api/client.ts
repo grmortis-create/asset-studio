@@ -236,7 +236,12 @@ export const api = {
   engineState: () =>
     req<{ ok: boolean; enabled: boolean; available: boolean; why: string; open_games: number;
           recent_generations: number; busy: boolean;
-          tabs: { project: string; url: string; engine: string; device: string }[];
+          /** How many tabs an agent called in the last five minutes (a newer backend only). */
+          in_use?: number;
+          /** `idle_s` is seconds since an agent last called the tab; `active` is whether that is
+           *  inside the last five minutes (a newer backend only — see components/engine/inUse). */
+          tabs: { project: string; url: string; engine: string; device: string; age_s?: number;
+                  idle_s?: number; active?: boolean }[];
           /** The resolution the game is judged at — shared with the agents via cc_engine_view. */
           view: { w: number; h: number; label: string };
           latest: { id: string; label: string; project_name: string; engine: string; ts: number;

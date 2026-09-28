@@ -564,6 +564,14 @@ def _start_reaper() -> None:
     def loop() -> None:
         while True:
             time.sleep(_REAP_TICK)
+            # The live-link tabs no agent has called for their limit, first. One agent at work
+            # keeps the whole browser alive, and it used to keep every finished agent's game
+            # running with it (see live.reap_idle_tabs).
+            try:
+                from . import live
+                live.reap_idle_tabs()
+            except Exception:                    # a keeper thread must never die
+                pass
             try:
                 if _state["proc"] is not None and time.time() - _state["seen"] > _idle_kill():
                     shutdown()

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Boxes } from "lucide-react";
 import { api } from "../api/client";
 import { cls, pollWhileVisible } from "./ui";
+import { engineInUse, tabInUse } from "./engine/inUse";
 
 // The status pill for the Studio's own engine, at the left end of the bar.
 //
@@ -53,8 +54,11 @@ export function EnginePill({ compact }: { compact?: boolean }) {
   if (!st && !stale) return null;
   if (st && !st.enabled) return null;          // the live link is switched off; so is this
 
-  const busy = !!st?.busy;
-  const games = st?.open_games ?? 0;
+  // IN USE, not merely open: a game tab outlives its agent's last call, and every open one used to
+  // count, so an agent that had finished a day earlier still lit the pill. See engine/inUse.ts.
+  const busy = engineInUse(st);
+  const games = (st?.tabs || []).filter(tabInUse).length;
+  const open = st?.tabs?.length ?? st?.open_games ?? 0;
   const made = st?.recent_generations ?? 0;
   const latest = st?.latest;
 
@@ -62,7 +66,8 @@ export function EnginePill({ compact }: { compact?: boolean }) {
     ? "Studio engine — restart the backend to use this; the endpoint is newer than the running process."
     : [
         busy ? "An agent is using the engine now." : "The engine is idle.",
-        games ? `${games} game${games > 1 ? "s" : ""} open` : "",
+        games ? `${games} game${games > 1 ? "s" : ""} in use` : "",
+        open > games ? `${open - games} game tab${open - games > 1 ? "s" : ""} open with no agent calling (closed after a few idle minutes)` : "",
         made ? `${made} made in the last 5 minutes` : "",
         latest ? `Last: ${latest.label || "untitled"} (${latest.project_name}) ${ago(latest.ts)}` : "",
         "Click to open the engine window.",

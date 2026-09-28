@@ -974,9 +974,16 @@ def state() -> dict:
                   "ts": rec.get("ts", last[0]), "sheet": rec.get("sheet", ""),
                   "ok": rec.get("ok", True)}
     view = settings.get("cc_engine_view") or {}
+    # IN USE means an agent USED it lately, the same five minutes as a generation, not that a tab it
+    # opened is still open. A tab outlives its agent's last call by minutes (live.reap_idle_tabs),
+    # and every open one used to count, so an agent that had finished a day earlier still read as
+    # working.
+    for t in tabs:
+        t["active"] = float(t.get("idle_s") or 0) < _BUSY_WINDOW
+    in_use = sum(1 for t in tabs if t["active"])
     return {"ok": True, "enabled": enabled(), "available": avail, "why": why,
-            "tabs": tabs, "open_games": len(tabs),
-            "recent_generations": recent, "busy": recent > 0 or bool(tabs),
+            "tabs": tabs, "open_games": len(tabs), "in_use": in_use,
+            "recent_generations": recent, "busy": recent > 0 or in_use > 0,
             # The shared judging resolution, so the window and the agents agree on one number.
             "view": {"w": int(view.get("w") or 1280), "h": int(view.get("h") or 720),
                      "label": str(view.get("label") or "")},
