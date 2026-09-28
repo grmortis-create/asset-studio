@@ -19,6 +19,7 @@ import { Terminal as XTerm } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { api } from "../api/client";
 import { cls } from "./ui";
+import { sendSettings } from "./sendPrefs";
 import type { WorkspaceRoot } from "../types";
 
 type AgentCli = {
@@ -50,12 +51,6 @@ export type AgentTerminalProps = {
   resumeSession?: string;
   resumeFresh?: boolean;
 };
-
-/** Same key shape ChatComposer writes (its `prefKey`). The terminal has to inherit the chat's
- *  model, effort and permission mode; a mismatch here would quietly reopen the same
- *  conversation on a different model. */
-const chatPref = (kind: string, pid: string, fallback: string) =>
-  (typeof localStorage !== "undefined" && localStorage.getItem(`cc-${kind}:${pid}:claude`)) || fallback;
 
 function wsUrl(tid: string): string {
   const proto = location.protocol === "https:" ? "wss" : "ws";
@@ -172,11 +167,16 @@ export default function AgentTerminal({ embedded, agentId, cwd: fixedCwd, onExit
       // This is the whole point — the backend refuses mid-turn rather than lose an answer,
       // so an error here is information, not a failure to retry.
       if (resumeProjectId && a.id === "claude" && !install) {
+        // The chat's own model, effort and permission mode for this folder: a mismatch would quietly
+        // reopen the same conversation on a different model. This read the folder key alone, so a
+        // folder with no pin of its own opened on the CLI default, and the effort was not the level
+        // the chat box keeps for that model (sendPrefs.ts).
+        const s = sendSettings(resumeProjectId, "claude");
         const r = await api.terminalClaude({
           project_id: resumeProjectId, cols, rows, cwd,
-          model: chatPref("model", resumeProjectId, "default"),
-          permission_mode: chatPref("mode", resumeProjectId, "acceptEdits"),
-          effort: chatPref("effort", resumeProjectId, "default"),
+          model: s.model,
+          permission_mode: s.permission_mode,
+          effort: s.effort,
           session: resumeSession, fresh: resumeFresh,
         });
         if (!r.ok || !r.id) { setErr(r.error || "could not open the conversation here"); return; }

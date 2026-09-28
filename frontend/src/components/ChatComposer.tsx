@@ -29,6 +29,7 @@ import { notesToPrompt } from "./diffNotes";
 import { FEED_DETAILS, detailSummary } from "./feedDetail";
 import type { AgentInfo, ScheduledJob, SearchEntry, SlashCommand, WorkspaceRoot } from "../types";
 import { cls, pollWhileVisible } from "./ui";
+import { agentKey, folderAgent, modeFallback, pinnedAgent, readEffort, readPref, writeEffort, writePref } from "./sendPrefs";
 import { VoiceButton } from "./VoiceButton";
 
 // Every version we name is pinned by FULL id, never by a bare alias, so a label can't start lying when
@@ -82,9 +83,9 @@ type Trigger = { type: "file" | "slash"; query: string; start: number } | null;
 // The chosen agent is remembered PER WORKSPACE. It used to be one global key, so picking Ox
 // Alpha in one project silently switched every other project to it -- and switching back left you
 // talking to the wrong model without noticing.
-const agentKey = (pid: string) => `cc-agent:${pid}`;
-const initialAgent = (pid: string) =>
-  (pid && localStorage.getItem(agentKey(pid))) || localStorage.getItem("cc-agent") || "claude";
+// The keys and the reading rules are in sendPrefs.ts, so that every OTHER sender (edit-and-resend,
+// answering a question, /compact, the terminal) reads them exactly the way this box does.
+const initialAgent = (pid: string) => folderAgent(pid);
 // The global key survives as the default for a workspace nobody has chosen for yet.
 // Writing it is also what tells the REST of the app: the Workspace page keeps its own copy of the
 // agent (the feed, model badge and context meter are all keyed on it), and it learns about a
@@ -100,15 +101,7 @@ const rememberAgent = (pid: string, a: string) => {
 // in STUDIO" survives a trip to another workspace. The per-agent key stays as the fallback: an
 // existing setup carries over, and a workspace you have never configured starts from your usual
 // choice rather than from nothing.
-const prefKey = (kind: string, pid: string, a: string) => `cc-${kind}:${pid}:${a}`;
-const readPref = (kind: string, pid: string, a: string, fb: string) =>
-  (pid && localStorage.getItem(prefKey(kind, pid, a))) ||
-  localStorage.getItem(`cc-${kind}-${a}`) || fb;
-const writePref = (kind: string, pid: string, a: string, v: string) => {
-  localStorage.setItem(`cc-${kind}-${a}`, v);              // this agent's default everywhere
-  if (pid) localStorage.setItem(prefKey(kind, pid, a), v); // and pinned to this folder
-};
-const modeFallback = (a: string) => (a === "codex" ? "full-auto" : "acceptEdits");
+// readPref / writePref / modeFallback: sendPrefs.ts.
 
 // Effort is saved per MODEL as well, matching what CLI 2.1.251 changed `/effort` to do. The right
 // effort is a property of the model, not of the person: Opus 5 multiplies its cost 1.6x from high
@@ -116,13 +109,7 @@ const modeFallback = (a: string) => (a === "codex" ? "full-auto" : "acceptEdits"
 // level. The plain per-agent key stays as the fallback, so your existing choice is inherited by
 // the first model you use it on instead of being reset. Opus 5.5 publishes NO cost index at all
 // and asks for medium by default, so its levels are its own; keeping them per model is the point.
-const effortKey = (pid: string, a: string, m: string) => `cc-effort:${pid}:${a}:${m || "default"}`;
-const readEffort = (pid: string, a: string, m: string) =>
-  (pid && localStorage.getItem(effortKey(pid, a, m))) || readPref("effort", pid, a, "default");
-const writeEffort = (pid: string, a: string, m: string, v: string) => {
-  writePref("effort", pid, a, v);                            // the agent-wide fallback
-  if (pid) localStorage.setItem(effortKey(pid, a, m), v);    // and this model's own level
-};
+// readEffort / writeEffort: sendPrefs.ts.
 
 function readDraft(projectId: string): { msg: string; files: string[]; images: string[]; undo: string[] } {
   const out = { msg: "", files: [] as string[], images: [] as string[], undo: [] as string[] };
@@ -302,7 +289,7 @@ export function ChatComposer({
   const [noAccess, setNoAccess] = useState<Record<string, { reason: string }>>({});
   const blockedModel = (v: string) => noAccess[v.split("[")[0].toLowerCase()];
 
-  // Switching model brings that model's own saved effort with it (see effortKey above).
+  // Switching model brings that model's own saved effort with it (readEffort, sendPrefs.ts).
   const pickModel = (v: string) => {
     writePref("model", projectId, agentId, v);
     setModel(v);
@@ -314,6 +301,18 @@ export function ChatComposer({
     api.settings().then((st) => {
       setFastMode(!!st?.cc_fast_mode);
       setForcePlan(!!st?.cc_force_plan);
+      // These four are the BACKEND's settings - that is what the agent gets - and Settings ->
+      // Agent notes switches them there without touching this browser's copy, so a switch changed
+      // there looked unchanged here. The copy only paints the first frame; the backend wins.
+      const own = (k: string, lsKey: string, set: (v: boolean) => void) => {
+        if (typeof st?.[k] !== "boolean") return;
+        set(st[k]);
+        localStorage.setItem(lsKey, st[k] ? "1" : "0");
+      };
+      own("cc_autolearn", "cc-autolearn", setAutolearn);
+      own("cc_memory", "cc-memory", setMemory);
+      own("cc_graphify", "cc-graphify", setGraphify);
+      own("cc_web_tools", "cc-web-tools", setWebTools);
     }).catch(() => {});
     api.missionAgents().then((r) => setAgents(r.agents)).catch(() => {});
     api.claudeStatus().then((s) => setNoAccess(s.model_access || {})).catch(() => {});
@@ -336,7 +335,7 @@ export function ChatComposer({
   // lands on the right agent the first time rather than after you re-pick in every one.
   useEffect(() => {
     if (!projectId) return;
-    const stored = localStorage.getItem(agentKey(projectId));
+    const stored = pinnedAgent(projectId);
     if (stored) { setAgentId(stored); rememberAgent(projectId, stored); return; }
     if (!rootPath) return;
     let alive = true;
@@ -344,7 +343,7 @@ export function ChatComposer({
       const found = r?.agent;
       if (!alive || !found) return;
       if (agents.length && !agents.some((x) => x.id === found)) return;   // engine since removed
-      if (localStorage.getItem(agentKey(projectId))) return;              // user picked meanwhile
+      if (pinnedAgent(projectId)) return;                                 // user picked meanwhile
       setAgentId(found);
       rememberAgent(projectId, found);
     }).catch(() => {});
@@ -578,7 +577,7 @@ export function ChatComposer({
   function agentCfg(a: string) {
     return {
       model: readPref("model", projectId, a, "default"),
-      effort: readPref("effort", projectId, a, "default"),
+      effort: readEffort(projectId, a, readPref("model", projectId, a, "default")),
       mode: readPref("mode", projectId, a, modeFallback(a)),
     };
   }

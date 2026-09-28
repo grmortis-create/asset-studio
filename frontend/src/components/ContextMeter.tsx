@@ -2,13 +2,17 @@ import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import type { ContextInfo } from "../types";
 import { cls, Meter, meterTone, pollWhileVisible } from "./ui";
+import { feedAgent, folderAgent, readPref } from "./sendPrefs";
 
 const k = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 100000 ? 0 : 1)}k` : String(n));
 
 // Context-window fill for a Claude Code session: % used + headroom until
 // auto-compact. Pass `data` (from the mission overview) or `projectId` to self-fetch.
-export function ContextMeter({ data, projectId, className, onCompact, refreshSignal, cli }: {
+export function ContextMeter({ data, projectId, folderId, className, onCompact, refreshSignal, cli }: {
   data?: ContextInfo; projectId?: string; className?: string; onCompact?: () => void;
+  /** The folder the chat box keeps its settings under (the pane's project id). `projectId` is the
+   *  feed's id, which carries an "<engine>--" prefix for an alternate engine. */
+  folderId?: string;
   // bump to force an immediate refetch (e.g. right after firing /compact)
   refreshSignal?: number;
   /** draw it the way a console would — characters, not a shaded bar */
@@ -35,20 +39,24 @@ export function ContextMeter({ data, projectId, className, onCompact, refreshSig
 
   // Which agent the chat is sending to. Codex's top-right indicator differs from Claude's — it
   // runs each message statelessly here, so there's no growing session/context window to compact.
-  const [agentSel, setAgentSel] = useState(() => localStorage.getItem("cc-agent") || "claude");
+  // THIS folder's agent, not the last one picked anywhere: with Codex in one pane, the pane beside
+  // it said "stateless" too.
+  const folder = folderId || projectId || "";
+  const [agentSel, setAgentSel] = useState(() => folderAgent(folder));
   useEffect(() => {
-    const read = () => setAgentSel(localStorage.getItem("cc-agent") || "claude");
+    const read = () => setAgentSel(folderAgent(folder));
     read();
     const onEvt = () => read();
     window.addEventListener("cc-agent", onEvt);
     const iv = window.setInterval(() => { if (!document.hidden) read(); }, 2000);
     return () => { window.removeEventListener("cc-agent", onEvt); window.clearInterval(iv); };
-  }, []);
+  }, [folder]);
 
   // Kimi streams through the same engine with its own sessions → it gets the REAL context
   // meter (the parent passes the kimi-- prefixed project id); only one-shot agents are stateless.
-  if (agentSel && agentSel !== "claude" && agentSel !== "kimi") {
-    const model = localStorage.getItem(`cc-model-${agentSel}`) || "default";
+  // An alternate engine's feed ("qwen--<folder>") is a real session with a real window.
+  if (agentSel && agentSel !== "claude" && agentSel !== "kimi" && feedAgent(projectId || folder, folder) === "claude") {
+    const model = readPref("model", folder, agentSel, "default");
     const name = agentSel.charAt(0).toUpperCase() + agentSel.slice(1);
     return (
       <div className={cls("flex items-center gap-1.5 text-[11px] whitespace-nowrap", className)}

@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { Cpu } from "lucide-react";
 import { api } from "../api/client";
-import { ccClaudePref, cls, pollWhileVisible } from "./ui";
+import { cls, pollWhileVisible } from "./ui";
+import { feedAgent, readEffort, readPref } from "./sendPrefs";
 import { friendlyModel } from "./modelLabel";
 
 const EFFORT_LABEL: Record<string, string> = {
@@ -13,8 +14,11 @@ const EFFORT_LABEL: Record<string, string> = {
 // e.g. "Opus 4.8 · ultracode". Model comes from the transcript (what actually ran);
 // effort comes from the composer's current selection. Pass `model` (mission card)
 // or `projectId` to self-poll (Workspace header).
-export function ModelBadge({ model: modelProp, projectId, className, cli }: {
+export function ModelBadge({ model: modelProp, projectId, folderId, className, cli }: {
   model?: string; projectId?: string; className?: string;
+  /** The folder the chat box keeps its settings under (the pane's project id). `projectId` is the
+   *  FEED's id, which carries an "<engine>--" prefix for an alternate engine. */
+  folderId?: string;
   /** the console look: monospace, a ✻ instead of a chip icon, the id rather than a title */
   cli?: boolean;
 }) {
@@ -35,21 +39,26 @@ export function ModelBadge({ model: modelProp, projectId, className, cli }: {
     return () => window.clearInterval(iv);
   }, []);
 
-  // agent-aware: with the composer set to Kimi, read Kimi's saved prefs and default the name
-  const agentSel = typeof localStorage !== "undefined" ? (localStorage.getItem("cc-agent") || "claude") : "claude";
-  const pref = (k: string, fb: string) =>
-    agentSel === "kimi" ? (localStorage.getItem(`cc-${k}-kimi`) || fb) : ccClaudePref(k as "model" | "effort", fb);
-  const selModel = pref("model", "default");
+  // THIS pane's settings, the ones its own chat box sends: the folder's model and that model's own
+  // effort. This read the agent-wide keys - the last choice made in ANY folder - so the header said
+  // "high" above a chat box set to max. The engine is the feed's (a "kimi--" feed shows Kimi's).
+  const folder = folderId || projectId || "";
+  const agentSel = feedAgent(projectId || folder, folder);
+  const selModel = readPref("model", folder, agentSel, "default");
   const fallbackName = agentSel === "kimi" ? "Kimi K3" : "Claude";
   const name = friendlyModel(model) || (selModel !== "default" ? friendlyModel(selModel) || selModel : fallbackName);
-  const eff = pref("effort", "default");
+  const eff = readEffort(folder, agentSel, selModel);
   const effLabel = EFFORT_LABEL[eff] || "";
+  // The name is the model that answered last; the chat box can be set to another one since.
+  const next = selModel !== "default" ? friendlyModel(selModel) || selModel : "";
+  const nextNote = next && model && friendlyModel(model) && next !== friendlyModel(model)
+    ? `\nThe chat box is set to ${next}; the next message uses it.` : "";
   void tick; // forces re-read of localStorage every few seconds
 
   return (
     <span className={cls("inline-flex items-center gap-1 text-[11px] whitespace-nowrap",
       cli && "font-mono", className)}
-      title={`Model: ${name}${effLabel ? ` · effort: ${effLabel}` : ""}`}>
+      title={`Model: ${name}${effLabel ? ` · effort: ${effLabel}` : ""}${nextNote}`}>
       {/* the console prints the star, not a chip icon */}
       {cli ? <span className="text-brand shrink-0 select-none">✻</span>
            : <Cpu size={11} className="text-brand shrink-0" />}

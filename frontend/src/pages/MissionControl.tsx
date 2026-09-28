@@ -32,6 +32,7 @@ import { ContextMeter } from "../components/ContextMeter";
 import { ChatComposer } from "../components/ChatComposer";
 import { WorkingPulse } from "../components/WorkingPulse";
 import { ModelBadge } from "../components/ModelBadge";
+import { sendSettings } from "../components/sendPrefs";
 
 const REFRESH_MS = 4000;
 const LS_KEY = "asset-studio-mission-layout-v2";
@@ -636,11 +637,17 @@ function ProjectCard({
     if (!text.trim() || sending) return;
     setSending(true);
     try {
+      // What this card's chat box sends. This read the pre-per-agent keys ("opus", written once long
+      // ago) and no effort at all, and a send that differs from the running session restarts it
+      // with the difference (sendPrefs.ts).
+      const s = sendSettings(p.id, "claude");
       const r = await api.sessionSend(p.id, {
         message: text,
-        model: localStorage.getItem("cc-model") || "default",
-        permission_mode: localStorage.getItem("cc-mode") || "acceptEdits",
-        fork: false,
+        model: s.model,
+        permission_mode: s.permission_mode,
+        effort: s.effort,
+        fork: s.fork,
+        path: p.path,
       });
       if (!r.ok) {
         cardToast(r.error || "send failed", "danger");
@@ -813,9 +820,9 @@ function ProjectCard({
             Was a whole row of its own at the bottom of the header; up here it costs no rows. */}
         {!collapsed && (p.model || p.ctx_max) && (
           <div className="flex items-center gap-1.5 shrink-0 max-w-[60%] justify-end overflow-hidden">
-            {p.model && <ModelBadge model={p.model} />}
+            {p.model && <ModelBadge model={p.model} folderId={p.id} />}
             {p.ctx_max ? (
-              <ContextMeter className="min-w-0"
+              <ContextMeter className="min-w-0" folderId={p.id}
                 data={{ model: p.model, ctx_used: p.ctx_used, ctx_max: p.ctx_max, ctx_pct: p.ctx_pct, ctx_remaining: p.ctx_remaining }} />
             ) : null}
           </div>

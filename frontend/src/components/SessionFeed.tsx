@@ -26,7 +26,8 @@ function highlightCode(code: string, lang: string): string | null {
   const g = Prism.languages[LANG_ALIAS[(lang || "").toLowerCase()] || ""];
   try { return g ? Prism.highlight(code, g, lang) : null; } catch { return null; }
 }
-import { ccClaudePref, cls, useSetting } from "./ui";
+import { cls, useSetting } from "./ui";
+import { feedAgent, sendSettings } from "./sendPrefs";
 import { atBottom, haveEverything, nextScrollTop, offerEarlier, widen, NOTHING_ASKED }
   from "./feedScroll";
 import { WorkingPulse } from "./WorkingPulse";
@@ -78,7 +79,7 @@ const LAST_FEED_KEEP = 6;          // a handful of conversations; each is a refe
 
 // Live Claude Code conversation timeline (thinking, messages, edits w/ diffs,
 // commands, todos, results, questions). Shared by Mission Control + Workspace.
-export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, className, session = "", fresh = false, font: fontProp, cliLook, onOpenAgent, notesProjectId = "" }: {
+export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, className, session = "", fresh = false, font: fontProp, cliLook, onOpenAgent, notesProjectId = "", folderId = "" }: {
   // `rootPath` is this project's folder on disk. It scopes every file link in the feed to its own
   // project, which is what stops a bare name resolving to a same-named file in another workspace.
   id: string; rootPath?: string; active?: boolean; fast?: boolean; onAnswer?: (t: string) => void; className?: string;
@@ -94,6 +95,9 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
    *  keyed on the plain project id, and a comment filed under the wrong one goes nowhere.
    *  Left out, the diff shows no comment buttons at all. */
   notesProjectId?: string;
+  /** The folder the chat box keeps its model, effort and mode under — the plain project id. An
+   *  edit-and-resend must send exactly those. Left out, `id` is the folder. */
+  folderId?: string;
 }) {
   const [events, setEvents] = useState<FeedEvent[]>([]);
   const [working, setWorking] = useState(false);
@@ -231,17 +235,17 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
   // the conversation at that message and resume from the edited text. Optionally roll files back.
   async function rewindFrom(uuid: string, text: string, restoreFiles: boolean) {
     if (!uuid) { toast("This message can't be rewound (no id yet — try again in a moment)", "danger"); return; }
-    const model = ccClaudePref("model", "default");
-    const effort = ccClaudePref("effort", "default");
-    const mode = ccClaudePref("mode", "acceptEdits");
-    const fork = localStorage.getItem("cc-fork") === "1";
-    const thinking = localStorage.getItem("cc-thinking") === "1";
+    // What the chat box in THIS folder sends, for the engine this conversation runs on. This read
+    // the agent-wide keys - the last choice made in ANY folder - so a folder pinned to Opus 5 was
+    // resent on Opus 5.5, and the session restarted on it (sendPrefs.ts).
+    const folder = folderId || id;
+    const { model, effort, permission_mode: mode, fork, thinking } = sendSettings(folder, feedAgent(id, folder));
     stick.current = true;
     rewinding.current = true;   // hold reloads so the poll can't flash the old (full) transcript
     setEvents((evs) => { const i = evs.findIndex((x) => x.kind === "user" && x.id === uuid); return i >= 0 ? evs.slice(0, i) : evs; });
     setWorking(true);
     try {
-      const r = await api.sessionRewind(id, { uuid, message: text, model, permission_mode: mode, fork, effort, thinking, session, restore_files: restoreFiles });
+      const r = await api.sessionRewind(id, { uuid, message: text, model, permission_mode: mode, fork, effort, thinking, session, path: rootPath, restore_files: restoreFiles });
       if (!r.ok) { toast(r.error || "rewind failed", "danger"); setWorking(false); rewinding.current = false; return; }
       const rev = r.reverted_files;
       toast(rev && rev.restored != null ? `Rewound · reverted ${rev.restored} file(s)` : "Rewound — restarting from your edit", "ok");

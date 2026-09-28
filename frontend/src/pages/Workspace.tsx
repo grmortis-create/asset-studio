@@ -46,7 +46,8 @@ import {
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
 import type { Checkpoint, CheckpointChange, EntryInfo, FileResult, Session, Skill, TreeEntry, WorkspaceRoot } from "../types";
-import { ccClaudePref, cls, pollWhileVisible, timeAgo, useSetting } from "../components/ui";
+import { cls, pollWhileVisible, timeAgo, useSetting } from "../components/ui";
+import { folderAgent, sendSettings } from "../components/sendPrefs";
 import { WorktreeDialog } from "../components/WorktreeDialog";
 import { NewGameButton } from "../components/NewGameDialog";
 
@@ -263,7 +264,7 @@ export default function Workspace() {
     return () => { window.removeEventListener("cc-agent", f); window.clearInterval(iv); };
   }, []);
   const agentOf = useMemo(() => (pid: string) => (
-    (pid && localStorage.getItem(`cc-agent:${pid}`)) || localStorage.getItem("cc-agent") || "claude"
+    folderAgent(pid)   // the chat box's own rule (sendPrefs.ts), so the feed and the box agree
     // eslint-disable-next-line react-hooks/exhaustive-deps
   ), [agentTick]);
   // Alternate engines live in their own Claude-Code session universe behind an "<engine>--" id
@@ -1074,19 +1075,12 @@ export default function Workspace() {
     // question) go to THAT engine with ITS saved model/effort/mode — not Claude's. This used to
     // name Kimi only, so a Qwen or custom-provider chat quietly sent its follow-ups to Claude.
     const alt = !!altFeedPrefix(chatAgent, customAgents);
-    // Folder-bound first, then the agent's global default -- same order the composer uses, so a
-    // scheduled send goes out with the settings you see in the box.
-    const bound = (k: string, a: string) => pid ? localStorage.getItem(`cc-${k}:${pid}:${a}`) : null;
-    const pref = (k: "model" | "mode" | "effort", fb: string) =>
-      alt ? (bound(k, chatAgent) || localStorage.getItem(`cc-${k}-${chatAgent}`) || fb)
-          : (bound(k, "claude") || ccClaudePref(k, fb));
-    return {
-      model: pref("model", "default"),
-      permission_mode: pref("mode", "acceptEdits"),
-      effort: pref("effort", "default"),
-      fork: false,
-      agent: alt ? chatAgent : "claude",
-    };
+    const agent = alt ? chatAgent : "claude";
+    // Exactly what the chat box sends, effort per model and fork included: a send that differs
+    // from the running session restarts it with the difference (sendPrefs.ts). Not `thinking`:
+    // that is appended to the message text, and "/compact ultrathink" is a different command.
+    const s = sendSettings(pid, agent);
+    return { model: s.model, permission_mode: s.permission_mode, effort: s.effort, fork: s.fork, agent };
   };
   const [ctxNonce, setCtxNonce] = useState(0);
   async function compactNow(root: WorkspaceRoot | null) {
@@ -1495,7 +1489,7 @@ ${text.trim()}`;
               <span className="truncate max-w-[8rem]">{root?.name || "pick a project"}</span>
               <ChevronDown size={10} className="shrink-0 opacity-60" />
             </button>
-            {rid && <ModelBadge projectId={feed} cli={cli} />}
+            {rid && <ModelBadge projectId={feed} folderId={rid} cli={cli} />}
             {/* Goes before the branch does. Which branch an agent is on is the thing you cannot
                 afford to be wrong about with two of them side by side; which saved conversation
                 it is on, you rarely change. */}
@@ -1581,7 +1575,7 @@ ${text.trim()}`;
           </div>
           <div className="flex items-center shrink-0 pl-1">
             {rid && !term && <span data-opt="1"><SpeedMeter projectId={feed} cli={cli} /></span>}
-            {rid && !term && <ContextMeter projectId={feed} className="ml-1" onCompact={() => compactNow(root)} refreshSignal={ctxNonce} cli={cli} />}
+            {rid && !term && <ContextMeter projectId={feed} folderId={rid} className="ml-1" onCompact={() => compactNow(root)} refreshSignal={ctxNonce} cli={cli} />}
             <PresetButton current={presetId} onPick={pick} className="ml-1" />
             {paneChrome(pane, isMax, toggleMax)}
           </div>
@@ -1627,7 +1621,7 @@ ${text.trim()}`;
         ) : (
           <>
             <SessionFeed id={feed} rootPath={root.path} active fast font={wsFont} cliLook={cli}
-              notesProjectId={root.id}
+              notesProjectId={root.id} folderId={root.id}
               onAnswer={(t) => answerQuestion(pane.id, root, t)}
               onOpenAgent={openAgentPane}
               session={mode.type === "session" ? mode.id : ""} fresh={mode.type === "new"} />

@@ -19,14 +19,10 @@ export function useSticky(key: string, initial: boolean): [boolean, (v: boolean)
   return [v, set];
 }
 
-// The composer's Claude send settings are saved per-agent (`cc-model-claude`, `cc-effort-claude`,
-// `cc-mode-claude`). Every reader OUTSIDE the composer must use this — the un-suffixed legacy keys
-// (`cc-effort` …) stopped being written when settings went per-agent, so they hold stale values
-// (a leftover "max" once made the top badge — and worse, rewinds — use max while the composer said high).
-export function ccClaudePref(kind: "model" | "effort" | "mode", fallback: string): string {
-  if (typeof localStorage === "undefined") return fallback;
-  return localStorage.getItem(`cc-${kind}-claude`) ?? localStorage.getItem(`cc-${kind}`) ?? fallback;
-}
+// The chat box's send settings (model, effort, mode, agent) are read through sendPrefs.ts and
+// nowhere else. They are kept per FOLDER and per model; the agent-wide key this file used to read
+// holds the last choice made in any folder, which is how a resend in a folder pinned to Opus 5
+// went out on Opus 5.5.
 
 /** A meter drawn in characters, for the CLI look.
  *
