@@ -75,7 +75,7 @@ const real = () => new Mem({
   ok("nothing stored: default, default, acceptEdits, no fork, no thinking",
     JSON.stringify(sendSettings("x", "claude", new Mem())) ===
     JSON.stringify({ model: "default", effort: "default", permission_mode: "acceptEdits", fork: false, thinking: false }));
-  ok("Codex keeps its own mode default", sendSettings("x", "codex", new Mem()).permission_mode === "full-auto" && modeFallback("codex") === "full-auto");
+  ok("Codex keeps its own mode default", sendSettings("x", "codex", new Mem()).permission_mode === "full" && modeFallback("codex") === "full");
   ok("fork on in the chat box is fork on here", sendSettings("x", "claude", new Mem({ "cc-fork": "1" })).fork === true);
   ok("no storage at all is not a crash", sendSettings("x", "claude", null).model === "default" && folderAgent("x", null) === "claude");
 }

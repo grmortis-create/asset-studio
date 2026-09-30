@@ -375,6 +375,21 @@ def live_status() -> dict:
         if quiet:
             waiting[pid] = quiet
             waiting[bare] = quiet
+    # Codex conversations run in the Codex app-server, not in `_live`; they report the same way,
+    # under "codex--<folder>" and the bare folder id.
+    try:
+        from . import codex_app
+        for bare, busy, n in codex_app.live_rows():
+            out["codex--" + bare] = busy
+            out[bare] = out.get(bare, False) or busy
+            if busy or bare not in who:
+                who[bare] = "codex"
+            if n:
+                fanout["codex--" + bare] = n
+                fanout[bare] = fanout.get(bare, 0) + n
+                total_agents += n
+    except Exception:
+        pass
     # The map is keyed by BOTH ids so either lookup works, which makes summing its values wrong
     # for an alternate engine. The honest total is counted here, where the prefix is known.
     return {"statuses": out, "agents": who, "running_agents": fanout,
@@ -2103,6 +2118,9 @@ def _live_progress(live: "_Live", typ: str, ev: dict) -> None:
 def live_state(project_id: str) -> dict:
     """Instant live progress (real-time tokens + current activity + elapsed) read straight
     from the live session — no transcript parse, so it updates the moment Claude does."""
+    if project_id.startswith("codex--"):
+        from . import codex_app
+        return codex_app.live_state(project_id)
     live = _live.get(project_id)
     if live is None or not live.alive:
         return {"working": False, "tokens": 0, "activity": "", "elapsed": 0.0, "text": "", "kind": ""}
@@ -3872,6 +3890,12 @@ def _run_one_companion(project_id: str, cwd: str, user_message: str, peer_resp: 
                        comp: str, model: str, effort: str, permission_mode: str) -> None:
     from . import agents
     set_companion(project_id, comp, "(reviewing…)", running=True)
+    if comp == "codex":
+        # through the Codex app-server: signed-in, current models, a read-only throwaway thread
+        from . import codex_app
+        text = codex_app.run_once(cwd, _companion_prompt(user_message, peer_resp, comp), model, effort)
+        set_companion(project_id, comp, text or "[no output]", running=False)
+        return
     # An alternate engine (Kimi, Qwen, a user-added provider) IS the claude CLI, pointed at
     # another endpoint — build_args has no entry for it, so route it explicitly.
     alt = alt_agent(comp)
@@ -3993,6 +4017,9 @@ def send(
     companions: Optional[list[dict]] = None,
 ) -> dict:
     from . import agents
+    if agent == "codex":
+        return _send_codex(project_id, message, model, permission_mode, images, effort,
+                           new_session, session, path)
     if images:
         refs = "\n".join(f"  {i + 1}. {p}" for i, p in enumerate(images))
         message = (message.strip() + "\n\nAttached screenshot(s) — please Read these image files:\n" + refs).strip()
@@ -4127,6 +4154,44 @@ def send(
         "session_id": session_id, "forked": bool(fork and session_id),
         "model": model, "permission_mode": permission_mode, "pid": proc.pid, "cwd": cwd,
     }
+
+
+def _send_codex(project_id: str, message: str, model: str, permission_mode: str,
+                images: Optional[list[str]], effort: str, new_session: bool, session: str,
+                path: str) -> dict:
+    """Codex goes through its own app-server (codex_app.py): signed in there, its own models,
+    one conversation per folder, streamed into the feed under "codex--<folder>". Pictures travel
+    as pictures, not as a list of paths to read."""
+    from . import codex_app
+    project_id = codex_app.bare(project_id)
+    cwd = path if (path and Path(path).is_dir()) else None
+    if not cwd:
+        cwd = codex_app.known_cwd(project_id) or None
+    if not cwd:
+        rc, _ = _resolve(project_id)
+        cwd = rc if (rc and Path(rc).is_dir()) else None
+    if not cwd:
+        return {"ok": False, "agent": "codex", "error": "could not resolve this project's folder on disk"}
+    # "/btw" is Claude's side-note channel; a message sent while Codex works steers the turn anyway,
+    # so the word itself would only reach Codex as text
+    message = re.sub(r"^\s*/btw\b[ \t]*", "", message or "", flags=re.I)
+    if not (message or "").strip() and not images:
+        return {"ok": False, "error": "empty message"}
+    try:
+        from . import checkpoints
+        threading.Thread(target=checkpoints.create, args=(project_id,),
+                         kwargs={"label": (message or "").strip()[:80], "kind": "turn"}, daemon=True).start()
+    except Exception:
+        pass
+    if settings.get("cc_graphify"):
+        try:
+            from . import graphify_index
+            graphify_index.refresh(cwd)
+        except Exception:
+            pass
+    return codex_app.send(project_id, message, cwd, model=model, effort=effort, mode=permission_mode,
+                          images=images, new_session=new_session, session=session,
+                          fast=bool(settings.get("codex_fast")))
 
 
 def cancel(project_id: str) -> dict:
@@ -4314,6 +4379,9 @@ def rewind(project_id: str, msg_uuid: str, message: str, model: str = "default",
     """Rewind the conversation to a past user message and resume from an edited version
     of it — everything after that message is removed (like editing a message on the web).
     The original transcript is backed up first; optionally also revert file changes."""
+    if project_id.startswith("codex--"):
+        return {"ok": False, "error": "Editing a sent message is not available for Codex yet. "
+                                      "Send the corrected message as a new one."}
     if not message.strip():
         return {"ok": False, "error": "empty message"}
     permission_mode = forced_mode(permission_mode)

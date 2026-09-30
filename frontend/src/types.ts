@@ -552,6 +552,51 @@ export interface AgentInfo {
   protocol?: string;     // "anthropic" | "openai"
 }
 
+/** Codex in the chat box (GET /api/codex/status): installed, which version, signed in and how,
+ *  a sign-in in progress with the page or code it needs, an install or update running. */
+export interface CodexStatus {
+  installed: boolean;
+  path: string;
+  exe: string;
+  version: string;
+  /** the newest @openai/codex on npm, "" until it has been looked up */
+  latest: string;
+  outdated: boolean;
+  /** npm is on this PC, so the Studio can install or update Codex itself */
+  npm: boolean;
+  running: boolean;
+  error: string;
+  signed_in: boolean;
+  requires_auth: boolean;
+  /** signed in, or a provider that needs no OpenAI sign-in */
+  ready?: boolean;
+  /** "chatgpt" | "apiKey" | "" */
+  auth: string;
+  email: string;
+  plan: string;
+  /** Windows: Codex's own sandbox, "ready" | "notConfigured" | "updateRequired" */
+  sandbox: string;
+  login: null | {
+    kind: string; pending: boolean; success: boolean | null; error: string;
+    auth_url: string; verification_url: string; user_code: string; at: number; opened?: boolean;
+  };
+  install: { running: boolean; ok: boolean | null; error: string; what: string; log: string[] };
+}
+
+/** One model the installed Codex offers the signed-in account (GET /api/codex/models). */
+export interface CodexModel {
+  id: string;
+  name: string;
+  description: string;
+  efforts: { id: string; description: string }[];
+  default_effort: string;
+  images: boolean;
+  is_default: boolean;
+  /** the "priority" service tier: faster, more usage */
+  fast: boolean;
+  fast_note: string;
+}
+
 // --- plugins: every optional part of the studio, on or off -----------------
 export interface PluginInfo {
   id: string;

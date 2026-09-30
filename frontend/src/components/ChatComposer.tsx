@@ -31,6 +31,7 @@ import type { AgentInfo, ScheduledJob, SearchEntry, SlashCommand, WorkspaceRoot 
 import { cls, pollWhileVisible } from "./ui";
 import { agentKey, folderAgent, modeFallback, pinnedAgent, readEffort, readPref, writeEffort, writePref } from "./sendPrefs";
 import { VoiceButton } from "./VoiceButton";
+import { CODEX_ACCESS, CodexSettings, CodexSignIn, codexEffortRows, codexModeOf, codexModelRows, refreshCodex, useCodex } from "./CodexPanel";
 
 // Every version we name is pinned by FULL id, never by a bare alias, so a label can't start lying when
 // a newer model ships. (`opus`/`sonnet`/`haiku` are *moving* aliases — `opus` resolves to claude-opus-4-8
@@ -63,10 +64,9 @@ const FAST_MODELS = /^(claude-)?opus(-|$)|^claude-opus-|^opus$/i;
 // An engine the user added in Settings → Models. It runs the same Claude Code loop, so it gets the
 // same effort / mode / thinking controls; only the model list comes from the provider.
 const isAltEngine = (a: AgentInfo | null) => !!a && (a.custom || a.id === "kimi" || a.id === "qwen");
-// Codex (OpenAI) — its own model / reasoning-effort / approval vocabulary
-const CODEX_MODELS: [string, string][] = [["default", "Default"], ["gpt-5-codex", "gpt-5-codex"], ["gpt-5", "gpt-5"], ["o3", "o3"], ["o4-mini", "o4-mini"]];
-const CODEX_EFFORTS: [string, string][] = [["default", "Default"], ["minimal", "Minimal"], ["low", "Low"], ["medium", "Medium"], ["high", "High"]];
-const CODEX_APPROVALS: [string, string][] = [["full-auto", "Full-auto · edits files"], ["read-only", "Read-only · suggest"], ["yolo", "YOLO · no sandbox"]];
+// Codex (OpenAI) lists its own models, and each model its own efforts (low … ultra on GPT-6.1 Sol),
+// read from the installed CLI through /api/codex/models (CodexPanel.tsx). A fixed list here went
+// stale: it offered gpt-5-codex and o3, which Codex no longer has, and none of the GPT-6 models.
 // stable empty reference — returning a fresh [] from a zustand selector makes
 // useSyncExternalStore loop forever (blank screen). Always fall back to this.
 const EMPTY_INFLIGHT: { full: string; images: string[] }[] = [];
@@ -207,6 +207,10 @@ export function ChatComposer({
   const compGet = (cid: string, key: string, def: string) => localStorage.getItem(`cc-${key}-${cid}`) || def;
   const compSet = (cid: string, key: string, v: string) => { localStorage.setItem(`cc-${key}-${cid}`, v); setCompNonce((n) => n + 1); };
   const [agents, setAgents] = useState<AgentInfo[]>([]);
+  // Codex: installed? signed in? its models. Polled only while Codex is the agent or a co-agent.
+  const codex = useCodex(agentId === "codex" || companions.includes("codex"));
+  const codexReady = !!codex.status?.installed && !!codex.status?.ready;
+  const [codexFast, setCodexFast] = useState(false);
   // CLIs that draw their own full-screen interface. They are NOT in `agents`: that list is
   // for engines the chat can render, and putting a terminal-only CLI in it would offer the
   // user a send that nothing can receive.
@@ -275,12 +279,14 @@ export function ChatComposer({
   };
 
   const agent = agents.find((a) => a.id === agentId) || null;
-  const agentAvail = agent ? agent.available : agentId === "claude" ? !disabled : true;
+  // Codex needs a sign-in as well as the CLI; until the status is in, "installed" is the answer
+  const agentAvail = agentId === "codex" && codex.status ? codexReady
+    : agent ? agent.available : agentId === "claude" ? !disabled : true;
   // Model list per agent. A user-added provider supplies its own; an id that is not listed can
   // still be typed into the provider and sent, so this is a convenience, not a limit.
   const [customModels, setCustomModels] = useState<Record<string, [string, string][]>>({});
   const modelsFor = (id: string): [string, string][] =>
-    customModels[id] || (id === "codex" ? CODEX_MODELS : id === "kimi" ? KIMI_MODELS
+    customModels[id] || (id === "codex" ? codexModelRows(codex.models, codex.def) : id === "kimi" ? KIMI_MODELS
       : id === "qwen" ? QWEN_MODELS : MODELS);
 
   // Models this account was refused on a real turn — learned by the backend from the CLI's own
@@ -300,6 +306,7 @@ export function ChatComposer({
   useEffect(() => {
     api.settings().then((st) => {
       setFastMode(!!st?.cc_fast_mode);
+      setCodexFast(!!st?.codex_fast);
       setForcePlan(!!st?.cc_force_plan);
       // These four are the BACKEND's settings - that is what the agent gets - and Settings ->
       // Agent notes switches them there without touching this browser's copy, so a switch changed
@@ -588,10 +595,13 @@ export function ChatComposer({
     const useAgent = ov?.agent || agentId;
     try {
       const r = await api.sessionSend(projectId, { message: payload.full, model: ov?.model ?? model, permission_mode: ov?.mode ?? mode, fork, effort: ov?.effort ?? effort, thinking, images: payload.images, agent: useAgent, new_session: newSession, session, path: rootPath || "",
-        companions: companions.filter((c) => c !== useAgent).map((cid) => ({ id: cid, model: compGet(cid, "model", "default"), effort: compGet(cid, "effort", "default"), permission_mode: compGet(cid, "mode", cid === "codex" ? "full-auto" : "default") })) });
+        companions: companions.filter((c) => c !== useAgent).map((cid) => ({ id: cid, model: compGet(cid, "model", "default"), effort: compGet(cid, "effort", "default"), permission_mode: compGet(cid, "mode", cid === "codex" ? "full" : "default") })) });
       if (!r.ok) {
         toast(r.error || "send failed", "danger");
-        if (r.needs_install) setAgentMenu(true);
+        // Codex's own banner above the box says what is missing and fixes it; the agent menu
+        // only has a command to copy
+        if (r.agent === "codex" && (r.needs_login || r.needs_install)) refreshCodex(true);
+        else if (r.needs_install) setAgentMenu(true);
         dropInflight(projectId, payload);   // pull the failed one back out
         return;
       }
@@ -631,8 +641,17 @@ export function ChatComposer({
     }
     if (!text && images.length === 0 && files.length === 0) return;
     const effAgent = ov?.agent || agentId;
-    const effAvail = effAgent === "claude" ? !disabled : !!agents.find((x) => x.id === effAgent)?.available;
+    const effAvail = effAgent === "claude" ? !disabled
+      : effAgent === "codex" && codex.status ? codexReady
+      : !!agents.find((x) => x.id === effAgent)?.available;
     if (!effAvail) {
+      if (effAgent === "codex") {
+        toast(codex.status?.installed ? "Sign in to Codex first — the box above the chat does it in one click"
+          : "Install Codex first — the box above the chat does it in one click", "warn");
+        if (agentId !== "codex") { setAgentId("codex"); rememberAgent(projectId, "codex"); }
+        refreshCodex(true);
+        return;
+      }
       toast(`${effAgent} isn't ready — set it up in the agent menu first`, "warn");
       setAgentMenu(true);
       return;
@@ -676,7 +695,7 @@ export function ChatComposer({
     return () => { alive = false; stop(); };
   }, [projectId]);
 
-  async function stop() { await api.sessionCancel(projectId).catch(() => {}); done(); }
+  async function stop() { await api.sessionCancel(projectId, agentId === "codex" ? "codex" : "").catch(() => {}); done(); }
 
   // ---- scheduled (delayed) send ----
   const loadSched = () => api.scheduledList().then((r) => setSched(r.jobs || [])).catch(() => {});
@@ -733,6 +752,11 @@ export function ChatComposer({
     toast(v ? "Web tools ON — I can read pages that block robots, and search without an API key (takes effect next message)"
             : "Web tools OFF — back to the model's own WebFetch, which a protected site refuses",
           v ? "ok" : "info");
+  }
+  function toggleCodexFast(v: boolean) {
+    setCodexFast(v);
+    api.updateSettings({ codex_fast: v }).catch(() => {});
+    toast(v ? "Codex Fast on: faster answers, more usage. Applies from your next message." : "Codex Fast off", v ? "ok" : "info");
   }
   function toggleFastMode() {
     const v = !fastMode;
@@ -1096,15 +1120,12 @@ export function ChatComposer({
               <input type="checkbox" checked={fork} onChange={(e) => { setFork(e.target.checked); localStorage.setItem("cc-fork", e.target.checked ? "1" : "0"); }} /> new session (fork)
             </label>
           </>}
-          {agentId === "codex" && <>
-            <div><label className="label !mb-0.5 flex items-center gap-1">Effort <span className="text-muted/60 font-normal normal-case">· reasoning</span></label>
-              <select className="input !py-1 text-xs" value={effort} onChange={(e) => pickEffort(e.target.value)}>
-                {CODEX_EFFORTS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
-            <div><label className="label !mb-0.5">Approval / sandbox</label>
-              <select className="input !py-1 text-xs" value={mode} onChange={(e) => { writePref("mode", projectId, agentId, e.target.value); setMode(e.target.value); }}>
-                {CODEX_APPROVALS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
-            <p className="text-[10px] text-muted/70 leading-snug">Codex runs <code>codex exec</code> here with these flags. {agent?.note}</p>
-          </>}
+          {agentId === "codex" && (
+            <CodexSettings status={codex.status} models={codex.models} def={codex.def} model={model}
+              effort={effort} mode={mode} fast={codexFast} rootPath={rootPath}
+              onEffort={pickEffort} onFast={toggleCodexFast}
+              onMode={(v) => { writePref("mode", projectId, agentId, v); setMode(v); }} />
+          )}
           {agentId !== "claude" && agentId !== "codex" && <p className="text-[10px] text-muted/70 leading-snug">{agent?.note}</p>}
           {companions.filter((c) => c !== agentId).length > 0 && (
             <div className="border-t border-line pt-1.5 mt-0.5 space-y-2" key={`comp-${compNonce}`}>
@@ -1121,10 +1142,10 @@ export function ChatComposer({
                   {cid === "codex" && (
                     <div className="flex gap-1">
                       <select className="input !py-1 text-xs flex-1" title="reasoning effort" value={compGet(cid, "effort", "default")} onChange={(e) => compSet(cid, "effort", e.target.value)}>
-                        {CODEX_EFFORTS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                        {codexEffortRows(codex.models, codex.def, compGet(cid, "model", "default"), compGet(cid, "effort", "default")).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                       </select>
-                      <select className="input !py-1 text-xs flex-1" title="approval / sandbox" value={compGet(cid, "mode", "full-auto")} onChange={(e) => compSet(cid, "mode", e.target.value)}>
-                        {CODEX_APPROVALS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                      <select className="input !py-1 text-xs flex-1" title="access (a co-agent review never edits)" value={codexModeOf(compGet(cid, "mode", "full"))} onChange={(e) => compSet(cid, "mode", e.target.value)}>
+                        {CODEX_ACCESS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                       </select>
                     </div>
                   )}
@@ -1167,7 +1188,7 @@ export function ChatComposer({
               )}
             </div>
           ))}
-          <p className="px-1.5 pt-1 text-[10px] text-muted/70 leading-snug">Claude streams a full live transcript. Others run headless in the project folder; their output shows in the agent console.</p>
+          <p className="px-1.5 pt-1 text-[10px] text-muted/70 leading-snug">Claude and Codex stream live into the feed, each with its own conversation. Others run headless in the project folder; their output shows in the agent console.</p>
 
           {/* Terminal-only CLIs. Picking one turns this pane INTO that agent: its own
               full-screen interface, no composer. Stored under a "term:" prefix so no code
@@ -1319,6 +1340,11 @@ export function ChatComposer({
         </div>
       )}
 
+      {/* Codex that cannot answer yet says why, and fixes it: install, or sign in */}
+      {agentId === "codex" && codex.status && (!codex.status.installed || !codex.status.ready) && (
+        <CodexSignIn status={codex.status} />
+      )}
+
       <div className="composer-row flex items-end gap-1.5">
         {/* agent picker button */}
         <button className={cls(btn, "relative")} title={`Agent: ${agent?.name || agentId}${companions.filter((c) => c !== agentId).length ? ` + ${companions.filter((c) => c !== agentId).join(", ")} (co-run)` : ""}`} onClick={() => { setAgentMenu((v) => !v); setCfg(false); }}>
@@ -1352,7 +1378,7 @@ export function ChatComposer({
           // so the compact variant gets a short one (the long form stays in the Workspace panel)
           placeholder={sending
             ? (compact ? "working… Enter queues another" : "working… type & Enter to send another (it'll be picked up next)")
-            : (compact ? `Message ${rootName || "this session"}…` : menuHint(agentId, agent?.name, rootName, isAltEngine(agent)))}
+            : (compact ? `Message ${rootName || "this session"}…` : menuHint(agentId, agent?.name, rootName, isAltEngine(agent) || agentId === "codex"))}
           value={msg} onPaste={onPaste} onChange={onChange} onKeyDown={onKeyDown}
           onFocus={() => { setCfg(false); setAgentMenu(false); setSchedOpen(false); }} />
         </div>
@@ -1389,7 +1415,7 @@ export function ChatComposer({
           from the feed on every pane. The settings button beside the box opens the same popover
           the line used to open. */}
 
-      {!agentAvail && (
+      {!agentAvail && agentId !== "codex" && (
         <div className="text-[10px] text-warn mt-1 flex items-center gap-1">
           {agent?.name} not installed · <button className="underline" onClick={() => setAgentMenu(true)}>install</button>
           {agentId !== "claude" && <>· <button className="underline" onClick={() => setLS("cc-agent", "claude", setAgentId)}>use Claude</button></>}

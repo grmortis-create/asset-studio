@@ -69,7 +69,7 @@ controls, with their own sessions and their own context.
 | **Claude Code** | Primary agent, full live transcript | `npm i -g @anthropic-ai/claude-code` |
 | **Kimi K3** (1M) | The same engine pointed at Moonshot's Anthropic-compatible API | a Moonshot key |
 | **Qwen** | The same engine pointed at Alibaba DashScope | a DashScope key |
-| **OpenAI Codex** | `codex exec`, headless, output in the agent console | `npm i -g @openai/codex` |
+| **OpenAI Codex** | its own conversation per folder, streamed into the feed through `codex app-server`; sign in from the chat box (ChatGPT, a code, or an API key); models and efforts come from Codex itself | the chat box's Install button, or `npm i -g @openai/codex` |
 | **Gemini CLI** | `gemini -p`, headless | `npm i -g @google/gemini-cli` |
 | **Cursor Agent** | `cursor-agent -p`, headless | `curl https://cursor.com/install \| bash` |
 

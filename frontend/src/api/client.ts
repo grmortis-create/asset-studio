@@ -600,6 +600,26 @@ export const api = {
   claudeInstall: (target: string) => req<{ ok: boolean; target: string; version: string; output: string }>(
     "/api/mission/claude/install", { method: "POST", body: JSON.stringify({ target }) }),
   missionAgents: () => req<{ agents: import("../types").AgentInfo[] }>("/api/mission/agents"),
+  // Codex: each call may wait for the Codex app-server to start (about a second, once)
+  codexStatus: (fresh = false) =>
+    req<import("../types").CodexStatus>(`/api/codex/status${fresh ? "?fresh=true" : ""}`, { timeoutMs: 60_000 }),
+  codexRecheck: () =>
+    req<import("../types").CodexStatus>("/api/codex/recheck", { method: "POST", timeoutMs: 60_000 }),
+  codexLogin: (kind: "chatgpt" | "device" | "apikey", api_key = "") =>
+    req<{ ok: boolean; error?: string; opened?: boolean; login?: import("../types").CodexStatus["login"];
+      account?: { signed_in: boolean; auth: string; email: string; plan: string } }>(
+      "/api/codex/login", { method: "POST", body: JSON.stringify({ kind, api_key }), timeoutMs: 60_000 }),
+  codexLoginCancel: () => req<{ ok: boolean }>("/api/codex/login/cancel", { method: "POST", timeoutMs: 30_000 }),
+  codexLogout: () => req<{ ok: boolean; error?: string }>("/api/codex/logout", { method: "POST", timeoutMs: 30_000 }),
+  codexModels: (refresh = false) =>
+    req<{ models: import("../types").CodexModel[]; default: string; error: string }>(
+      `/api/codex/models${refresh ? "?refresh=true" : ""}`, { timeoutMs: 60_000 }),
+  codexSandbox: (cwd = "") =>
+    req<{ ok: boolean; started?: boolean; error?: string }>(
+      "/api/codex/sandbox", { method: "POST", body: JSON.stringify({ cwd }), timeoutMs: 60_000 }),
+  codexInstall: (update = true) =>
+    req<{ ok: boolean; running?: boolean; error?: string }>(
+      "/api/codex/install", { method: "POST", body: JSON.stringify({ update }), timeoutMs: 30_000 }),
   missionSlash: (projectId = "") => req<{ commands: import("../types").SlashCommand[] }>(`/api/mission/slash-commands${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`),
   sessionSend: (projectId: string, body: { message: string; model: string; permission_mode: string; fork: boolean; images?: string[]; effort?: string; thinking?: boolean; agent?: string; new_session?: boolean; session?: string; path?: string; companions?: { id: string; model?: string; effort?: string; permission_mode?: string }[] }) =>
     req<any>(`/api/mission/projects/${encodeURIComponent(projectId)}/send`, { method: "POST", body: JSON.stringify(body) }),
@@ -664,8 +684,10 @@ export const api = {
   chatFileUrl: (name: string) => `/api/chat/file?name=${encodeURIComponent(name)}`,
   sessionAgentLog: (projectId: string, lines = 120) =>
     req<{ id: string; log: string; sending: boolean }>(`/api/mission/projects/${encodeURIComponent(projectId)}/agent-log?lines=${lines}`),
-  sessionCancel: (projectId: string) =>
-    req<any>(`/api/mission/projects/${encodeURIComponent(projectId)}/cancel-send`, { method: "POST" }),
+  /** `agent` = "codex" stops only the Codex turn; left out, the Claude session stops (and a Codex
+   *  turn in the same folder with it). */
+  sessionCancel: (projectId: string, agent = "") =>
+    req<any>(`/api/mission/projects/${encodeURIComponent(projectId)}/cancel-send${agent ? `?agent=${encodeURIComponent(agent)}` : ""}`, { method: "POST" }),
   sessionRewind: (projectId: string, body: { uuid: string; message: string; model?: string; permission_mode?: string; fork?: boolean; effort?: string; thinking?: boolean; session?: string; path?: string; restore_files?: boolean }) =>
     req<any>(`/api/mission/projects/${encodeURIComponent(projectId)}/rewind`, { method: "POST", body: JSON.stringify(body) }),
 

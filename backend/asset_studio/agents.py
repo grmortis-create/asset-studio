@@ -70,11 +70,12 @@ AGENTS: list[dict] = [
         "id": "codex",
         "name": "OpenAI Codex",
         "color": "#10a37f",
-        "streams": False,
-        "detect": _which("codex", "codex.cmd"),
+        "streams": True,    # through the Codex app-server: its own conversation, streamed into the feed
+        "detect": None,     # replaced below - codex_app finds the .cmd shim first, and npm's folder
         "install_cmd": "npm install -g @openai/codex",
         "install_url": "https://developers.openai.com/codex/cli",
-        "note": "Runs `codex exec` headless in the project folder. Output shows in the agent console.",
+        "note": "OpenAI's coding agent: sign in with ChatGPT or an API key, pick any model it offers, "
+                "and watch its commands, edits and subagents in the feed.",
     },
     {
         "id": "gemini",
@@ -124,9 +125,18 @@ def _qwen_detect() -> Optional[str]:
         return None
 
 
+def _codex_detect() -> Optional[str]:
+    try:
+        from . import codex_app
+        return codex_app.find_codex().get("shim") or None
+    except Exception:
+        return None
+
+
 _BY_ID = {a["id"]: a for a in AGENTS}
 _BY_ID["kimi"]["detect"] = _kimi_detect
 _BY_ID["qwen"]["detect"] = _qwen_detect
+_BY_ID["codex"]["detect"] = _codex_detect
 
 
 def spec(agent_id: str) -> Optional[dict]:

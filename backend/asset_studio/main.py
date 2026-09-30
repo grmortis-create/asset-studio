@@ -45,6 +45,7 @@ from .routers import tools as tools_router
 from .routers import web as web_router
 from .routers import worktrees as worktrees_router
 from .routers import mcp as mcp_router
+from .routers import codex as codex_router
 from .routers import ws
 from .system_stats import collect
 
@@ -66,7 +67,7 @@ for r in (system.router, providers.router, jobs.router, catalog.router,
           plans_router.router, terminal_router.router,
           review_router.router, worktrees_router.router, git_router.router,
           web_router.router, live_router.router, live_stream_router.router, engine_router.router,
-          tools_router.router, mcp_router.router,
+          tools_router.router, mcp_router.router, codex_router.router,
           ws.router):
     app.include_router(r)
 
@@ -335,6 +336,12 @@ async def _shutdown():
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+    try:
+        # this process's own Codex app-server (a secondary backend has its own, not the primary's)
+        from . import codex_app
+        codex_app.shutdown()
+    except Exception:
+        pass
     if SECONDARY:
         # Its own browser only — the managed services, the sessions and the voice worker all
         # belong to the primary backend. See SECONDARY.

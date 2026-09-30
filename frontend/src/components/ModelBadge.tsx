@@ -8,6 +8,8 @@ import { friendlyModel } from "./modelLabel";
 const EFFORT_LABEL: Record<string, string> = {
   low: "low", medium: "medium", high: "high", xhigh: "x-high", max: "max",
   ultracode: "ultracode · x-high",
+  // Codex's own levels
+  ultra: "ultra", minimal: "minimal", none: "none",
 };
 
 // Shows the model (and the selected effort/ultracode) for a Claude Code session —
@@ -45,7 +47,7 @@ export function ModelBadge({ model: modelProp, projectId, folderId, className, c
   const folder = folderId || projectId || "";
   const agentSel = feedAgent(projectId || folder, folder);
   const selModel = readPref("model", folder, agentSel, "default");
-  const fallbackName = agentSel === "kimi" ? "Kimi K3" : "Claude";
+  const fallbackName = agentSel === "kimi" ? "Kimi K3" : agentSel === "codex" ? "Codex" : "Claude";
   const name = friendlyModel(model) || (selModel !== "default" ? friendlyModel(selModel) || selModel : fallbackName);
   const eff = readEffort(folder, agentSel, selModel);
   const effLabel = EFFORT_LABEL[eff] || "";

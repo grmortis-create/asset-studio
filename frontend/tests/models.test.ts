@@ -38,6 +38,14 @@ eq("Kimi K3", friendlyModel("kimi-k3"), "Kimi K3");
 eq("nothing at all", friendlyModel(""), "");
 eq("an id nobody listed", friendlyModel("claude-zephyr-9"), "zephyr 9");
 
+section("Codex models, as Codex 0.159 lists them");
+eq("GPT-6.1 Sol", friendlyModel("gpt-6.1-sol"), "GPT-6.1 Sol");
+eq("GPT-6 Astra", friendlyModel("gpt-6-astra"), "GPT-6 Astra");
+eq("GPT-5.6 Terra", friendlyModel("gpt-5.6-terra"), "GPT-5.6 Terra");
+eq("GPT-5.5", friendlyModel("gpt-5.5"), "GPT-5.5");
+eq("a two-word suffix", friendlyModel("gpt-5.4-mini-fast"), "GPT-5.4 Mini Fast");
+eq("gpt inside another id is not a GPT label", friendlyModel("claude-gpt-x"), "gpt x");
+
 console.log("\n" + pass + " passed, " + fails.length + " failed");
 if (fails.length) {
   for (const f of fails) console.log("  FAIL " + f);

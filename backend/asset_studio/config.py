@@ -31,7 +31,10 @@ ASSETS_DIR = DATA_DIR / "assets"
 JOBS_DIR = DATA_DIR / "jobs"
 DB_PATH = DATA_DIR / "catalog.db"
 SETTINGS_PATH = DATA_DIR / "settings.json"
-FRONTEND_DIST = ROOT_DIR / "frontend" / "dist"
+# A second backend can serve a test build of the UI (ASSET_STUDIO_DIST=<folder>) while the running
+# one keeps serving frontend/dist to the window that is open.
+FRONTEND_DIST = (Path(os.environ["ASSET_STUDIO_DIST"]) if os.environ.get("ASSET_STUDIO_DIST")
+                 else ROOT_DIR / "frontend" / "dist")
 
 
 def claude_home() -> Path:

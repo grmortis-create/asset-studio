@@ -134,7 +134,9 @@ function applyRootPrefs(list: WorkspaceRoot[]): WorkspaceRoot[] {
 // its own session universe, addressed by an "<id>--" project-id prefix (mission.alt_homes() on the
 // backend). Built-ins are listed here; providers added in Settings → Models are learned from
 // /api/mission/agents, so a new one works the moment it is saved — no code change.
-const BUILTIN_ALT_AGENTS = ["kimi", "qwen"];
+// Codex keeps its conversation in its own app-server, filed under "codex--<folder>" the same way
+// (backend codex_app.py), so the feed, live stream, context meter and phases look it up there.
+const BUILTIN_ALT_AGENTS = ["kimi", "qwen", "codex"];
 
 function altFeedPrefix(agentId: string, customIds: string[]): string {
   return (BUILTIN_ALT_AGENTS.includes(agentId) || customIds.includes(agentId)) ? `${agentId}--` : "";
@@ -1095,7 +1097,9 @@ export default function Workspace() {
     if (!root?.id || !text.trim()) return;
     const mode = sessOf(paneId);
     try {
-      const r = await api.sessionSend(root.id, { message: text, ...ccDefaults(root.id),
+      // `path`: a folder that has only talked to Codex has no Claude transcript for the backend to
+      // find the folder in, so an answer sent without it could not be delivered
+      const r = await api.sessionSend(root.id, { message: text, ...ccDefaults(root.id), path: root.path,
         session: mode.type === "session" ? mode.id : "", new_session: mode.type === "new" });
       if (r.ok) setSess(paneId, { type: "live" }); else toast(r.error || "send failed", "danger");
     } catch (e: any) { toast(e.message, "danger"); }

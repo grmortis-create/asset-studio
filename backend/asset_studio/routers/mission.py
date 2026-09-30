@@ -251,13 +251,23 @@ def checkpoint_restore(project_id: str, cid: str, body: RestoreBody):
 
 @router.get("/projects/{project_id}/sending")
 def sending(project_id: str):
-    return {"sending": cc_session.is_sending(project_id),
-            "pending": cc_session.pending(project_id)}
+    from .. import codex_app
+    codex = codex_app.is_sending(project_id)
+    return {"sending": cc_session.is_sending(project_id) or codex,
+            "pending": cc_session.pending(project_id) or (1 if codex else 0)}
 
 
 @router.post("/projects/{project_id}/cancel-send")
-def cancel_send(project_id: str):
-    return cc_session.cancel(project_id)
+def cancel_send(project_id: str, agent: str = ""):
+    """Stop the turn. `agent=codex` stops only Codex; a caller that names no agent stops the
+    Claude session as it always did, and a Codex turn in the same folder with it."""
+    from .. import codex_app
+    if agent == "codex":
+        return codex_app.cancel(project_id)
+    out = cc_session.cancel(project_id)
+    if not agent and codex_app.is_sending(project_id):
+        codex_app.cancel(project_id)
+    return out
 
 
 # --- scheduled (delayed) messages -------------------------------------------

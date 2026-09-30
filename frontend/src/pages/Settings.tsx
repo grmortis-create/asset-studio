@@ -31,6 +31,7 @@ import { EnginePane } from "./SettingsEngine";
 import { settingSlug } from "../components/ui";
 import { FEED_DETAILS, detailSummary } from "../components/feedDetail";
 import AgentTerminal from "../components/AgentTerminal";
+import { CodexAccountCard } from "../components/CodexPanel";
 import { LookSwitcher } from "../components/LookSwitcher";
 import { BarEditorBody } from "../components/StatusBar";
 import { useStore } from "../store/useStore";
@@ -2067,7 +2068,7 @@ const PANES: { id: string; label: string; icon: React.ReactNode; render: () => R
   // this one launches somebody else's program, in their interface, in a box of its own.
   {
     id: "agents", label: "Coding agents", icon: <SquareTerminal size={14} />,
-    render: () => <AgentTerminal />,
+    render: () => <><CodexAccountCard /><AgentTerminal /></>,
   },
 ];
 

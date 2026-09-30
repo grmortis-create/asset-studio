@@ -23,7 +23,9 @@ const store = (): Storage | null => (typeof localStorage === "undefined" ? null 
 export const agentKey = (pid: string) => `cc-agent:${pid}`;
 export const prefKey = (kind: string, pid: string, a: string) => `cc-${kind}:${pid}:${a}`;
 export const effortKey = (pid: string, a: string, m: string) => `cc-effort:${pid}:${a}:${m || "default"}`;
-export const modeFallback = (a: string) => (a === "codex" ? "full-auto" : "acceptEdits");
+// Codex's "full" is full access with no sandbox: on Windows its sandboxed modes block or ask about
+// every command until Codex's own sandbox is set up, so the mode that works on every PC is the default.
+export const modeFallback = (a: string) => (a === "codex" ? "full" : "acceptEdits");
 
 /** The ids one folder can be stored under: this one first, then the same id with the drive
  *  letter's case flipped. Anything that is not a drive-letter id has only itself. */

@@ -23,5 +23,8 @@ export function friendlyModel(id: string): string {
   if (m.includes("kimi-k3")) return "Kimi K3";
   if (m.includes("kimi-k2")) return "Kimi K2";
   if (m.includes("kimi")) return "Kimi";
+  // Codex: gpt-6.1-sol -> GPT-6.1 Sol, gpt-6-astra -> GPT-6 Astra, gpt-5.5 -> GPT-5.5
+  const g = /^gpt-(\d+(?:\.\d+)?)(?:-(.+))?$/.exec(m);
+  if (g) return `GPT-${g[1]}${g[2] ? " " + g[2].split("-").map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ") : ""}`;
   return id.replace(/^claude-/, "").replace(/-/g, " ");
 }

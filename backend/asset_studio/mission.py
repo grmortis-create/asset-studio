@@ -228,6 +228,14 @@ def last_agent_for(path: str) -> dict:
             continue
         if at > best_at:
             best, best_at = name, at
+    # Codex keeps its conversations in its own home; the Studio's index of them says when it ran
+    try:
+        from .config import DATA_DIR
+        at = (DATA_DIR / "codex" / "projects" / f"{slug}.json").stat().st_mtime
+        if at > best_at:
+            best, best_at = "codex", at
+    except OSError:
+        pass
     return {"agent": best, "at": best_at}
 
 
@@ -2040,6 +2048,9 @@ def project_todos(project_id: str) -> dict:
 
     The feed renders a phase event as it happens, but it scrolls away, so "3/9" in the header had
     nothing behind it. This is the standing list."""
+    if project_id.startswith("codex--"):
+        from . import codex_app
+        return codex_app.todos(project_id)
     root, pdir, _ = project_dir(project_id)
     empty = {"todos": [], "done": 0, "total": 0, "source": "", "ts": "", "earlier": 0}
     try:
@@ -2055,6 +2066,9 @@ def project_todos(project_id: str) -> dict:
     return resolve_phases(project_id, entries, {f.stem for f in jsonls})
 
 def project_context(project_id: str) -> dict:
+    if project_id.startswith("codex--"):
+        from . import codex_app
+        return codex_app.context(project_id)
     root, pdir, _ = project_dir(project_id)
     try:
         pdir = pdir.resolve()
@@ -2216,6 +2230,9 @@ def slash_commands(project_id: str = "") -> list[dict]:
 def list_sessions(project_id: str) -> list[dict]:
     """All conversations (transcripts) for a project, newest first — so the user can
     clear to a fresh one and reopen previous ones. The active (newest) is flagged."""
+    if project_id.startswith("codex--"):
+        from . import codex_app
+        return codex_app.sessions(project_id)
     root, pdir, _ = project_dir(project_id)
     try:
         pdir = pdir.resolve()
@@ -2748,6 +2765,9 @@ def project_feed(project_id: str, limit: int = 150, session: str = "", kinds: st
     (with token counts), messages, edits (with diffs), commands, todos, and tool
     results — plus live status (working now / active subagents) and any non-claude
     agent's stdout. ``session`` selects a specific conversation; default = newest."""
+    if project_id.startswith("codex--"):
+        from . import codex_app
+        return codex_app.feed(project_id, limit, session, kinds)
     root, pdir, _ = project_dir(project_id)
     try:
         pdir = pdir.resolve()

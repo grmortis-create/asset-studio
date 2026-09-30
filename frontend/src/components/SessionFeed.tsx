@@ -1736,6 +1736,13 @@ function ToolEvent({ e }: { e: FeedEvent }) {
   // what is happening; the shell line underneath is the part you only want when you are
   // checking or copying it, and a run of them turns the feed into a wall of quoting and pipes.
   const [showCmd, setShowCmd] = useState(false);
+  // NOTHING DESCRIBES IT, SO THE COMMAND DOES. Codex sends no plain-English line with a command,
+  // and a card that said only "PowerShell" hid what ran behind a click. Its first line takes the
+  // subtitle's place, the way the console look already prints it in the parentheses; the rest is
+  // still one click away when there is more.
+  const head = (e.command || "").split("\n")[0].trim();
+  const cmdSub = !e.subtitle && head ? (head.length > 160 ? head.slice(0, 157) + "…" : head) : "";
+  const moreCmd = !!e.command && (!cmdSub || e.command.trim() !== cmdSub);
   return (
     <div className="inline-block align-top w-full">
       <span className="inline-flex items-center gap-1.5 flex-wrap">
@@ -1744,6 +1751,7 @@ function ToolEvent({ e }: { e: FeedEvent }) {
         {e.subtitle && (FILE_ONE.test(e.subtitle.trim())
           ? <FileLink path={e.subtitle.trim()} />
           : <span className="text-muted font-mono break-all" title={e.subtitle}>{e.subtitle}</span>)}
+        {cmdSub && <span className="text-muted font-mono break-all" title={e.command}>{cmdSub}</span>}
         {e.bg && (
           <span className="chip text-[9px] text-accent shrink-0" title="Started in the background — it keeps running past this card">
             background
@@ -1761,10 +1769,10 @@ function ToolEvent({ e }: { e: FeedEvent }) {
           </span>
         )}
       </span>
-      {e.command && (showCmd ? (
+      {moreCmd && (showCmd ? (
         <div className="mt-1">
           <pre className="bg-panel2 border border-line rounded px-2 py-1 overflow-x-auto font-mono text-text/90 whitespace-pre-wrap break-words">
-            <span className="text-ok select-none">$ </span><Linkify text={e.command} />
+            <span className="text-ok select-none">$ </span><Linkify text={e.command || ""} />
           </pre>
           <button onClick={(ev) => { ev.stopPropagation(); setShowCmd(false); }}
             className="mt-0.5 text-[10px] text-muted hover:text-text inline-flex items-center gap-0.5">
