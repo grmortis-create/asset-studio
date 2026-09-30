@@ -34,13 +34,20 @@ from pathlib import Path
 _SYMBOL = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{2,63}$")
 _TIMEOUT = 2.5          # a hook sits in front of a tool call; never make the user wait
 # grep / rg / ag / ack anywhere in a pipeline, and whatever follows it up to the next segment
-_GREPPY = re.compile(r"(?:^|[|;&(]\s*)(?:grep|egrep|fgrep|rg|ag|ack)\b(?P<rest>[^|;&\n)]*)")
+_GREPPY = re.compile(r"(?:^|(?P<sep>\|\||&&|[|;&(])\s*)(?P<xargs>xargs\s+(?:-\S+\s+)*)?(?:grep|egrep|fgrep|rg|ag|ack)\b(?P<rest>[^|;&\n)]*)")
+# A grep or rg that reads ANOTHER command's output (`ls | grep -c paint`, `git log | grep fix`) is
+# filtering text, not looking for code. Measured: such filters were one note in five, all noise.
+# It still counts when it names files or recurses (`... | xargs grep`, `| grep -r x .`).
+_RECURSE = {"-r", "-R", "--recursive", "-rn", "-Rn", "-rl", "-Rl", "-rni", "-rin"}
+_REDIRECT = re.compile(r"^\d*[<>]")
 # The OTHER ways of looking for something. Measured over one session: 21 searches went through
 # grep and 16 did not — `find -name` ten times, a sed address five, an awk pattern once. A hook
 # that only reads grep therefore covered 57% of the searches while looking like a rule.
 _FINDY = re.compile(r"(?:^|[|;&(]\s*)find\b[^|;&\n)]*?-i?name\s+(?P<pat>\S+)")
 _SEDDY = re.compile(r"(?:^|[|;&(]\s*)sed\b[^|;&\n)]*?-n\s*['\"]?/(?P<pat>[^/'\"]+)/")
-_AWKY = re.compile(r"(?:^|[|;&(]\s*)awk\b[^|;&\n)]*?/(?P<pat>[^/\s]+)/")
+# The pattern must open the QUOTED program: `awk '/name/ {print}'`. Without the quote,
+# `awk -F: '{print $2}' data/tmp/summary.txt` gave the symbol 'tmp' out of the file's path.
+_AWKY = re.compile(r"(?:^|[|;&(]\s*)awk\b[^|;&\n)]*?['\"]\s*/(?P<pat>[^/\s'\"]+)/")
 _PSSTR = re.compile(r"Select-String\b[^|;&\n)]*?-Pattern\s+(?P<pat>\S+)", re.I)
 
 
@@ -91,16 +98,34 @@ def _symbol_from_bash(command: str) -> str:
             if len(cand) >= 2 and cand[0] == cand[-1] and cand[0] in "\"'":
                 cand = cand[1:-1]
             if _SYMBOL.match(cand):
+                piped = m.group("sep") == "|" and not m.group("xargs")   # xargs hands it files
+                operands = [x for x in toks[i + 1:] if not x.startswith("-") and not _REDIRECT.match(x)]
+                recursive = any(x in _RECURSE or x.startswith("--recursive") for x in toks)
+                if piped and not operands and not recursive:
+                    break    # filtering another command's output: not a code search
                 return cand
             break            # the first pattern word decides; do not hunt through paths
     # the non-grep ways of searching. Same strictness: an identifier or nothing.
     for rx in (_FINDY, _SEDDY, _AWKY, _PSSTR):
         m = rx.search(command or "")
         if m:
+            if rx is _PSSTR and not (
+                    re.search(r"-(?:Literal)?Path\b", m.group(0), re.I)
+                    or re.search(r"\b(?:Get-ChildItem|gci|dir|ls)\b[^|;\n]*\|\s*Select-String", command, re.I)):
+                continue     # Select-String over another command's output: a text filter
             got = _bare(m.group("pat"))
             if got:
                 return got
     return ""
+
+
+def _graph_note(pattern: str, where: str, more: str = "", behind: int = 0) -> str:
+    """The note the model reads. Short on purpose: it rides on every symbol search, and the
+    GRAPHIFY system note already says how to query the graph. "That came from" stays: the feed
+    reads the note with mission._GRAPH_RE, and old transcripts carry the long form."""
+    warn = (" The graph is %ds behind your edits, so a line may have moved." % behind) if behind else ""
+    return (f"[code graph] '{pattern}' is declared at: {where}{more}. That came from the code "
+            f"graph (declarations only); ask it for callers with q={pattern}.{warn}")
 
 
 def _settings_port() -> tuple[str, int, bool]:
@@ -426,19 +451,11 @@ def main() -> int:
     # that moved since the last build is a confident pointer at the wrong place, and nothing
     # downstream would question it. The endpoint already works this out — the hook has to ask.
     st = res.get("stale") or {}
-    warn = ""
-    if isinstance(st, dict) and st.get("seconds_behind"):
-        warn = (f" NOTE: this graph is {int(st['seconds_behind'])}s behind your edits, so a line "
-                f"number here may have moved — trust the search below over this.")
+    behind = int(st.get("seconds_behind") or 0) if isinstance(st, dict) else 0
     # The "[code graph]" prefix is a CONTRACT, not decoration: the Studio's feed looks for it in
     # the hook attachment the transcript records, and turns it into a visible line. Change the
     # marker here and the feed goes quiet without any error anywhere.
-    msg = (f"[code graph] '{pattern}' is declared at: {where}{more}. "
-           f"That came from the project's symbol graph, not this search. For callers/callees: "
-           f"curl -s --get 'http://{host}:{port}/api/graphify/query' "
-           f"--data-urlencode 'root={root}' --data-urlencode 'q={pattern}'. "
-           f"The graph holds declarations only — keep searching for local variables, CSS or "
-           f"strings.{warn}")
+    msg = _graph_note(pattern, where, more, behind)
     print(json.dumps({
         "suppressOutput": True,
         "hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": msg},

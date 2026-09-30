@@ -34,6 +34,19 @@ def agent_notes(cwd: str = ""):
     return cc_session.agent_notes_catalog(cwd)
 
 
+@router.get("/settings/engine-notes")
+def engine_notes(cwd: str = ""):
+    """The full engine notes, for a subagent that needs the engine (plain text, gated like the notes).
+
+    Subagents get one line pointing here instead of ~11k chars of notes they rarely use; see
+    cc_session._engine_pointer_note."""
+    from fastapi.responses import PlainTextResponse
+    from .. import cc_session
+    notes = cc_session._engine_subagent_notes(cwd)
+    return PlainTextResponse("\n\n".join(notes) if notes else
+                             "No engine notes: every engine switch is off, or this folder has no page a browser can open.")
+
+
 @router.get("/settings")
 def get_settings():
     return settings.all()

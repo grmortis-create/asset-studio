@@ -1840,13 +1840,131 @@ def _record_studio_run(project_id: str, phases: list, ts: float) -> None:
         pass                                          # history is a convenience, never a blocker
 
 
+def _file_runs(project_id: str) -> list:
+    """The project's history file (phase_runs_file): runs moved out of the task folder by
+    archive_finished_phase_runs, and runs a CLI without the phase tools wrote."""
+    try:
+        runs = json.loads(phase_runs_file(project_id).read_text(encoding="utf-8")).get("runs") or []
+    except (OSError, ValueError, AttributeError):
+        return []
+    return runs if isinstance(runs, list) else []
+
+
+def _merge_runs(store: list, filed: list) -> list:
+    """Store runs and history-file runs as ONE list, oldest first, each set once. Two runs are the
+    same set when their phase subjects are the same. The store's own rows are never mutated
+    (_phases_from_store memoises them)."""
+    out = list(store)
+    seen = {tuple(p.get("content") for p in (r.get("phases") or [])) for r in store}
+    for r in filed:
+        ph = r.get("phases") or []
+        key = tuple(p.get("content") for p in ph)
+        if not ph or key in seen:
+            continue
+        seen.add(key)
+        out.append({"started": r.get("started", 0), "ended": r.get("ended", 0), "total": len(ph),
+                    "done": sum(1 for p in ph if p.get("status") == "completed"), "phases": ph})
+    out.sort(key=lambda r: r.get("started", 0))
+    return out
+
+
+# A finished run leaves the task list this long after its last change: long enough that nothing
+# the agent is still looking at moves, short enough that the next job's reminders are its own.
+_ARCHIVE_AFTER_S = 30 * 60
+
+
+def _store_runs_with_files(d: Path) -> list:
+    """The folder's runs, oldest first, each with the task files it came from. The grouping is
+    the Phases panel's own (_run_starts over the same rows _phases_from_store_build reads)."""
+    def order(f: Path):
+        try:
+            return (0, int(f.stem))
+        except ValueError:
+            return (1, 0)
+
+    rows, files = [], []
+    for f in sorted((f for f in d.iterdir() if f.suffix == ".json"), key=order):
+        try:
+            o = json.loads(f.read_text(encoding="utf-8"))
+            st = f.stat()
+        except (OSError, ValueError):
+            continue
+        if isinstance(o, dict) and o.get("subject"):
+            rows.append((_created_at(st), st.st_mtime,
+                         _norm_phase(o.get("subject"), o.get("status"),
+                                     o.get("activeForm"), o.get("description"))))
+            files.append(f)
+    out = []
+    starts = _run_starts(rows) if rows else []
+    for a, b in zip(starts, starts[1:] + [len(rows)]):
+        if rows[a:b]:
+            out.append({"started": rows[a][0], "ended": max(u for _c, u, _p in rows[a:b]),
+                        "phases": [p for _c, _u, p in rows[a:b]], "files": files[a:b]})
+    return out
+
+
+def archive_finished_phase_runs(project_id: str, session_id: str, now: Optional[float] = None) -> int:
+    """Move a session's FINISHED phase runs out of the CLI's task folder. Returns tasks moved.
+
+    The CLI repeats the whole task list in a reminder every few tool calls, and in a long session
+    that list only grows: one STUDIO session reached 554 finished tasks, about 10k tokens each
+    time, 1,290 times in its record. Nothing is deleted. The runs go to the project's history
+    file first (phase_history reads it), then the files move to data/phases/archive/. The CLI
+    reads the folder live, so the next reminder is short.
+
+    Kept in the list: the newest run always, a run with any phase not completed, and a run
+    changed in the last half hour. Off: Settings -> Planning & review -> "Keep the phase list short"."""
+    if not session_id or not settings.get("cc_phase_archive", True):
+        return 0
+    d = claude_home(project_id) / "tasks" / session_id
+    try:
+        runs = _store_runs_with_files(d)
+    except OSError:
+        return 0
+    now = time.time() if now is None else now
+    done = [r for r in runs[:-1]
+            if r["phases"] and all(p["status"] == "completed" for p in r["phases"])
+            and now - r["ended"] >= _ARCHIVE_AFTER_S]
+    if not done:
+        return 0
+    # The history first: if it cannot be written, the tasks stay where they are.
+    have = _file_runs(project_id)
+    seen = {tuple(r.get("sig") or [p.get("content") for p in (r.get("phases") or [])]) for r in have}
+    add = [{"started": r["started"], "ended": r["ended"], "sig": _sig(r["phases"]), "phases": r["phases"]}
+           for r in done if tuple(_sig(r["phases"])) not in seen]
+    merged = sorted(have + add, key=lambda r: r.get("started", 0))[-_RUN_LIMIT:]
+    f = phase_runs_file(project_id)
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"runs": merged}), encoding="utf-8")
+        tmp.replace(f)
+    except OSError:
+        return 0
+    dest = (DATA_DIR / "phases" / "archive" / session_id[:8]
+            / time.strftime("%Y%m%d-%H%M%S", time.localtime(now)))
+    moved = 0
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return 0
+    for r in done:
+        for tf in r["files"]:
+            try:
+                os.replace(tf, dest / tf.name)
+                moved += 1
+            except OSError:
+                pass                                  # a file the CLI holds stays; next round
+    return moved
+
+
 def phase_history(project_id: str) -> dict:
     """Every phase set, newest first. Index 0 is the one on screen now.
 
-    The task store is asked first, because that is where the phases actually live when the CLI
-    has the phase tools; the file below is the fallback for a CLI that does not.
+    The task store and the history file together: finished runs are moved out of the store into
+    that file (archive_finished_phase_runs), and a CLI without the phase tools writes only there.
     """
-    out = []
+    store: list = []
     try:
         root, pdir, _ = project_dir(project_id)
         pdir = pdir.resolve()
@@ -1855,26 +1973,11 @@ def phase_history(project_id: str) -> dict:
             for d in _phase_dirs(project_id, ids)[:6]:
                 _cur, _ts, _earlier, runs = _phases_from_store(d)
                 if runs:
-                    out.extend(reversed(runs))       # newest first
+                    store = list(runs)
                     break
     except Exception:                                # history is a convenience, never a blocker
         pass
-    if out:
-        return {"runs": out}
-    try:
-        doc = json.loads(phase_runs_file(project_id).read_text(encoding="utf-8"))
-        runs = doc.get("runs") or []
-    except (OSError, ValueError):
-        return {"runs": []}
-    out = []
-    for r in reversed(runs):
-        ph = r.get("phases") or []
-        out.append({
-            "started": r.get("started", 0), "ended": r.get("ended", 0),
-            "total": len(ph), "done": sum(1 for p in ph if p.get("status") == "completed"),
-            "phases": ph,
-        })
-    return {"runs": out}
+    return {"runs": list(reversed(_merge_runs(store, _file_runs(project_id))))}   # newest first
 
 
 def _iso(ts: float) -> str:
@@ -1887,7 +1990,7 @@ def _iso(ts: float) -> str:
 def resolve_phases(project_id: str, entries: list, session_ids: set) -> dict:
     """The phase list for a project, from whichever source wrote most recently."""
     cands = []
-    store_runs = 0
+    store_list: list = []
     for d in _phase_dirs(project_id, session_ids)[:6]:
         try:
             from . import hook_events
@@ -1896,7 +1999,7 @@ def resolve_phases(project_id: str, entries: list, session_ids: set) -> dict:
             hook_ids = set()
         rows, ts, earlier, runs = _phases_from_store(d, hook_ids)
         if rows:
-            store_runs = len(runs)
+            store_list = runs
             cands.append((ts, "tasks", rows, _iso(ts), earlier))
             break                                   # newest folder wins; older ones are history
     rows, iso, earlier = _phases_from_entries(entries or [])
@@ -1911,13 +2014,10 @@ def resolve_phases(project_id: str, entries: list, session_ids: set) -> dict:
                 "finished": False, "runs": 0}
     _ts, source, todos, iso, earlier = max(cands, key=lambda c: c[0])
     done = sum(1 for t in todos if t["status"] == "completed")
-    if source == "tasks" and store_runs:
-        runs = store_runs
+    if source == "tasks" and store_list:
+        runs = len(_merge_runs(store_list, _file_runs(project_id)))
     else:
-        try:
-            runs = len(json.loads(phase_runs_file(project_id).read_text(encoding="utf-8")).get("runs") or [])
-        except (OSError, ValueError):
-            runs = 0
+        runs = len(_file_runs(project_id))
     return {"todos": todos, "ts": iso, "source": source, "earlier": earlier,
             # `finished` is what lets the panel stop looking like work in progress. A set that is
             # entirely ticked is a record of something done, not a plan — it should read that way,

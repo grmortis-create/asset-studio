@@ -1504,6 +1504,8 @@ function PlanningPane() {
   const [reviewQuality, setReviewQuality] = useState("normal");
   const [reviewGpu, setReviewGpu] = useState(true);
   const [reviewSubs, setReviewSubs] = useState(false);
+  const [phaseArchive, setPhaseArchive] = useState(true);
+  const [engineSubs, setEngineSubs] = useState(false);
   const [liveOn, setLiveOn] = useState(true);
   const [liveWhy, setLiveWhy] = useState("");
   const [liveTabs, setLiveTabs] = useState<{ project: string; engine: string; url: string }[]>([]);
@@ -1517,6 +1519,9 @@ function PlanningPane() {
       // it has to be read as "explicitly true" or a fresh install shows a switch that lies.
       setReviewOn(!!st?.cc_review);
       setReviewSubs(!!st?.cc_review_subagents);
+      // On unless explicitly off; the engine notes for subagents only when explicitly on.
+      setPhaseArchive(st?.cc_phase_archive !== false);
+      setEngineSubs(!!st?.cc_engine_subagents);
       setReviewQuality(st?.cc_review_quality || "normal");
       setReviewGpu(st?.cc_review_gpu !== false);
     }).catch(() => {});
@@ -1572,6 +1577,25 @@ function PlanningPane() {
         </span>
       </label>
 
+      {phases && (
+        <label className="flex items-start gap-2 cursor-pointer select-none ml-6 mt-2">
+          <input type="checkbox" className="mt-0.5" checked={phaseArchive}
+            onChange={(e) => { setPhaseArchive(e.target.checked); save({ cc_phase_archive: e.target.checked },
+              e.target.checked ? "A finished phase list now leaves the session's task list after half an hour."
+                               : "The session's task list keeps every finished phase again."); }} />
+          <span>
+            <span className="text-sm">…and keep the phase list short</span>
+            <span className="block text-xs text-muted mt-0.5 max-w-xl">
+              Claude Code repeats the <b className="text-text/80">whole</b> task list in a reminder
+              every few tool calls, and in a long session that list only grows: one session here had
+              554 finished phases, about 10,000 tokens each time. This moves a finished list out of it
+              half an hour after its last change. The Phases panel still shows it with the earlier
+              sets, and nothing is deleted. On by default.
+            </span>
+          </span>
+        </label>
+      )}
+
       <label className="flex items-start gap-2 cursor-pointer select-none mt-4">
         <input type="checkbox" className="mt-0.5" checked={reviewOn} disabled={!!reviewWhy}
           onChange={(e) => { setReviewOn(e.target.checked); save({ cc_review: e.target.checked },
@@ -1609,6 +1633,23 @@ function PlanningPane() {
           </span>
         </label>
       )}
+
+      <label className="flex items-start gap-2 cursor-pointer select-none mt-4">
+        <input type="checkbox" className="mt-0.5" checked={engineSubs}
+          onChange={(e) => { setEngineSubs(e.target.checked); save({ cc_engine_subagents: e.target.checked },
+            e.target.checked ? "Subagents get the full engine notes again."
+                             : "Subagents get one line about the engine and read its notes when they need them."); }} />
+        <span>
+          <span className="text-sm">…and give subagents the engine notes</span>
+          <span className="block text-xs text-muted mt-0.5 max-w-xl">
+            The live game link, forge, navigation and scene-edit notes are about{" "}
+            <b className="text-text/80">2,700 tokens for every subagent</b>, because a subagent's
+            prompt is not shared with the main session's cache. Most subagents search and read code.
+            Off: a subagent gets one line that says where the notes are, and the agent that needs the
+            engine reads them itself. On: every subagent gets them in full. Off by default.
+          </span>
+        </span>
+      </label>
 
       {reviewOn && !reviewWhy && (
         <div className="ml-6 mt-3 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs">
@@ -1939,6 +1980,8 @@ const FIND: Find[] = [
   { label: "Blocked web pages and search", pane: "planning", also: "403 cloudflare stealth fetch scrapling", what: "A stealth fetch for pages that refuse robots, and a keyless search." },
   { label: "Code graph", pane: "planning", also: "graphify symbol callers grep", what: "Where a symbol is and what calls it, from the live graph instead of grep." },
   { label: "Build phases panel", pane: "planning", also: "tasks steps progress", what: "The phase list beside the chat, kept current by the agent." },
+  { label: "Keep the phase list short", pane: "planning", also: "tasks reminder archive tokens bloat finished phases", what: "Move a finished phase list out of the session's task list, which Claude Code repeats every few tool calls." },
+  { label: "Engine notes for subagents", pane: "planning", also: "subagent fan-out tokens forge live scene navigate bloat", what: "Full engine notes for every subagent, or one line that says where they are." },
   { label: "Auto-learn skills", pane: "planning", also: "learned mining sessions qwen local", what: "Mine finished sessions for validated learnings, with no tokens." },
   { label: "Blender kiln", pane: "planning", also: "mcp 3d pipeline export", what: "The Blender MCP asset pipeline." },
   { label: "Fable token efficiency", pane: "planning", also: "cheap model routing", what: "How Fable is told to spend." },

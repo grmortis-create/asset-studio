@@ -245,6 +245,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # the model has no phase tool at all, so the note also gives it a file to write instead. OFF =
     # no note, and the panel then fills only for a model that happens to have the Task tools.
     "cc_phases": True,
+    # move FINISHED phase lists out of the session's task folder half an hour after their last
+    # change, into data/phases (the Phases panel's history still shows them). The CLI repeats the
+    # whole task list in a reminder every few tool calls: one STUDIO session had grown to 554
+    # finished tasks, about 10k tokens a reminder. OFF = the list keeps everything, as before.
+    "cc_phase_archive": True,
     # tell the agent that deterministic visual review exists (contact sheets it can judge art
     # from, instead of one arbitrary screenshot of a running game). OFF by default: it is ~700
     # tokens, and it was going to every project on the machine because the only gate was "is
@@ -255,6 +260,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # with the parent's cache: measured at ~697 tokens EACH, so a ten-agent fan-out paid ~7k for
     # a harness most of them never touch. Turn it on when the agents you fan out judge art.
     "cc_review_subagents": False,
+    # ...and the ENGINE notes to subagents (live link, forge, navigate, scene edit): ~11k chars
+    # EACH, not shared with the parent's cache. Off: a subagent gets one line naming
+    # /api/settings/engine-notes, where it reads the full notes when its task needs the engine.
+    "cc_engine_subagents": False,
     # default sheet detail: draft (~800 image tokens) | normal (~2200) | high (~4300). A single
     # request can still override it; this is what the agent gets when it does not say.
     "cc_review_quality": "normal",

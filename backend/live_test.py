@@ -102,7 +102,10 @@ src_cc = open("asset_studio/cc_session.py", encoding="utf-8").read()
 check("the session prompt carries it",
       src_cc.count("\n        notes.append(_live_note(cwd))") == 1,
       src_cc.count("\n        notes.append(_live_note(cwd))"))
-check("and so does a subagent's", "sub_notes.append(_live_note(cwd))" in src_cc)
+# A subagent's engine notes include it: in full with cc_engine_subagents on, else one line that
+# points at /api/settings/engine-notes (the notes cost ~2,700 tokens a subagent otherwise).
+check("and so does a subagent's (in full when Settings asks, else a pointer to it)",
+      "out.append(_live_note(cwd))" in src_cc and 'settings.get("cc_engine_subagents", False)' in src_cc)
 check("it is gated on the setting", 'settings.get("cc_live", True)' in src_cc)
 check("…and on the project having a page at all", "_live_on" in src_cc and "_has_renderable(cwd)" in src_cc)
 

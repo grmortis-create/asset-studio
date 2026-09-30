@@ -1428,6 +1428,51 @@ def _graphify_subagent_note(cwd: str = "") -> str:
     )
 
 
+def _engine_subagent_notes(cwd: str = "") -> list:
+    """The engine notes a subagent of this workspace could be given, in the order they are sent,
+    each only when its own switch is on and the workspace can use it."""
+    out = []
+    if _live_on(cwd):
+        out.append(_live_note(cwd))
+    if _forge_on(cwd):
+        out.append(_forge_note())
+    if _ops_on(cwd):
+        out.append(_ops_note())
+    if _vertedit_on(cwd):
+        out.append(_vertedit_note(cwd))
+    if _debugger_on(cwd):
+        out.append(_debugger_note(cwd))
+    if _animate_on(cwd):
+        out.append(_animate_note(cwd))
+    if _navigate_on(cwd):
+        out.append(_navigate_note(cwd))
+    # A subagent sent to lay out a level is exactly the one that must not write its own eval.
+    if _scene_on(cwd):
+        out.append(_scene_note(cwd))
+    if _code_tools_on(cwd):
+        out.append(_code_tools_note())
+    return out
+
+
+def _engine_pointer_note(cwd: str = "") -> str:
+    """What a subagent gets in place of the engine notes (cc_engine_subagents off): where they are.
+
+    A subagent's prompt is not shared with the parent's cache, so every note in it is paid in full
+    by every agent of a fan-out. The engine notes were ~11k of the 13k chars a STUDIO subagent got,
+    and most subagents search code or read files. This line costs ~70 tokens; the one agent that
+    needs the engine reads the full notes with one call."""
+    host = str(settings.get("host") or "127.0.0.1")
+    if host in ("0.0.0.0", "::"):
+        host = "127.0.0.1"
+    base = f"http://{host}:{settings.get('port') or 8777}"
+    proj = (cwd or "").replace("\\", "/")
+    tools = " The same calls are also the mcp__studio__* tools (ToolSearch loads them)." if _mcp_on() else ""
+    return ("STUDIO ENGINE: this workspace has the Studio engine (the live game link, the forge and "
+            "scene edit). If your task needs the running game or an asset built or rendered, read "
+            f"its notes first: curl -s --get {base}/api/settings/engine-notes --data-urlencode "
+            f"'cwd={proj}'. Never start your own browser for it.{tools}")
+
+
 def _browser_rule_note() -> str:
     """Two facts every agent needs about browsers, and nothing else.
 
@@ -1902,28 +1947,14 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
         sub_notes.append(_web_note())
     if settings.get("cc_review_subagents") and _review_on(cwd):
         sub_notes.append(_review_note(cwd))
-    # No separate switch for the fan-out here, unlike the review note. That one is ~700 tokens
-    # EACH and ten agents pay 7k for a harness most never touch; this is ~440, and the agent you
-    # send to fix a visual bug is exactly the one that needs it.
-    if _live_on(cwd):
-        sub_notes.append(_live_note(cwd))
-    if _forge_on(cwd):
-        sub_notes.append(_forge_note())
-    if _ops_on(cwd):
-        sub_notes.append(_ops_note())
-    if _vertedit_on(cwd):
-        sub_notes.append(_vertedit_note(cwd))
-    if _debugger_on(cwd):
-        sub_notes.append(_debugger_note(cwd))
-    if _animate_on(cwd):
-        sub_notes.append(_animate_note(cwd))
-    if _navigate_on(cwd):
-        sub_notes.append(_navigate_note(cwd))
-    # A subagent sent to lay out a level is exactly the one that must not write its own eval.
-    if _scene_on(cwd):
-        sub_notes.append(_scene_note(cwd))
-    if _code_tools_on(cwd):
-        sub_notes.append(_code_tools_note())
+    # The engine notes were the heavy part of every subagent's prompt: live link, forge, navigate
+    # and scene edit alone were ~11k of the 13k chars each subagent paid, and most subagents grep
+    # and read. Off by default: one line says what is there and where the full notes are, and the
+    # agent that needs the engine reads them (GET /api/settings/engine-notes). On: the full notes
+    # again. Settings -> Planning & review -> "...and give subagents the engine notes".
+    eng = _engine_subagent_notes(cwd)
+    if eng:
+        sub_notes.extend(eng if settings.get("cc_engine_subagents", False) else [_engine_pointer_note(cwd)])
     if sub_notes:
         args += ["--append-subagent-system-prompt", "\n\n".join(sub_notes)]
     if notes:
@@ -3099,6 +3130,13 @@ def _start_reaper() -> None:
                     sweep_untracked()
                 except Exception:
                     pass
+                # Finished phase lists out of each live session's task folder: the CLI repeats
+                # that whole list in a reminder every few tool calls, and it only grew.
+                for lv in list(_live.values()):
+                    try:
+                        mission.archive_finished_phase_runs(lv.project_id, lv.session_id or "")
+                    except Exception:
+                        pass
             now = time.time()
             for pid, live in list(_live.items()):
                 dead = (not live.alive) or live.proc.poll() is not None
