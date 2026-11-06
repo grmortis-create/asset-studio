@@ -393,6 +393,11 @@ SHIM = r"""
 })();
 """
 
+# Every tab that gets this shim also gets the pointer-lock guard: a game's requestPointerLock() in
+# the hidden browser confined the user's REAL cursor to a third of the screen (pointer_guard.py).
+from .pointer_guard import NO_POINTER_LOCK  # noqa: E402
+SHIM = SHIM + NO_POINTER_LOCK
+
 
 # ---------------------------------------------------------------------------
 # Browser lifecycle

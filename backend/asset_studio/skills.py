@@ -11,6 +11,11 @@ NEW skills start DISABLED: the studio remembers which skill ids it has already s
 (``studioSkillsSeen``); anything that appears later defaults to off so the user opts
 it in from the Skills tab. Existing skills are seeded as "seen" on first run so they
 keep their current state.
+
+EXCEPT a skill marked ``studio-required: true`` in its frontmatter: a rule depends on it (for
+example a CLAUDE.md line "invoke blender-5 before any Blender call"). Defaulting one of those off
+makes the Skill tool refuse every agent, and the agents then work without it (2026-11-03). So it
+starts ON and a stray disable flag is removed. Only the user's own switch can turn it off.
 """
 from __future__ import annotations
 
@@ -62,7 +67,8 @@ def _frontmatter(text: str) -> dict:
     body = text.lstrip()[3:]
     end = body.find("\n---")
     block = body[:end] if end != -1 else body
-    keys = ("name", "description", "created", "updated", "category", "disable-model-invocation")
+    keys = ("name", "description", "created", "updated", "category", "disable-model-invocation",
+            "studio-required")
     for line in block.splitlines():
         s = line.strip()
         for key in keys:
@@ -74,6 +80,11 @@ def _frontmatter(text: str) -> dict:
 def _dmi_disabled(fm: dict) -> bool:
     """True if the frontmatter marks the skill user-invoked-only (not auto-loaded)."""
     return str(fm.get("disable-model-invocation", "")).strip().lower() in ("true", "yes", "1")
+
+
+def _required(fm: dict) -> bool:
+    """True if a rule depends on this skill, so the new-skill default must not turn it off."""
+    return str(fm.get("studio-required", "")).strip().lower() in ("true", "yes", "1")
 
 
 def _set_dmi_flag(md: Path, disabled: bool) -> bool:
@@ -124,6 +135,7 @@ def _entry(sk_dir: Path, md: Path, scope: str) -> dict:
         "created_ts": ctime,
         "updated": fm.get("updated", ""),
         "_dmi": _dmi_disabled(fm),
+        "required": _required(fm),
         "_md": str(md),
     }
 
@@ -207,6 +219,10 @@ def _list_skills_uncached(project_id: str = "") -> list[dict]:
             if it["id"] in seen:
                 continue
             seen.add(it["id"])
+            changed = True
+            if it["required"]:                                # a rule needs it: never default it off
+                overrides[it["id"]] = "on"
+                continue
             overrides[it["id"]] = "off"                       # default the newcomer off
             if it["scope"] == "personal" and not it["_dmi"]:  # real enforcement on our skills
                 if _set_dmi_flag(Path(it["_md"]), True):
@@ -225,6 +241,10 @@ def _list_skills_uncached(project_id: str = "") -> list[dict]:
         if it["id"] in dedupe:
             continue
         dedupe.add(it["id"])
+        # A required skill with the flag but no "off" from the user: the flag is not their choice.
+        if it["required"] and it["_dmi"] and it["scope"] == "personal" and overrides.get(it["id"]) != "off":
+            if _set_dmi_flag(Path(it["_md"]), False):
+                it["_dmi"] = False
         disabled = it["_dmi"] or overrides.get(it["id"], "on") == "off"
         # make a disabled choice REAL on our own skills: a frontmatter flag actually keeps
         # Claude from auto-loading it (token savings), vs. the studio-only override map.

@@ -990,6 +990,11 @@ def _overview_build() -> dict:
 # from "finished an hour ago", and a status line that cries wolf is worse than no status line.
 ATTENTION_STATES = ("blocked", "working", "idle")
 
+# A question nobody answered in this long is history, not news. The bar exists to say "a session is
+# waiting on you NOW"; a project whose finished job ended on an optional "Do you want me to …?" kept
+# it saying "1 needs you" for five days. Past this age the project counts as quiet.
+BLOCKED_TTL = 12 * 3600
+
 _ATTN = perf.Ttl(4.0, limit=2)
 
 
@@ -1004,7 +1009,8 @@ def _attention_build() -> dict:
             continue                       # a transcript folder whose project is gone
         a = int(p.get("agents_active") or 0)
         agents += a
-        if p.get("awaiting_input"):
+        since = max(0.0, now - float(p.get("last_activity") or now))
+        if p.get("awaiting_input") and since < BLOCKED_TTL:
             state = "blocked"
         elif p.get("working") or a > 0:
             state = "working"
@@ -1017,7 +1023,7 @@ def _attention_build() -> dict:
             "name": p.get("name") or "",
             "state": state,
             "agents": a,
-            "since": max(0.0, now - float(p.get("last_activity") or now)),
+            "since": since,
             "why": _oneline(p.get("last_summary") or "", 160),
             "todo": _oneline(p.get("todo_in_progress") or "", 90),
         })

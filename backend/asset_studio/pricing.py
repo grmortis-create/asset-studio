@@ -48,6 +48,7 @@ _MODEL_TIER: list[tuple[str, str]] = [
     ("claude-opus-4-5", "tier_5_25"),
     ("claude-opus-4-1", "tier_15_75"),
     ("claude-opus-4-0", "tier_15_75"),
+    ("claude-sonnet-5-5", "tier_2_10"),   # its own row, above sonnet-5: first prefix match wins
     ("claude-sonnet-5", "tier_2_10"),
     ("claude-sonnet-4-6", "tier_3_15"),
     ("claude-sonnet-4-5", "tier_3_15"),

@@ -267,6 +267,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # EACH, not shared with the parent's cache. Off: a subagent gets one line naming
     # /api/settings/engine-notes, where it reads the full notes when its task needs the engine.
     "cc_engine_subagents": False,
+    # Agent profiles (agent_profiles.py): every Claude session gets a subagent type per model and
+    # effort - opus-5-5-xhigh, sonnet-5-5-high, fable-5-1-max, haiku-4-5, ... - so "send an Opus 5.5
+    # agent at xhigh" launches exactly that. The Agent tool alone cannot set an effort.
+    "cc_agent_profiles": True,
     # default sheet detail: draft (~800 image tokens) | normal (~2200) | high (~4300). A single
     # request can still override it; this is what the agent gets when it does not say.
     "cc_review_quality": "normal",
@@ -394,6 +398,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # voice_task: "translate" = any spoken language → English (incl. Greek); "transcribe" = keep spoken.
     "voice_model": "large-v3",     # best accuracy; switchable (small/medium/large-v3) — bigger = slower on CPU
     "voice_task": "translate",
+    # The language the user SPEAKS, sent to Whisper for "transcribe" (as spoken). "" = let Whisper
+    # guess - and it guesses from the accent: English with a Greek accent comes back written in Greek.
+    "voice_language": "en",
     "voice_idle_unload_seconds": 180,   # free the Whisper model's GPU VRAM after this idle; 0 = keep loaded
     # safety guards
     "min_free_gb": 3.0,             # block jobs when disk free below this

@@ -611,6 +611,21 @@ export default function Workspace() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [workspaceTarget, roots]);
 
+  // A subagent picked in the bottom bar's list → watch it live, in a pane of its own. Its project
+  // first: switching project and opening the pane in the same tick would let one layout write lose
+  // the other, so a different project is opened and this runs again once it is the active one.
+  const agentTarget = useStore((s) => s.agentTarget);
+  const clearAgentTarget = useStore((s) => s.clearAgentTarget);
+  useEffect(() => {
+    if (!agentTarget || roots.length === 0) return;
+    // The bar knows the FEED id: the project's own id, or "<engine>--<id>" for another engine.
+    const r = roots.find((x) => x.id === agentTarget.projectId || feedOf(x) === agentTarget.projectId);
+    if (r && r.id !== activeRoot?.id) { openInPane(r); return; }
+    openAgentPane(agentTarget.agentId);
+    clearAgentTarget();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agentTarget, roots, activeRoot?.id]);
+
   // restore previously-open files across refresh
   useEffect(() => {
     if (restored.current) return;
@@ -1650,6 +1665,27 @@ ${text.trim()}`;
     );
   }
 
+  /** Close ONE subagent pane. The agent itself keeps running; only the view goes.
+   *
+   *  When nothing else needs the room — no open file, no other subagent pane — the shape shrinks
+   *  back to fit the conversations, the way closing the last file does. The smaller shape is built
+   *  from the panes that REMAIN, because `fill()` keeps panes in reading order: building it from
+   *  the old list would drop whichever pane came last, which could be the chat right of it.
+   *  Otherwise the pane becomes an empty file pane, as before, and the shape stays. */
+  function closeAgentPane(paneId: string) {
+    const rest = layout.panes.filter((p) => p.id !== paneId);
+    if (tabs.length || rest.some((p) => p.kind === "agent")) {
+      setLayout({ ...layout, panes: layout.panes.map((p) =>
+        p.id === paneId ? { ...p, kind: "editor" as const, ref: undefined } : p) });
+      return;
+    }
+    const chats = rest.filter((p) => p.kind === "chat");
+    const want = FIT[Math.min(Math.max(1, chats.length), 6) - 1];
+    setLayout(preset(want).build(chats), want);
+    const first = chats[0];
+    if (first) setFocusPane(first.id);
+  }
+
   /** One subagent, live. */
   function agentPane(pane: Pane, isMax: boolean, toggleMax: () => void) {
     const root = activeRoot;
@@ -1658,12 +1694,9 @@ ${text.trim()}`;
         onMouseDownCapture={() => setFocusPane(pane.id)}
         onDragOver={paneOver(pane.id, false)} onDragLeave={paneLeave} onDrop={paneDrop(pane.id, false)}>
         {dropVeil(pane.id)}
-        <div className="absolute top-1 right-1 z-20 flex items-center bg-panel/80 rounded">
-          {paneChrome(pane, isMax, toggleMax)}
-        </div>
         <SubAgentPanel projectId={feedOf(root)} agentId={pane.ref || ""} cli={cliOf(root?.id || "")}
-          onClose={() => setLayout({ ...layout, panes: layout.panes.map((p) =>
-            p.id === pane.id ? { ...p, kind: "editor" as const, ref: undefined } : p) })}
+          chrome={paneChrome(pane, isMax, toggleMax)}
+          onClose={() => closeAgentPane(pane.id)}
           onContinue={(aid, text) => continueAgent(root, aid, text)} />
       </div>
     );

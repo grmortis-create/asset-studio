@@ -5,6 +5,7 @@ import { api } from "../api/client";
 import { useStore } from "../store/useStore";
 import { SubAgentCard } from "./SubAgentCard";
 import { resultView } from "./feedDetail";
+import { markSeen } from "./attention";
 import Prism from "prismjs";
 import "prismjs/components/prism-typescript";
 import "prismjs/components/prism-jsx";
@@ -536,6 +537,39 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
     }
   }, [events, agentOut, working, inflight, liveText]);
 
+  // THE CHAT BOX BELOW GREW. A second line makes the box taller and this scroller shorter, and the
+  // effect above never hears of it — no content changed — so the last lines slid under the box until
+  // the next poll pinned them back: the chat jumped while you typed. Following the bottom has to
+  // follow a change of SIZE too. A ResizeObserver runs after layout and before paint, so the
+  // correction is never seen. Reading back (not stuck), the view is left alone, as it always was.
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let h = el.clientHeight;
+    const ro = new ResizeObserver(() => {
+      if (el.clientHeight === h) return;
+      h = el.clientHeight;
+      if (!stick.current) return;
+      const ours = programmatic.current;     // a pin of the effect above may already own the flag
+      programmatic.current = true;
+      el.scrollTop = el.scrollHeight;
+      if (!ours) window.setTimeout(() => { programmatic.current = false; }, 0);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [id]);
+
+  // You have read this conversation: a question in it is no longer news for the "needs you" pill.
+  // Stamped whenever the feed changes while the window is visible, and again when the window comes
+  // back — a question that arrived while you were away is seen only once you return.
+  useEffect(() => {
+    if (!rootPath) return;
+    const stamp = () => { if (!document.hidden) markSeen(rootPath); };
+    stamp();
+    document.addEventListener("visibilitychange", stamp);
+    return () => document.removeEventListener("visibilitychange", stamp);
+  }, [rootPath, events]);
+
   function loadEarlier() {
     const el = ref.current;
     restore.current = el ? el.scrollHeight - el.scrollTop : 0;
@@ -829,8 +863,74 @@ const runLabel = (ext: string) =>
     : ext === "ps1" || ext === "py" || ext === "pyw" || ext === "sh" ? "Run in a console"
       : "Run";
 
-function FileLink({ path }: { path: string }) {
+// THE FOLDERS A MESSAGE NAMES. An answer often names a folder once ("Pictures are in `C:\out\`:")
+// and then lists bare names under it. Resolved against the project, those names found nothing, so
+// the link did nothing and the thumbnail hid itself. Carried as one string, so an answer that is
+// still streaming does not re-render its finished head on every chunk.
+const MessageDirs = createContext<string>("");
+// The answer for each "folders + name" asked, so a message that scrolls back into view asks nothing.
+const namedSeen = new Map<string, string>();
+
+const ABS_DIR = /^(?:[A-Za-z]:[\\/]|\\\\)/;
+export function dirsIn(text: string): string {
+  const out: string[] = [];
+  const add = (d: string) => {
+    const v = d.replace(/[\\/]+$/, "");
+    if (v.length > 3 && !out.some((x) => x.toLowerCase() === v.toLowerCase())) out.push(v);
+  };
+  const parent = (p: string) => p.replace(/[\\/][^\\/]*$/, "");
+  // Inside backticks a path is exact, spaces and all.
+  for (const m of (text || "").matchAll(/`([^`\n]+)`/g)) {
+    const t = m[1].trim();
+    if (!ABS_DIR.test(t)) continue;
+    if (/[\\/]$/.test(t)) add(t);
+    else if (FILE_ONE.test(t)) add(parent(t));
+    else if (!/\.[A-Za-z0-9]{1,5}$/.test(t)) add(t);
+  }
+  // In prose only what cannot swallow the words around it: a folder ending in a slash, or a file.
+  for (const m of (text || "").matchAll(/[A-Za-z]:[\\/](?:[\w.\-()&]+[\\/])+/g)) add(m[0]);
+  for (const m of (text || "").matchAll(FILE_RE)) if (ABS_DIR.test(m[0])) add(parent(m[0]));
+  return out.slice(0, 8).join("\n");
+}
+
+const samePath = (a: string, b: string) =>
+  a.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase() === b.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+
+/** Where a name written in a message really is: in a folder the message named, when the file is
+ *  there. `null` while that is being asked, so no thumbnail of a same-named file elsewhere flashes up. */
+function useNamedPath(path: string): string | null {
+  const dirs = useContext(MessageDirs);
+  const relative = !/^([A-Za-z]:[\\/]|[\\/])/.test(path);
+  const [found, setFound] = useState<string | null>(relative && dirs ? null : path);
+  useEffect(() => {
+    if (!relative || !dirs) { setFound(path); return; }
+    const key = dirs + "|" + path;
+    const known = namedSeen.get(key);
+    if (known !== undefined) { setFound(known); return; }
+    let live = true;
+    setFound(null);
+    (async () => {
+      for (const d of dirs.split("\n")) {
+        const sep = d.includes("/") && !d.includes("\\") ? "/" : "\\";
+        const cand = d + sep + path.replace(/[\\/]/g, sep);
+        try {
+          const r = await api.wsResolve(cand);
+          // The resolver falls back to a search by name; only the exact file in that folder counts.
+          if (r && r.path && samePath(r.path, cand)) { namedSeen.set(key, cand); if (live) setFound(cand); return; }
+        } catch { /* not there */ }
+      }
+      namedSeen.set(key, path);
+      if (live) setFound(path);
+    })();
+    return () => { live = false; };
+  }, [path, dirs, relative]);
+  return found;
+}
+
+function FileLink({ path: written }: { path: string }) {
   const { id: pid, path: projectPath } = useContext(FeedProject);
+  const named = useNamedPath(written);
+  const path = named || written;
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const ext = (path.split(/[\\/]/).pop() || "").split(".").pop()?.toLowerCase() || "";
   const runnable = RUNNABLE.has(ext);
@@ -886,12 +986,12 @@ function FileLink({ path }: { path: string }) {
             ? `${path} · left-click: open in editor · right-click: run / show in folder / copy`
             : `Open ${path} in the editor · right-click for more (show in folder, copy path)`}
         className="text-accent underline decoration-accent/40 hover:decoration-accent break-all font-mono text-[0.95em] align-baseline">
-        {path}
+        {written}
       </button>
       {/* Inline thumbnail: seeing a generated render beats reading its filename. /raw resolves the
           same way the links do, so bare names and out-of-project outputs display too; a path that
           can't be resolved just hides itself instead of showing a broken-image icon. */}
-      {isImage && (
+      {isImage && named !== null && (
         <img src={`/api/workspace/raw?path=${encodeURIComponent(path)}`
           + (projectPath ? `&root=${encodeURIComponent(projectPath)}` : "")} alt={path} loading="lazy"
           title="Click to open full size"
@@ -978,6 +1078,9 @@ function parseInline(text: string): React.ReactNode[] {
       // jumps to the running work below — since in the Studio you can't type it like in a terminal.
       if (/^\/(workflows?|agents)\b/i.test(inner.trim()))
         nodes.push(<WatchChip key={k++} label={inner} />);
+      else if (/^https?:\/\/\S+$/.test(inner.trim()))
+        // `http://localhost:5233/?rage=aura` was drawn as plain code: the address you were told to open
+        nodes.push(<code key={k++} className="px-1 py-0.5 rounded bg-panel2 font-mono text-[0.92em]"><UrlAnchor url={inner.trim()} /></code>);
       else if (FILE_ONE.test(inner.trim()))
         // a backticked file path (`.studio-uploads/x.png`) opens right in the editor
         nodes.push(<code key={k++} className="px-1 py-0.5 rounded bg-panel2 font-mono text-[0.92em]"><FileLink path={inner.trim()} /></code>);
@@ -1032,6 +1135,13 @@ const alignOf = (s: string): MdAlign =>
   /^\s*:-+:\s*$/.test(s) ? "center" : /^\s*-+:\s*$/.test(s) ? "right" : "left";
 
 const Markdown = memo(function Markdown({ text }: { text: string }) {
+  const outer = useContext(MessageDirs);
+  const own = useMemo(() => dirsIn(text), [text]);
+  const dirs = outer || own;
+  return <MessageDirs.Provider value={dirs}><MarkdownBody text={text} /></MessageDirs.Provider>;
+});
+
+const MarkdownBody = memo(function MarkdownBody({ text }: { text: string }) {
   const src = (text || "").split("\n");
   const out: React.ReactNode[] = [];
   let i = 0, k = 0;
@@ -2004,7 +2114,8 @@ function splitStable(text: string): [string, string] {
 
 function StreamingMarkdown({ text }: { text: string }) {
   const [head, tail] = splitStable(text);
-  return <>{head && <Markdown text={head} />}<Markdown text={tail} /></>;
+  const dirs = dirsIn(text);
+  return <MessageDirs.Provider value={dirs}>{head && <Markdown text={head} />}<Markdown text={tail} /></MessageDirs.Provider>;
 }
 
 function TodoView({ todos }: { todos: FeedTodo[] }) {

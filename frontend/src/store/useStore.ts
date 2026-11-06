@@ -91,6 +91,11 @@ interface AppState {
   clearFileTarget: () => void;
   openInWorkspace: (path: string) => void;
   clearWorkspaceTarget: () => void;
+  // a subagent picked outside the Workspace (the bottom bar's list) → the Workspace opens it in a
+  // pane of its own, live. By project id, because that is what the list knows.
+  agentTarget: { projectId: string; agentId: string; nonce: number } | null;
+  openAgentInWorkspace: (projectId: string, agentId: string) => void;
+  clearAgentTarget: () => void;
 
   // cross-pane signal: jump the Claude feed to a specific prompt (Prompt History → feed)
   feedJump: { id: string; key: string; nonce: number } | null;
@@ -227,6 +232,13 @@ export const useStore = create<AppState>((set, get) => ({
     get().setTab("workspace");
   },
   clearWorkspaceTarget: () => set({ workspaceTarget: null }),
+
+  agentTarget: null,
+  openAgentInWorkspace: (projectId, agentId) => {
+    set({ agentTarget: { projectId, agentId, nonce: Date.now() } });
+    get().setTab("workspace");
+  },
+  clearAgentTarget: () => set({ agentTarget: null }),
 
   fileTarget: null,
   openFileInWorkspace: (path, projectId) => {

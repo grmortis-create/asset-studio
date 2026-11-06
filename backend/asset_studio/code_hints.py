@@ -92,7 +92,7 @@ _index: dict[str, dict] = {}
 
 def _skip(name: str) -> bool:
     low = name.lower()
-    if low in _EXTRA_SKIP:
+    if low in _EXTRA_SKIP or low.startswith(("dist-", "win-unpacked")) or low == "release":
         return True
     if _index_skip is not None:
         try:
@@ -453,6 +453,28 @@ def _search(idx: dict, name: str, per_name: int, prefer: str) -> list[tuple]:
     if len(picked) < per_name:
         picked.extend(sorted(remarks, key=lambda t: t[:8]))
     return picked[:per_name]
+
+
+def literal(project: str, text: str, limit: int = 3) -> list:
+    """Where a piece of UI text is written, any case: CSS may show `CLAIM` for a source `Claim`."""
+    idx = _files(project)
+    low, files, starts = idx.get("low") or "", idx.get("files") or [], idx.get("starts") or []
+    needle = str(text or "").strip().lower()
+    if not needle or not low or not files:
+        return []
+    out: list[str] = []
+    pos = low.find(needle)
+    tried = 0
+    while pos >= 0 and len(out) < limit and tried < 200:
+        tried += 1
+        fi = bisect_right(starts, pos) - 1
+        line_no, line, col = files[fi].line_at(pos - starts[fi])
+        if not line.lstrip().startswith(("//", "*", "/*")):
+            s = _format(files[fi].rel, line_no, line, col)
+            if s not in out:
+                out.append(s)
+        pos = low.find(needle, pos + len(needle))
+    return out
 
 
 def hints_for(project: str, names: list, per_name: int = 3, prefer: str = "") -> dict:

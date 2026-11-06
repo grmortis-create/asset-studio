@@ -112,6 +112,135 @@ def shot(body: ShotBody):
                           body.box, body.size, body.scene)
 
 
+# ---- the same questions for what a game draws with HTML (see live_ui): menus, cards, animations
+@router.get("/ui")
+def ui(project: str, q: str = "", limit: int = 8, code: bool = True, at: str = ""):
+    """No `q`: the screen as a person reads it. `q`: where that text, class or selector is, why it
+    cannot be seen, what covers it, which component and rule made it, and the lines of source."""
+    from .. import live_ui
+    return live_ui.ui(project, q, limit, code, at)
+
+
+@router.get("/state")
+def ui_state(project: str, read: str = ""):
+    """The game's stores and dev hooks, found without knowing their names. `read` returns one value."""
+    from .. import live_ui
+    return live_ui.state(project, read)
+
+
+@router.get("/anims")
+def ui_anims(project: str, q: str = "", limit: int = 30, code: bool = True):
+    """The running CSS and Web animations, or those on one thing, with their source lines."""
+    from .. import live_ui
+    return live_ui.anims(project, q, limit, code)
+
+
+class MomentsBody(BaseModel):
+    project: str
+    q: str = ""
+    times: Optional[list] = None      # ms; left out, evenly over the longest animation
+    frames: int = 8
+    crop: str = ""
+
+
+@router.post("/moments")
+def ui_moments(body: MomentsBody):
+    """Freeze the animations and photograph exact times, in one sheet."""
+    from .. import live_ui
+    return live_ui.moments(body.project, body.q, body.times, body.frames, body.crop)
+
+
+class ReproBody(BaseModel):
+    project: str
+    steps: Optional[list] = None
+    run: str = ""                     # a saved name
+    save: str = ""                    # keep these steps under this name
+    note: str = ""
+    fresh: bool = True                # reload first, so a run starts the same way each time
+    keep_going: bool = False
+    ignore: Optional[list] = None     # console text that is not this bug
+
+
+@router.post("/repro")
+def ui_repro(body: ReproBody):
+    """A bug as steps with photos: real clicks, new console errors after each step, a photo at the
+    failure. Save it, fix the code, run it again: the `expect` steps are the proof."""
+    from .. import live_ui
+    return live_ui.repro(body.project, body.steps, body.run, body.save, body.note, body.fresh, body.keep_going, body.ignore)
+
+
+class StartBody(BaseModel):
+    project: str
+    at: str = ""                      # a named place in the game's profile
+    target: str = "desktop"           # or another build the profile names, such as "phone"
+    crop: str = ""                    # the photo: text, class or selector; empty is the whole screen
+    zoom: float = 0                   # real pixels, 1 to 4; a crop defaults to 2
+    steps: Optional[list] = None      # more steps once it has arrived
+    ignore: Optional[list] = None
+    stop: bool = False                # stop this project's servers instead
+
+
+@router.post("/start")
+def ui_start(body: StartBody):
+    """One call to a place in the game: its server, its sign-in, the proof it arrived, one photo."""
+    from .. import live_start
+    if body.stop:
+        return live_start.stop(body.project)
+    return live_start.start(body.project, body.at, body.target, body.crop, body.zoom, body.steps, body.ignore)
+
+
+@router.get("/starts")
+def ui_starts(project: str):
+    from .. import live_start
+    return live_start.starts(project)
+
+
+class ProfileBody(BaseModel):
+    project: str
+    profile: dict
+
+
+@router.post("/profile")
+def ui_profile(body: ProfileBody):
+    """Add a game one time. Every copy of it, and every agent, then starts it with one call."""
+    from .. import live_start
+    return live_start.save_profile(body.project, body.profile)
+
+
+@router.get("/repros")
+def ui_repros(project: str):
+    from .. import live_ui
+    return {"ok": True, "saved": live_ui.saved(project)}
+
+
+class TryCssBody(BaseModel):
+    project: str
+    css: str = ""
+    q: str = ""
+    clear: bool = False
+
+
+@router.post("/try_css")
+def ui_try_css(body: TryCssBody):
+    """A style change on the running page, before and after in one picture. Gone on reload."""
+    from .. import live_ui
+    return live_ui.try_css(body.project, body.css, body.q, body.clear)
+
+
+class CrashBody(BaseModel):
+    project: str
+    steps: Optional[list] = None
+    seconds: float = 6.0
+    depth: int = 2
+
+
+@router.post("/crash")
+def ui_crash(body: CrashBody):
+    """Run the steps with the debugger armed: stops where the game throws and reads the variables."""
+    from .. import live_debug
+    return live_debug.crash(body.project, body.steps, body.seconds, body.depth)
+
+
 class WatchBody(BaseModel):
     project: str
     # Real time, not a frozen clock: the frames of the agent's own live tab, unsaved tries included.

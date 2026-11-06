@@ -318,6 +318,50 @@ def _wf_model(f: Path) -> str:
     return ""
 
 
+_effort_cache: dict = {}
+
+
+def _agent_effort(f: Path) -> str:
+    """The effort an agent ran at, from the last records of its own transcript.
+
+    The full scan (_ledger) records it too, but its results for a finished agent are kept on disk
+    by file size and date, so every agent scanned before the field existed would never show it.
+    This reads only the tail, and it is cached by the same size and date."""
+    try:
+        st = f.stat()
+    except OSError:
+        return ""
+    key = (str(f), st.st_mtime_ns, st.st_size)
+    if key in _effort_cache:
+        return _effort_cache[key]
+    eff = ""
+    for raw in reversed(_tail_records(f, _ACT_RECORDS)):
+        if '"effort"' not in raw and '"perTurnEffort"' not in raw:
+            continue
+        try:
+            o = json.loads(_scrub(raw))
+        except ValueError:
+            continue
+        if not isinstance(o, dict):
+            continue
+        v = o.get("perTurnEffort") or o.get("effort")
+        if isinstance(v, (str, int)) and str(v):
+            eff = str(v)
+            break
+    if len(_effort_cache) >= _WF_CACHE_MAX:
+        _effort_cache.pop(next(iter(_effort_cache)), None)
+    _effort_cache[key] = eff
+    return eff
+
+
+def _with_effort(row: dict, f: Path) -> dict:
+    if not row.get("effort"):
+        eff = _agent_effort(f)
+        if eff:
+            row["effort"] = eff
+    return row
+
+
 def _wf_row(f: Path, run: Path, ended_at: float) -> dict:
     """What is known about one Workflow agent without opening its transcript."""
     aid = f.stem[len("agent-"):]
@@ -557,7 +601,7 @@ _CHUNK = 4 * 1024 * 1024
 
 
 class _Scan:
-    __slots__ = ("pos", "calls", "tool_ids", "tools", "stats", "first", "last", "model")
+    __slots__ = ("pos", "calls", "tool_ids", "tools", "stats", "first", "last", "model", "effort")
 
     def __init__(self) -> None:
         self.pos = 0
@@ -569,6 +613,11 @@ class _Scan:
         self.first = 0.0
         self.last = 0.0
         self.model = ""
+        # The effort the agent REALLY ran at. Claude Code writes it on every record of the agent's
+        # own transcript ("perTurnEffort", "effort"; CLI 2.1.29x) - so the card can show the truth
+        # instead of what the agent says about itself, which it cannot see. "" for a model with no
+        # effort setting (Haiku 4.5) or an older CLI that does not record it.
+        self.effort = ""
 
 
 def _scan_line(s: _Scan, raw: bytes) -> None:
@@ -597,6 +646,10 @@ def _scan_line(s: _Scan, raw: bytes) -> None:
     model = str(m.get("model") or "")
     if model and not model.startswith("<"):        # "<synthetic>" is the CLI's own message
         s.model = model
+        # Per-turn first: that is the level the request went out with; "effort" is the session's.
+        eff = o.get("perTurnEffort") or o.get("effort")
+        if isinstance(eff, (str, int)) and str(eff):
+            s.effort = str(eff)
     u = m.get("usage")
     if isinstance(u, dict) and u:
         s.calls.add(agent_usage.call_key(o), u)
@@ -682,7 +735,7 @@ def _ledger_read(path: Path) -> dict:
         s = _scan(path)
         t = s.calls.totals()
         stats = dict(s.stats)
-        tools, first, last, model = s.tools, s.first, s.last, s.model
+        tools, first, last, model, effort = s.tools, s.first, s.last, s.model, s.effort
         calls, inherited, peak = len(s.calls), s.calls.first, s.calls.peak
     return {
         "ms": int(max(0.0, last - first) * 1000),
@@ -690,6 +743,7 @@ def _ledger_read(path: Path) -> dict:
         # API calls, each once. It used to be the number of lines, two or three per call.
         "turns": calls,
         "model": model,
+        "effort": effort,
         "usage": t,
         # THE HEADLINE: what the agent really added - input it had not sent before, and what it
         # wrote. The same context read again from the cache on every call is `usage.cache_read`,
@@ -787,7 +841,7 @@ def detail(project_id: str, agent_id: str, limit: int = 400) -> dict:
     base = _summaries(project_id, {sess}).get(agent_id) or {}
     if f.parent.name.startswith("wf_") and f.parent.parent.name == "workflows":
         base = _merge(_wf_row(f, f.parent, _wf_ended(f.parent)), base)
-    row = _merge(_ledger(f), base)
+    row = _with_effort(_merge(_ledger(f), base), f)
     row.update({
         "agent_id": agent_id,
         "running": time.time() - f.stat().st_mtime <= RUNNING_WINDOW
@@ -862,7 +916,7 @@ def _list_uncached(project_id: str, session: str = "", with_files: bool = False)
             base = summaries.get(aid) or {}
             if run is not None:
                 base = _merge(_wf_row(f, run, ended_at), base)
-            row = _merge(_ledger(f), base)
+            row = _with_effort(_merge(_ledger(f), base), f)
             row["agent_id"] = aid
             # A launch record says the agent STARTED and never that it stopped, so a background
             # agent would look finished the moment it went quiet. Its own transcript is the only
@@ -1082,6 +1136,7 @@ def running(project_id: str, window: float = RUNNING_WINDOW) -> list:
         model = _wf_model(f)
         if model:
             row["model"] = model
+        _with_effort(row, f)
         seen[aid] = row
     return list(seen.values())
 

@@ -364,6 +364,54 @@ ipcMain.handle("studio:restart-backend", async () => {
   }
 });
 
+// A PICTURE DRAGGED OUT OF THE APP, as a file another program can take. The original file when
+// the picture is one on disk (the chat's `?path=` links), so a drop gets its real name and every
+// byte; otherwise the picture's bytes, saved once to a temp folder. Only this backend's own URLs.
+const DRAG_DIR = path.join(os.tmpdir(), "AssetStudio-drag");
+const EXT_OF = { "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif", "image/svg+xml": ".svg", "image/bmp": ".bmp" };
+
+function dragIcon(file) {
+  try {
+    const im = nativeImage.createFromPath(file);
+    if (!im.isEmpty()) return im.resize({ width: 96 });
+  } catch { /* fall through */ }
+  return nativeImage.createFromPath(ICON_PNG).resize({ width: 48 });
+}
+
+function dropOldDrags() {
+  try {
+    const now = Date.now();
+    for (const f of fs.readdirSync(DRAG_DIR)) {
+      const p = path.join(DRAG_DIR, f);
+      if (now - fs.statSync(p).mtimeMs > 24 * 3600 * 1000) fs.rmSync(p, { force: true });
+    }
+  } catch { /* the folder may not exist yet */ }
+}
+
+ipcMain.on("studio:start-drag", async (evt, info) => {
+  try {
+    const url = new URL(String((info && info.url) || ""));
+    if (url.origin !== BACKEND_ORIGIN) return;
+    const asked = url.searchParams.get("path") || "";
+    let file = "";
+    if (asked && path.isAbsolute(asked) && fs.existsSync(asked) && fs.statSync(asked).isFile()) file = asked;
+    if (!file) {
+      const r = await fetch(url.href);
+      if (!r.ok) return;
+      const type = (r.headers.get("content-type") || "").split(";")[0].trim();
+      let name = String((info && info.name) || "image").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 120) || "image";
+      if (!path.extname(name) && EXT_OF[type]) name += EXT_OF[type];
+      fs.mkdirSync(DRAG_DIR, { recursive: true });
+      dropOldDrags();
+      const sub = path.join(DRAG_DIR, String(Date.now()));
+      fs.mkdirSync(sub, { recursive: true });
+      file = path.join(sub, name);
+      fs.writeFileSync(file, Buffer.from(await r.arrayBuffer()));
+    }
+    evt.sender.startDrag({ file, icon: dragIcon(file) });
+  } catch { /* no drag; the app goes on */ }
+});
+
 ipcMain.handle("studio:notify", (_evt, payload) => {
   const { title, body } = payload || {};
   if (!title) return false;

@@ -389,7 +389,7 @@ export const api = {
   // voice input (local Whisper) — status/enable are JSON; transcribe is multipart (raw fetch).
   voiceStatus: () =>
     req<{ installed: boolean; installing: boolean; install_error: string; ready: boolean; loading: boolean; device: string; model: string; worker_error: string; task: string;
-      engine?: string; groq_model?: string; groq_key?: boolean }>("/api/voice/status"),
+      engine?: string; groq_model?: string; groq_key?: boolean; language?: string }>("/api/voice/status"),
   voiceEnable: () => req<any>("/api/voice/enable", { method: "POST" }),
   voiceTranscribe: async (blob: Blob, task: string) => {
     const fd = new FormData();

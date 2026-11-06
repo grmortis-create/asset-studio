@@ -47,7 +47,7 @@ import { CODEX_ACCESS, CodexSettings, CodexSignIn, codexEffortRows, codexModeOf,
 // says: 1M native, June 2026 cutoff, 128k max output where Opus 5 defaults to 64k, every effort
 // level, fast mode, and $4/$20 per million with cache reads at $0.20 — against Opus 5's $5/$25 and
 // $0.50. Its own default effort is medium, not high. Opus 5 stays on the list beside it.
-const MODELS: [string, string][] = [["default", "Default"], ["claude-opus-5-5", "Opus 5.5"], ["claude-opus-5", "Opus 5"], ["claude-opus-4-8", "Opus 4.8"], ["opus", "Opus (auto)"], ["claude-fable-5-1", "Fable 5.1"], ["claude-fable-5", "Fable 5"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]];
+const MODELS: [string, string][] = [["default", "Default"], ["claude-opus-5-5", "Opus 5.5"], ["claude-opus-5", "Opus 5"], ["claude-opus-4-8", "Opus 4.8"], ["opus", "Opus (auto)"], ["claude-fable-5-1", "Fable 5.1"], ["claude-fable-5", "Fable 5"], ["claude-sonnet-5-5", "Sonnet 5.5"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]];
 // Kimi runs through the same Claude Code engine (Moonshot endpoint) — model rides the spawn env
 const KIMI_MODELS: [string, string][] = [["default", "Kimi K3"], ["kimi-k3", "Kimi K3 (pinned)"], ["kimi-k2-turbo-preview", "Kimi K2 Turbo"]];
 // Qwen rides the SAME Claude Code engine (DashScope's Anthropic-compatible endpoint), so the model
@@ -374,9 +374,20 @@ export function ChatComposer({
   useEffect(() => {
     const el = ta.current;
     if (!el) return;
-    el.style.height = "auto";
+    // Measuring needs the box short for a moment, and reading scrollHeight lays the whole page out
+    // against that moment: the chat above grew, the browser clamped its scroll position, and the
+    // box then grew back — so every key typed on a second line moved the conversation. The wrapper
+    // is held at its current height while the box is measured, so nothing outside it moves; only a
+    // real change of size reaches the page, once. The box is collapsed to 0px (clamped up to minH by
+    // its own min-height), not to "auto": an auto height in a flex row stretches to the held wrapper
+    // and would read back the old height, so the box could never shrink.
+    const wrap = el.parentElement;
+    const held = wrap ? wrap.style.minHeight : "";
+    if (wrap) wrap.style.minHeight = `${wrap.offsetHeight}px`;
+    el.style.height = "0px";
     el.style.height = `${Math.max(minH, Math.min(el.scrollHeight, maxH))}px`;
     el.style.overflowY = el.scrollHeight > maxH ? "auto" : "hidden";
+    if (wrap) wrap.style.minHeight = held;
   }, [msg, maxH, minH]);
   function startComposerResize(e: React.PointerEvent) {
     e.preventDefault();
@@ -987,7 +998,7 @@ export function ChatComposer({
             <button className="chip !text-[10px]"
               title={voiceTask === "translate"
                 ? "Speech is auto-translated to English (any language, incl. Greek). Click to keep the spoken language."
-                : "Speech is kept as spoken. Click to auto-translate it to English."}
+                : "Speech is written in the language set in Settings > Voice input (English by default). Click to auto-translate it to English."}
               onClick={() => { const v = voiceTask === "translate" ? "transcribe" : "translate"; setVoiceTask(v); localStorage.setItem("cc-voice-task", v); }}>
               {voiceTask === "translate" ? "→ English" : "as spoken"}
             </button>

@@ -6,6 +6,7 @@ import "./index.css";
 import { connectWS } from "./api/ws";
 import { initSkin, initTheme } from "./theme";
 import { mirrorUiPrefs, seedUiPrefs } from "./uiPrefs";
+import { installNativeImageDrag } from "./nativeDrag";
 
 initTheme();
 initSkin();
@@ -14,6 +15,7 @@ connectWS();
 // current in settings.json. See uiPrefs.ts.
 seedUiPrefs();
 mirrorUiPrefs();
+installNativeImageDrag();
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>

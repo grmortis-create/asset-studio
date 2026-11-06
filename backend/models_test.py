@@ -32,6 +32,9 @@ def check(label, cond, extra=""):
 print("The picker offers it, and still offers Opus 5")
 M = cc_session.MODELS
 check("Opus 5.5 is on the list", "claude-opus-5-5" in M)
+check("Sonnet 5.5 is on the list", "claude-sonnet-5-5" in M)
+check("Sonnet 5.5 has its own price row", pricing.tier_for("claude-sonnet-5-5") == "tier_2_10", pricing.tier_for("claude-sonnet-5-5"))
+check("Sonnet 5.5 gets no [1m] suffix (its 1M is native)", cc_session._apply_1m("claude-sonnet-5-5") == "claude-sonnet-5-5")
 check("Opus 5 is still on the list", "claude-opus-5" in M)
 check("Opus 4.8 and the alias survive", "claude-opus-4-8" in M and "opus" in M)
 check("the newest Opus comes first", M.index("claude-opus-5-5") < M.index("claude-opus-5"), M)

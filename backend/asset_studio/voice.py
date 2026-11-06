@@ -114,6 +114,7 @@ while True:
         continue
     try:
         segs, info = model.transcribe(req["audio"], task=req.get("task", "translate"),
+                                      language=req.get("language") or None,
                                       vad_filter=True, beam_size=5)
         text = "".join(s.text for s in segs).strip()
         out({"text": text, "language": getattr(info, "language", "") or ""})
@@ -153,6 +154,7 @@ def status() -> dict:
         "model": _WORKER["model"] or (settings.get("voice_model") or "large-v3"),
         "worker_error": _WORKER["error"],
         "task": (settings.get("voice_task") or "translate"),
+        "language": spoken_language(),
         # Which engine actually answers, and whether the cloud one is usable. The UI shows
         # "Groq (no key)" rather than letting the user discover it on their first dictation.
         "engine": str(settings.get("voice_engine") or "local").lower(),
@@ -296,6 +298,16 @@ def groq_key() -> str:
     return ""
 
 
+def spoken_language() -> str:
+    """The language the user speaks (ISO 639-1, e.g. "en"), or "" to let Whisper detect it.
+
+    Detection reads the accent as much as the words: English spoken with a Greek accent is often
+    detected as Greek, and Whisper then WRITES Greek. Pinning the language stops that. It applies
+    to "transcribe" only - "translate" always produces English whatever was detected."""
+    lang = str(settings.get("voice_language", "en") or "").strip().lower()
+    return lang if lang.isalpha() and 2 <= len(lang) <= 3 else ""
+
+
 def _groq_transcribe(audio: bytes, filename: str, task: str) -> dict:
     """Send one clip to Groq and return the same {'text','language'} the local worker returns.
 
@@ -318,13 +330,16 @@ def _groq_transcribe(audio: bytes, filename: str, task: str) -> dict:
     if translating and model.endswith("turbo"):
         model = "whisper-large-v3"
     url = f"{GROQ_BASE}/{'translations' if translating else 'transcriptions'}"
+    form = {"model": model, "response_format": "verbose_json", "temperature": "0"}
+    if not translating and spoken_language():
+        form["language"] = spoken_language()
     try:
         import httpx
         r = httpx.post(
             url,
             headers={"Authorization": f"Bearer {key}"},
             files={"file": (filename or "audio.webm", audio, "application/octet-stream")},
-            data={"model": model, "response_format": "verbose_json", "temperature": "0"},
+            data=form,
             timeout=httpx.Timeout(connect=15.0, read=120.0, write=120.0, pool=15.0),
         )
     except Exception as e:
@@ -388,7 +403,10 @@ def transcribe(audio: bytes, filename: str = "audio.webm", task: str = "") -> di
                 _WORKER["ready"] = False
                 return {"error": "Voice worker not running — try again."}
             _WORKER["last_use"] = time.time()
-            p.stdin.write(json.dumps({"audio": tmp, "task": task}) + "\n")
+            req = {"audio": tmp, "task": task}
+            if task == "transcribe" and spoken_language():
+                req["language"] = spoken_language()
+            p.stdin.write(json.dumps(req) + "\n")
             p.stdin.flush()
             while True:
                 line = p.stdout.readline()

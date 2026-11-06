@@ -3273,6 +3273,12 @@ def _batch_ops() -> dict:
             _BATCH.update({"shot": _lv.shot, "watch": _lv.watch})
         except Exception:                                    # noqa: BLE001
             pass
+        try:
+            from . import live_ui as _lu
+            _BATCH.update({"ui": _lu.ui, "state": _lu.state, "anims": _lu.anims, "moments": _lu.moments,
+                           "repro": _lu.repro, "try_css": _lu.try_css})
+        except Exception:                                    # noqa: BLE001
+            pass
     return _BATCH
 
 

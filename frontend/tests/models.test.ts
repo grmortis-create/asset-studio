@@ -29,7 +29,15 @@ section("nothing else moved");
 eq("Sonnet 5", friendlyModel("claude-sonnet-5"), "Sonnet 5");
 eq("Sonnet 4.6", friendlyModel("claude-sonnet-4-6"), "Sonnet 4.6");
 eq("the Sonnet alias", friendlyModel("sonnet"), "Sonnet");
-eq("Haiku", friendlyModel("claude-haiku-4-5-20251001"), "Haiku");
+eq("Haiku 4.5 by its dated id", friendlyModel("claude-haiku-4-5-20251001"), "Haiku 4.5");
+eq("Haiku 4.5 by its plain id", friendlyModel("claude-haiku-4-5"), "Haiku 4.5");
+eq("the Haiku alias", friendlyModel("haiku"), "Haiku");
+
+section("Sonnet 5.5 is not Sonnet 5 (the same substring trap)");
+eq("Sonnet 5.5", friendlyModel("claude-sonnet-5-5"), "Sonnet 5.5");
+eq("Sonnet 5.5 with the 1M suffix", friendlyModel("claude-sonnet-5-5[1m]"), "Sonnet 5.5");
+eq("Sonnet 5.5 written with a dot", friendlyModel("claude-sonnet-5.5"), "Sonnet 5.5");
+eq("Sonnet 5 is still Sonnet 5", friendlyModel("claude-sonnet-5[1m]"), "Sonnet 5");
 eq("Fable 5.1", friendlyModel("claude-fable-5-1"), "Fable 5.1");
 eq("Fable 5", friendlyModel("claude-fable-5"), "Fable 5");
 eq("Mythos 5.1", friendlyModel("claude-mythos-5-1"), "Mythos 5.1");

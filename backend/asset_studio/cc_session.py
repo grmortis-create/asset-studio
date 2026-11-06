@@ -27,6 +27,7 @@ from typing import Optional
 from .config import DATA_DIR, claude_home, settings
 from . import perf
 from . import mission
+from . import agent_profiles
 from . import plugins
 from . import claude_auth
 from . import model_access
@@ -131,7 +132,7 @@ class _Live:
 # holding "opus" the [1m] suffix (its catalog entry sets supports_1m_suffix), fast mode is a config
 # flag rather than a per-model argument, and --effort takes the same five levels.
 MODELS = ["default", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "opus",
-          "claude-fable-5-1", "claude-fable-5", "sonnet", "haiku"]
+          "claude-fable-5-1", "claude-fable-5", "claude-sonnet-5-5", "sonnet", "haiku"]
 PERMISSION_MODES = ["default", "plan", "acceptEdits", "bypassPermissions"]
 
 
@@ -541,7 +542,8 @@ def _autolearn_note() -> str:
         "fact; prune anything that doesn't change behavior vs the default (the 'no-op test'); give a clear "
         "'Use when ...' description as the trigger. NEW skills start DISABLED so the user opts in from the "
         "Skills tab: when you CREATE a new skill file, put `disable-model-invocation: true` in its "
-        "frontmatter and add `metadata.created` AND `metadata.updated` set to today's date. When you EDIT "
+        "frontmatter and add `metadata.created` AND `metadata.updated` set to today's date. A skill that a "
+        "CLAUDE.md rule tells agents to invoke needs `studio-required: true` instead of the disable flag. When you EDIT "
         "an existing skill, bump `metadata.updated`, keep `created`, and do NOT re-add the disable flag "
         "(respect the user's enable choice)."
     )
@@ -629,6 +631,42 @@ def _live_note(cwd: str = "") -> str:
         "PlayCanvas, three.js, Babylon, Phaser, PixiJS, Cocos and plain canvas 2D, with no change "
         "to the project. It uses your dev server, so your edits show in the tab. Same headless "
         "Chrome as the review — never start your own."
+    )
+
+
+def _live_ui_note(cwd: str = "") -> str:
+    """The same link for what a game draws with HTML: menus, cards, animations. Its own note so the
+    Settings page can show its price; the same switch as the live link, because it needs that tab."""
+    start = ""
+    try:
+        from . import live_start
+        ready = live_start.starts(cwd).get("starts") if cwd else []
+        if ready:
+            start = ("THIS GAME IS ADDED. POST /api/live/start {\"project\":\"…\",\"at\":\"%s\",\"crop\":\".selector\",\"zoom\":3} starts its "
+                     "server and sign-in, goes there, proves it, answers one `photo`. at: %s. Write no script, start no server.\n"
+                     % (ready[0], ", ".join(ready[:12])))
+        else:
+            start = "Reached a game's start by hand? POST /api/live/profile once, so no agent does it again.\n"
+    except Exception:                                        # noqa: BLE001
+        pass
+    return (
+        "A SMALL LOOK CHANGE: read the rule, edit, one start or repro with a crop, read that photo. Check another state only "
+        "if the change touches it or the photo shows a fault.\n" + start +
+        "A BUG THE USER DESCRIBES IN THE UI OR AN ANIMATION: replicate it on the live link first, photo it, fix, run it again.\n"
+        "  /api/live/ui?project=…               the screen: what can be pressed, what is on top\n"
+        "  /api/live/ui?project=…&q=CLAIM       text, class or selector: why it is not seen, what covers it, "
+        "component, CSS rule, source lines\n"
+        "  /api/live/state?project=…            the game's stores and dev hooks, and their actions\n"
+        "  POST /api/live/repro {\"project\":\"…\",\"save\":\"claim-bug\",\"steps\":[{\"click\":\"PLAY\"},"
+        "{\"see\":\"ROUND 1\"},{\"eval\":\"…\"},{\"shot\":\"before\"},{\"film\":{\"seconds\":2,\"frames\":8,"
+        "\"then\":[{\"click\":\"CLAIM\"}]}},{\"expect\":\"<js true when fixed>\"}]} — real clicks (a covered button "
+        "fails), console errors per step, one photo `sheet`. Later: {\"run\":\"claim-bug\"}. A step {\"run\":\"sign-in\"} "
+        "reuses saved steps. More words: double hover drag key type wait until gone reload css anims.\n"
+        "  /api/live/anims?project=…&q=card     running CSS/Web animations and their @keyframes lines\n"
+        "  POST /api/live/moments {\"project\":\"…\",\"q\":\"card\"}    freeze them, photo exact times\n"
+        "  POST /api/live/try_css {\"project\":\"…\",\"css\":\"…\"}    try a style, before and after, no rebuild\n"
+        "  POST /api/live/crash {\"project\":\"…\",\"steps\":[…]}      stop where the game throws: file, lines, variables\n"
+        "Read the `sheet` with the Read tool. Game state alone is not proof: a match can play behind a sign-in screen."
     )
 
 
@@ -1024,7 +1062,7 @@ def agent_notes_catalog(cwd: str = "") -> dict:
         {"key": "cc_review", "label": "Visual review", "group": "studio", "default": dflt("cc_review", False),
          "tokens": size(lambda: _review_note(cwd)), "why": "Contact sheets of the running game at the size the player sees.", "needs": "a page a browser can open"},
         {"key": "cc_live", "label": "Live game link", "group": "studio", "default": dflt("cc_live", False),
-         "tokens": size(lambda: _live_note(cwd)), "why": "Question and change the running game: the scene tree, console, perf, input.", "needs": "a page a browser can open"},
+         "tokens": size(lambda: _live_note(cwd) + _live_ui_note(cwd)), "why": "Question and change the running game: the scene tree, console, perf, input.", "needs": "a page a browser can open"},
         {"key": "cc_autolearn", "label": "Auto-learn skills", "group": "studio", "default": dflt("cc_autolearn", False),
          "tokens": size(_autolearn_note), "why": "Bank reusable build patterns as skills while the agent works."},
         {"key": "cc_blender_kiln", "label": "Blender kiln", "group": "studio", "default": dflt("cc_blender_kiln", False),
@@ -1449,6 +1487,7 @@ def _engine_subagent_notes(cwd: str = "") -> list:
     out = []
     if _live_on(cwd):
         out.append(_live_note(cwd))
+        out.append(_live_ui_note(cwd))
     if _forge_on(cwd):
         out.append(_forge_note())
     if _ops_on(cwd):
@@ -1896,6 +1935,7 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
     # cheap one.
     if _live_on(cwd):
         notes.append(_live_note(cwd))
+        notes.append(_live_ui_note(cwd))
     # The forge is a note of its own with its own switch: off means an agent is never told it exists.
     if _forge_on(cwd):
         notes.append(_forge_note())
@@ -1937,12 +1977,24 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
         args += ["--effort", eff]
     # Alternate engine (Kimi / Qwen): tell the model it is NOT Claude, or it answers "I am Claude"
     # straight from the harness's built-in prompt and you can't tell which engine actually replied.
+    # A Claude model gets no note at all: the CLI's own system prompt already names the model it runs
+    # ("You are powered by the model named …"), so a second statement only cost tokens on every
+    # session. It was removed at the user's request (2026-10-07).
     alt_pfx = mission.alt_prefix(project_id)
     if alt_pfx:
         notes.append(_alt_identity_note(alt_pfx, model))
-    elif model and model.lower().startswith("claude-"):
-        # an explicitly PINNED model id — tell the session what it is actually running on
-        notes.append(_pinned_model_note(model))
+    # Agent profiles (agent_profiles.py): one definition per model and effort, so "an Opus 5.5 agent
+    # at xhigh" is a subagent_type the main agent launches by itself. The Agent tool alone can name a
+    # model family but never an effort. Not for an alternate engine: its endpoint serves no Claude
+    # model. A failure here leaves the session exactly as it was before profiles existed.
+    elif agent_profiles.enabled():
+        try:
+            defs = agent_profiles.build(model, exe)
+            if defs:
+                args += ["--agents", str(agent_profiles.profiles_file(defs))]
+                notes.append(agent_profiles.routing_note(defs))
+        except Exception:
+            pass
     # Same for this session's subagents; the workspace path is baked in so the command they get
     # is runnable as written.
     # Measured: graphify costs a subagent ~166 tokens, the review note ~697 — and a subagent
@@ -2496,23 +2548,6 @@ def _alt_engine(prefix: str) -> dict:
 def _alt_model(prefix: str, model: str) -> str:
     spec = _alt_engine(prefix)
     return model if (model and model != "default") else str(settings.get(spec["setting"], spec["default_model"]))
-
-
-def _pinned_model_note(model: str) -> str:
-    """State which model is actually serving the session.
-
-    Bundled references are dated snapshots — the claude-api skill's model table is cached, and a
-    model that shipped after that date simply is not in it. Asked "is <that model> released?", a
-    session consults the table (correctly, it is the designated authority), fails to find it, and
-    answers "not released" — while running ON it. Stating the runtime fact heads off that one
-    wrong answer without asserting anything else about other models."""
-    m = (model or "").split("[")[0].strip()      # drop any [1m] context selector
-    return (f"RUNTIME FACT: this session is served by the model `{m}`. Bundled and cached "
-            f"references — including the claude-api skill's model table, which is a dated "
-            f"snapshot — may not list it. Absence from a cached table is NOT evidence that a "
-            f"model is unreleased. When asked which model is running, or whether `{m}` exists, "
-            f"trust this runtime fact. To check any OTHER model's availability, query the live "
-            f"models endpoint or run `claude --model <id>` rather than citing a cached table.")
 
 
 def _alt_identity_note(prefix: str, model: str) -> str:
@@ -3662,7 +3697,11 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
                 # without this the toggle would appear to do nothing until something else respawned
                 bool(settings.get("cc_fast_mode")),
                 # ...and so does every switch that adds or removes a note.
-                _note_sig())
+                _note_sig(),
+                # The agents a session can launch are read when it starts: the Studio's profiles and
+                # the user's own .claude/agents files. A new or edited one restarts the session at the
+                # next idle send (resumed, so the conversation continues) instead of never loading.
+                agent_profiles.signature(cwd, model, exe, bool(mission.alt_prefix(project_id))))
     # /compact INTERRUPTS THE TURN, AND A BACKGROUND AGENT DOES NOT SURVIVE THAT.
     #
     # Compaction is not a quiet bookkeeping step: the CLI stops what it is doing to make room.
@@ -4237,6 +4276,21 @@ def _tui_args(stream_args: list[str]) -> list[str]:
         if a in _HEADLESS_FLAGS:
             continue
         out.append(a)
+    # --agents reads a FILE only in print mode. In the terminal the CLI stops with "--agents takes a
+    # JSON object, or a file path only with --print", so the same profiles go inline (ASCII, compact;
+    # agent_profiles keeps them small for this) and the line is fitted again. If it still cannot fit,
+    # the terminal opens without them rather than not at all.
+    if "--agents" in out:
+        i = out.index("--agents")
+        try:
+            obj = json.loads(Path(out[i + 1]).read_text(encoding="utf-8"))
+            out[i + 1] = json.dumps(obj, ensure_ascii=True, separators=(",", ":"))
+            out = _fit_command_line(out)
+            if os.name == "nt" and _cmdline_len(out) > _CMDLINE_MAX:
+                j = out.index("--agents")
+                del out[j:j + 2]
+        except (OSError, ValueError, IndexError):
+            del out[i:i + 2]
     return out
 
 

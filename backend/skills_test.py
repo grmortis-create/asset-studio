@@ -116,7 +116,8 @@ else:
     called: dict = {}
     for name, (md, fm) in skills.items():
         t = md.read_text(encoding="utf-8", errors="replace")
-        hits = set(re.findall(r"ops\.([a-zA-Z0-9_]+)\(", t))
+        # `bpy.ops.x(...)` is Blender's own API, not a Studio mesh op.
+        hits = set(re.findall(r"(?<!bpy\.)ops\.([a-zA-Z0-9_]+)\(", t))
         hits |= set(re.findall(r"`([a-zA-Z0-9_]+)\((?:object|obj)\)`", t))
         if hits:
             called[name] = hits
@@ -206,6 +207,48 @@ try:
           later.get("a-later-skill", {}).get("enabled"))
     check("...and the one already on is left alone", later["a-test-skill"]["enabled"] is True,
           later["a-test-skill"]["enabled"])
+
+    # A SKILL A RULE DEPENDS ON MUST NOT DEFAULT OFF. blender-5 did, the Skill tool then refused
+    # every agent, and CLAUDE.md's "invoke it before any Blender call" could not be followed.
+    d3 = TMP / "skills" / "a-required-skill"
+    d3.mkdir(parents=True, exist_ok=True)
+    (d3 / "SKILL.md").write_text(
+        "---\nname: a-required-skill\ndescription: a rule needs this\nstudio-required: true\n---\n\nbody\n",
+        encoding="utf-8")
+    sk.invalidate()
+    req = {x["id"]: x for x in sk.list_skills()}["a-required-skill"]
+    flag3 = lambda: "disable-model-invocation: true" in (d3 / "SKILL.md").read_text(encoding="utf-8")
+    check("a required skill that appears later stays ON", req["enabled"] is True, req["enabled"])
+    check("...and the file gets no disable flag", not flag3(), "flag written")
+    check("...and the tab is told it is required", req["required"] is True, req.get("required"))
+
+    # Something else wrote the flag (an older Studio did): it heals on the next look.
+    txt = (d3 / "SKILL.md").read_text(encoding="utf-8")
+    (d3 / "SKILL.md").write_text(txt.replace("studio-required: true\n",
+                                             "studio-required: true\ndisable-model-invocation: true\n"),
+                                 encoding="utf-8")
+    sk.invalidate()
+    healed = {x["id"]: x for x in sk.list_skills()}["a-required-skill"]
+    check("a stray flag on a required skill is removed", healed["enabled"] is True and not flag3(), flag3())
+
+    # The user's own switch still wins.
+    sk.set_skill("a-required-skill", False)
+    sk.invalidate()
+    user_off = {x["id"]: x for x in sk.list_skills()}["a-required-skill"]
+    check("the user can still switch it off", user_off["enabled"] is False and flag3(), user_off["enabled"])
+    sk.set_skill("a-required-skill", True)
+    sk.invalidate()
+    back = {x["id"]: x for x in sk.list_skills()}["a-required-skill"]
+    check("...and back on", back["enabled"] is True and not flag3(), back["enabled"])
+
+    # The default for every other newcomer did not change.
+    d4 = TMP / "skills" / "a-plain-later-skill"
+    d4.mkdir(parents=True, exist_ok=True)
+    (d4 / "SKILL.md").write_text(
+        "---\nname: a-plain-later-skill\ndescription: nobody needs this yet\n---\n\nbody\n", encoding="utf-8")
+    sk.invalidate()
+    plain = {x["id"]: x for x in sk.list_skills()}["a-plain-later-skill"]
+    check("a plain newcomer still defaults OFF", plain["enabled"] is False, plain["enabled"])
 finally:
     if _was is None:
         os.environ.pop("CLAUDE_CONFIG_DIR", None)

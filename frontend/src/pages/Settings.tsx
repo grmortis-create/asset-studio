@@ -1156,6 +1156,7 @@ function VoiceEngineSection() {
   const [hasKey, setHasKey] = useState(false);
   const [keyInput, setKeyInput] = useState("");
   const [task, setTask] = useState("translate");
+  const [lang, setLang] = useState("en");
   const [saved, setSaved] = useState("");
   const note = (m: string) => { setSaved(m); window.setTimeout(() => setSaved(""), 3000); };
   function refresh() {
@@ -1163,6 +1164,7 @@ function VoiceEngineSection() {
       setEngine((s.engine || "local").toLowerCase());
       setHasKey(!!s.groq_key);
       setTask(s.task || "translate");
+      setLang(s.language ?? "en");
     }).catch(() => {});
   }
   useEffect(refresh, []);
@@ -1185,6 +1187,29 @@ function VoiceEngineSection() {
           <option value="local">Local — faster-whisper large-v3 (private, offline)</option>
             <option value="groq">Groq — whisper-large-v3 (free tier, no GPU cost)</option>
         </select>
+      </div>
+      {/* Whisper guesses the language from the accent when it is not told: English spoken with a
+          Greek accent came back written in Greek. Pinning it is what "as spoken" needs. */}
+      <div className="max-w-xs mt-3">
+        <label className="label">Language you speak</label>
+        <select className="input" value={lang}
+          onChange={(e) => {
+            const v = e.target.value;
+            setLang(v);
+            api.updateSettings({ voice_language: v }).then(() => {
+              note(v ? "Voice now listens for " + (v === "en" ? "English." : "Greek.")
+                     : "Voice now guesses the language (an accent can make it guess wrong).");
+              refresh();
+            }).catch(() => {});
+          }}>
+          <option value="en">English</option>
+          <option value="el">Greek</option>
+          <option value="">Auto-detect (can mistake an accent for another language)</option>
+        </select>
+        <p className="text-[11px] text-muted mt-1.5">
+          Used when the chat box voice chip says <b className="text-text">as spoken</b>.
+          With <b className="text-text">→ English</b> the result is always English.
+        </p>
       </div>
       {engine === "groq" && (
         <div className="mt-3 max-w-md">
@@ -1507,6 +1532,7 @@ function PlanningPane() {
   const [reviewSubs, setReviewSubs] = useState(false);
   const [phaseArchive, setPhaseArchive] = useState(true);
   const [engineSubs, setEngineSubs] = useState(false);
+  const [agentProfiles, setAgentProfiles] = useState(true);
   const [liveOn, setLiveOn] = useState(true);
   const [liveWhy, setLiveWhy] = useState("");
   const [liveTabs, setLiveTabs] = useState<{ project: string; engine: string; url: string }[]>([]);
@@ -1523,6 +1549,7 @@ function PlanningPane() {
       // On unless explicitly off; the engine notes for subagents only when explicitly on.
       setPhaseArchive(st?.cc_phase_archive !== false);
       setEngineSubs(!!st?.cc_engine_subagents);
+      setAgentProfiles(st?.cc_agent_profiles !== false);   // on unless explicitly off
       setReviewQuality(st?.cc_review_quality || "normal");
       setReviewGpu(st?.cc_review_gpu !== false);
     }).catch(() => {});
@@ -1648,6 +1675,26 @@ function PlanningPane() {
             prompt is not shared with the main session's cache. Most subagents search and read code.
             Off: a subagent gets one line that says where the notes are, and the agent that needs the
             engine reads them itself. On: every subagent gets them in full. Off by default.
+          </span>
+        </span>
+      </label>
+
+      <label className="flex items-start gap-2 cursor-pointer select-none mt-4">
+        <input type="checkbox" className="mt-0.5" checked={agentProfiles}
+          onChange={(e) => { setAgentProfiles(e.target.checked); save({ cc_agent_profiles: e.target.checked },
+            e.target.checked ? "Agent profiles on — ask for an agent on a model and effort, and that is what runs."
+                             : "Agent profiles off — subagents take the model and effort of the conversation."); }} />
+        <span>
+          <span className="text-sm">Agent profiles: exact model and effort for each agent</span>
+          <span className="block text-xs text-muted mt-0.5 max-w-xl">
+            Claude Code's Agent tool can pick a model family for a subagent, but never an exact version
+            and never an effort. This gives every chat one agent type per model and effort, from the
+            installed Claude Code's own model list: <b className="text-text/80">opus-5-5-xhigh</b>,
+            sonnet-5-5-high, fable-5-1-max, haiku-4-5 and the rest. Ask for "an Opus 5.5 agent at
+            xhigh" and that is what runs, with no question first. Each agent's card shows the model and
+            effort it really ran at, read from its own transcript. Costs about 770 tokens a session
+            (measured: the agent list and one short rule), read from the cache after the first
+            message. On by default.
           </span>
         </span>
       </label>
@@ -1820,6 +1867,8 @@ function SkillsSection() {
                     sk.enabled ? "text-ok" : "text-muted/60")}>{sk.enabled ? "on" : "off"}</span>
                   {sk.category && <span className="chip text-[9px]">{sk.category}</span>}
                   <span className="chip text-[9px]">{sk.scope}</span>
+                  {sk.required && <span className="chip text-[9px]"
+                    title="A rule tells agents to invoke this skill, so it stays on. If you switch it off, agents are refused.">required</span>}
                 </span>
                 <span className="block text-xs text-muted mt-0.5 max-w-2xl">{sk.description}</span>
               </span>
@@ -1832,7 +1881,8 @@ function SkillsSection() {
         </div>
       )}
       <p className="text-[11px] text-muted/70 mt-3 leading-relaxed">
-        A new skill arrives <span className="text-muted">off</span> — nothing adds itself to your prompt.
+        A new skill arrives <span className="text-muted">off</span> — nothing adds itself to your prompt —
+        unless it is marked <span className="text-muted">required</span>, because a rule depends on it.
         A change applies to your next message, in every project. The same list is beside your code
         in the Workspace, behind the wand.
       </p>

@@ -390,7 +390,7 @@ try {
     tgt.addEventListener('observe', function (e) {
       var o = e && e.detail;
       if (!o) return;
-      if (o.isScene) {
+      if (o.isScene === true) {
         if (three.scenes.indexOf(o) < 0) three.scenes.push(o);
         /* A scene that announces itself after the sidecar was named gets the sidecar too. */
         setTimeout(function () { applySidecar(); }, 0);
@@ -488,9 +488,31 @@ L.sidecarApplied = 0;
 /* The one root the saved edits are keyed from: a PlayCanvas app's root, else the first three.js
    scene, which is the scene the Edit tab mirrors. Exposed so page-side tools key from the same
    root the file is applied to. */
+/* THE SCENE ON SCREEN, not the first one announced. A game with 42 scenes (one per portrait, one per
+   preview) has an empty first scene: every answer was "no objects, no camera", and a saved edit would
+   have landed there. The scene drawn to the canvas just now wins, then the largest. */
+var sceneOnScreen = function (list) {
+  if (list.length === 1) return list[0];
+  var at = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+  var size = function (o) { var n = 0, st = [o]; while (st.length && n < 20000) { var c = st.pop(); n++; var k = c.children; if (k) for (var i = 0; i < k.length; i++) st.push(k[i]); } return n; };
+  var best = null, bestN = -1, live = false;
+  for (var i = 0; i < list.length; i++) {
+    var r = null; try { r = list[i].__studioSeen || null; } catch (e) {}
+    /* Any render counts, not only one to the canvas: a game with post-processing draws its world into a
+       target, and only a screen quad reaches the canvas. Largest of what is being drawn wins. */
+    var on = !!(r && r.cam && at - r.at < 1500);
+    if (live && !on) continue;
+    var n = size(list[i]);
+    if ((on && !live) || n > bestN) { best = list[i]; bestN = n; live = live || on; }
+  }
+  return best || list[0];
+};
 var editTarget = function () {
   try { var app = pcApp(); if (app && app.root) return { engine: 'playcanvas', target: app, root: app.root }; } catch (e) {}
-  try { var s = threeScenes(); if (s && s.length) return { engine: 'three', target: s[0], root: s[0] }; } catch (e) {}
+  try {
+    var s = threeScenes();
+    if (s && s.length) { var pick = sceneOnScreen(s); return { engine: 'three', target: pick, root: pick }; }
+  } catch (e) {}
   return null;
 };
 L.editRoot = function () { var t = editTarget(); return t ? t.root : null; };
@@ -674,7 +696,7 @@ L.pin = function (o, kind) {
     if (kind === 'pixi' && !quacksPixi(o)) return false;
     if (kind === 'playcanvas' && !quacksPc(o)) return false;
     if (kind === 'babylon' && !quacksBabylon(o)) return false;
-    if (kind === 'three' && !o.isScene) return false;
+    if (kind === 'three' && o.isScene !== true) return false;
     L.pinned = o;
     L.pinnedKind = kind;
     if (kind === 'three' && found.three.indexOf(o) < 0) found.three.push(o);
@@ -695,9 +717,13 @@ var hunt = function () {
     if (t !== 'object' && t !== 'function') return;
     if (seen) { if (seen.has(o)) return; seen.add(o); }
     else { if (list.indexOf(o) >= 0) return; list.push(o); }
+    /* A PROXY THAT ANSWERS EVERY NAME IS NOT AN ENGINE. Capacitor's plugins hand back a function for
+       any property, so `o.isScene` was truthy, KAPOW! was reported as a three.js game, and touching
+       the "scene" fired `"WebView" plugin is not implemented`: an error the game never had. */
+    try { if (o.__studioNoSuchName__ !== undefined) return; } catch (e) { return; }
     try {
       if (!found.pc && quacksPc(o)) { found.pc = o; found.pcAt = path; return; }
-      if (o.isScene) {
+      if (o.isScene === true) {
         if (found.three.indexOf(o) < 0) found.three.push(o);
         if (!found.threeAt) found.threeAt = path;
         return;
@@ -861,7 +887,7 @@ L.reach = function () {
                 (L.pinnedKind === 'pixi' && quacksPixi(L.pinned)) ||
                 (L.pinnedKind === 'playcanvas' && quacksPc(L.pinned)) ||
                 (L.pinnedKind === 'babylon' && quacksBabylon(L.pinned)) ||
-                (L.pinnedKind === 'three' && L.pinned.isScene);
+                (L.pinnedKind === 'three' && L.pinned.isScene === true);
     if (alive) {
       var pinTag = tag || (bannerEngine() || {}).tag || '';
       return { engine: L.pinnedKind, reachable: true, at: '__live.pinned', tag: pinTag };
@@ -1490,7 +1516,7 @@ L.cap = function (v, depth, max) {
 L.ready = function () {
   var r = L.reach();
   var out = { engine: r.engine, reachable: r.reachable, url: location.href, title: document.title,
-              canvases: canvasesNow().length, up_ms: Date.now() - L.born, errors: L.errors.length };
+              canvases: canvasesNow().length, up_ms: Date.now() - L.born, errors: L.errors.filter(function (r) { return r && r.kind !== 'log' && r.kind !== 'warn' && r.kind !== 'info' && r.kind !== 'debug'; }).length };
   if (r.at) out.found_at = r.at;
   if (r.tag) out.engine_version = r.tag;
   if (r.hint) out.hint = r.hint;
@@ -1498,3 +1524,8 @@ L.ready = function () {
 };
 })();
 """
+
+# Every tab that gets this shim also gets the pointer-lock guard: a game's requestPointerLock() in
+# the hidden browser confined the user's REAL cursor to a third of the screen (pointer_guard.py).
+from .pointer_guard import NO_POINTER_LOCK  # noqa: E402
+SHIM = SHIM + NO_POINTER_LOCK

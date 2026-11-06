@@ -261,7 +261,7 @@ var pcApp = function () {
 };
 var threeScenes = function () {
   var out = [];
-  var add = function (s) { try { if (s && s.isScene && out.indexOf(s) < 0) out.push(s); } catch (e) {} };
+  var add = function (s) { try { if (s && s.isScene === true && out.indexOf(s) < 0) out.push(s); } catch (e) {} };
   var l = liveOf();
   try { if (l && l.scenes) (l.scenes() || []).forEach(add); } catch (e) {}
   try { if (l && l.pinnedKind === 'three') add(l.pinned); } catch (e) {}
@@ -334,6 +334,29 @@ var chooseScene = function (ss, idx) {
   if (best) return best;
   ss.forEach(function (s) { var n = countNodes(s, 50000); if (n > bestN) { best = s; bestN = n; } });
   return best;
+};
+
+/* WHY "visible: true" CAN STILL DRAW NOTHING. The answer to "the boss is not there" is often one of
+   these, and `visible` says yes to all of them. */
+var hiddenWhy = function (o) {
+  var out = [];
+  try {
+    var mats = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [];
+    mats.forEach(function (m) {
+      if (!m) return;
+      if (m.visible === false) out.push('material ' + (m.name || m.type) + ' is switched off');
+      if (m.transparent && m.opacity === 0) out.push('material ' + (m.name || m.type) + ' has opacity 0');
+      else if (m.transparent && m.opacity < 0.05) out.push('material ' + (m.name || m.type) + ' is nearly transparent (' + m.opacity + ')');
+    });
+    if (o.position && !(isFinite(o.position.x) && isFinite(o.position.y) && isFinite(o.position.z))) out.push('its position is not a number');
+    if (o.scale && (o.scale.x === 0 || o.scale.y === 0 || o.scale.z === 0)) out.push('its scale is zero');
+    for (var p = o.parent, n = 0; p && n < 40; p = p.parent, n++) {
+      if (p.visible === false) { out.push('parent ' + (p.name || p.type) + ' is switched off'); break; }
+      if (p.scale && (p.scale.x === 0 || p.scale.y === 0 || p.scale.z === 0)) { out.push('parent ' + (p.name || p.type) + ' has scale zero'); break; }
+    }
+    if (o.isMesh && o.geometry && o.geometry.drawRange && o.geometry.drawRange.count === 0) out.push('its geometry draws nothing (drawRange 0)');
+  } catch (e) {}
+  return out;
 };
 
 /* ------------------------------------------------------------------ three, as nodes */
@@ -591,7 +614,7 @@ var ctxOf = function (sceneIdx) {
     if (typeof sceneIdx !== 'number') {
       try {
         var er = liveOf() && liveOf().editRoot ? liveOf().editRoot() : null;
-        if (er && er.isScene) { if (ss.indexOf(er) < 0) ss.push(er); sc = er; }
+        if (er && er.isScene === true) { if (ss.indexOf(er) < 0) ss.push(er); sc = er; }
       } catch (e) {}
     }
     var li = -1;
@@ -700,6 +723,8 @@ var pathOf = function (tab, o) {
 var threeCam = function (cx) {
   var r = seenOf(cx.root);
   if (r && r.canvasCam) return r.canvasCam;
+  /* A world drawn only into a post-processing target: that camera is still the view on screen. */
+  if (r && r.cam && r.cam.isCamera) return r.cam;
   if (r && r.cam) return r.cam;
   try { var n = window.__nav; if (n && n.on && n.ours && n.kind === 'three') return n.ours; if (n && n.three && n.three.camera) return n.three.camera; } catch (e) {}
   var found = null;
@@ -1280,6 +1305,8 @@ S.objects = async function (o) {
                 max: b ? r3v(b.hi) : null, visible: !!ent.on, in_view: vw.in_view, screen: vw.screen,
                 children: ent.kids.length };
     if (ref) row.dist = r3(m.d);
+    var whyOff = cx.kind === 'three' ? hiddenWhy(ent.o) : null;
+    if (whyOff && whyOff.length) row.why = whyOff;
     var tris = 0;
     (function sum(e) { tris += e.tris || 0; e.kids.forEach(sum); })(ent);
     if (tris) row.tris = tris;
@@ -1838,6 +1865,16 @@ S.remove = async function (target, rt, o) {
    camera in the page, whoever moves it. */
 var navOf = function () { try { return window.__nav || null; } catch (e) { return null; } };
 S.frames = frames;
+/* The hook hears the camera on the next render, so the first call after opening had none: "no camera
+   yet" beside a game that was plainly drawing. Wait for a few frames, once, when nothing was heard. */
+S.warm = function () {
+  var ss = threeScenes();
+  if (!ss.length) return Promise.resolve(false);
+  hook(ss);
+  var at = nowMs();
+  for (var i = 0; i < ss.length; i++) { var r = seenOf(ss[i]); if (r && r.cam && at - r.at < 1500) return Promise.resolve(true); }
+  return frames(4);
+};
 /* Targets as the edit API reads them (key, name or path), with the world box of each subtree. */
 S.boxes = function (targets, o) {
   var cx = ctxOf(o && o.scene);
@@ -1989,6 +2026,7 @@ S.viewBegin = function () {
     if (n.kind === 'three' && n.three && !n.three.camera) {
       var cx0 = ctxOf(), sr = cx0.kind === 'three' ? seenOf(cx0.root) : null;
       if (sr && sr.canvasCam && sr.canvasCam.isCamera && sr.canvasCam !== n.ours) n.three.camera = sr.canvasCam;
+      else if (sr && !sr.canvasCam && sr.cam && sr.cam.isCamera && sr.cam !== n.ours) n.three.camera = sr.cam;
     }
   } catch (e) {}
   var st = { on: !!n.on, xf: null, target: null, near: null };
@@ -2170,6 +2208,10 @@ async def _prepared(live, entry: dict) -> None:
         except Exception:
             pass
     await ensure_scene(live)
+    try:
+        await page(live, "__scene.warm()")
+    except Exception:                                        # noqa: BLE001 - it is only a wait
+        pass
 
 
 def _in_tab(project: str, expr: str) -> Any:

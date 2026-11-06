@@ -33,6 +33,13 @@ contextBridge.exposeInMainWorld("studioBridge", {
   //
   // Resolves { ok, error }. Undefined in a plain browser, where callers fall back to the HTTP
   // endpoint — there is no supervisor there to race with.
+  // Drag a picture out to another program as a real file (see src/nativeDrag.ts). Fire and
+  // forget: the main process starts the OS drag while the mouse button is still held.
+  startDrag: (info) => {
+    try {
+      ipcRenderer.send("studio:start-drag", { url: String((info && info.url) || ""), name: String((info && info.name) || "") });
+    } catch { /* no drag, nothing else breaks */ }
+  },
   restartBackend: () => {
     try {
       return ipcRenderer.invoke("studio:restart-backend");

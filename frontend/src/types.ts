@@ -410,6 +410,8 @@ export interface SubAgent {
   description?: string;
   agent_type?: string;
   model?: string;
+  /** The effort it REALLY ran at, read from its own transcript ("" = the model has none). */
+  effort?: string;
   status?: string;
   background?: boolean;
   running?: boolean;
@@ -680,6 +682,7 @@ export interface Skill {
   description: string;
   scope: string;
   enabled: boolean;
+  required?: boolean;   // a rule tells agents to invoke it, so it never defaults off
   state: string;
   category?: string;
   created?: string;     // display string (frontmatter `created` or file creation time)

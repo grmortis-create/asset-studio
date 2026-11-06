@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import time
 from typing import Any, Optional
 
 from . import live as L
@@ -56,6 +58,10 @@ class _Pump:
         self.events: asyncio.Queue = asyncio.Queue()
         self.task: Optional[asyncio.Task] = None
         self.dead: Optional[str] = None
+        self.scripts: dict = {}          # scriptId -> url: a paused frame's own `url` is empty now
+
+    def url_of(self, frame: dict) -> str:
+        return frame.get("url") or self.scripts.get((frame.get("location") or {}).get("scriptId"), "")
 
     def start(self) -> None:
         self.task = asyncio.ensure_future(self._pump())
@@ -66,6 +72,10 @@ class _Pump:
                 msg = json.loads(await self.ws.recv())
                 mid = msg.get("id")
                 if mid is None:
+                    if msg.get("method") == "Debugger.scriptParsed":
+                        par = msg.get("params") or {}
+                        self.scripts[par.get("scriptId")] = par.get("url") or ""
+                        continue
                     await self.events.put(msg)
                     continue
                 fut = self.pending.pop(mid, None)
@@ -169,6 +179,121 @@ async def _locals_of(p: _Pump, sid: str, frame: dict) -> dict:
     return {}
 
 
+async def _source_near(p: _Pump, sid: str, frame: dict, around: int = 2) -> list:
+    """The lines where it stopped, as the browser runs them."""
+    loc = frame.get("location") or {}
+    try:
+        got = await p.call("Debugger.getScriptSource", {"scriptId": loc.get("scriptId")}, sid)
+    except Exception:                                        # noqa: BLE001
+        return []
+    lines = str(got.get("scriptSource") or "").split("\n")
+    at = int(loc.get("lineNumber", 0))
+    return ["%s%d: %s" % (">" if i == at else " ", i + 1, lines[i].strip()[:150])
+            for i in range(max(0, at - around), min(len(lines), at + around + 1))]
+
+
+def crash(project: str, steps: Optional[list] = None, seconds: float = 6.0, depth: int = 2) -> dict:
+    """Run the steps with the debugger armed and stop where the GAME throws: which function, which
+    file, the lines around it and the variables in scope. Or, with no steps, wait for a throw. The
+    page is always let go."""
+    if not settings.get("cc_debugger", False):
+        return {"ok": False, "error": "The debugger is off. Turn it on in Settings → Studio engine → Debugger."}
+    bad = L._guard(project)
+    if bad:
+        return bad
+    entry = L._entry(project)
+    if not entry or not entry.get("target"):
+        return {"ok": False, "error": "no page open for this project: POST /api/live/open first"}
+    from . import live_ui
+    plan, err = live_ui._expand(project, list(steps or []))
+    if err:
+        return {"ok": False, "error": err}
+    seconds = max(0.2, min(60.0, float(seconds or 6.0)))
+    depth = max(1, min(6, int(depth or 2)))
+    outdir = live_ui._out_dir(project)
+    stamp = int(time.time() * 1000)
+
+    async def go() -> dict:
+        ws = await L._connect(review._ensure_browser())
+        p = _Pump(ws)
+        p.start()
+        sid = ""
+        stops: list = []
+        rows: list = []
+        shots: list = []
+        try:
+            sid = (await p.call("Target.attachToTarget", {"targetId": entry["target"], "flatten": True}))["sessionId"]
+            await p.call("Runtime.enable", {}, sid)
+            await p.call("Debugger.enable", {}, sid)
+            await p.call("Debugger.setPauseOnExceptions", {"state": "uncaught"}, sid)
+
+            async def drive():
+                ws2, live = await L._session(entry)
+                try:
+                    await live_ui.ready(live)
+                    for i, st in enumerate(plan):
+                        row = await live_ui._one(project, entry, live, st, shots, outdir, stamp, i)
+                        rows.append({"step": i + 1, **row})
+                        await live_ui.ready(live)
+                        if not row.get("ok"):
+                            break
+                    await asyncio.sleep(seconds if not plan else min(seconds, 1.5))
+                finally:
+                    await ws2.close()
+
+            job = asyncio.ensure_future(drive())
+            end = time.time() + 120
+            while time.time() < end and len(stops) < 5:
+                pause = asyncio.ensure_future(p.wait_for("Debugger.paused", 90.0))
+                fin, _ = await asyncio.wait([pause, job], return_when=asyncio.FIRST_COMPLETED)
+                if pause not in fin:
+                    pause.cancel()
+                    break
+                got = pause.result()
+                if not got:
+                    break
+                snap = await _snapshot(p, sid, got, depth)
+                frames = got.get("callFrames") or []
+                if frames:
+                    snap["source"] = await _source_near(p, sid, frames[0])
+                    snap["file"] = re.sub(r"^https?://[^/]+/", "", p.url_of(frames[0])).split("?")[0]
+                    snap["stack_files"] = [
+                        "%s:%d %s" % (re.sub(r"^https?://[^/]+/", "", p.url_of(f)).split("?")[0],
+                                      int((f.get("location") or {}).get("lineNumber", 0)) + 1, f.get("functionName") or "")
+                        for f in frames[:6]]
+                stops.append(snap)
+                await p.call("Debugger.resume", {}, sid)
+            try:
+                await asyncio.wait_for(job, 20.0)
+            except Exception:                                # noqa: BLE001
+                job.cancel()
+            out = {"ok": True, "caught": len(stops), "stops": stops, "steps": rows}
+            if not stops:
+                out["note"] = ("nothing threw. A handled error, or a promise something catches, does not stop here: "
+                               "read /api/live/console for those.")
+            return out
+        finally:
+            if sid:
+                try:
+                    await p.call("Debugger.resume", {}, sid, timeout=4.0)
+                except Exception:                            # noqa: BLE001
+                    pass
+                try:
+                    await p.call("Debugger.disable", {}, sid, timeout=4.0)
+                except Exception:                            # noqa: BLE001
+                    pass
+            await p.close()
+            try:
+                await ws.close()
+            except Exception:                                # noqa: BLE001
+                pass
+
+    try:
+        return L._run(go)
+    except Exception as ex:                                  # noqa: BLE001
+        return {"ok": False, "error": "%s: %s" % (type(ex).__name__, str(ex)[:600])}
+
+
 async def _snapshot(p: _Pump, sid: str, params: dict, depth: int) -> dict:
     """What the page looks like at the moment it stopped."""
     frames = (params.get("callFrames") or [])[:_MAX_FRAMES]
@@ -180,7 +305,7 @@ async def _snapshot(p: _Pump, sid: str, params: dict, depth: int) -> dict:
             # CDP counts from zero; a person counts from one, and the agent wrote the line.
             "line": int(loc.get("lineNumber", 0)) + 1,
             "col": int(loc.get("columnNumber", 0)) + 1,
-            "url": (f.get("url") or "").split("/")[-1],
+            "url": p.url_of(f).split("?")[0].split("/")[-1],
         })
     out: dict = {
         "reason": params.get("reason") or "other",
@@ -277,9 +402,18 @@ def debug(project: str, js: str, pause_on: str = "uncaught", lines: Optional[lis
                              {"expression": "__forge.params = %s" % json.dumps(params),
                               "returnByValue": True}, sid)
 
+            # THE FORGE'S WRAPPER NEEDS THE FORGE. On a game page `__forge` does not exist, so every
+            # run stopped on the wrapper's own first line, and the locals were the wrapper's.
+            probe = await p.call("Runtime.evaluate", {"expression": "typeof __forge", "returnByValue": True}, sid)
+            on_game = ((probe.get("result") or {}).get("value")) == "undefined"
+            # A throw inside Runtime.evaluate does not count as uncaught, so "all" is what reaches it.
+            if on_game and state == "uncaught":
+                await p.call("Debugger.setPauseOnExceptions", {"state": "all"}, sid)
+            expression = ("%s\n//# sourceURL=studio-forge.js" % js) if on_game else body
+
             # Fired, NOT awaited: if it hits a trap the reply does not come until we resume.
             done = await p.send("Runtime.evaluate",
-                                {"expression": body, "returnByValue": True, "awaitPromise": True},
+                                {"expression": expression, "returnByValue": True, "awaitPromise": not on_game},
                                 sid)
 
             left = steps
@@ -308,6 +442,14 @@ def debug(project: str, js: str, pause_on: str = "uncaught", lines: Optional[lis
                          "paused": len(stops), "pause_on": state}
             try:
                 res = await asyncio.wait_for(done, _FINISH_WAIT)
+                if on_game:
+                    if res.get("exceptionDetails"):
+                        ex = res["exceptionDetails"].get("exception") or {}
+                        out["ok"] = False
+                        out["error"] = str(ex.get("description") or res["exceptionDetails"].get("text"))[:1200]
+                    else:
+                        out["value"] = (res.get("result") or {}).get("value")
+                    return out
                 raw = ((res.get("result") or {}).get("value")) or "{}"
                 ran = json.loads(raw) if isinstance(raw, str) else {}
                 if ran.get("e"):

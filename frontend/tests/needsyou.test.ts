@@ -14,7 +14,7 @@
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { worthShowing } from "../src/components/attention";
+import { seenKey, unseen, worthShowing } from "../src/components/attention";
 
 let pass = 0;
 const fails: string[] = [];
@@ -32,6 +32,27 @@ ok("one blocked is news", worthShowing([{ state: "idle" }, { state: "blocked" }]
 ok("one working is news", worthShowing([{ state: "idle" }, { state: "working" }]) === true);
 ok("a state nobody has heard of is not news", worthShowing([{ state: "paused" }]) === false,
    "three states and no more — a fourth would have to be guessed");
+
+console.log("\nA question you have already looked at is not news");
+// at = the backend's clock when it answered; since = how long ago the question came.
+const AT = 1_000_000;
+const row = (path: string, state: string, since: number) => ({ path, state, since, name: path });
+const rows = [row("C:\\work\\Asked", "blocked", 60), row("C:/work/busy", "working", 5)];
+ok("never looked at: still blocked", unseen(rows, AT, {})[0].state === "blocked");
+ok("looked at after the question: quiet",
+   unseen(rows, AT, { [seenKey("C:/work/Asked")]: AT - 30 })[0].state === "idle");
+ok("looked at before the question: still blocked",
+   unseen(rows, AT, { [seenKey("C:/work/Asked")]: AT - 120 })[0].state === "blocked");
+ok("a working row is never touched",
+   unseen(rows, AT, { [seenKey("C:/work/busy")]: AT })[1].state === "working");
+ok("one folder however it is spelt",
+   seenKey("C:\\Work\\Asked\\") === seenKey("c:/work/asked"), seenKey("C:\\Work\\Asked\\"));
+ok("nothing left to say once it is seen",
+   worthShowing(unseen([rows[0]], AT, { [seenKey(rows[0].path)]: AT })) === false);
+ok("the feed stamps the folder it reads",
+   /markSeen\(rootPath\)/.test(src("components/SessionFeed.tsx")));
+ok("...and the pill reads the stamps",
+   /unseen\(/.test(src("components/NeedsYouPill.tsx")) && /SEEN_EVENT/.test(src("components/NeedsYouPill.tsx")));
 
 console.log("\nIt is a bottom-bar item, with the other readings");
 const store = src("store/useStore.ts");

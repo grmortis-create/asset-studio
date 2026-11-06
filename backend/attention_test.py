@@ -10,6 +10,9 @@ worse than no bar. Three claims are checked:
   * A project with a running subagent of its own is WORKING even when its own transcript is
     quiet: that is exactly the case that used to read as "nothing happening".
   * The quiet ones are a COUNT, never a list. Fifty-two names is not one line.
+  * A question older than `mission.BLOCKED_TTL` is QUIET. Nobody answered it in half a day, so it is
+    history, not news: a finished job that ended on an optional "Do you want me to …?" kept the bar
+    saying "1 needs you" for five days.
 
 And the order: blocked first, then the one that has been waiting longest — the order a person
 would work through them, rather than alphabetical, which puts the same project on top every day.
@@ -56,6 +59,11 @@ FAKE = {"projects": [
     project("asked-recently", awaiting_input=True, last_activity=NOW - 30,
             last_summary="  Which  of the two  should it be? "),
     project("asked-ages-ago", awaiting_input=True, last_activity=NOW - 4000),
+    # Just inside the limit: still waiting on you.
+    project("asked-this-morning", awaiting_input=True,
+            last_activity=NOW - (mission.BLOCKED_TTL - 600)),
+    # Past it: a question nobody answered in half a day is history, not news.
+    project("asked-days-ago", awaiting_input=True, last_activity=NOW - 5 * 86400),
     # A question AND a live transcript: still blocked. This is the case the rail gets wrong.
     project("asked-while-writing", awaiting_input=True, working=True),
     # Quiet itself, but a subagent of its own is running.
@@ -85,11 +93,15 @@ ok("a running subagent is working too", by.get("delegating", {}).get("state") ==
    by.get("delegating", {}).get("state"))
 ok("the quiet ones are not listed", "quiet-one" not in by and "quiet-two" not in by,
    sorted(by))
-ok("...they are counted", a["counts"]["idle"] == 2, a["counts"]["idle"])
+ok("a question inside BLOCKED_TTL is still blocked",
+   by.get("asked-this-morning", {}).get("state") == "blocked",
+   by.get("asked-this-morning", {}).get("state"))
+ok("a question older than BLOCKED_TTL is quiet, not listed", "asked-days-ago" not in by, sorted(by))
+ok("...they are counted", a["counts"]["idle"] == 3, a["counts"]["idle"])
 ok("a project with no folder is left out entirely", "ghost" not in by)
 
 print("\nThe counts")
-ok("three are blocked", a["counts"]["blocked"] == 3, a["counts"]["blocked"])
+ok("four are blocked", a["counts"]["blocked"] == 4, a["counts"]["blocked"])
 ok("two are working", a["counts"]["working"] == 2, a["counts"]["working"])
 ok("the subagents are totalled", a["counts"]["agents"] == 3, a["counts"]["agents"])
 

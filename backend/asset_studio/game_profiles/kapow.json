@@ -1,0 +1,75 @@
+{
+ "game": "KAPOW!",
+ "default": "title",
+ "query": "noplaytest",
+ "width": 1920,
+ "height": 1080,
+ "helper": {
+  "cmd": ["node", "--input-type=module", "-e", "import { fakeAccount } from './tools/testing/fake-account.mjs'; const s = await fakeAccount().listen(); console.log('FAKE ' + s.url); setInterval(() => {}, 1 << 30);"],
+  "prints": "FAKE (http://\\S+)"
+ },
+ "dev": {
+  "cmd": ["node", "node_modules/vite/bin/vite.js", "--port", "{port}", "--strictPort", "--host", "127.0.0.1"],
+  "env": {"VITE_ROOMS_URL": "{helper_ws}"}
+ },
+ "guard": {"fetch": "/src/game/online-config.ts", "contains": "{helper_ws}"},
+ "targets": {
+  "phone": {"args": ["--mode", "mobile"], "width": 1080, "height": 2160}
+ },
+ "prepare": [
+  {"eval": "(()=>{localStorage.clear();localStorage.setItem('kapow.account-session.v1','kapow-test-account');return 1})()"},
+  {"reload": true}
+ ],
+ "starts": {
+  "title": {
+   "steps": [{"until": "window.__kapow && document.body.innerText.includes('PLAY')", "timeout": 60000}],
+   "expect": "!document.body.innerText.includes('SIGN IN TO FIGHT')"
+  },
+  "match-1v1": {
+   "from": "title",
+   "steps": [
+    {"eval": "(()=>{const s=window.__kapow.useGame.getState();s.updateSettings({sound:false});s.startMatch({mode:'BOT',names:['PLAYER','IRON VLAD'],difficulty:'NORMAL'});s.beginFirstRound();return 1})()"},
+    {"until": "document.querySelectorAll('.hud').length===2 && document.body.innerText.includes('ROUND 1')", "timeout": 20000},
+    {"settle": 3000}
+   ],
+   "expect": "document.querySelectorAll('.hud').length===2"
+  },
+  "three-for-all": {
+   "from": "title",
+   "steps": [
+    {"eval": "(()=>{const s=window.__kapow.useGame.getState();s.updateSettings({sound:false});s.startMatch({mode:'PARTY',format:'FFA3',names:['PLAYER','IRON VLAD','MAYA'],difficulty:'NORMAL',controllers:['HUMAN','BOT','BOT']});s.beginFirstRound();return 1})()"},
+    {"until": "document.querySelectorAll('.hud--compact').length===3 && document.body.innerText.includes('ROUND 1')", "timeout": 20000},
+    {"settle": 3000}
+   ],
+   "expect": "document.querySelectorAll('.hud--compact').length===3"
+  },
+  "three-for-all-reveal": {
+   "from": "three-for-all",
+   "steps": [
+    {"click": "PLACE ALL FOR ME", "timeout": 5000},
+    {"click": "LOCK IN", "timeout": 5000},
+    {"until": "document.querySelectorAll('.hud--compact .hud__stamina').length===3", "timeout": 10000},
+    {"settle": 1500}
+   ],
+   "expect": "document.querySelectorAll('.hud--compact .hud__stamina').length===3"
+  },
+  "free-for-all": {
+   "from": "title",
+   "steps": [
+    {"eval": "(()=>{const s=window.__kapow.useGame.getState();s.updateSettings({sound:false});s.startMatch({mode:'PARTY',format:'FFA4',names:['PLAYER','IRON VLAD','MAYA','ROCCO'],difficulty:'NORMAL',controllers:['HUMAN','BOT','BOT','BOT']});s.beginFirstRound();return 1})()"},
+    {"until": "document.querySelectorAll('.hud--compact').length===4 && document.body.innerText.includes('ROUND 1')", "timeout": 20000},
+    {"settle": 3000}
+   ],
+   "expect": "document.querySelectorAll('.hud--compact').length===4"
+  },
+  "2v2": {
+   "from": "title",
+   "steps": [
+    {"eval": "(()=>{const s=window.__kapow.useGame.getState();s.updateSettings({sound:false});s.startMatch({mode:'PARTY',format:'TEAMS',names:['PLAYER','IRON VLAD','MAYA','ROCCO'],difficulty:'NORMAL',controllers:['HUMAN','BOT','BOT','BOT']});s.beginFirstRound();return 1})()"},
+    {"until": "document.querySelectorAll('.hud--compact').length===4 && document.body.innerText.includes('ROUND 1')", "timeout": 20000},
+    {"settle": 3000}
+   ],
+   "expect": "document.querySelectorAll('.hud--compact').length===4"
+  }
+ }
+}
