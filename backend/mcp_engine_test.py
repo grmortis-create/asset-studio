@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, urlparse
 os.environ.setdefault("ASSET_STUDIO_SECONDARY", "1")
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import pin_switches  # noqa: E402,F401  the feature's own switches, not one PC's settings
 
 PASS = 0
 FAIL: list[str] = []

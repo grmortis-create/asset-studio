@@ -238,7 +238,9 @@ for f in (good, bad_py, good_json, bad_json, target, side):
 # ---------------------------------------------------------------------------- the switches
 print("\nOff is off")
 from asset_studio.config import DEFAULT_SETTINGS      # noqa: E402
-eq("the debugger is off on a fresh machine", DEFAULT_SETTINGS.get("cc_debugger"), False)
+from asset_studio.config import BASE_DEFAULTS, TEAM_DEFAULTS  # noqa: E402
+eq("the debugger is off when nobody chose", BASE_DEFAULTS.get("cc_debugger"), False)
+eq("...and a fresh install takes the team's choice", DEFAULT_SETTINGS.get("cc_debugger"), TEAM_DEFAULTS.get("cc_debugger", False))
 eq("...and so are the code tools", DEFAULT_SETTINGS.get("cc_code_tools"), False)
 eq("...and edit mode", DEFAULT_SETTINGS.get("cc_vertedit"), False)
 
@@ -252,7 +254,7 @@ for k in ("cc_debugger", "cc_code_tools", "cc_vertedit"):
     row = [r for r in cat["notes"] if r["key"] == k][0]
     ok("...priced" % (), row["tokens"] > 0, row["tokens"])
     ok("...explained", len(row["why"]) > 40)
-    ok("...and off by default", row["default"] is False)
+    ok("...and its default is the shipped one", row["default"] is bool(DEFAULT_SETTINGS.get(k, False)), (row["default"], DEFAULT_SETTINGS.get(k)))
 
 print("\n  %d passed, %d failed" % (passed, len(fails)))
 for f in fails:

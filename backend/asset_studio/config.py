@@ -408,6 +408,99 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 }
 
 
+# THE OWNER'S SETTINGS ARE THE DEFAULTS. A git clone has no data/settings.json, so a co-developer
+# starts from this table: it is the owner's PC as of 2026-11-07, so a new PC behaves as the owner's
+# does. Left out on purpose: what only fits one PC (project folders, a Chrome path, a local service
+# command) and every key or token. The comments above say why each switch exists; this says how
+# the team runs it.
+TEAM_DEFAULTS: dict[str, Any] = {
+    "cc_debugger": True,
+    "cc_engine_view": {
+        "w": 1920,
+        "h": 1080,
+        "label": "1080p"
+    },
+    "cc_fable_efficient": False,
+    "cc_forge": False,
+    "cc_live": True,
+    "cc_mcp": False,
+    "cc_memory": False,
+    "cc_new_game": False,
+    "cc_ops": False,
+    "cc_output_style": "asd-ste100",
+    "cc_phases": False,
+    "diff_notes": False,
+    "engine": {
+        "outline": False,
+        "scene_look": False,
+        "live_sidecar": False,
+        "forge_detail": False,
+        "forge_colours": False,
+        "forge_checks": False
+    },
+    "needs_you": False,
+    "perf_fast": False,
+    "plugins": {
+        "compare": False,
+        "texture": False,
+        "image": False,
+        "studio2d": False,
+        "studio3d": False,
+        "rig": False,
+        "pipeline": False,
+        "catalog": False,
+        "jobs": False,
+        "servers": False,
+        "chat": False,
+        "plans": False
+    },
+    "sweep_browser_windows": False,
+    "ui_prefs": {
+        "asset-studio-theme": "black",
+        "cc-maxh-panel": "247",
+        "cc-thinking": "0",
+        "mc-font": "14",
+        "ws-font": "16",
+        "askai-model": "openrouter/free",
+        "asset-studio-skin": "studio",
+        "cc-agent": "claude",
+        "cc-autolearn": "0",
+        "cc-effort-claude": "xhigh",
+        "cc-effort-openrouter": "max",
+        "cc-effort-qwen": "max",
+        "cc-effort-zen": "max",
+        "cc-graphify": "1",
+        "cc-maxh-card": "72",
+        "cc-memory": "0",
+        "cc-mode-claude": "bypassPermissions",
+        "cc-mode-openrouter": "bypassPermissions",
+        "cc-mode-qwen": "bypassPermissions",
+        "cc-mode-zen": "bypassPermissions",
+        "cc-model-claude": "claude-opus-5-5",
+        "cc-model-openrouter": "stealth/ox-alpha",
+        "cc-model-zen": "x-preview-f-free",
+        "cc-output-style": "asd-ste100",
+        "cc-output-style-last": "asd-ste100",
+        "cc-voice-task": "transcribe",
+        "engine.matchCam": "1",
+        "engine.rail": "1",
+        "engine.strip": "1",
+        "engine.stripMode": "runs",
+        "show-statusbar": "1",
+        "status-items": "[\"link\",\"cpu\",\"ram\",\"gpuName\",\"gpu\",\"vram\",\"temp\",\"disk\",\"needs\",\"cli\",\"engine\",\"browser\",\"subagents\",\"jobs\"]",
+        "status-items-known": "[\"link\",\"cpu\",\"ram\",\"gpuName\",\"gpu\",\"vram\",\"temp\",\"disk\",\"needs\",\"cli\",\"engine\",\"browser\",\"subagents\",\"jobs\"]",
+        "status-size": "compact",
+        "studio-enabled-tabs": "[\"workspace\",\"settings\",\"mission\",\"workflows\",\"dashboard\"]",
+        "cc-web-tools": "1"
+    },
+    "voice_engine": "groq"
+}
+# The table above, before the team's values: what each feature does when nobody chose. Tests of a
+# feature pin these (backend/pin_switches.py), so they test the feature, not one PC's choices.
+BASE_DEFAULTS: dict[str, Any] = dict(DEFAULT_SETTINGS)
+DEFAULT_SETTINGS.update(TEAM_DEFAULTS)
+
+
 def first_run_seed() -> dict[str, Any]:
     """Settings carried from another PC: runtime/seed-settings.json, which the installer .exe
     ships (or ASSET_STUDIO_SEED_SETTINGS). Read ONLY when this PC has no settings.json yet, so a

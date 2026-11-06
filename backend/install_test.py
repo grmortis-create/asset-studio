@@ -220,7 +220,7 @@ try:
     (TMP / "s1").mkdir()
     d = s.all()
     check("the first start takes the seed", d.get("cc_live") is True and d.get("ui_prefs", {}).get("asset-studio-theme") == "light")
-    check("...keeps every default the seed does not name", d.get("cc_forge") is True)
+    check("...keeps every default the seed does not name", d.get("cc_forge") is config.DEFAULT_SETTINGS["cc_forge"])
     check("...and writes it down", (TMP / "s1" / "settings.json").is_file())
     seed.write_text(json.dumps({"cc_live": False}), encoding="utf-8")
     check("a later start never reads the seed again", config.Settings(TMP / "s1" / "settings.json").all().get("cc_live") is True)

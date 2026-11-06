@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pin_switches  # noqa: E402,F401  the feature's own switches, not one PC's settings
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 
 from PIL import Image, ImageDraw, ImageOps  # noqa: E402

@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pin_switches  # noqa: E402,F401  the feature's own switches, not one PC's settings
 from asset_studio import apireflect as A          # noqa: E402
 
 passed = 0

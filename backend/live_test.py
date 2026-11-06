@@ -94,8 +94,10 @@ window.addEventListener('pointerdown', function (e) { window.LAST_TAP = [e.clien
 """
 
 print("The switch, and what it gates")
-check("cc_live exists and is OFF on a fresh install (a new PC's agents know the code graph, the web fetch and the forge)",
-      __import__("asset_studio.config", fromlist=["x"]).DEFAULT_SETTINGS.get("cc_live") is False)
+_cfg = __import__("asset_studio.config", fromlist=["x"])
+check("cc_live exists and is OFF when nobody chose (a new PC's agents know the code graph, the web fetch and the forge)",
+      _cfg.BASE_DEFAULTS.get("cc_live") is False)
+check("...and a fresh install takes the team's choice", _cfg.DEFAULT_SETTINGS.get("cc_live") is _cfg.TEAM_DEFAULTS.get("cc_live", False))
 src_cc = open("asset_studio/cc_session.py", encoding="utf-8").read()
 # Indent-anchored: "sub_notes.append(...)" contains "notes.append(...)" as a substring, so a bare
 # count reads one too many and says nothing about which call site it found.
