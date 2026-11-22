@@ -57,11 +57,19 @@ const extent = (pos: Float32Array) => { let m = 0; for (const v of pos) m = Math
   const s1 = subdivideCC(c.pos, c.idx, 1);
   const r1 = checkArrays(s1.pos, s1.idx);
   eq("one level of a box is 24 quads, 48 triangles", s1.idx.length / 3, 48);
-  ok("smooth subdivision rounds the box and keeps it closed", r1.holes === 0 && !r1.inverted && r1.volume > 0.4 && r1.volume < 0.9, JSON.stringify([r1.holes, r1.volume]));
+  // On the limit surface, as Blender's "Use Limit Surface" (on by default): every vertex lies ON the
+  // smooth shape, so each level's flat faces are chords of it and the volume GROWS toward it.
+  ok("smooth subdivision rounds the box and keeps it closed", r1.holes === 0 && !r1.inverted && r1.volume > 0.2 && r1.volume < 0.9, JSON.stringify([r1.holes, r1.volume]));
   const s2 = subdivideCC(c.pos, c.idx, 2);
   eq("two levels: 96 quads", s2.idx.length / 3, 192);
   const r2 = checkArrays(s2.pos, s2.idx);
-  ok("still closed and outward after two", r2.holes === 0 && !r2.inverted && r2.volume < r1.volume + 1e-6, JSON.stringify([r2.holes, r2.volume]));
+  ok("still closed and outward after two, closer to the smooth shape", r2.holes === 0 && !r2.inverted && r2.volume > r1.volume, JSON.stringify([r2.holes, r2.volume]));
+  let ext = 0; for (let i = 0; i < s2.pos.length; i++) ext = Math.max(ext, Math.abs(s2.pos[i]));
+  ok("two levels of a 1 m cube reach 0.42 m from the centre, as Blender's", Math.abs(ext - 0.42) < 0.002, String(ext));
+  // limit:false keeps the control mesh: the old behaviour, each level inside the last
+  const c1 = checkArrays(...(Object.values(subdivideCC(c.pos, c.idx, 1, { limit: false })) as [Float32Array, Uint32Array]));
+  const c2 = checkArrays(...(Object.values(subdivideCC(c.pos, c.idx, 2, { limit: false })) as [Float32Array, Uint32Array]));
+  ok("without the limit the control mesh shrinks with each level", c1.volume > 0.4 && c2.volume < c1.volume + 1e-6, JSON.stringify([c1.volume, c2.volume]));
   ok("the smooth limit shrinks toward the inside: nothing leaves the box", extent(s2.pos) <= 0.5 + 1e-6);
 
   // Creases: every box edge is ninety degrees, so with a crease angle below that the box stays a box.

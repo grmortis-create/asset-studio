@@ -131,8 +131,9 @@ class _Live:
 # silently costing a turn. Opus 5.5 needs nothing else from this file: `_apply_1m` gives any id
 # holding "opus" the [1m] suffix (its catalog entry sets supports_1m_suffix), fast mode is a config
 # flag rather than a per-model argument, and --effort takes the same five levels.
+# Fable 5.2 arrived with 2.1.321: 1M native, 128k output, medium effort by default.
 MODELS = ["default", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "opus",
-          "claude-fable-5-1", "claude-fable-5", "claude-sonnet-5-5", "sonnet", "haiku"]
+          "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5", "claude-sonnet-5-5", "sonnet", "haiku"]
 PERMISSION_MODES = ["default", "plan", "acceptEdits", "bypassPermissions"]
 
 
@@ -893,6 +894,11 @@ def _scene_note(cwd: str = "") -> str:
         " save} — asset: {\"builder\":\"src/assets.js#buildX\",\"args\":[{…}]} | {\"model\":\"<.glb>\"}"
         " | {\"clone\":\"<key>\"} | {\"primitive\":\"box\",\"color\":\"#ff8800\"} | {\"id\":\"<asset"
         " id>\"}. Without save it is a try the next reload removes; {remove:\"<id>\"} takes one out."
+        f" START A HAND, HEAD OR BODY FROM BLENDER'S BASE MODELS, not from primitives: GET {base}/api/engine/base-meshes"
+        " lists 25 (CC0) with `path`; copy one into the project and place it as {\"model\":\"<relative>\"}, or"
+        " put `path` on the forge bench with POST /api/live/glb. PROPS, FURNITURE, PLANTS, ROCKS: Poly Haven's 521"
+        f" scanned models (CC0) — GET {base}/api/engine/polyhaven?q=barrel, then POST {base}/api/engine/polyhaven/get"
+        " {\"id\"} gives one packed .glb `path` (1k textures). Use one when it fits the game's look."
         f" {base}/api/live/batch runs objects/edit/place/shot/watch in one call.\n"
         "  SEE IT. Every edit and place answers with `look`: a before|after sheet (amber before, green"
         " after) from ONE Studio camera framed on what changed — read look.sheet, not only the"
@@ -1481,6 +1487,29 @@ def _graphify_subagent_note(cwd: str = "") -> str:
     )
 
 
+_SE = re.compile(r"^\s*/se\b[ \t]*", re.I)
+
+
+def engine_on_demand_message(message: str, cwd: str) -> str:
+    """`/SE ...` -> the engine's notes, then the rest of the message.
+
+    The person asks for the engine in the message itself, so the notes are paid for in the one
+    conversation that uses them and never in any other. They stay in that conversation's history
+    (and its prompt cache), so one /SE is enough per conversation. Without the prefix the message
+    is untouched. The notes are the ones the switches allow, as a subagent would get them."""
+    m = _SE.match(message or "")
+    if not m:
+        return message
+    rest = message[m.end():].strip()
+    notes = _engine_subagent_notes(cwd)
+    if not notes:
+        return rest or message
+    head = ("STUDIO ENGINE NOTES — the person typed /SE: use the Studio engine for this work"
+            " (the forge to build and check, the modelling tools, the live game link). Keep them for"
+            " the rest of this conversation.\n\n")
+    return head + "\n\n".join(notes) + ("\n\n---\n\n" + rest if rest else "")
+
+
 def _engine_subagent_notes(cwd: str = "") -> list:
     """The engine notes a subagent of this workspace could be given, in the order they are sent,
     each only when its own switch is on and the workspace can use it."""
@@ -1930,27 +1959,34 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
         # project with no page to render — the two-line version still goes, because the danger
         # is not about reviewing art: it is about one process killing every browser on the box.
         notes.append(_browser_rule_note())
+    # ON DEMAND: none of the engine notes here; a message that starts with /SE carries them
+    # (see engine_on_demand_message). One short line says the engine is there.
+    on_demand = bool(settings.get("cc_engine_on_demand", False)) and bool(_engine_subagent_notes(cwd))
+    if on_demand:
+        notes.append("STUDIO ENGINE: the forge, Blender-grade modelling tools and the live game link are"
+                     " available in this workspace. Their instructions arrive in a message that starts with"
+                     " /SE; until then, build as you normally would.")
     # Independent of the review harness on purpose. They answer different questions — one shows
     # the picture, the other says why — and turning off the expensive one should not remove the
     # cheap one.
-    if _live_on(cwd):
+    if _live_on(cwd) and not on_demand:
         notes.append(_live_note(cwd))
         notes.append(_live_ui_note(cwd))
     # The forge is a note of its own with its own switch: off means an agent is never told it exists.
-    if _forge_on(cwd):
+    if _forge_on(cwd) and not on_demand:
         notes.append(_forge_note())
     # The toolbox stands apart from the live link: it needs no browser, only asset code to write.
-    if _ops_on(cwd):
+    if _ops_on(cwd) and not on_demand:
         notes.append(_ops_note())
-    if _vertedit_on(cwd):
+    if _vertedit_on(cwd) and not on_demand:
         notes.append(_vertedit_note(cwd))
-    if _debugger_on(cwd):
+    if _debugger_on(cwd) and not on_demand:
         notes.append(_debugger_note(cwd))
-    if _animate_on(cwd):
+    if _animate_on(cwd) and not on_demand:
         notes.append(_animate_note(cwd))
-    if _navigate_on(cwd):
+    if _navigate_on(cwd) and not on_demand:
         notes.append(_navigate_note(cwd))
-    if _scene_on(cwd):
+    if _scene_on(cwd) and not on_demand:
         notes.append(_scene_note(cwd))
     if _new_game_on(cwd):
         notes.append(_new_game_note(cwd))
@@ -2020,7 +2056,9 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
     # agent that needs the engine reads them (GET /api/settings/engine-notes). On: the full notes
     # again. Settings -> Planning & review -> "...and give subagents the engine notes".
     eng = _engine_subagent_notes(cwd)
-    if eng:
+    # /SE mode: no engine text for subagents either, not even the pointer. The person asks for the
+    # engine in a message; the agent that got it tells its subagents what they need.
+    if eng and not on_demand:
         sub_notes.extend(eng if settings.get("cc_engine_subagents", False) else [_engine_pointer_note(cwd)])
     if sub_notes:
         args += ["--append-subagent-system-prompt", "\n\n".join(sub_notes)]
@@ -2351,6 +2389,20 @@ def _tail_lines(live: "_Live"):
     except OSError:
         return
     try:
+        # CATCHING UP IS NOT LIVE. A new backend resumes from the last finished turn, and a long turn
+        # is megabytes of old tool output (94% of the bytes) and word-by-word stream events. Parsing
+        # all of that held the interpreter for seconds, the health check missed the desktop app's
+        # limit, the app killed the backend, and the next one did it all again: the page flicked
+        # offline / live. Below the size the file had at adoption, those two kinds are only history
+        # for the live display, so they are skipped unread. Turn ends and the session start are kept.
+        catchup = 0
+        if getattr(live, "adopted", False):
+            try:
+                catchup = os.fstat(f.fileno()).st_size
+            except OSError:
+                catchup = 0
+        pos = int(live.read_from)
+        seen = 0
         f.seek(live.read_from)
         buf = b""
         gone = 0
@@ -2371,8 +2423,15 @@ def _tail_lines(live: "_Live"):
                 nl = buf.find(b"\n")
                 if nl < 0:
                     break
-                yield buf[:nl]
+                line = buf[:nl]
                 buf = buf[nl + 1:]
+                pos += nl + 1
+                seen += 1
+                if seen % 200 == 0:
+                    time.sleep(0)               # let the request threads run between lines
+                if pos <= catchup and (line.startswith(b'{"type":"user"') or line.startswith(b'{"type":"stream_event"')):
+                    continue
+                yield line
             live.read_from = f.tell() - len(buf)
         if buf.strip():
             yield buf
@@ -2498,6 +2557,11 @@ def _live_reader(live: "_Live") -> None:
                     if not live.turn_active:    # first output of a turn → it consumed the queue
                         live.turn_active = True
                         live.outstanding = 0    # (live token/timer counters were set at write time)
+                        # A session re-adopted after a backend restart is mid-turn with no write of
+                        # ours behind it, so turn_started stayed 0 and the header lost its timer for
+                        # the rest of that turn (2026-11-22). From now is short, but it ticks.
+                        if not live.turn_started:
+                            live.turn_started = time.time()
                     _live_progress(live, typ, ev)
                     push_now = live.msg_done
                     live.msg_done = False
@@ -3132,7 +3196,40 @@ def _open_background(project_id: str) -> list:
         pass
     if _has_recent_agent_activity(project_id):
         return [{"agent_id": "?", "description": "a background fan-out"}]
+    if _running_shell(project_id):
+        return [{"agent_id": "shell", "description": "a background command"}]
     return []
+
+
+_SHELLS = {"bash.exe", "sh.exe", "powershell.exe", "pwsh.exe", "cmd.exe", "bash", "sh", "pwsh", "zsh"}
+_SHELL_MAX = 7200.0   # the longest a background command may run (the CLI's own limit is 2 hours)
+
+
+def _running_shell(project_id: str) -> bool:
+    """Is a command of this session running right now, in the background?
+
+    A background shell command (`run_in_background`, a Monitor, a wait-then-act loop) runs as a
+    child of the session's CLI and writes nothing to the stream while it waits. The idle reaper
+    saw a quiet stream after 15 minutes and ended the session, and the command died with it: a
+    job waiting for agents to finish before a restart was killed this way. The CLI starts a new
+    shell for every command and keeps none open between them, so a live shell under the session
+    IS a running command. Bounded at 2 hours of silence, in case a shell is ever kept open."""
+    live = _live.get(project_id)
+    if live is None or getattr(live, "proc", None) is None:
+        return False
+    if time.time() - float(getattr(live, "last_write", 0) or 0) > _SHELL_MAX:
+        return False
+    try:
+        import psutil
+        for c in psutil.Process(live.proc.pid).children(recursive=True):
+            try:
+                if c.name().lower() in _SHELLS and c.is_running():
+                    return True
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+    except Exception:
+        return False
+    return False
 
 
 def _owed_background(project_id: str) -> list:
@@ -3578,6 +3675,17 @@ def _btw_settings_file(project_id: str) -> Path:
         # microseconds for a command that is not a search, so the cost is one process spawn.
         pre.append({"matcher": "Grep|Read|Glob|Bash|PowerShell|WebFetch|WebSearch", "hooks": [
             {"type": "command", "command": f'"{sys.executable}" "{gh}"', "timeout": 8}]})
+    # RTK: shorter output from test runs, builds and git pushes (rtk_tool.py says which commands,
+    # and why only those). Off, or not installed yet, means no hook at all.
+    if settings.get("cc_rtk", True):
+        from . import rtk_tool
+        rx = rtk_tool.exe()
+        if rx:
+            rh = Path(__file__).resolve().parent / "rtk_hook.py"
+            pre.append({"matcher": "Bash", "hooks": [
+                {"type": "command", "command": f'"{sys.executable}" "{rh}" "{rx}"', "timeout": 8}]})
+        else:
+            rtk_tool.ensure_async()
     cfg: dict = {"hooks": {"PreToolUse": pre, "PostToolUse": entry}}
     # Compaction and phase events. Both answer a question the transcript answers too late: after a
     # /compact its newest assistant turn is still the PRE-compact one, and the task store's files
@@ -3681,7 +3789,9 @@ def _note_sig() -> tuple:
     """
     keys = ("cc_forge", "cc_live", "cc_ops", "cc_review", "cc_graphify", "cc_web_tools",
             "cc_phases", "cc_memory", "cc_blender_kiln", "cc_fable_efficient",
-            "studio_tools_prompt")
+            "studio_tools_prompt",
+            # not a note but a hook in the settings file, which is also read once at spawn
+            "cc_rtk")
     return tuple(bool(settings.get(k, True)) for k in keys)
 
 
@@ -4100,6 +4210,7 @@ def send(
     cwd = resolved_cwd or (path if (path and Path(path).exists()) else None)
     if not cwd or not Path(cwd).exists():
         return {"ok": False, "error": "could not resolve this project's folder on disk"}
+    message = engine_on_demand_message(message, cwd)
     if not resolved_cwd:
         # brand-new folder → begin a fresh Claude session here, BUT if we already have a
         # live session for it, keep streaming into that (the transcript just hasn't been

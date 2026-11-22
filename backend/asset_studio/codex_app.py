@@ -1947,10 +1947,10 @@ def live_rows() -> list[tuple[str, bool, int]]:
 # The feed
 # ---------------------------------------------------------------------------
 def _hms(at: float) -> str:
-    # UTC, the clock the Claude feed prints (its transcript stamps are ISO UTC), so the two engines'
-    # rows read on one clock side by side
+    # The PC's own clock, as the Claude feed now prints it, so the two engines' rows read on one
+    # clock side by side
     try:
-        return time.strftime("%H:%M:%S", time.gmtime(float(at)))
+        return time.strftime("%H:%M:%S", time.localtime(float(at)))
     except Exception:
         return ""
 

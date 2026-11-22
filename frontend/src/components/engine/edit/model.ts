@@ -149,7 +149,7 @@ const dihedral = (n0: V3, n1: V3) => Math.acos(Math.max(-1, Math.min(1, dot(n0, 
  * corners are. `sharpness` Infinity keeps them forever; 1 softens them after the first level.
  */
 export function subdivideCC(pos: Float32Array, idx: Uint32Array, levels = 1,
-  opts: { creaseAngle?: number; sharpness?: number; quadAngle?: number; weldTol?: number } = {}): { pos: Float32Array; idx: Uint32Array } {
+  opts: { creaseAngle?: number; sharpness?: number; quadAngle?: number; weldTol?: number; limit?: boolean } = {}): { pos: Float32Array; idx: Uint32Array } {
   const { creaseAngle = 0, sharpness = Infinity, quadAngle = 40, weldTol = 1e-5 } = opts;
   const w = weldArrays(pos, idx, weldTol);
   let V: V3[] = []; for (let i = 0; i < w.pos.length; i += 3) V.push([w.pos[i], w.pos[i + 1], w.pos[i + 2]]);
@@ -230,9 +230,41 @@ export function subdivideCC(pos: Float32Array, idx: Uint32Array, levels = 1,
       else e.sharp = nextSharp.get(k) ?? 0;
     }
   }
+  // THE LIMIT SURFACE, as Blender does by default ("Use Limit Surface" is on in its Subdivision
+  // modifier). Without it every vertex stays on the control mesh, which lies outside the smooth
+  // surface: a 1 m cube at two levels measured 0.439 m across against Blender's 0.42 m. With it the
+  // points move to where infinitely many levels would put them: the standard Catmull-Clark limit
+  // masks, n²P + 4ΣE + ΣF over n(n+5) for a smooth vertex of valence n, (a + 4P + b)/6 on a crease,
+  // and a corner stays where it is.
+  if (opts.limit !== false && levels > 0) V = limitPositions(V, F, E);
   const outPos = new Float32Array(V.length * 3);
   V.forEach((p, i) => { outPos[i * 3] = p[0]; outPos[i * 3 + 1] = p[1]; outPos[i * 3 + 2] = p[2]; });
   return { pos: outPos, idx: triangulate(F, outPos) };
+}
+
+function limitPositions(V: V3[], F: number[][], E: Edge[]): V3[] {
+  const nV = V.length;
+  const vEdges: number[][] = Array.from({ length: nV }, () => []);
+  E.forEach((e, ei) => { vEdges[e.a].push(ei); vEdges[e.b].push(ei); });
+  const diag: V3[] = Array.from({ length: nV }, () => [0, 0, 0] as V3);
+  const quads: number[] = new Array(nV).fill(0);
+  for (const f of F) {
+    if (f.length !== 4) continue;                       // after one level every face is a quad
+    for (let i = 0; i < 4; i++) { diag[f[i]] = add(diag[f[i]], V[f[(i + 2) % 4]]); quads[f[i]]++; }
+  }
+  const out: V3[] = new Array(nV);
+  for (let v = 0; v < nV; v++) {
+    const P = V[v], es = vEdges[v], n = es.length;
+    const other = (ei: number) => (E[ei].a === v ? V[E[ei].b] : V[E[ei].a]);
+    const sharp = es.filter((ei) => E[ei].sharp > 0);
+    if (sharp.length >= 3 || n < 2) { out[v] = P; continue; }                    // a corner
+    if (sharp.length === 2) { out[v] = mul(add(add(other(sharp[0]), other(sharp[1])), mul(P, 4)), 1 / 6); continue; }
+    if (quads[v] !== n) { out[v] = P; continue; }                                 // not a plain interior vertex
+    let sumE: V3 = [0, 0, 0];
+    for (const ei of es) sumE = add(sumE, other(ei));
+    out[v] = mul(add(add(mul(P, n * n), mul(sumE, 4)), diag[v]), 1 / (n * (n + 5)));
+  }
+  return out;
 }
 
 // ------------------------------------------------------------------ bevel

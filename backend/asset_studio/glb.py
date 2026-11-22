@@ -69,6 +69,21 @@ def _cache_file(src: Path) -> Path:
     return CACHE / (hashlib.sha1(key.encode("utf-8", "replace")).hexdigest()[:20] + ".glb")
 
 
+def plain_if_ready(path: str) -> Optional[dict]:
+    """`plain` when it costs nothing: the file needs no decoding, or its decoded copy exists.
+    None means a decode is needed, which the caller runs under a limit (see routers/engine.py)."""
+    src = Path(path)
+    if not src.is_file() or src.suffix.lower() not in (".glb", ".gltf"):
+        return {"ok": False, "error": "not a model file"}
+    used = extensions(src)
+    if not any(x in NEEDS_DECODE for x in used):
+        return {"ok": True, "path": str(src), "decoded": False, "extensions": used}
+    out = _cache_file(src)
+    if out.is_file():
+        return {"ok": True, "path": str(out), "decoded": True, "cached": True, "extensions": used}
+    return None
+
+
 def plain(path: str) -> dict:
     """The same model with nothing left that needs a decoder.
 

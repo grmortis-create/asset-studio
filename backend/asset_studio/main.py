@@ -124,7 +124,11 @@ async def _log_slow(request, call_next):
 
 
 @app.get("/api/health")
-def health():
+async def health():
+    # ASYNC, ON PURPOSE. A plain `def` waits for a free worker thread like every other request, and
+    # when slow requests had taken all of them the health check timed out: the desktop app read
+    # that as "backend down" and restarted a backend that was working. 77 restarts in one log,
+    # and the page flicking offline / live. Nothing below blocks, so it answers at once.
     # `pid` IS LOad-BEARING, not diagnostics. On Windows `.venv/Scripts/python.exe` is a
     # virtualenv REDIRECTOR: it launches the real interpreter as a child and stays alive as a
     # parent. The desktop launcher spawns the redirector, so the pid it holds is the stub's —
@@ -319,6 +323,20 @@ async def _startup():
     try:
         from . import cc_session as _cc
         _cc.start_btw_sweeper()
+    except Exception:
+        pass
+    # Keep the user's mouse: release a cursor trap set by a hidden browser an agent started
+    # itself (a project's own Playwright harness has no page shim). See pointer_guard.py.
+    try:
+        from . import pointer_guard
+        pointer_guard.start_clip_watch()
+    except Exception:
+        pass
+    # End the windowless Explorer processes Windows leaves after every elevated "open folder":
+    # 113 of them held 4.4 GB and froze games on this PC. See explorer_janitor.py.
+    try:
+        from . import explorer_janitor
+        explorer_janitor.start()
     except Exception:
         pass
     await queue.start()

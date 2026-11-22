@@ -11,6 +11,7 @@
 // from the project that made the asset, so everything engine-shaped is `any` on purpose.
 
 import type { EngineStats } from "../../types";
+import { ktx2LoaderFor } from "./ktx2";
 
 export type EngineKind = "three" | "playcanvas";
 export type V3 = [number, number, number];
@@ -636,7 +637,15 @@ export function buildStudio(eng: LoadedEngine, host: HTMLElement, opts: StudioOp
 // known the root- and dot-relative specifiers are pointed back at it.
 function retargetImports(code: string, devUrl: string): string {
   const base = devUrl.replace(/\/+$/, "");
-  return code.replace(/import\(\s*(['"`])(?:\.\/|\/(?!\/))/g, (_m, q: string) => `import(${q}${base}/`);
+  // `location.origin + '/cuteOutfit.js'`: in the agent's page that is the game's own server; run
+  // here it was the Studio's, which has no such file ("Failed to fetch dynamically imported
+  // module: http://127.0.0.1:8777/cuteOutfit.js"). It means the game's server, so it says so.
+  let origin = "";
+  try { origin = new URL(base).origin; } catch { /* not a URL: leave location alone */ }
+  const out = origin
+    ? code.replace(/\b(?:(?:window|self|globalThis|document)\.)?location\.origin\b/g, JSON.stringify(origin))
+    : code;
+  return out.replace(/import\(\s*(['"`])(?:\.\/|\/(?!\/))/g, (_m, q: string) => `import(${q}${base}/`);
 }
 
 // The code becomes the body of an async IIFE after the context is destructured — the exact
@@ -644,22 +653,47 @@ function retargetImports(code: string, devUrl: string): string {
 // they did in the game page. A Blob module rather than `new Function`: a module keeps line
 // numbers in its errors, survives a content-security policy that bans string evaluation, and
 // gives `import()` inside the code a real module to resolve from.
-export async function runGeneration(studio: Studio, code: string, devUrl = ""): Promise<RunResult> {
+export async function runGeneration(studio: Studio, code: string, devUrl = "",
+                                    extra: Record<string, any> = {}): Promise<RunResult> {
   const body = devUrl ? retargetImports(code, devUrl) : code;
+  // `loadGLB` too: a run that looked at a GLB replays as "load this file", and without the name
+  // in scope that was `loadGLB is not defined` over an empty viewport.
   const src = "export default async function __run(__c) {\n"
-    + "const {pc,THREE,engine,app,device,renderer,scene,camera,root,forge,add,clear,log} = __c;\n"
+    + "const {pc,THREE,engine,app,device,renderer,scene,camera,root,forge,add,clear,log,loadGLB} = __c;\n"
     + "return await (async () => {\n" + body + "\n})();\n}\n";
   const url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
   const t0 = performance.now();
   try {
     const m = await import(/* @vite-ignore */ url);
-    const value = await m.default(studio.ctx());
+    const value = await m.default({ ...studio.ctx(), ...extra });
     return { value, error: "", ms: performance.now() - t0 };
   } catch (e: any) {
     return { value: undefined, error: String(e?.stack || e).slice(0, 2000), ms: performance.now() - t0 };
   } finally {
     URL.revokeObjectURL(url);
   }
+}
+
+/** `loadGLB` for a three studio: the loader is fetched bound to THE SAME three module the studio
+ *  runs (`three`), because a mesh from a second copy of three loads and then never draws. */
+export function glbLoaderFor(project: string, three: string, T: any, renderer?: any) {
+  return async (url: string) => {
+    const lu = `/api/engine/loader?project=${encodeURIComponent(project || "")}&name=GLTFLoader.js`
+      + (three ? `&three=${encodeURIComponent(three)}` : "");
+    const mod: any = await import(/* @vite-ignore */ lu);
+    const L = mod.GLTFLoader || mod.default;
+    if (!L) throw new Error("the loader did not export GLTFLoader");
+    const gl = new L();
+    const k = await ktx2LoaderFor(lu, renderer);
+    if (k) gl.setKTX2Loader(k);
+    const gltf: any = await new Promise((res, rej) => gl.load(url, res, undefined, rej));
+    const scene = gltf?.scene || (gltf?.scenes || [])[0] || null;
+    if (scene && T?.Object3D && !(scene instanceof T.Object3D)) {
+      throw new Error("this model was built by a different copy of three than the viewport runs ("
+        + lu + " vs " + three + ")");
+    }
+    return scene;
+  };
 }
 
 /** A flat subject: a checkerboard, then the image at its own aspect, so its alpha can be seen. */

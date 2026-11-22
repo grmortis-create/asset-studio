@@ -52,7 +52,7 @@ CWD = str(Path(__file__).resolve().parents[1])     # the Studio folder: it has p
 real = cc_session.settings
 try:
     # The engine on, as on this PC; the two cases differ only in the new switch.
-    base = dict(cc_live=True, cc_forge=True, cc_scene_edit=True)
+    base = dict(cc_live=True, cc_forge=True, cc_scene_edit=True, cc_engine_on_demand=False)
     engine = cc_session._engine_subagent_notes(CWD)
     if not engine:
         print("SKIP: no engine notes here (no browser, or the engine switches are off on this PC)")
@@ -68,6 +68,16 @@ try:
               len(pointer) < 600 and sum(map(len, engine)) > 5 * len(pointer), len(pointer))
         main_notes = next((args[i + 1] for i, a in enumerate(args) if a == "--append-system-prompt"), "")
         check("the MAIN session still gets its full notes", any(n[:40] in main_notes for n in engine))
+        # /SE mode: the notes leave the standing prompt and travel with the message that asks.
+        cc_session.settings = Over(real, cc_engine_subagents=False, **dict(base, cc_engine_on_demand=True))
+        args2 = cc_session._claude_stream_args("claude", None, "claude-opus-5-5", "default", False, "high", "", CWD)
+        main2 = next((args2[i + 1] for i, a in enumerate(args2) if a == "--append-system-prompt"), "")
+        check("/SE mode: no engine note in the standing prompt", all(n[:40] not in main2 for n in engine))
+        check("/SE mode: one line says how to ask for them", "/SE" in main2 and len(main2) < len(main_notes), (len(main2), len(main_notes)))
+        m = cc_session.engine_on_demand_message("/SE build a sword", CWD)
+        check("/SE: the message carries the notes, then the request", any(n[:40] in m for n in engine) and m.endswith("build a sword"))
+        check("a message without /SE is untouched", cc_session.engine_on_demand_message("build a sword", CWD) == "build a sword")
+        check("/settings is not /SE", cc_session.engine_on_demand_message("/settings", CWD) == "/settings")
 
         cc_session.settings = Over(real, cc_engine_subagents=True, **base)
         sp2 = sub_prompt(cc_session._claude_stream_args("claude", None, "claude-opus-5-5", "default", False, "high", "", CWD))

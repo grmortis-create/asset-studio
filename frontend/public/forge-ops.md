@@ -134,6 +134,10 @@ through `atlas` into the geometries it returns.
 - `grip(handMesh, { a, b, face })` — the hand ON a handle from `a` to `b`, knuckles toward `face`. Returns `wrist`, where the forearm must end.
 - `reach(shoulder, wrist, [upper, fore], pole)` — where the elbow goes so the arm ends exactly on the wrist.
 
+**Clothes** — see *Skirts that hang like cloth* below
+- `skirt({ waistY, bandY, waist, flare, bell, depth, tiers, minR, band, bows, backBow })` — a skirt from the waist to the band, gathers, stacked ruffle tiers with scalloped lace, and on request the lace band, small bows and the back bow; returns `{ body, tiers, lace, band, bows, backBow, shape }` geometries. Ask for the details: a skirt without them looks plainer than one modelled by hand.
+- `skirtShape(opts)` — band width and depth, the slope near the waist and near the band, and `dome` when the flare stops too early.
+
 **Tubes and rims**
 - `sweep(path, { radius, sides, profile, closed, caps, smooth })` — a tube or any closed profile along a path, frames that never flip: straps, belts, cords, wrapped grips, horns.
 - `rim(shellGeo, { radius, inset, lift })` — a rolled tube along every open border of a shell: the rim of a helmet, a pauldron, a shield.
@@ -204,6 +208,41 @@ const arm = ops.reach(shoulder, p.wrist, [0.28, 0.26], [0.3, 1.0, -0.4]);   // e
 The hand frame: origin at the wrist, fingers along +Z when open, the back of the hand +Y, the palm
 -Y; a right hand's thumb is on +X, a left hand is the mirror image. `grip` answers `wrist` (where the
 forearm must end) and `forearm` (the way it must run for a straight wrist).
+
+## Skirts that hang like cloth
+
+The same lolita dress was built twice for one body, in Blender and in the forge, with the same
+method (rings by height). The Blender skirt read as a bell and the forge skirt as a ball, for two
+measured reasons:
+
+- **The flare must keep going to the band.** The forge profile reached nearly all its width a third
+  of the way down and then stood straight (slope 1.16 near the waist, 0.19 near the band): a dome.
+  Blender's kept widening (0.34 near the band) and ended 3.8 cm wider. `bell` sets the curve:
+  1 = a straight cone (A-line), **1.7 = the Blender bell (default)**, 3 or more = a dome.
+- **The section is an ellipse.** Cloth over hips is wider than deep. `depth` 0.86 makes the flare in
+  front and behind 0.86 of the flare at the sides. A round skirt seen from the side is a ball.
+
+```js
+const s = ops.skirt({
+  waistY: 1.0, bandY: 0.75,             // waistband; where the upper skirt ends and the tiers start
+  waist: [0.105, 0.09],                 // [side, front] radius at the waist, or a function of the angle
+  center: [0, 0.03],                    // the axis [x, z]; bandCenter for a lean
+  flare: 0.19,                          // extra radius at the band, at the sides
+  tiers: [                              // top first; each tucks under the one above and flares past it
+    { top: 0.73, bottom: 0.625 }, { top: 0.655, bottom: 0.555 }, { top: 0.585, bottom: 0.48 },
+  ],
+  minR: (th, y, c) => bodyRadius(th, y) + 0.012,   // keep the cloth off the legs and the hanging arms
+  band: true, bows: true, backBow: true,   // the white lace band, 6 small bows, the big back bow
+});
+for (const g of [s.body, ...s.tiers]) add(new THREE.Mesh(g, pink));
+for (const g of [...s.lace, s.band]) add(new THREE.Mesh(g, white));
+for (const g of [s.bows, s.backBow]) add(new THREE.Mesh(g, ribbon));   // ribbon: DoubleSide, the tails are one sheet
+if (s.shape.dome) log('the skirt stops widening too early: lower bell');
+```
+
+Angles go round the y axis with x = cos(th), z = sin(th): th = 0 is the body's left side, th = PI/2
+its front. The body faces +z. Check the side view against the reference: a skirt is judged from the
+side, where a dome and a bell differ most.
 
 ## One picture to one model: the checklist
 

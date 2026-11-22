@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Cpu } from "lucide-react";
+import { Cpu, Sparkles } from "lucide-react";
 import { api } from "../api/client";
 import { cls, pollWhileVisible } from "./ui";
 import { feedAgent, PREFS_EVENT, readEffort, readPref } from "./sendPrefs";
@@ -71,10 +71,14 @@ export function ModelBadge({ model: modelProp, projectId, folderId, className, c
 
   return (
     <span className={cls("inline-flex items-center gap-1 text-[11px] whitespace-nowrap",
-      cli && "font-mono", className)}
+      cli && "font-mono",
+      // In the pane header it is a chip, like the project beside it (2026-11-22, the owner's layout).
+      header && !cli && "shrink-0 h-5 px-1.5 rounded border border-line bg-panel2/60",
+      className)}
       title={`Model: ${name}${effLabel ? ` · effort: ${effLabel}` : ""}${otherNote}`}>
       {/* the console prints the star, not a chip icon */}
       {cli ? <span className="text-brand shrink-0 select-none">✻</span>
+           : header ? <Sparkles size={11} className="text-accent shrink-0" />
            : <Cpu size={11} className="text-brand shrink-0" />}
       <span className={cls(cli ? "text-text/85" : "text-text/85 font-medium")}>
         {cli ? name.toLowerCase().replace(/\s+/g, "-") : name}

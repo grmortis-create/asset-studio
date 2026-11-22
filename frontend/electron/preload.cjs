@@ -40,6 +40,16 @@ contextBridge.exposeInMainWorld("studioBridge", {
       ipcRenderer.send("studio:start-drag", { url: String((info && info.url) || ""), name: String((info && info.name) || "") });
     } catch { /* no drag, nothing else breaks */ }
   },
+  // Open a file in its program, or (reveal) show it selected in Explorer, through the main
+  // process: no HTTP round trip, no wait behind a busy backend. Resolves { ok, error }; an
+  // unknown path answers ok:false and the caller uses the backend instead.
+  openPath: (p, reveal) => {
+    try {
+      return ipcRenderer.invoke("studio:open-path", { path: String(p || ""), reveal: !!reveal });
+    } catch {
+      return Promise.resolve({ ok: false, error: "the launcher did not answer" });
+    }
+  },
   restartBackend: () => {
     try {
       return ipcRenderer.invoke("studio:restart-backend");

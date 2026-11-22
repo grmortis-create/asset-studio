@@ -1,0 +1,121 @@
+/* UI SCALE: anchors, the one menu frame, the ad slot, the text floor (the /uistart skill).
+ *
+ * Every size here is in rem: 1rem = 16 design px at the reference frame (1280x720 landscape, 720x1280 portrait), set by
+ * `ui-scale.js`. Write the project's own UI the same way. No size media queries: `ui-portrait` / `ui-landscape` switch
+ * the arrangement only, `ui-touch` the hit sizes only. */
+
+:root {
+  /* The safe margin from the frame's edge, design px / 16. */
+  --ui-pad: 0.75rem;
+  /* The gap between keys in one anchor. */
+  --ui-gap: 0.5rem;
+  /* Full height that does not lie on phones (`ui-scale.js` writes it; 100vh until it runs). */
+  --ui-h: 100vh;
+}
+
+/* --- THE HUD LAYER AND ITS ANCHORS ---------------------------------------------------------------------------------- */
+
+.ui-layer {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: var(--ui-h);
+  pointer-events: none;
+}
+/* An anchor: a corner or an edge. Its children stack in it, so two can never overlap. */
+.ui-anchor {
+  position: absolute;
+  display: flex;
+  gap: var(--ui-gap);
+  pointer-events: none;
+}
+.ui-anchor > * { pointer-events: auto; }
+.ui-tl { top: calc(var(--ui-pad) + env(safe-area-inset-top, 0px)); left: calc(var(--ui-pad) + env(safe-area-inset-left, 0px)); flex-direction: column; align-items: flex-start; }
+.ui-tr { top: calc(var(--ui-pad) + env(safe-area-inset-top, 0px)); right: calc(var(--ui-pad) + env(safe-area-inset-right, 0px)); flex-direction: column; align-items: flex-end; }
+.ui-bl { bottom: calc(var(--ui-pad) + env(safe-area-inset-bottom, 0px)); left: calc(var(--ui-pad) + env(safe-area-inset-left, 0px)); flex-direction: column-reverse; align-items: flex-start; }
+.ui-br { bottom: calc(var(--ui-pad) + env(safe-area-inset-bottom, 0px)); right: calc(var(--ui-pad) + env(safe-area-inset-right, 0px)); flex-direction: column-reverse; align-items: flex-end; }
+.ui-tc { top: calc(var(--ui-pad) + env(safe-area-inset-top, 0px)); left: 50%; transform: translateX(-50%); flex-direction: column; align-items: center; }
+.ui-bc { bottom: calc(var(--ui-pad) + env(safe-area-inset-bottom, 0px)); left: 50%; transform: translateX(-50%); flex-direction: column-reverse; align-items: center; }
+.ui-cl { top: 50%; left: calc(var(--ui-pad) + env(safe-area-inset-left, 0px)); transform: translateY(-50%); flex-direction: column; }
+.ui-cr { top: 50%; right: calc(var(--ui-pad) + env(safe-area-inset-right, 0px)); transform: translateY(-50%); flex-direction: column; }
+/* A row of keys inside an anchor. */
+.ui-row { display: flex; gap: var(--ui-gap); }
+
+/* --- A KEY ------------------------------------------------------------------------------------------------------------ */
+
+.ui-btn {
+  min-height: 2.5rem;
+  padding: 0 1rem;
+  border: 0.125rem solid rgba(0, 0, 0, 0.6);
+  border-radius: 0.625rem;
+  font: inherit;
+  font-size: 1rem;
+  cursor: pointer;
+}
+:root.ui-touch .ui-btn { min-height: max(2.75rem, 40px); }
+
+/* --- THE ONE MENU FRAME ----------------------------------------------------------------------------------------------- */
+
+.ui-modal {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: var(--ui-h);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: calc(var(--ui-pad) + env(safe-area-inset-top, 0px)) calc(var(--ui-pad) + env(safe-area-inset-right, 0px))
+    calc(var(--ui-pad) + env(safe-area-inset-bottom, 0px)) calc(var(--ui-pad) + env(safe-area-inset-left, 0px));
+  background: rgba(0, 0, 0, 0.45);
+  box-sizing: border-box;
+}
+.ui-modal.on { display: flex; }
+/* Every menu is this frame: the same width and height caps, so one ad slot fits all of them. */
+.ui-menu {
+  width: min(56rem, 100%);
+  height: min(36rem, 100%);
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  border-radius: 1rem;
+  overflow: hidden;
+}
+.ui-menu-head,
+.ui-menu-foot { flex: none; padding: 0.75rem 1rem; display: flex; align-items: center; gap: var(--ui-gap); }
+.ui-menu-head h2 { margin: 0; font-size: 1.75rem; flex: 1 1 auto; }
+/* ONLY the body scrolls. Its bottom padding is what a body may overflow by without a bar (the sweep's NEEDLESS rule). */
+.ui-menu-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0.75rem 1rem;
+}
+/* A grid of cards that fills the body's width at any scale: the columns come from the width, not from a media query. */
+.ui-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr)); gap: 0.75rem; }
+
+/* --- THE AD SLOT: px, never rem; nothing of ours round the banner ----------------------------------------------------- */
+
+.ui-menu-ad {
+  flex: none;
+  display: flex;
+  justify-content: center;
+  /* 12 px between the banner and any key above it (CrazyGames: 10-15 px). */
+  padding: 12px 0 4px;
+}
+.ui-menu-ad > .ui-ad-slot { flex: none; overflow: hidden; }
+.ui-menu-ad:empty,
+.ui-menu-ad.off { display: none; }
+
+/* --- TEXT ------------------------------------------------------------------------------------------------------------- */
+
+.ui-small { font-size: max(0.75rem, 11px); }
+.ui-tiny { font-size: max(0.6875rem, 10.5px); }
+
+/* --- ARRANGEMENT BY ORIENTATION (never by size) ----------------------------------------------------------------------- */
+
+/* A portrait phone: menus rise from the bottom and take the full width. */
+:root.ui-portrait .ui-modal { align-items: flex-end; }
+:root.ui-portrait .ui-menu { width: 100%; height: min(70%, 60rem); border-radius: 1rem 1rem 0 0; }

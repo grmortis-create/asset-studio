@@ -72,8 +72,11 @@ function PaneLoading({ label }: { label: string }) {
   return <div className="flex-1 min-h-0 flex items-center justify-center text-xs text-muted/60">{label}</div>;
 }
 import { GitPanel } from "../components/GitPanel";
+import { AgentUrlLabel } from "../components/AgentUrlLabel";
 import { SubAgentPanel } from "../components/SubAgentPanel";
-import { buildTree, WorkspaceTree } from "../components/WorkspaceTree";
+import { buildTree, WorkspaceTree, WS_MARK } from "../components/WorkspaceTree";
+import type { WsState } from "../components/WorkspaceTree";
+import { GitMarksContext, markLook, markOf, useGitMarks, useMarks } from "../components/gitMarks";
 import { RunningAgents } from "../components/RunningAgents";
 import { PANE_DND, PaneGrid, PresetButton, useLayout } from "../components/PaneGrid";
 import { preset, type Pane, type PresetId } from "../components/paneLayout";
@@ -313,6 +316,10 @@ export default function Workspace() {
   }, [feedId]);
   const togglePin = (r: WorkspaceRoot) => setPinned((ps) => { const k = wsNorm(r.path); const next = ps.includes(k) ? ps.filter((x) => x !== k) : [...ps, k]; try { localStorage.setItem("ws-pinned", JSON.stringify(next)); } catch { /* ignore */ } return next; });
   const [showTree, setShowTree] = useState(() => localStorage.getItem("ws-showtree") !== "0");
+  const gitMarks = useGitMarks(showTree ? activeRoot?.path : undefined, reloadKey);
+  // The pinned list folds away like Files, so the tree of the workspace you are in gets the room.
+  const [showPinned, setShowPinned] = useState(() => localStorage.getItem("ws-showpinned") !== "0");
+  const togglePinned = () => setShowPinned((v) => { const n = !v; try { localStorage.setItem("ws-showpinned", n ? "1" : "0"); } catch { /* ignore */ } return n; });
   const toggleTree = () => setShowTree((v) => { const n = !v; try { localStorage.setItem("ws-showtree", n ? "1" : "0"); } catch { /* ignore */ } return n; });
   // per-workspace status: working (spinner) / done-unseen (green tick) / idle (grey)
   const [busyMap, setBusyMap] = useState<Record<string, boolean>>({});
@@ -351,7 +358,39 @@ export default function Workspace() {
   }, [activeRoot?.id]);
   const [unseen, setUnseen] = useState<Set<string>>(() => new Set());
   const prevBusy = useRef<Record<string, boolean>>({});
-  const wsStatus = (wid: string): "working" | "done" | "idle" => (busyMap[wid] ? "working" : unseen.has(wid) ? "done" : "idle");
+  // When each project last did anything, and whether it ended on a question to you: the cached
+  // overview's two facts, polled slowly (they change at the pace of a turn, not of a frame).
+  const [rail, setRail] = useState<Record<string, { last: number; awaiting: boolean; elapsed?: number }>>({});
+  const railAt = useRef(0);
+  useEffect(() => pollWhileVisible(() => api.missionRail()
+    .then((r) => { setRail(r.projects || {}); railAt.current = Date.now() / 1000; }).catch(() => {}), 20000), []);
+  // "12m" — how long a working project has run (counted on from the last poll, so it moves with
+  // the 1.5 s busy poll that redraws the list), else how long since it last did anything.
+  const wsTime = (wid: string): string => {
+    const f = rail[wid.toLowerCase()];
+    if (!f) return "";
+    const now = Date.now() / 1000;
+    const s = busyMap[wid] && f.elapsed ? f.elapsed + (now - railAt.current) : busyMap[wid] ? 0 : (f.last ? now - f.last : 0);
+    if (!s || s < 0) return "";            // a clock behind the backend's: say nothing, not "now"
+    if (s < 60) return busyMap[wid] ? `${Math.floor(s)}s` : "now";
+    if (s < 3600) return `${Math.floor(s / 60)}m`;
+    if (s < 86400) return `${Math.floor(s / 3600)}h`;
+    if (s < 86400 * 30) return `${Math.floor(s / 86400)}d`;
+    return `${Math.floor(s / (86400 * 30))}mo`;
+  };
+  const SLEEP_S = 7 * 86400;
+  const wsStatus = (wid: string): WsState => {
+    if (busyMap[wid]) return "working";
+    const f = rail[wid.toLowerCase()];
+    // A question weeks old is not a wait: VOIDGAMING's last answer ended on "?" three weeks ago
+    // and the list called it "asks" among the live ones. Past the sleep line it sleeps.
+    const asleep = !!f?.last && Date.now() / 1000 - f.last > SLEEP_S;
+    // Amber while the question is fresh; grey once it has waited over an hour (2026-11-22).
+    if (f?.awaiting && !asleep) return f.last && Date.now() / 1000 - f.last > 3600 ? "asks_old" : "asks";
+    if (unseen.has(wid)) return "done";
+    if (asleep) return "sleeping";
+    return "idle";
+  };
   useEffect(() => {
     let alive = true;
     const tick = () => api.liveStatus().then((r) => {
@@ -426,7 +465,11 @@ export default function Workspace() {
         by[wsNorm(path)] = git;
       }
       setGitInfo(by);
-    }).catch(() => { /* git missing or backend older — the rail simply stays flat */ });
+    }).catch(() => {
+      // Git missing or the backend restarting. A restart used to leave the list FLAT — every
+      // worktree as a project of its own — until the next 30 s poll (2026-11-22). Try again soon.
+      window.setTimeout(() => gitMapRef.current(), 3000);
+    });
   };
   const gitMapRef = useRef(loadGitMap);
   gitMapRef.current = loadGitMap;
@@ -1013,11 +1056,13 @@ export default function Workspace() {
     const target = tab?.previewable ? tab.path : (root?.path || "");
     if (!target) { toast("Open a workspace first.", "warn"); return; }
     try {
-      const r = await api.wsOpenBrowser(target);
+      // With no HTML tab in front, the address the agent last gave in this chat wins while its
+      // server answers (agent_url.py). An open HTML tab is an explicit choice and keeps its say.
+      const r = await api.wsOpenBrowser(target, tab?.previewable ? "" : (root?.id || ""));
       if (root) setServedUrls((m) => ({ ...m, [root.id]: r.url }));
       // say WHICH page opened — the folder's entry is detected, so this is how you notice
       // if a project with several games picked a different one than you expected
-      const how = r.live ? "live dev server" : r.entry || "";
+      const how = r.from_agent ? "the address the agent gave" : r.live ? "live dev server" : r.entry || "";
       if (r.ok) {
         toast(`Opened ${how ? `${how} — ` : ""}${r.url}${r.browser !== "default" ? " in Chrome" : ""}`, "ok");
         // a build older than its own source is a snapshot of the past; say so rather than
@@ -1502,9 +1547,11 @@ ${text.trim()}`;
               title={root ? `${root.path}\nClick to hold a different project in this pane`
                           : "Pick a project for this pane"}
               className={cls("shrink-0 flex items-center gap-1 px-1.5 h-5 rounded border font-medium",
-                focused ? "border-brand/60 bg-brand/10 text-brand"
-                        : "border-line bg-panel2/60 text-text/80 hover:text-brand hover:border-brand/50")}>
-              <Folder size={11} className={cls("shrink-0", focused ? "text-brand" : "text-warn")} />
+                // The Studio's own colour always; the focused pane (several side by side) is the
+                // stronger one, so "which pane does the explorer follow" still reads at a glance.
+                focused ? "border-brand/60 bg-brand/15 text-brand"
+                        : "border-brand/30 bg-brand/[0.06] text-brand/90 hover:border-brand/60")}>
+              <Folder size={11} className="shrink-0 text-brand" />
               <span className="truncate max-w-[8rem]">{root?.name || "pick a project"}</span>
               <ChevronDown size={10} className="shrink-0 opacity-60" />
             </button>
@@ -1520,14 +1567,19 @@ ${text.trim()}`;
             {/* feed (not root.id) so the working indicator tracks the SAME session the feed
                 renders — in Kimi mode they are different universes. First to go when narrow:
                 the feed shows the same running row at its foot. */}
-            {rid && <span data-opt="1"><WorkingPulse projectId={feed} className="ml-0.5" /></span>}
+            {rid && <span data-opt="1" className="min-w-0 flex"><WorkingPulse projectId={feed} capsule={!cli} className="ml-0.5" /></span>}
+          </div>
+          <div className="flex items-center shrink-0 pl-1 gap-1.5">
+            {/* The localhost and branch chips live on the RIGHT, beside the context ring
+                (2026-11-22, the owner’s layout): the left group is the one that is squeezed
+                and clipped, and these two are buttons you reach for, not labels to read. */}
             {root && (
               <div data-opt="2" className="relative shrink-0 flex items-center">
                 <button className="pl-1.5 pr-1 h-5 rounded-l border border-r-0 border-line bg-panel2/60 text-[10px] font-mono text-muted hover:text-brand hover:border-brand/50 flex items-center gap-1"
-                  title={`Open this project's app in Chrome. A running dev server is preferred, otherwise the newest built page.${served ? `\nLast: ${served}` : ""}`}
+                  title={`Open this project's app in Chrome. The address the agent last gave wins while it answers; else a running dev server; else the newest built page.${served ? `\nLast: ${served}` : ""}`}
                   onClick={() => openInBrowser(root)}>
                   {devBusyFor[rid] ? <Loader2 size={11} className="animate-spin" /> : <Globe size={11} />}
-                  {served ? served.replace(/^https?:\/\//, "").replace(/\/$/, "") : "localhost"}
+                  <AgentUrlLabel projectId={rid} served={served} />
                 </button>
                 <button className="px-1 h-5 rounded-r border border-line bg-panel2/60 text-muted hover:text-brand hover:border-brand/50"
                   title="Other pages in this project"
@@ -1591,10 +1643,8 @@ ${text.trim()}`;
                 {git.dirty && <span className="h-1.5 w-1.5 rounded-full bg-warn shrink-0" />}
               </button>
             )}
-          </div>
-          <div className="flex items-center shrink-0 pl-1">
             {rid && !term && <span data-opt="1"><SpeedMeter projectId={feed} cli={cli} /></span>}
-            {rid && !term && <ContextMeter projectId={feed} folderId={rid} className="ml-1" onCompact={() => compactNow(root)} refreshSignal={ctxNonce} cli={cli} />}
+            {rid && !term && <ContextMeter projectId={feed} folderId={rid} className="ml-1" onCompact={() => compactNow(root)} refreshSignal={ctxNonce} cli={cli} ring={!cli} />}
             <PresetButton current={presetId} onPick={pick} className="ml-1" />
             {paneChrome(pane, isMax, toggleMax)}
           </div>
@@ -1608,7 +1658,7 @@ ${text.trim()}`;
               {roots.map((r) => (
                 <button key={r.path} onClick={() => retarget(pane.id, r)}
                   className="w-full text-left px-2 py-1.5 rounded hover:bg-panel2 flex items-center gap-2 text-xs">
-                  <Folder size={13} className="text-warn shrink-0" />
+                  <Folder size={13} className="text-muted/60 shrink-0" />
                   <span className="truncate flex-1">{r.name}</span>
                 </button>
               ))}
@@ -1888,12 +1938,15 @@ ${text.trim()}`;
                 return (
                   <button key={r.path} title={r.path}
                     onClick={() => { retarget(projMenu.pane, r); setProjMenu(null); }}
+                    style={WS_MARK[st] ? { boxShadow: `inset 3px 0 0 ${WS_MARK[st]}` } : undefined}
                     className={cls("w-full text-left px-2 py-1.5 rounded hover:bg-panel2 flex items-center gap-2",
+                      st === "sleeping" && cur?.id !== r.id && "opacity-50",
                       cur?.id === r.id && "bg-panel2 ring-1 ring-brand/40")}>
-                    <Folder size={12} className="text-warn shrink-0" />
+                    <Folder size={12} className="text-muted/60 shrink-0" />
                     <span className="truncate flex-1">{r.name}</span>
                     {st === "working"
                       ? <Loader2 size={11} className="animate-spin text-brand shrink-0" />
+                      : st === "asks" || st === "asks_old" ? <span className={cls("text-[10px] shrink-0", st === "asks" ? "text-warn" : "text-muted/60")}>asks</span>
                       : st === "done" ? <Check size={11} className="text-ok shrink-0" /> : null}
                   </button>
                 );
@@ -2133,7 +2186,7 @@ ${text.trim()}`;
                     rows={wsFiltered} activePath={activeRoot?.path} open={wsOpen} onToggle={togglePinOpen}
                     onSelect={(r) => { openInPane(r); setWsPanel(false); }}
                     onContext={(r, x, y) => { setWsPanel(false); openRootMenu(r, x, y); }}
-                    statusOf={wsStatus} fanoutOf={(id) => fanout[id] || 0}
+                    statusOf={wsStatus} timeOf={wsTime} fanoutOf={(id) => fanout[id] || 0}
                     quietOf={(id) => quiet[id] || 0}
                     agentOf={(id) => busyAgent[id] || ""} colourOf={workingColour}
                     // Dragging a project into a pane worked from the old picker, so it has to work
@@ -2204,7 +2257,7 @@ ${text.trim()}`;
               onContextMenu={(e) => { e.preventDefault(); if (activeRoot) openRootMenu(activeRoot, e.clientX, e.clientY); }}
               title={activeRoot ? `${activeRoot.path}
 click to switch workspace` : "choose a workspace"}>
-              <Folder size={13} className="text-warn shrink-0" />
+              <Folder size={13} className="text-muted/60 shrink-0" />
               <span className="truncate flex-1 min-w-0">{activeRoot?.name || "pick a project"}</span>
               {activeRoot?.branch && (
                 <span className="shrink-0 text-[10px] font-mono text-muted/60 truncate max-w-[6rem]">{activeRoot.branch}</span>
@@ -2216,11 +2269,18 @@ click to switch workspace` : "choose a workspace"}>
               picker to add it). Drag a row above/below another to reorder (ws-order). The tree
               itself is WorkspaceTree, shared with the Workspaces panel on the activity bar. */}
           {pinnedRows.length > 0 && (
+            <button onClick={togglePinned} title="Show / hide the pinned folders"
+              className="px-2 py-1 flex items-center gap-1 text-[10px] uppercase tracking-wide text-muted/70 hover:text-text shrink-0">
+              {showPinned ? <ChevronDown size={11} /> : <ChevronRight size={11} />} Pinned
+              <span className="normal-case tracking-normal text-muted/50">· {pinnedRows.length}</span>
+            </button>
+          )}
+          {pinnedRows.length > 0 && showPinned && (
             <div className="px-1 mb-1 shrink-0">
               <WorkspaceTree
                 rows={pinnedRows} activePath={activeRoot?.path} open={pinOpen} onToggle={togglePinOpen}
                 onSelect={openInPane} onContext={(r, x, y) => openRootMenu(r, x, y)}
-                statusOf={wsStatus} fanoutOf={(id) => fanout[id] || 0}
+                statusOf={wsStatus} timeOf={wsTime} fanoutOf={(id) => fanout[id] || 0}
                 quietOf={(id) => quiet[id] || 0}
                 agentOf={(id) => busyAgent[id] || ""} colourOf={workingColour}
                 drag={{
@@ -2271,8 +2331,10 @@ click to switch workspace` : "choose a workspace"}>
                 {activeRoot ? `drop to import into ${activeRoot.name}` : "drop a folder to open it as a workspace"}
               </div>
             )}
+            <GitMarksContext.Provider value={gitMarks}>
             {rootEntries.map((e) => <TreeNode key={e.path} entry={e} depth={0} onOpen={openFile} activePath={activePath}
               onContext={(entry, x, y) => setMenu({ entry, x, y })} onDropImport={importDrop} nonce={reloadKey} />)}
+            </GitMarksContext.Provider>
             {rootEntries.length === 0 && <div className="text-xs text-muted px-2 py-3">empty</div>}
           </div>
           )}
@@ -2448,6 +2510,7 @@ function TreeNode({ entry, depth, onOpen, activePath, onContext, onDropImport, n
   const [children, setChildren] = useState<TreeEntry[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  const look = markLook(markOf(entry.path, entry.is_dir, useMarks()));
   async function loadChildren() {
     setLoading(true);
     try { setChildren((await api.wsTree(entry.path)).entries); } catch { setChildren([]); } finally { setLoading(false); }
@@ -2473,8 +2536,11 @@ function TreeNode({ entry, depth, onOpen, activePath, onContext, onDropImport, n
         onDragLeave={entry.is_dir ? () => setDragOver(false) : undefined}
         onDrop={entry.is_dir ? (e) => { e.preventDefault(); e.stopPropagation(); setDragOver(false); onDropImport(entry.path, e.dataTransfer); } : undefined}>
         {entry.is_dir ? (open ? <ChevronDown size={13} className="shrink-0 text-muted" /> : <ChevronRight size={13} className="shrink-0 text-muted" />) : <span className="w-[13px] shrink-0" />}
-        {entry.is_dir ? (open ? <FolderOpen size={14} className="shrink-0 text-warn" /> : <Folder size={14} className="shrink-0 text-warn" />) : <FileIcon size={14} className="shrink-0 text-muted" />}
-        <span className="truncate text-[13px]">{entry.name}</span>
+        {entry.is_dir ? (open ? <FolderOpen size={14} className="shrink-0 text-muted/70" /> : <Folder size={14} className="shrink-0 text-muted/70" />) : <FileIcon size={14} className="shrink-0 text-muted" />}
+        <span className={cls("truncate text-[13px]", look && look.letter !== "●" && look.cls)}>{entry.name}</span>
+        {look && (
+          <span className={cls("ml-auto pr-1.5 shrink-0 text-[11px] font-mono", look.cls)} title={look.title}>{look.letter}</span>
+        )}
       </div>
       {open && entry.is_dir && (
         <div>

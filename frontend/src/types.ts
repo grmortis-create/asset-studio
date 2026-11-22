@@ -190,6 +190,30 @@ export interface KeyInfo {
   present: boolean;
 }
 
+/** A local dev server found on the PC (GET /api/system/dev-servers). */
+export interface DevServer {
+  pid: number;
+  server_pid: number;
+  name: string;
+  kind: string;            // Vite, Vite preview, Next, Wrangler, Workerd, Node server, Static files, Python app, Studio
+  project: string;
+  folder: string;
+  folder_short: string;
+  script: string;
+  detail: string;
+  ports: number[];
+  port: number;
+  url: string;
+  public: boolean;
+  started: number;
+  age_s: number;
+  mem_mb: number;
+  procs: number;
+  command: string;
+  studio: boolean;
+  started_by_studio: boolean;
+}
+
 export interface ServiceStatus {
   id: string;
   name: string;
@@ -309,6 +333,67 @@ export interface GitStatus {
   clean?: boolean;
   last_commit?: { hash: string; subject: string; when: string; author: string } | null;
   identity?: { name: string; email: string; ok: boolean };
+}
+
+export interface GitBranch {
+  name: string;
+  upstream: string;
+  ahead: number;
+  behind: number;
+  gone: boolean;
+  when: string;
+  ts: number;
+  subject: string;
+  sha: string;
+  author: string;
+  current: boolean;
+  /** checked out in ANOTHER worktree (its path), so it cannot be switched to here */
+  worktree: string;
+}
+
+export interface GitBranches {
+  ok: boolean;
+  error?: string;
+  local: GitBranch[];
+  remote: { name: string; when: string; ts: number; subject: string; sha: string; author: string }[];
+  fetched_at?: number;
+}
+
+export interface GitCommit {
+  hash: string;
+  subject: string;
+  when: string;
+  author: string;
+  ts: number;
+  refs: string[];
+  unpushed?: boolean;
+}
+
+export interface GitHistory {
+  ok: boolean;
+  error?: string;
+  upstream: string;
+  commits: GitCommit[];
+  incoming: GitCommit[];
+}
+
+/** One repository in GET /api/git/overview. */
+export interface GitRepoRow {
+  path: string;
+  name: string;
+  branch: string;
+  upstream: string;
+  ahead: number;
+  behind: number;
+  changed: number;
+  conflicts: number;
+  detached: boolean;
+  remote: string;
+  host: string;
+  fetched_at: number;
+  fetch_error?: string;
+  last?: { when: string; subject: string; ts: number };
+  workspaces: { name: string; path: string }[];
 }
 
 export interface Worktree {
@@ -858,6 +943,8 @@ export interface LibraryAsset {
   /** A table entry that names a .glb has nothing to build — it has something to show. The
    *  index resolves the variable the entry references to the file on disk. */
   model?: string;
+  /** The game's own picture of this model (model-thumbs/<name>.webp), absolute. */
+  thumb?: string;
   name: string;
   /** Project-relative, forward slashes. */
   file: string;

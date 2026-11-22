@@ -9,6 +9,19 @@ Four files, copied unchanged from the three.js `examples/jsm` folder (release r1
 | `SkeletonUtils.js` | `three/examples/jsm/utils/SkeletonUtils.js` |
 | `GLTFExporter.js` | `three/examples/jsm/exporters/GLTFExporter.js` |
 
+For models with KTX2 textures (KHR_texture_basisu), from release r183.2, also unchanged:
+
+| File | Upstream path |
+| --- | --- |
+| `KTX2Loader.js` | `three/examples/jsm/loaders/KTX2Loader.js` |
+| `WorkerPool.js` | `three/examples/jsm/utils/WorkerPool.js` |
+| `ktx-parse.module.js` | `three/examples/jsm/libs/ktx-parse.module.js` |
+| `zstddec.module.js` | `three/examples/jsm/libs/zstddec.module.js` |
+| `ColorSpaces.js` | `three/examples/jsm/math/ColorSpaces.js` |
+| `basis_transcoder.js`, `basis_transcoder.wasm` | `three/examples/jsm/libs/basis/` (Apache-2.0, Binomial) |
+
+The transcoder is served by `GET /api/engine/basis/{name}`, not by the loader endpoint.
+
 three.js is MIT licensed, copyright the three.js authors
 (<https://github.com/mrdoob/three.js/blob/dev/LICENSE>).
 

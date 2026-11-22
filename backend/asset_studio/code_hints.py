@@ -362,7 +362,7 @@ def _plan(name: str) -> list[tuple]:
                 ident = c[a:b]
                 if ident == exact:
                     return False                       # that is the exact tier's, not this one's
-                if re.search(r"class\s+$", c[max(0, a - 12):a]):
+                if re.search(r"\bclass\s+$", c[max(0, a - 12):a]):
                     return True                        # `class Runner` for a `runner`: always
                 if not shape.match(ident.replace("_", "").lower()):
                     return False

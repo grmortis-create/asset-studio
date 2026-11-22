@@ -420,8 +420,11 @@ else:
         # this fixture reads ~360fps. The honest number is what a frame COSTS.
         check("a frame's cost is measured", 0 < p.get("frame_ms_median", 0) < 60,
               p.get("frame_ms_median"))
-        check("the answer says fps is a ceiling, not a measurement",
-              p.get("vsync") is False and "ceiling" in str(p.get("note", "")), p.get("note"))
+        # The browser is paced to 60 fps now (no --disable-gpu-vsync), so the cost is the WORK
+        # inside a frame, and the answer says to judge that, not fps.
+        check("the answer says the browser is paced and gives the work per frame",
+              p.get("vsync") is True and "paced to 60fps" in str(p.get("note", ""))
+              and 0 < p.get("frame_cost_ms", 0) < 60, p.get("note"))
         check("the 60fps budget is reported", 0 < p.get("budget_60_pct", 0) < 400,
               p.get("budget_60_pct"))
         # This is the number a contact sheet can never give: the fixture draws 12 times a frame.

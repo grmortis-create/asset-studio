@@ -30,6 +30,15 @@ class _QuietHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *_a):   # silence per-request stderr spam
         pass
 
+    def end_headers(self):
+        # READABLE FROM THE STUDIO'S OWN PAGE. The Edit tab replays an agent's bench at :8777,
+        # and that code imports the project's own modules from here (`import(location.origin +
+        # '/cuteOutfit.js')`). A module import across ports needs this header, and without it the
+        # browser refused the file: "Failed to fetch dynamically imported module". The server
+        # listens on 127.0.0.1 only, so nothing outside this machine can ask it anything.
+        self.send_header("Access-Control-Allow-Origin", "*")
+        super().end_headers()
+
     def log_request(self, code="-", size="-"):
         # EVERY REQUEST IS USE. `last` moved only when serve_dir() was called, so a page that stayed
         # open and kept fetching - the forge bench an agent works on for an hour - lost its server

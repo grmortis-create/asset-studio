@@ -807,6 +807,11 @@ export interface Ops {
   hand(opts: HandOpts, res?: number, paint?: { skin?: string; nail?: string }): any;
   /** Put a hand ON a handle from `a` to `b` (at `t` along it), knuckles toward `face`: moves and turns the object; `wrist` in the answer is where its forearm must end. */
   grip(object: any, o: { a: V3; b: V3; t?: number; face: V3; aim?: V3; hand?: Hand }): GripPlacementResult;
+  // ---- garments (garment.ts) ----
+  /** A skirt that hangs like cloth: the flare keeps going to the band (`bell` 1.7, not a dome), an ELLIPSE wider than deep (`depth` 0.86), waist gathers opening into folds, stacked ruffle `tiers` with scalloped lace. Geometries; you give the materials. */
+  skirt(opts: SkirtOptions): { body: any; tiers: any[]; lace: any[]; band: any | null; bows: any | null; backBow: any | null; shape: ReturnType<typeof skirtShape> };
+  /** The silhouette numbers of a skirt: band width and depth, the slope near the waist and near the band, and `dome` when it stops widening too early. */
+  skirtShape: typeof skirtShape;
   // ---- sculpt, then a game budget (sculpt.ts, decimate.ts, sweep.ts): Blender's sculpt → decimate → bake, in code ----
   /** Split every edge longer than `maxEdge` metres, so strokes have vertices to move; the surface does not move. uv is not carried: densify and sculpt BEFORE unwrap. */
   densify(geo: any, maxEdge: number): any;
@@ -1016,10 +1021,10 @@ export function makeOps(T: any): Ops {
     },
     boolean(a, b, op = "union") {
       const A = read(a?.isObject3D ? merge(a) : a), B = read(b?.isObject3D ? merge(b) : b);
-      const r = csgArrays(A, B, op);
+      const r = booleanArrays(A, B, op);
       const s = smoothCornerNormals(r.pos, r.idx, 40);
       const g = write(T, s.pos, null, s.normal);
-      g.userData = { triangles: r.idx.length / 3, op };
+      g.userData = { triangles: r.idx.length / 3, op, solver: r.solver, ...(r.note ? { note: r.note } : {}) };
       return g;
     },
     isosurface(field, min, max, res = 32, iso = 0) {
@@ -1154,6 +1159,14 @@ export function makeOps(T: any): Ops {
       Object.defineProperty(g.userData, "hand", { value: h, enumerable: false, configurable: true });
       return g;
     },
+    skirt(opts) {
+      const a = skirtArrays(opts);
+      const geo = (p: { pos: Float32Array; idx: Uint32Array }) => write(T, p.pos, p.idx);
+      const opt = (p: { pos: Float32Array; idx: Uint32Array } | null) => (p ? geo(p) : null);
+      return { body: geo(a.body), tiers: a.tiers.map(geo), lace: a.lace.map(geo),
+               band: opt(a.band), bows: opt(a.bows), backBow: opt(a.backBow), shape: skirtShape(opts) };
+    },
+    skirtShape,
     grip(object, o) {
       const hand: Hand | undefined = o.hand || object?.geometry?.userData?.hand || object?.userData?.hand;
       if (!hand) throw new Error("grip: no hand — pass { hand } or a mesh whose geometry came from ops.hand");
@@ -1472,6 +1485,21 @@ function toPolys(pos: Float32Array, idx: Uint32Array): CPoly[] {
 
 export type BooleanOp = "union" | "subtract" | "intersect";
 
+/**
+ * THE BOOLEAN THE OPS USE: manifold (Blender's own solver library, see geomwasm.ts) when it is loaded
+ * and both parts are closed solids; the BSP below otherwise. `solver` says which one ran, `note` why
+ * the fallback did. The BSP left open cracks and lost parts of a union in the comparison with Blender.
+ */
+export function booleanArrays(A: { pos: Float32Array; idx: Uint32Array }, B: { pos: Float32Array; idx: Uint32Array }, op: BooleanOp)
+  : { pos: Float32Array; idx: Uint32Array; solver: "manifold" | "bsp"; note?: string } {
+  const m = manifoldBoolean(A, B, op);
+  if (m && "pos" in m) return { pos: m.pos, idx: m.idx, solver: "manifold" };
+  const r = csgArrays(A, B, op);
+  const note = m ? (m as { error: string }).error + " - the BSP fallback ran; it can leave open cracks"
+    : "manifold is not loaded yet (await manifoldReady()) - the BSP fallback ran; it can leave open cracks";
+  return { pos: r.pos, idx: r.idx, solver: "bsp", note };
+}
+
 export function csgArrays(A: { pos: Float32Array; idx: Uint32Array }, B: { pos: Float32Array; idx: Uint32Array }, op: BooleanOp)
   : { pos: Float32Array; idx: Uint32Array } {
   let lo = Infinity, hi = -Infinity;
@@ -1662,6 +1690,7 @@ export * from "./hands";
 // rolled rims and two-bone reach (sculpt.ts, decimate.ts, sweep.ts).
 export * from "./sculpt";
 export * from "./decimate";
+export { manifoldReady, manifoldLoaded, manifoldError } from "./geomwasm";
 export * from "./sweep";
 
 // ------------------------------------------------------------------ a scene, by name
@@ -2026,8 +2055,10 @@ import { movePiece, parsePieceKey } from "./pieces";
 import { MATERIALS, applyMaps, bakeAtlas, bakeFunction, bakeMaterial, type SmartMaterial, type Texel } from "./material";
 import { atlasArrays } from "./atlas";
 import { gripPlacement, handField, type GripPlacementResult, type Hand, type HandOpts } from "./hands";
+import { skirtArrays, skirtShape, type SkirtOptions } from "./garment";
 import { densifyArrays, sculptArrays, type Stroke } from "./sculpt";
 import { decimateArrays, type DecimateOptions } from "./decimate";
+import { manifoldBoolean } from "./geomwasm";
 import { boundaryLoops, reach, rimArrays, sweepArrays, type SweepOptions } from "./sweep";
 import { smoothNormalsWelded } from "./atlas";
 
@@ -3384,7 +3415,7 @@ export function makeOpsPc(pc: any, device: any): Ops {
     },
     boolean(a, b, op = "union") {
       const A = read(a?.getPositions ? a : merge(a)), B = read(b?.getPositions ? b : merge(b));
-      const r = csgArrays(A, B, op);
+      const r = booleanArrays(A, B, op);
       const s = smoothCornerNormals(r.pos, r.idx, 40);
       return writeMesh(s.pos, null, s.normal);
     },
@@ -3455,6 +3486,14 @@ export function makeOpsPc(pc: any, device: any): Ops {
       Object.defineProperty(mesh, "__hand", { value: h, enumerable: false, configurable: true });
       return mesh;
     },
+    skirt(opts) {
+      const a = skirtArrays(opts);
+      const m = (p: { pos: Float32Array; idx: Uint32Array }) => writeMesh(p.pos, p.idx, smoothNormalsWelded(p.pos, p.idx, 80));
+      const opt = (p: { pos: Float32Array; idx: Uint32Array } | null) => (p ? m(p) : null);
+      return { body: m(a.body), tiers: a.tiers.map(m), lace: a.lace.map(m),
+               band: opt(a.band), bows: opt(a.bows), backBow: opt(a.backBow), shape: skirtShape(opts) };
+    },
+    skirtShape,
     grip(entity, o) {
       const mi = entity?.render?.meshInstances?.[0] || entity?.model?.meshInstances?.[0];
       const hand: Hand | undefined = o.hand || entity?.__hand || mi?.mesh?.__hand;

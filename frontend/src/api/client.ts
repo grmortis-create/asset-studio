@@ -120,6 +120,9 @@ export const api = {
   // system
   systemStats: () => req<SystemStats>("/api/system/stats"),
   systemInfo: () => req<any>("/api/system/info"),
+  devServers: () => req<{ servers: import("../types").DevServer[]; at: number }>("/api/system/dev-servers"),
+  stopDevServer: (pid: number) => req<{ ok: boolean; error?: string; ended?: number; freed_mb?: number; project?: string; port?: number }>(
+    `/api/system/dev-servers/${pid}/stop`, { method: "POST" }),
   health: () => req<any>("/api/health"),
   sysVersion: () => req<{ version: string; build: string;
     /** the Python on disk has changed since this process imported it */
@@ -193,14 +196,19 @@ export const api = {
       .then((r) => { announceSettings(patch); return r; }),
   graphifyStatus: () =>
     req<{ available: boolean; installing: boolean; error: string; venv: string }>("/api/graphify/status"),
+  rtkStatus: () =>
+    req<{ installed: boolean; installing: boolean; error: string; version: string;
+          saved: { commands?: number; tokens_saved?: number; pct?: number } }>("/api/rtk/status"),
   webStatus: () =>
     req<{ available: boolean; installing: boolean; error: string; venv: string }>("/api/web/status"),
   graphifyPrebuild: (path: string) =>
     req<{ scheduled: boolean }>("/api/graphify/prebuild", { method: "POST", body: JSON.stringify({ path }) }),
-  wsOpenBrowser: (path: string) =>
+  wsOpenBrowser: (path: string, projectId = "") =>
     req<{ ok: boolean; url: string; browser: string; error?: string; entry?: string;
-          live?: boolean; stale?: boolean; dev_script?: string }>("/api/workspace/open-browser",
-      { method: "POST", body: JSON.stringify({ path }) }),
+          live?: boolean; stale?: boolean; dev_script?: string; from_agent?: boolean }>("/api/workspace/open-browser",
+      { method: "POST", body: JSON.stringify({ path, project_id: projectId }) }),
+  wsAgentUrl: (projectId: string) =>
+    req<{ url: string; port?: number; at?: string }>(`/api/workspace/agent-url?project_id=${encodeURIComponent(projectId)}`),
   wsPreviewUrl: (path: string) =>
     req<{ url: string }>(`/api/workspace/preview-url?path=${encodeURIComponent(path)}`),
   // every page in a project that could BE the app, best first — the localhost menu
@@ -258,12 +266,15 @@ export const api = {
   engineProject: (path: string) =>
     req<EngineProject & { ok: boolean; dev_url: string; dev_script: string; tab?: unknown }>(
       `/api/engine/project?path=${encodeURIComponent(path)}`),
-  engineHistory: (project = "", limit = 80, kind = "", extra: { type?: string; subject?: string; q?: string } = {}) =>
+  engineHistory: (project = "", limit = 80, kind = "",
+                  extra: { type?: string; subject?: string; q?: string; hide?: string[]; noTests?: boolean } = {}) =>
     req<{ ok: boolean; total: number; items: EngineGen[];
           by_project: Record<string, number>; by_day: Record<string, number>;
           by_kind: Record<string, number>; by_type?: Record<string, number>; by_subject?: Record<string, number> }>(
       `/api/engine/history?project=${encodeURIComponent(project)}&limit=${limit}&kind=${kind}`
-      + `&type=${encodeURIComponent(extra.type || "")}&subject=${encodeURIComponent(extra.subject || "")}&q=${encodeURIComponent(extra.q || "")}`),
+      + `&type=${encodeURIComponent(extra.type || "")}&subject=${encodeURIComponent(extra.subject || "")}&q=${encodeURIComponent(extra.q || "")}`
+      + (extra.hide?.length ? `&hide=${encodeURIComponent(extra.hide.join("|"))}` : "")
+      + (extra.noTests ? "&tests=false" : "")),
   /** A person's word on what a generation depicts. It sticks; no later guess overwrites it. */
   engineTag: (id: string, subject: string, tags: string[]) =>
     req<{ ok: boolean; error?: string } & Partial<EngineGen>>("/api/engine/tag", { method: "POST", body: JSON.stringify({ id, subject, tags }) }),
@@ -277,13 +288,17 @@ export const api = {
                  extra: { type?: string; subject?: string; q?: string; fresh?: boolean; root?: string } = {}) =>
     req<{ ok: boolean; error?: string; total: number; items: import("../types").LibraryAsset[];
           by_type: Record<string, number>; by_subject: Record<string, number>; files_seen: number;
-          truncated: boolean; games?: string[] }>(
+          truncated: boolean; games?: string[];
+          /** The game's own asset pages: models.html, gallery.html. */
+          pages?: { file: string; title: string; full_title: string; rank: number }[] }>(
       `/api/engine/assets?project=${encodeURIComponent(project)}&type=${encodeURIComponent(extra.type || "")}`
       + `&subject=${encodeURIComponent(extra.subject || "")}&q=${encodeURIComponent(extra.q || "")}`
       + `&root=${encodeURIComponent(extra.root || "")}${extra.fresh ? "&fresh=1" : ""}`),
   engineGeneration: (id: string) =>
     req<{ ok: boolean; error?: string; id: string; code: string; engine: string; project: string;
-          label: string; ts: number; sheet: string; views: string[]; stats: EngineStats }>(
+          label: string; ts: number; sheet: string; views: string[]; stats: EngineStats;
+          /** The GLB files that were on the bench for this run; the code holds only a note. */
+          models?: { name: string; path: string; v?: number }[] }>(
       `/api/engine/generation?id=${encodeURIComponent(id)}`),
   // Plain URLs, not fetches: an <img src> and a dynamic import() want a string.
   /** Render a picture of each asset by calling the project's own builders. Batched and cached. */
@@ -471,6 +486,25 @@ export const api = {
   gitCreateRepo: (body: { path: string; name: string; private: boolean; push: boolean }) =>
     req<{ ok: boolean; error?: string; remote?: string; pushed?: boolean }>(
       "/api/git/github/create", { method: "POST", body: JSON.stringify(body) }),
+  gitFetch: (path: string) =>
+    req<{ ok: boolean; error?: string; message?: string; no_remote?: boolean; ahead?: number; behind?: number; fetched_at?: number }>(
+      "/api/git/fetch", { method: "POST", body: JSON.stringify({ path }) }),
+  gitBranches: (path: string) =>
+    req<import("../types").GitBranches>(`/api/git/branches?path=${encodeURIComponent(path)}`),
+  gitHistory: (path: string, n = 30) =>
+    req<import("../types").GitHistory>(`/api/git/history?path=${encodeURIComponent(path)}&n=${n}`),
+  gitSwitch: (path: string, branch: string) =>
+    req<{ ok: boolean; error?: string; message?: string; branch?: string }>(
+      "/api/git/switch", { method: "POST", body: JSON.stringify({ path, branch }) }),
+  gitNewBranch: (path: string, branch: string) =>
+    req<{ ok: boolean; error?: string; message?: string; branch?: string }>(
+      "/api/git/branch", { method: "POST", body: JSON.stringify({ path, branch }) }),
+  gitOverview: (fetch = false) =>
+    req<{ ok: boolean; repos: import("../types").GitRepoRow[]; fetched: number; fetch_errors: number }>(
+      `/api/git/overview${fetch ? "?fetch=true" : ""}`),
+  gitPullAll: (paths: string[]) =>
+    req<{ ok: boolean; pulled: number; refused: number; results: { path: string; ok: boolean; error?: string; message?: string }[] }>(
+      "/api/git/pull-all", { method: "POST", body: JSON.stringify({ paths }) }),
 
   // ---- worktrees: several branches of one repo, open side by side, one agent each ----------
   // A worktree is a folder, and a folder is a workspace — so each one gets its own session,
@@ -549,6 +583,14 @@ export const api = {
   wsCopy: (path: string, destDir: string) =>
     req<{ ok: boolean; path: string; name: string }>("/api/workspace/copy", { method: "POST", body: JSON.stringify({ path, dest_dir: destDir }) }),
   // where a chat link actually points (for "copy full path") — same resolver as the thumbnail
+  /** Is this exact file there? No search by name: a miss is a 404 at once. */
+  /** The first of these places that exists (absolute, or from the user's own folder). One call
+   *  for every place a name written in a chat answer can be. */
+  wsFirst: (paths: string[], under: string[] = [], name = "") =>
+    req<{ path: string; index: number }>("/api/workspace/first",
+      { method: "POST", body: JSON.stringify({ paths, under, name }) }),
+  wsExists: (path: string) =>
+    req<{ path: string }>(`/api/workspace/resolve?strict=1&path=${encodeURIComponent(path)}`),
   wsResolve: (path: string, root = "") =>
     req<{ path: string }>(`/api/workspace/resolve?path=${encodeURIComponent(path)}${root ? `&root=${encodeURIComponent(root)}` : ""}`),
   wsReveal: (path: string, root = "") =>
@@ -577,6 +619,7 @@ export const api = {
 
   // mission control (Claude Code projects)
   mission: (force = false) => req<MissionOverview>(`/api/mission/overview${force ? "?force=true" : ""}`),
+  missionRail: () => req<{ projects: Record<string, { last: number; awaiting: boolean; elapsed?: number }> }>("/api/mission/rail"),
   missionOpen: (path: string, target: "vscode" | "folder" = "vscode") =>
     req<any>("/api/mission/open", { method: "POST", body: JSON.stringify({ path, target }) }),
   missionFeed: (projectId: string, limit = 50, session = "", kinds = "") =>

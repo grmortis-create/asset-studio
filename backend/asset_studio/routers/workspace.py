@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import mimetypes
+import os
 from pathlib import Path
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
@@ -9,6 +10,9 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from .. import workspace
+
+# Python 3.10 on Windows does not know .webp; a game's thumbnails are often webp.
+mimetypes.add_type("image/webp", ".webp")
 
 router = APIRouter(prefix="/api/workspace", tags=["workspace"])
 
@@ -162,10 +166,93 @@ def copy(body: DestBody):
 
 
 @router.get("/resolve")
-def resolve_path(path: str = Query(...), root: str = Query("")):
+def resolve_path(path: str = Query(...), root: str = Query(""), strict: bool = False):
     """Where a chat link actually points, without opening anything — for "copy full path".
-    Same resolver as the thumbnail and reveal, so all three agree on which file is meant."""
+    Same resolver as the thumbnail and reveal, so all three agree on which file is meant.
+
+    `strict`: only "is this exact file there", no search by name. The chat asks it for every file
+    name in a message under every folder the message names; the search behind a miss took up to
+    3.6 s each, and a long chat filled every worker thread with them."""
+    if strict:
+        got = _exact(path)
+        if got:
+            return {"path": got}
+        raise HTTPException(status_code=404, detail="not there")
     return {"path": str(_guard(workspace._locate_for_view, path, root))}
+
+
+def _exact(path: str) -> str:
+    """The exact file or folder, or "". Absolute, or from the user's own folder
+    (`Downloads/KAPOW-3d/vlad-boots.png`). Never a search: a stat or two."""
+    try:
+        p = Path(os.path.expandvars(os.path.expanduser(str(path or "").strip())))
+        if p.is_absolute():
+            # A folder too: "1-shots" under the folder a message names is a link to that folder.
+            return str(p.resolve()) if p.exists() else ""
+        mine = workspace._from_user_home(p)
+        return str(mine) if mine is not None else ""
+    except Exception:
+        return ""
+
+
+class FirstBody(BaseModel):
+    paths: list[str] = []
+    # Folders to look in by NAME when no exact place exists: a file the agent moved later
+    # (KAPOW-3d/vlad-boots.png -> KAPOW-3d/v1-old/vlad-boots.png). Bounded, see `_under`.
+    under: list[str] = []
+    name: str = ""
+
+
+def _under(dirs: list, name: str) -> str:
+    """`name` inside these folders, at most 3 levels down and 4000 entries in all, newest first
+    when several match. "" when it is not there."""
+    want = Path(str(name or "").replace("\\", "/")).name.lower()
+    if not want:
+        return ""
+    seen = 0
+    hits: list = []
+    for d in dirs[:8]:
+        got = _exact(d)
+        if not got or not Path(got).is_dir():
+            continue
+        base = Path(got)
+        depth0 = len(base.parts)
+        for dp, ds, fs in os.walk(base):
+            ds[:] = [x for x in ds if x not in ("node_modules", ".git", ".venv", "__pycache__")]
+            if len(Path(dp).parts) - depth0 >= 3:
+                ds[:] = []
+            seen += len(fs) + len(ds)
+            for f in fs + ds:
+                if f.lower() == want:
+                    hits.append(Path(dp) / f)
+            if seen > 4000:
+                break
+        if hits or seen > 4000:
+            break
+    if not hits:
+        return ""
+    try:
+        return str(max(hits, key=lambda p: p.stat().st_mtime).resolve())
+    except OSError:
+        return str(hits[0])
+
+
+@router.post("/first")
+def first_existing(body: FirstBody):
+    """The first of these places that exists, for a name written in a chat answer.
+
+    The chat knows several places a bare `vlad-boots.png` can be: the folders the message names,
+    the files and folders the chat's own tool calls touched. One call with all of them, instead of
+    one call per place: a long chat asked hundreds of times and filled the backend's threads."""
+    for p in (body.paths or [])[:48]:
+        got = _exact(p)
+        if got:
+            return {"path": got, "index": (body.paths or []).index(p)}
+    if body.under and body.name:
+        got = _under(body.under, body.name)
+        if got:
+            return {"path": got, "index": -1}
+    raise HTTPException(status_code=404, detail="none of them is there")
 
 
 @router.post("/reveal")
@@ -173,10 +260,34 @@ def reveal(body: PathBody):
     return _guard(workspace.reveal, body.path, body.root)
 
 
+class OpenBrowserBody(BaseModel):
+    path: str
+    # The pane's project. When given, the address the agent last wrote in that chat wins, if
+    # its server still answers (agent_url.py says why).
+    project_id: str = ""
+
+
 @router.post("/open-browser")
-def open_browser(body: PathBody):
+def open_browser(body: OpenBrowserBody):
     """Serve the file/folder over http and open it in Chrome (or the default browser)."""
+    if body.project_id:
+        from .. import agent_url
+        hit = agent_url.last_url(body.project_id)
+        if hit.get("url"):
+            try:
+                r = workspace.open_browser_url(hit["url"])
+            except Exception:                       # noqa: BLE001 — fall back to the old way
+                r = {"ok": False}
+            if r.get("ok"):
+                return {**r, "live": True, "from_agent": True, "entry": "the address the agent gave"}
     return _guard(workspace.open_in_browser, body.path)
+
+
+@router.get("/agent-url")
+def agent_url_get(project_id: str = Query(...)):
+    """The localhost address the agent last wrote in this project's chat, if it still answers."""
+    from .. import agent_url
+    return agent_url.last_url(project_id) or {"url": ""}
 
 
 class UrlBody(BaseModel):

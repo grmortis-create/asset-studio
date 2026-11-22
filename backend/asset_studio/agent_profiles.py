@@ -72,6 +72,7 @@ FALLBACK: dict[str, dict] = {
     "claude-opus-4-8": {"name": "Opus 4.8", "efforts": _ALL},
     "claude-sonnet-5-5": {"name": "Sonnet 5.5", "efforts": _ALL},
     "claude-sonnet-5": {"name": "Sonnet 5", "efforts": _ALL},
+    "claude-fable-5-2": {"name": "Fable 5.2", "efforts": _ALL},
     "claude-fable-5-1": {"name": "Fable 5.1", "efforts": _ALL},
     "claude-fable-5": {"name": "Fable 5", "efforts": _ALL},
     "claude-haiku-4-5": {"name": "Haiku 4.5", "efforts": []},

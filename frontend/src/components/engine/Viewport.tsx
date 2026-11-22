@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, Focus, Loader2, RotateCcw, Sparkles } from "lucide-react";
 import { cls } from "../ui";
 import { EngineChip } from "./EngineChip";
-import { buildStudio, drawFlat, loadEngine, runGeneration, type EngineKind, type LiveStats, type Studio } from "./studio";
+import { buildStudio, drawFlat, glbLoaderFor, loadEngine, runGeneration, type EngineKind, type LiveStats, type Studio } from "./studio";
 import { Orbit } from "./orbit";
 
 // The viewport: one recorded generation, re-run in the project's own engine and orbited by hand.
@@ -165,7 +165,9 @@ export function AssetViewport({ replay, moduleUrls, devUrl, justMade, notice, on
         studioRef.current = studio;
         orbitRef.current = new Orbit(studio.canvas, () => { dirty.current = true; }, () => reframe("3q"));
         setPhase("run");
-        const res = await runGeneration(studio, replay.code, devUrl);
+        const extra = studio.kind === "three"
+          ? { loadGLB: glbLoaderFor(replay.project, eng.url, studio.ctx().THREE, studio.ctx().renderer) } : {};
+        const res = await runGeneration(studio, replay.code, devUrl, extra);
         if (!alive()) return;
         ranMs.current = res.ms;
         if (studio.flat) {

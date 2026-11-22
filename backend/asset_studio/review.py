@@ -488,8 +488,14 @@ def _ensure_browser() -> str:
             exe, "--headless=new", f"--remote-debugging-port={port}",
             f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check",
             "--disable-extensions", "--disable-background-networking", "--mute-audio",
-            "--hide-scrollbars", "--disable-gpu-vsync",
+            "--hide-scrollbars",
         ]
+        # 60 FRAMES A SECOND, NOT AS MANY AS THE GPU CAN. `--disable-gpu-vsync` was here, and a
+        # page in this browser drew 357 fps (measured, Chrome 157): every game tab an agent had
+        # open burned GPU and CPU on frames nobody saw. Without it the compositor paces to the
+        # 60 Hz of a display, which is what a player sees and all a screencast or a clip needs.
+        # Review clips are unaffected: they run on the harness's own stepped clock. `live.perf`
+        # now measures the work inside a frame, so its budget figure does not depend on this.
         # Chrome already picks the real GPU here when one is usable — measured as ANGLE/NVIDIA,
         # with a 0.4ms draw and a 9ms frame read-back. `--enable-unsafe-swiftshader` below is a
         # PERMISSION to fall back to software, not an instruction to use it, and it is what keeps

@@ -216,7 +216,7 @@ check("a finished turn gets its bar: tools, files, lines, time", tb and tb[0]["t
       and tb[0]["added"] == 3 and tb[0]["removed"] == 1 and tb[0]["wall_s"] == 4.2 and tb[0]["tokens"] == 120, tb)
 bad = [e for e in ev if e["kind"] == "result" and "401" in e.get("text", "")]
 check("a refused key says to sign in again", bad and "Sign in again" in bad[-1]["text"], bad)
-check("rows carry the UTC clock the Claude feed prints", ev[0]["ts"] == time.strftime("%H:%M:%S", time.gmtime(1000.0)))
+check("rows carry the PC's clock, as the Claude feed prints it", ev[0]["ts"] == time.strftime("%H:%M:%S", time.localtime(1000.0)))
 det = cx.subagent_detail("codex--unit-feed", "sub-1")
 check("a subagent opens on its own timeline", [e["kind"] for e in det["lines"]][:1] == ["tool"]
       and any(e["kind"] == "text" and e["text"] == "All tests pass." for e in det["lines"]), det["lines"])

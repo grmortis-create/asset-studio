@@ -192,6 +192,8 @@ interface AppState {
 }
 
 let toastSeq = 1;
+// New assets that arrive close together are told about once (see asset_created).
+const assetBurst = { n: 0, type: "", name: "", timer: 0 };
 let noteSeq = 1;
 
 const TAB_SLUGS: TabId[] = [
@@ -425,7 +427,21 @@ export const useStore = create<AppState>((set, get) => ({
       case "asset_created": {
         if (ev.asset) {
           set({ recentAssets: [ev.asset, ...s.recentAssets].slice(0, 60) });
-          get().toast(`New ${ev.asset.type}: ${ev.asset.name}`, "ok");
+          // NOT ONE NOTIFICATION PER FILE. A script that asks an image service a hundred times got
+          // a hundred "New other: cardart-...json" notifications: each API answer is saved as an
+          // asset. A data file is nothing to look at, so it makes none; pictures, models and sounds
+          // that arrive together make one, with the count.
+          if (ev.asset.type !== "other") {
+            assetBurst.n++;
+            assetBurst.type = ev.asset.type;
+            assetBurst.name = ev.asset.name;
+            window.clearTimeout(assetBurst.timer);
+            assetBurst.timer = window.setTimeout(() => {
+              const { n, type, name } = assetBurst;
+              assetBurst.n = 0;
+              get().toast(n === 1 ? `New ${type}: ${name}` : `${n} new assets, newest: ${name}`, "ok");
+            }, 1500);
+          }
         }
         break;
       }

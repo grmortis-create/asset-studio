@@ -75,7 +75,9 @@ function backendHealth() {
       });
     });
     r.on("error", () => resolve(null));
-    r.setTimeout(800, () => { r.destroy(); resolve(null); });
+    // 3 s, not 0.8. A backend catching up after a restart, or under a burst of requests, answered
+    // in about 2 s; read as "down", it was killed, and the next one was killed the same way.
+    r.setTimeout(3000, () => { r.destroy(); resolve(null); });
   });
 }
 
@@ -183,7 +185,9 @@ function startWatchdog() {
     // restart always has an up-to-date target and never has to guess.
     if (await backendHealth()) { downSince = 0; return; }
     if (!downSince) { downSince = Date.now(); return; }
-    if (Date.now() - downSince >= 6000) {
+    // 20 s of no answer, not 6: long enough that a busy backend is never taken for a dead one,
+    // short enough that a real hang still comes back by itself.
+    if (Date.now() - downSince >= 20000) {
       downSince = 0;
       if (backendProc) { try { backendProc.kill(); } catch { /* ignore */ } backendProc = null; }
       spawnBackend();
@@ -410,6 +414,25 @@ ipcMain.on("studio:start-drag", async (evt, info) => {
     }
     evt.sender.startDrag({ file, icon: dragIcon(file) });
   } catch { /* no drag; the app goes on */ }
+});
+
+// OPEN A FILE OR FOLDER STRAIGHT THROUGH WINDOWS. A chat link went click -> HTTP -> backend
+// threadpool -> os.startfile, and while an agent kept the backend busy the click waited in that
+// queue: 2 to 6 seconds before Explorer or the viewer appeared. The main process asks the shell
+// itself. Only an ABSOLUTE path that EXISTS is accepted, so this opens nothing the user did not
+// click; anything else answers { ok: false } and the page falls back to the backend, which can
+// still resolve a bare name inside the project.
+ipcMain.handle("studio:open-path", async (_evt, payload) => {
+  const p = String((payload && payload.path) || "");
+  const reveal = !!(payload && payload.reveal);
+  try {
+    if (!p || !path.isAbsolute(p) || !fs.existsSync(p)) return { ok: false, error: "not an existing absolute path" };
+    if (reveal && !fs.statSync(p).isDirectory()) { shell.showItemInFolder(p); return { ok: true }; }
+    const err = await shell.openPath(p);   // "" on success, otherwise the shell's message
+    return err ? { ok: false, error: err } : { ok: true };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
 });
 
 ipcMain.handle("studio:notify", (_evt, payload) => {

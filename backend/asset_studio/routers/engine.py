@@ -7,8 +7,10 @@ a build and a model.
 """
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel
 
@@ -46,9 +48,13 @@ def games(project: str, fresh: bool = False):
 
 
 @router.get("/history")
-def history(project: str = "", limit: int = 80, kind: str = "", type: str = "", subject: str = "", q: str = ""):
-    """Everything made so far, newest first, with counts per project, type and subject."""
-    return engine.history(project, limit, kind, type, subject, q)
+def history(project: str = "", limit: int = 80, kind: str = "", type: str = "", subject: str = "", q: str = "",
+            hide: str = "", tests: bool = True):
+    """Everything made so far, newest first, with counts per project, type and subject.
+
+    `hide` is project paths joined by "|" that the person hid; `tests=false` drops the Studio's own
+    test runs. Both go before the limit, so the shelf is never empty while models exist."""
+    return engine.history(project, limit, kind, type, subject, q, hide, tests)
 
 
 class TagBody(BaseModel):
@@ -62,6 +68,48 @@ def tag(body: TagBody):
     """The one write in this API: a person's word on what a generation depicts. Metadata only —
     the sheet and the code are untouched — and it sticks over any later guess."""
     return engine.retag(body.id, body.subject, body.tags)
+
+
+@router.get("/base-meshes")
+def base_meshes(request: Request):
+    """Blender's base models (CC0): bodies, heads, hands, feet... as game-sized GLB files on this PC."""
+    from .. import base_meshes as BM
+    return BM.listing(str(request.base_url).rstrip("/"))
+
+
+@router.post("/base-meshes/build")
+def base_meshes_build():
+    """Export them with this PC's Blender, in the background (about two minutes, one time)."""
+    from .. import base_meshes as BM
+    return BM.build()
+
+
+@router.get("/base-meshes/file/{name}")
+def base_mesh_file(name: str):
+    from .. import base_meshes as BM
+    p = BM.file_path(name)
+    if p is None:
+        raise HTTPException(404, "no such base model")
+    return FileResponse(p, media_type="model/gltf-binary")
+
+
+@router.get("/polyhaven")
+def polyhaven_search(q: str = "", category: str = "", limit: int = 40):
+    """Poly Haven's 521 free models (CC0): props, furniture, plants, rocks, tools. Search the list."""
+    from .. import polyhaven
+    return polyhaven.search(q, category, limit)
+
+
+class PolyHavenGet(BaseModel):
+    id: str
+    res: str = "1k"
+
+
+@router.post("/polyhaven/get")
+def polyhaven_get(body: PolyHavenGet):
+    """Download one (kept for next time) and pack it into one GLB. Answers with its `path`."""
+    from .. import polyhaven
+    return polyhaven.fetch(body.id, body.res)
 
 
 @router.get("/assets")
@@ -112,6 +160,22 @@ def thumbs(body: ThumbsBody):
     return live.thumbs(body.project, body.ids, body.size, limit=body.limit)
 
 
+@router.get("/basis/{name}")
+def basis(name: str):
+    """The Basis transcoder that KTX2Loader runs in a worker, for models with KTX2 textures.
+
+    A game's export often packs its textures as KTX2 (KHR_texture_basisu). The game sets up a
+    KTX2Loader at startup; the Studio's viewport did not, so such a model threw "setKTX2Loader
+    must be called before loading KTX2 textures" and the run opened to nothing."""
+    if name not in ("basis_transcoder.js", "basis_transcoder.wasm"):
+        raise HTTPException(404, "no such file")
+    f = engine.VENDOR / name
+    if not f.is_file():
+        raise HTTPException(404, "no such file")
+    media = "application/wasm" if name.endswith(".wasm") else "text/javascript"
+    return FileResponse(str(f), media_type=media, headers={"cache-control": "max-age=86400"})
+
+
 @router.get("/loader")
 def loader(project: str, name: str = "GLTFLoader.js", three: str = ""):
     """A glTF loader that shares the project's own three.
@@ -128,8 +192,15 @@ def loader(project: str, name: str = "GLTFLoader.js", three: str = ""):
     return PlainTextResponse(text, media_type=media)
 
 
+# TWO DECODES AT A TIME. A shelf of ninety models asked for ninety at once; each one held a
+# worker thread for seconds of gltf-transform, every thread was taken, and the rest of the window
+# (the asset list, the history) waited a minute behind them. The wait now happens on the event
+# loop, which costs nothing, and only two threads ever decode.
+_DECODES = asyncio.Semaphore(2)
+
+
 @router.get("/model")
-def model(project: str, file: str = "", path: str = ""):
+async def model(project: str, file: str = "", path: str = ""):
     """A model file with nothing left in it that needs a decoder.
 
     A game's models are compressed for the game — Draco geometry, meshopt buffers — and every
@@ -139,10 +210,18 @@ def model(project: str, file: str = "", path: str = ""):
     the machine can then open it with nothing at all.
     """
     from .. import glb
-    src = glb.resolve(project, file) if file else (Path(path) if path else None)
-    if not src or not src.is_file():
+
+    def find():
+        s = glb.resolve(project, file) if file else (Path(path) if path else None)
+        if not s or not s.is_file():
+            return None, None
+        return s, glb.plain_if_ready(str(s))
+    src, got = await run_in_threadpool(find)
+    if src is None:
         return PlainTextResponse("no such model in this project", status_code=404)
-    got = glb.plain(str(src))
+    if got is None:
+        async with _DECODES:
+            got = await run_in_threadpool(glb.plain, str(src))
     if not got.get("ok"):
         return PlainTextResponse(got.get("error") or "could not decode", status_code=422)
     return FileResponse(got["path"], media_type="model/gltf-binary",

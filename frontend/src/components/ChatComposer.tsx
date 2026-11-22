@@ -15,7 +15,7 @@ import {
   Loader2,
   MessageSquarePlus,
   Network,
-  Paperclip,
+  Scissors,
   Send,
   SlidersHorizontal,
   Square,
@@ -47,7 +47,7 @@ import { CODEX_ACCESS, CodexSettings, CodexSignIn, codexEffortRows, codexModeOf,
 // says: 1M native, June 2026 cutoff, 128k max output where Opus 5 defaults to 64k, every effort
 // level, fast mode, and $4/$20 per million with cache reads at $0.20 — against Opus 5's $5/$25 and
 // $0.50. Its own default effort is medium, not high. Opus 5 stays on the list beside it.
-const MODELS: [string, string][] = [["default", "Default"], ["claude-opus-5-5", "Opus 5.5"], ["claude-opus-5", "Opus 5"], ["claude-opus-4-8", "Opus 4.8"], ["opus", "Opus (auto)"], ["claude-fable-5-1", "Fable 5.1"], ["claude-fable-5", "Fable 5"], ["claude-sonnet-5-5", "Sonnet 5.5"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]];
+const MODELS: [string, string][] = [["default", "Default"], ["claude-opus-5-5", "Opus 5.5"], ["claude-opus-5", "Opus 5"], ["claude-opus-4-8", "Opus 4.8"], ["opus", "Opus (auto)"], ["claude-fable-5-2", "Fable 5.2"], ["claude-fable-5-1", "Fable 5.1"], ["claude-fable-5", "Fable 5"], ["claude-sonnet-5-5", "Sonnet 5.5"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]];
 // Kimi runs through the same Claude Code engine (Moonshot endpoint) — model rides the spawn env
 const KIMI_MODELS: [string, string][] = [["default", "Kimi K3"], ["kimi-k3", "Kimi K3 (pinned)"], ["kimi-k2-turbo-preview", "Kimi K2 Turbo"]];
 // Qwen rides the SAME Claude Code engine (DashScope's Anthropic-compatible endpoint), so the model
@@ -190,6 +190,9 @@ export function ChatComposer({
   // graphify install/health — the Studio installs it itself (self-contained venv), so show the real
   // state (installing… / ready / failed) instead of the old "enable it and hope" with no feedback.
   const [gpyStatus, setGpyStatus] = useState<{ available: boolean; installing: boolean; error: string } | null>(null);
+  // RTK: shorter test, build and git-push output for the agent (backend rtk_tool.py). On by default.
+  const [rtk, setRtk] = useState(() => localStorage.getItem("cc-rtk") !== "0");
+  const [rtkStatus, setRtkStatus] = useState<Awaited<ReturnType<typeof api.rtkStatus>> | null>(null);
   const [alStatus, setAlStatus] = useState<Awaited<ReturnType<typeof api.autolearnStatus>> | null>(null);
   // output style — a system-prompt overlay that changes HOW Claude writes ("" = off, Claude's own
   // voice). Same ~/.claude/output-styles/*.md files `/output-style` uses, so the list is whatever
@@ -319,6 +322,7 @@ export function ChatComposer({
       own("cc_autolearn", "cc-autolearn", setAutolearn);
       own("cc_memory", "cc-memory", setMemory);
       own("cc_graphify", "cc-graphify", setGraphify);
+      own("cc_rtk", "cc-rtk", setRtk);
       own("cc_web_tools", "cc-web-tools", setWebTools);
     }).catch(() => {});
     api.missionAgents().then((r) => setAgents(r.agents)).catch(() => {});
@@ -438,6 +442,7 @@ export function ChatComposer({
     { name: "/codex", desc: "Run this prompt with Codex — Claude stays idle, watch it live", scope: "builtin" },
     { name: "/claude", desc: "Run this prompt with Claude", scope: "builtin" },
     { name: "/btw", desc: "Live side-note — Claude sees it while working, keeps the main task going", scope: "builtin" },
+    { name: "/SE", desc: "Studio engine: give this conversation the forge, modelling tools and live game link", scope: "builtin" },
   ];
   const slashHits = [...LOCAL_AGENT_SLASH, ...slash].filter((c) => c.name.slice(1).toLowerCase().startsWith((trigger?.query || "").toLowerCase())).slice(0, 10);
   const menuOpen = !!trigger && (trigger.type === "file" ? fileHits.length > 0 : slashHits.length > 0);
@@ -674,7 +679,7 @@ export function ChatComposer({
     // Commands the stream cannot run. Verified against the CLI: sent headlessly, /subtask comes
     // back "/subtask isn't available in this environment." — so sending it would spend a turn to
     // be told no. Hand it to the terminal, which runs the same session and can.
-    if (onTerminalCommand && /^\/(subtask|fork)/.test(text)) {
+    if (onTerminalCommand && /^\/(subtask|fork)\b/.test(text)) {
       setMsg(""); setImages([]); setFiles([]); setTrigger(null);
       onTerminalCommand(text);
       return;
@@ -695,14 +700,16 @@ export function ChatComposer({
   // Is a CLI process alive for this workspace, whoever started it? `sending` only knows about
   // turns THIS tab sent, so after a reload — or when a turn has wedged and stopped reporting
   // itself as working — the Stop button vanished exactly when it was needed. The backend knows.
+  // WORKING, not merely alive (2026-11-22): an idle session is a live process too, and asking
+  // "is there a process" turned the send button into a red Stop between turns, with nothing to stop.
   const [liveSession, setLiveSession] = useState(false);
   useEffect(() => {
     if (!projectId) { setLiveSession(false); return; }
     let alive = true;
     const tick = () => api.liveStatus()
-      .then((r) => { if (alive) setLiveSession(projectId in (r.statuses || {})); })
+      .then((r) => { if (alive) setLiveSession(!!(r.statuses || {})[projectId]); })
       .catch(() => {});
-    const stop = pollWhileVisible(tick, 5000);
+    const stop = pollWhileVisible(tick, 2000);
     return () => { alive = false; stop(); };
   }, [projectId]);
 
@@ -755,6 +762,12 @@ export function ChatComposer({
     setGraphify(v); localStorage.setItem("cc-graphify", v ? "1" : "0");
     api.updateSettings({ cc_graphify: v }).catch(() => {});
     toast(v ? "Graphify ON — I'll use the code knowledge-graph for search (takes effect next message)" : "Graphify OFF", v ? "ok" : "info");
+  }
+  function toggleRtk() {
+    const v = !rtk;
+    setRtk(v); localStorage.setItem("cc-rtk", v ? "1" : "0");
+    api.updateSettings({ cc_rtk: v }).catch(() => {});
+    toast(v ? "RTK ON — shorter test, build and git-push output (takes effect next message)" : "RTK OFF", v ? "ok" : "info");
   }
   function toggleWebTools() {
     const v = !webTools;
@@ -818,6 +831,15 @@ export function ChatComposer({
     f(); iv = window.setInterval(() => { if (!document.hidden) f(); }, 4000);
     return () => { alive = false; window.clearInterval(iv); };
   }, [webTools]);
+  // While RTK is on, read whether it is installed (the backend installs it if not) and what it saved.
+  useEffect(() => {
+    if (!rtk || !cfg) { if (!rtk) setRtkStatus(null); return; }
+    let alive = true;
+    const f = () => api.rtkStatus().then((s) => { if (alive) setRtkStatus(s); }).catch(() => {});
+    f();
+    const iv = window.setInterval(() => { if (!document.hidden) f(); }, 5000);
+    return () => { alive = false; window.clearInterval(iv); };
+  }, [rtk, cfg]);
   // While Graphify is on, poll its real install/health so the toggle can show installing…/ready/failed.
   // Stops polling once it's settled (available and not installing).
   useEffect(() => {
@@ -864,6 +886,14 @@ export function ChatComposer({
     ? "inline-flex items-center justify-center h-[34px] w-8 rounded-lg border border-line bg-panel2 hover:bg-line text-muted shrink-0"
     : "btn !px-2 shrink-0";
   const sendBtn = compact ? "h-[34px] px-3 rounded-lg shrink-0" : "btn-primary !px-3 shrink-0";
+  // The agent and settings buttons, half height and stacked: both stay one click away, and the
+  // pair takes one button's width instead of two (2026-11-22, the owner's layout).
+  const btnSmall = "inline-flex items-center justify-center h-[23px] w-9 rounded-md border border-line bg-panel2 hover:bg-line text-muted shrink-0";
+  // ONE button for send and stop. While a turn runs and the box is empty it is Stop; as soon as
+  // there is something to send it is Send again (a message sent mid-turn is picked up next).
+  // To stop with text in the box, clear the box: the button turns back into Stop.
+  const draft = !!msg.trim() || images.length > 0 || files.length > 0;
+  const stopMode = (sending || liveSession) && !draft;
 
   return (
     <div className={cls("composer-box relative shrink-0", compact ? "" : "border-t border-line bg-panel/70 p-2")}
@@ -1073,6 +1103,28 @@ export function ChatComposer({
                 </span>
               </span>
               <span className={cls("ml-auto flex items-center h-5 w-9 rounded-full transition-colors px-0.5 shrink-0", graphify ? "bg-brand-600 justify-end" : "bg-line justify-start")}>
+                <span className="h-4 w-4 rounded-full bg-white shadow" />
+              </span>
+            </button>
+            {/* RTK — compresses test / build / git-push output before the agent reads it. Never a
+                read, a search, a diff or a status: those stay exact (backend rtk_tool.py). */}
+            <button className="w-full flex items-center gap-2 rounded-md border border-line bg-panel2/40 px-2 py-1.5 hover:bg-panel2" onClick={toggleRtk}
+              title="RTK shortens the output of test runs, builds, type checks, linters, installs and git add/commit/push/pull. Failures stay in full. File reads, searches, diffs and git status are never touched.">
+              <Scissors size={14} className={cls("shrink-0", rtk ? "text-brand" : "text-muted/60")} />
+              <span className="text-left">
+                <span className={cls("block text-xs font-medium", !rtk && "text-muted")}>RTK</span>
+                <span className={cls("block text-[10px] leading-tight",
+                  rtk && rtkStatus?.error ? "text-danger/80"
+                  : rtk && rtkStatus?.installing ? "text-warn/90" : "text-muted/70")}>
+                  {rtk && rtkStatus?.installing ? "installing RTK…"
+                    : rtk && rtkStatus?.error ? `install failed — ${rtkStatus.error.slice(0, 42)}`
+                    : rtk && rtkStatus?.installed && (rtkStatus.saved?.tokens_saved || 0) > 0
+                      ? `saved ${(rtkStatus.saved.tokens_saved! / 1000).toFixed(1)}k tokens · ${rtkStatus.saved.commands} commands`
+                    : rtk && rtkStatus?.installed ? "ready · shorter test & build output"
+                    : "shorter test & build output"}
+                </span>
+              </span>
+              <span className={cls("ml-auto flex items-center h-5 w-9 rounded-full transition-colors px-0.5 shrink-0", rtk ? "bg-brand-600 justify-end" : "bg-line justify-start")}>
                 <span className="h-4 w-4 rounded-full bg-white shadow" />
               </span>
             </button>
@@ -1357,25 +1409,27 @@ export function ChatComposer({
       )}
 
       <div className="composer-row flex items-end gap-1.5">
+        <div className="flex flex-col gap-[3px] shrink-0 self-end">
         {/* agent picker button */}
-        <button className={cls(btn, "relative")} title={`Agent: ${agent?.name || agentId}${companions.filter((c) => c !== agentId).length ? ` + ${companions.filter((c) => c !== agentId).join(", ")} (co-run)` : ""}`} onClick={() => { setAgentMenu((v) => !v); setCfg(false); }}>
-          <Bot size={15} />
+        <button className={cls(btnSmall, "relative")} title={`Agent: ${agent?.name || agentId}${companions.filter((c) => c !== agentId).length ? ` + ${companions.filter((c) => c !== agentId).join(", ")} (co-run)` : ""}`} onClick={() => { setAgentMenu((v) => !v); setCfg(false); }}>
+          <Bot size={14} />
           <span className="absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full border border-panel" style={{ background: agent?.color || "#888" }} />
           {companions.filter((c) => c !== agentId).length > 0 && <span className="absolute -top-1 -right-1 min-w-[14px] h-[14px] px-0.5 rounded-full bg-accent text-[9px] text-white flex items-center justify-center font-semibold">+{companions.filter((c) => c !== agentId).length}</span>}
         </button>
         {/* (the Claude|Codex quick-switch lived here — removed: the agent button above already
             picks the agent, and it cost the input ~90px of width for a duplicate control) */}
         {/* settings */}
-        <button className={cls(btn, "relative", autolearn && "!text-brand/90")}
+        <button className={cls(btnSmall, "relative", autolearn && "!text-brand/90")}
           title={`${model}${(agentId === "claude" || isAltEngine(agent)) ? ` · ${effort} · ${mode}` : ""}${autolearn ? " · auto-learn on" : ""}`}
           onClick={() => { setCfg((v) => !v); setAgentMenu(false); }}>
-          <SlidersHorizontal size={15} />
+          <SlidersHorizontal size={14} />
           {/* auto-learn moved into this popover; its live "working" pulse rides the settings
               button so the signal survives without costing a permanent slot in the row */}
           {autolearn && (alStatus?.llm?.installing || alStatus?.distilling || alStatus?.scanning) && (
             <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-warn animate-pulse" />
           )}
         </button>
+        </div>
         {/* the CLI draws a "> " inside the prompt box; the wrapper only positions that glyph —
             the textarea keeps its own auto-grow height, so nothing about typing changes */}
         <div className="composer-field relative flex-1 min-w-0 flex">
@@ -1398,25 +1452,23 @@ export function ChatComposer({
           onText={(t) => { setMsg((m) => (m && !/\s$/.test(m) ? m + " " : m) + t); setTimeout(() => ta.current?.focus(), 0); }} />
         {/* (the →EN / raw voice-language toggle moved into the settings popover — it is a
             preference you set once, not a per-message action worth a permanent slot) */}
-        <label className={cls(btn, "cursor-pointer", !rootPath && "opacity-40 pointer-events-none")} title="Attach image (or drag & drop / paste)">
-          <Paperclip size={15} />
-          <input type="file" accept="image/*" multiple className="hidden"
-            onChange={(e) => { Array.from(e.target.files || []).forEach((f) => uploadBlob(f, f.name)); e.currentTarget.value = ""; }} />
-        </label>
-        {(sending || liveSession) && (
-          <button className={cls(btn, "text-danger border border-danger/40 bg-danger/10")}
-            onClick={stop}
-            title={sending ? "Stop the current turn"
-                           : "Stop the session running in this workspace"}><Square size={15} /></button>
-        )}
+        {/* (the attach button is gone: pictures arrive by drag & drop or paste, which both still
+            work — the owner never used the button, and it was one more slot on a crowded row) */}
         {/* schedule this prompt to send later */}
         <button className={cls(btn, "relative", schedOpen && "!text-brand !border-brand/50 !bg-brand/10")} title="Schedule this prompt to send later"
           onClick={() => { setSchedOpen((v) => !v); setCfg(false); setAgentMenu(false); if (!schedOpen) { loadRoots(); loadSched(); } }}>
           <Clock size={15} />
           {pendingCount > 0 && <span className="absolute -top-1 -right-1 min-w-[14px] h-[14px] px-0.5 rounded-full bg-brand text-[9px] text-white flex items-center justify-center font-semibold">{pendingCount}</span>}
         </button>
-        <button className={cls(sendBtn, "composer-send")} onClick={send} disabled={!msg.trim() && images.length === 0 && files.length === 0}
-          title={!agentAvail ? `Install ${agent?.name} first` : sending ? "Send now (Claude picks it up after the current step)" : "Send"}><Send size={15} /></button>
+        {stopMode ? (
+          <button className={cls(sendBtn, "composer-send !bg-danger hover:!bg-danger/85 !border-danger text-white")}
+            onClick={stop}
+            title={sending ? "Stop the current turn (type something and this becomes Send again)"
+                           : "Stop the session running in this workspace"}><Square size={15} className="fill-current" /></button>
+        ) : (
+          <button className={cls(sendBtn, "composer-send")} onClick={send} disabled={!draft}
+            title={!agentAvail ? `Install ${agent?.name} first` : sending ? "Send now (Claude picks it up after the current step)" : "Send"}><Send size={15} /></button>
+        )}
       </div>
 
       {/* The console keeps a status line under its prompt box — "⏵⏵ bypass permissions on ·

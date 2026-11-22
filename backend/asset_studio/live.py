@@ -899,9 +899,25 @@ def perf(project: str, ms: int = 1500) -> dict:
         got = _run(go) or {}
     except Exception as ex:
         return {"ok": False, "error": str(ex)}
-    out = {"ok": True, "window_ms": span, "vsync": False, **got}
-    med = float(got.get("frame_ms_median") or 0)
-    p95 = float(got.get("frame_ms_p95") or 0)
+    out = {"ok": True, "window_ms": span, "vsync": True, **got}
+    # The browser is paced to 60 fps, so the gap between frames reads 16.7 ms for every game that
+    # fits. The cost is the WORK inside a frame; the gap only tells when a game does NOT fit (a gap
+    # over 16.7 ms). So: the larger of the two.
+    gap_med = float(got.get("frame_ms_median") or 0)
+    gap_p95 = float(got.get("frame_ms_p95") or 0)
+    work_med = float(got.get("work_ms_median") or 0)
+    work_p95 = float(got.get("work_ms_p95") or 0)
+    measured = int(got.get("work_frames") or 0) > 0
+    med = work_med if gap_med <= 17.5 and measured else gap_med
+    p95 = work_p95 if gap_p95 <= 17.5 and measured else gap_p95
+    # Chrome rounds performance.now() to about 0.1 ms in a normal page, so a cheap frame reads 0.
+    # That is "under 0.1 ms", not "free": report the clock's smallest step.
+    if measured and 0 <= med < 0.1:
+        med = 0.1
+        out["frame_cost_note"] = "under 0.1 ms, the resolution of the page's clock"
+    if measured and 0 <= p95 < 0.1:
+        p95 = 0.1
+    out["frame_cost_ms"] = round(med, 2)
     if med > 0:
         out["budget_60_pct"] = round(med / 16.67 * 100, 1)
         out["budget_60_pct_p95"] = round(p95 / 16.67 * 100, 1)
@@ -912,11 +928,11 @@ def perf(project: str, ms: int = 1500) -> dict:
         out["note"] = "almost no frames in the window: this page may not animate at all"
     elif med > 16.67:
         out["note"] = ("a frame costs %.1fms and the 60fps budget is 16.7ms — this cannot hit 60 "
-                       "on this machine. `fps` is a headless ceiling; read frame_ms." % med)
+                       "on this machine. Read frame_cost_ms." % med)
     else:
-        out["note"] = ("a frame costs %.1fms of the 16.7ms 60fps budget (%.0f%%). `fps` is a "
-                       "headless ceiling — there is no monitor to wait for — so judge cost, not "
-                       "that number." % (med, out.get("budget_60_pct", 0)))
+        out["note"] = ("a frame costs %.1fms of work in the 16.7ms 60fps budget (%.0f%%). The "
+                       "browser is paced to 60fps, so `fps` reads ~60 for any game that fits; judge "
+                       "frame_cost_ms." % (med, out.get("budget_60_pct", 0)))
     return out
 
 
@@ -2926,7 +2942,8 @@ def forge(project: str, js: str, views: Optional[list] = None, width: int = 0,
                                         "score": res.get("score") or {},
                                         "detail": res.get("detail") or [],
                                         "detail_sheet": res.get("detail_sheet") or "",
-                                        "edits": ran.get("edits") or [], "margin": margin})
+                                        "edits": ran.get("edits") or [], "margin": margin,
+                                        "models": [] if clear else bench_models(project)})
             if gid:
                 res["generation"] = gid
         except Exception:
@@ -3041,7 +3058,8 @@ def forge(project: str, js: str, views: Optional[list] = None, width: int = 0,
                                         "detail": res.get("detail") or [],
                                         "detail_sheet": res.get("detail_sheet") or "",
                                         "margin": margin, "score": res.get("score") or {},
-                                        "placement": res.get("placement") or {}})
+                                        "placement": res.get("placement") or {},
+                                        "models": [] if clear else bench_models(project)})
             if gid:
                 res["generation"] = gid
         except Exception:
@@ -3402,6 +3420,13 @@ def _bench_put(project: str, code: str, clear: bool, at: dict, stats: dict, labe
             "label": str(label or cur.get("label") or ""),
             "ts": time.time(),
         }
+
+
+def bench_models(project: str) -> list:
+    """The GLB files on the bench, for a run's record: a look at a GLB is a look at a FILE, and a
+    record that kept only the code kept "/* GLB: name.glb */" and replayed as an empty scene."""
+    with _lock:
+        return [dict(m) for m in ((_bench.get(key_for(project)) or {}).get("models") or [])]
 
 
 def session_code(project: str) -> str:
@@ -3811,7 +3836,8 @@ def look(project: str, views: Optional[list] = None, orbit: Optional[list] = Non
                                     "detail": res.get("detail") or [],
                                     "detail_sheet": res.get("detail_sheet") or "",
                                     "score": res.get("score") or {},
-                                    "placement": res.get("placement") or {}})
+                                    "placement": res.get("placement") or {},
+                                    "models": bench_models(project)})
         if gid:
             res["generation"] = gid
     except Exception:

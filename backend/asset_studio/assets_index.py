@@ -463,6 +463,7 @@ def scan(project: str) -> dict:
         return {"ok": False, "error": "no such folder", "items": [], "files_seen": 0}
     code_files: list[Path] = []
     media: list[Path] = []
+    pages: list[dict] = []
     for dirpath, dirnames, filenames in os.walk(root):
         rel_depth = len(Path(dirpath).relative_to(root).parts)
         dirnames[:] = sorted(d for d in dirnames if not _skip_dir(d)
@@ -477,6 +478,11 @@ def scan(project: str) -> dict:
                 break
             ext = Path(fn).suffix.lower()
             low = fn.lower()
+            # THE GAME'S OWN PAGES. A game that has a model bench or an art gallery shows its
+            # assets better than any generic shelf can: its own renderer, light, stage and clips.
+            if ext == ".html" and rel_depth == 0 and low != "index.html":
+                pages.append(_page(Path(dirpath) / fn))
+                continue
             if ext in CODE_EXT:
                 if ".min." in low or low.endswith((".d.ts", ".test.ts", ".test.js", ".spec.ts",
                                                    ".spec.js", ".config.js", ".config.ts")):
@@ -503,6 +509,14 @@ def scan(project: str) -> dict:
     per_folder: dict = {}
     order = {"model": 0, "audio": 1, "texture": 2, "image": 3}
     rows = []
+    # THE GAME'S OWN PICTURE OF EACH MODEL. A game that renders thumbnails for its own bench keeps
+    # them in a folder with "thumb" in its name, under the model's own name (knight.glb ->
+    # model-thumbs/knight.webp). A shelf of those is what the game's site shows; a 3D viewer in
+    # every card was ninety WebGL contexts and a blank grid until each one loaded.
+    thumbs: dict = {}
+    for p in media:
+        if p.suffix.lower() in IMAGE_EXT and "thumb" in _rel(root, p).lower():
+            thumbs.setdefault(p.stem.lower(), str(p))
     for p in media:
         rel = _rel(root, p)
         kind = _media_type(rel, p.stem, p.suffix.lower())
@@ -533,6 +547,8 @@ def scan(project: str) -> dict:
             "size": st.st_size, "mtime": st.st_mtime,
         }
         if kind == "model":
+            if thumbs.get(p.stem.lower()):
+                row["thumb"] = thumbs[p.stem.lower()]
             meta = _model_meta(p, st)
             if meta:
                 row.update(meta)
@@ -543,9 +559,32 @@ def scan(project: str) -> dict:
         if it["type"] in ("code", "spec"):
             counts[it["type"]] = counts.get(it["type"], 0) + 1
     return {"ok": True, "project": str(root), "items": items, "files_seen": files_seen,
+            "pages": sorted(pages, key=lambda pg: (pg["rank"], pg["file"])),
             "truncated": truncated, "totals": counts,
             "capped": {k: v for k, v in sorted(capped.items(), key=lambda kv: -kv[1])[:8]},
             "scanned": time.time()}
+
+
+_TITLE = re.compile(r"<title>\s*([^<]{1,120}?)\s*</title>", re.I)
+
+
+def _page(p: Path) -> dict:
+    """One extra page of the game (models.html, gallery.html), with its own title. Pages that show
+    assets come first: a model bench is the thing to open, a sandbox is a tool."""
+    title = ""
+    try:
+        with open(p, "r", encoding="utf-8", errors="replace") as f:
+            m = _TITLE.search(f.read(4096))
+        title = m.group(1).strip() if m else ""
+    except OSError:
+        pass
+    # "Veilspire — Model Bench" -> "Model Bench": the game's name is already on the screen.
+    short = re.split(r"\s+[\u2014\u2013|:-]\s+", title, maxsplit=1)
+    label = (short[1] if len(short) > 1 else title) or p.stem.replace("-", " ").replace("_", " ")
+    low = (p.stem + " " + title).lower()
+    rank = (0 if re.search(r"model|bench|asset|viewer", low)
+            else 1 if re.search(r"gallery|art|showcase", low) else 2)
+    return {"file": p.name, "title": label, "full_title": title, "rank": rank}
 
 
 def _cached(project: str, fresh: bool = False) -> dict:
@@ -602,13 +641,18 @@ def list_assets(project: str, type: str = "", subject: str = "", q: str = "", fr
     # Specs and code first (they are what a person is usually after), then models, then images;
     # within a kind, by folder and name — and a model file with no mesh in it after the ones that
     # have one, because it places nothing you can see.
-    order = {"spec": 0, "code": 1, "model": 2, "texture": 3, "audio": 4, "image": 5}
+    # MODELS FIRST: they are what a person opens this tab to see. A builder like `makeRng` is
+    # still listed, after them.
+    order = {"model": 0, "spec": 1, "code": 2, "texture": 3, "audio": 4, "image": 5}
     rows.sort(key=lambda r: (order.get(r["type"], 9), r.get("meshes") == 0, r["file"].lower(),
                              r.get("index", 0), r["name"].lower()))
     return {"ok": True, "project": res["project"], "total": len(rows), "items": rows[:MAX_ITEMS],
             "by_type": by_type, "by_subject": by_subject, "files_seen": res["files_seen"],
             # Which games this workspace holds, so the window can offer the switch at all.
             "games": games,
+            # The game's own asset pages (models.html, gallery.html): the window shows them as the
+            # game's site does, in the game's own renderer.
+            "pages": res.get("pages") or [],
             "truncated": res["truncated"], "scanned": res["scanned"],
             # What is really on disk, against what is listed. A folder of 800 sprites is listed 60
             # at a time; saying so is the difference between a cap and a lie.

@@ -20,7 +20,9 @@ export function friendlyModel(id: string): string {
   if (m.includes("sonnet")) return "Sonnet";
   if (m.includes("haiku-4-5") || m.includes("haiku-4.5")) return "Haiku 4.5";
   if (m.includes("haiku")) return "Haiku";
+  if (m.includes("fable-5-2") || m.includes("fable-5.2")) return "Fable 5.2";
   if (m.includes("fable-5-1") || m.includes("fable-5.1")) return "Fable 5.1";
+  if (m.includes("mythos-5-2")) return "Mythos 5.2";
   if (m.includes("mythos-5-1")) return "Mythos 5.1";
   if (m.includes("mythos")) return "Mythos 5";
   if (m.includes("fable")) return "Fable 5";

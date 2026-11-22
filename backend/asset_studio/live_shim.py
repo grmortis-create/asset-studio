@@ -258,7 +258,7 @@ try {
    Counting draws at the WebGL prototype works for every engine and needs none
    of them: three.js, PlayCanvas, Babylon and hand-written GL all end up here. */
 var gl = { calls: 0, tris: 0, tex: 0, buf: 0, prog: 0, fbo: 0, ops2d: 0, images: 0 };
-var hist = { dt: [], calls: [], tris: [], ops2d: [], images: [] };
+var hist = { dt: [], work: [], calls: [], tris: [], ops2d: [], images: [] };
 var HCAP = 900;
 var put = function (a, v) { if (a.length >= HCAP) a.shift(); a.push(v); };
 
@@ -363,10 +363,55 @@ try {
   };
 } catch (e) {}
 
+/* 60 FRAMES A SECOND, LIKE A PLAYER'S SCREEN. Headless Chrome has no display to wait for: a page
+   in it drew 357 fps (measured, Chrome 157, with or without --disable-gpu-vsync), and every game
+   tab an agent had open burned GPU and CPU on frames nobody saw. Here a game's frame code runs at
+   most 60 times a second; a native frame in between only re-queues the callbacks, and a frame
+   with no change costs the compositor almost nothing. Callbacks get the real timestamp, so motion
+   that uses it stays exactly as smooth. Review clips are unaffected: they run on the harness's
+   own stepped clock, which drives frames itself.
+
+   THE WORK IN A FRAME, not the gap between frames: the gap is 16.7 ms for any game that fits; the
+   time spent inside requestAnimationFrame callbacks is what a frame costs. `tick` runs first in
+   each frame, so what it finds in rafWork is the whole of the frame before. */
+var rafWork = 0;
+try {
+  var rafOrig = window.requestAnimationFrame.bind(window);
+  var cafOrig = window.cancelAnimationFrame.bind(window);
+  var FRAME_MS = 1000 / 60;
+  var paceDue = 0, paceT = -1;
+  var paceIds = new Map(), paceNext = 1;
+  /* One decision per native frame: every callback of that frame shares its timestamp, so all of
+     them run together or wait together, in the order they were asked for. */
+  var runsAt = function (t) {
+    if (t === paceT) return true;
+    if (t + 0.5 < paceDue) return false;
+    paceT = t;
+    paceDue = (t - paceDue > 100) ? t + FRAME_MS : paceDue + FRAME_MS;
+    return true;
+  };
+  window.requestAnimationFrame = function (cb) {
+    var id = paceNext++;
+    var step = function (t) {
+      if (!runsAt(t)) { paceIds.set(id, rafOrig(step)); return; }
+      paceIds.delete(id);
+      var s = performance.now();
+      try { return cb(t); } finally { rafWork += performance.now() - s; }
+    };
+    paceIds.set(id, rafOrig(step));
+    return id;
+  };
+  window.cancelAnimationFrame = function (id) {
+    var n = paceIds.get(id);
+    if (n !== undefined) { cafOrig(n); paceIds.delete(id); } else { try { cafOrig(id); } catch (e) {} }
+  };
+} catch (e) {}
+
 var last = 0;
 var tick = function (now) {
   try {
-    if (last) { var dt = now - last; if (dt > 0 && dt < 2000) put(hist.dt, dt); }
+    if (last) { var dt = now - last; if (dt > 0 && dt < 2000) { put(hist.dt, dt); put(hist.work, rafWork); } }
+    rafWork = 0;
     last = now;
     put(hist.calls, gl.calls);
     put(hist.tris, Math.round(gl.tris));
@@ -1447,7 +1492,7 @@ L.find = function (q, limit) {
 L.scenes = threeScenes;
 
 /* -------------------------------------------------------------------- perf */
-L.resetPerf = function () { hist.dt.length = 0; hist.calls.length = 0; hist.tris.length = 0; return true; };
+L.resetPerf = function () { hist.dt.length = 0; hist.work.length = 0; hist.calls.length = 0; hist.tris.length = 0; return true; };
 L.perf = function () {
   var dt = hist.dt.slice().sort(function (a, b) { return a - b; });
   var avg = function (a) {
@@ -1471,6 +1516,13 @@ L.perf = function () {
     frame_ms_median: pct(0.5),
     frame_ms_p95: pct(0.95),
     frame_ms_worst: dt.length ? Math.round(dt[dt.length - 1] * 100) / 100 : 0,
+    /* `work_frames` says the work WAS measured: a cheap frame rounds to 0.000 ms, and that is a
+       measurement too, not a missing one. */
+    work_frames: hist.work.length,
+    work_ms_median: (function () { var w = hist.work.slice().sort(function (a, b) { return a - b; });
+      return w.length ? Math.round(w[Math.floor(0.5 * w.length)] * 1000) / 1000 : 0; })(),
+    work_ms_p95: (function () { var w = hist.work.slice().sort(function (a, b) { return a - b; });
+      return w.length ? Math.round(w[Math.min(w.length - 1, Math.floor(0.95 * w.length))] * 1000) / 1000 : 0; })(),
     draw_calls: Math.round(avg(hist.calls)),
     draw_calls_peak: mx(hist.calls),
     triangles: Math.round(avg(hist.tris)),

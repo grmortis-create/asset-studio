@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>/uistart demo: one UI design for every resolution</title>
+<link rel="stylesheet" href="./ui-scale.css" />
+<!--
+  The /uistart reference page. Every size below is in rem (1rem = 16 design px at 1280x720), so the whole page scales
+  from one design. Serve this folder (python -m http.server) and open it at any window size, or in dev-frames.html.
+-->
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; font-family: system-ui, Segoe UI, Arial, sans-serif; color: #fff; }
+  body { background: linear-gradient(#5ab0ff, #2f7d3a); }
+  .chip { display: flex; align-items: center; gap: 0.5rem; min-height: 2.75rem; padding: 0 1rem; border-radius: 0.75rem; background: rgba(0, 0, 0, 0.55); font-size: 1.25rem; font-weight: 700; }
+  .key { min-width: 4.25rem; height: 4.25rem; padding: 0 0.5rem; box-sizing: border-box; border-radius: 0.875rem; border: 0.1875rem solid #111; background: #f5cd30; color: #111; font-size: 1rem; font-weight: 800; display: grid; place-items: center; cursor: pointer; }
+  .key.blue { background: #3c9cff; }
+  .key.pink { background: #ff5fc8; }
+  .bar { width: 28rem; height: 1.75rem; border-radius: 0.875rem; background: rgba(0, 0, 0, 0.55); overflow: hidden; }
+  .bar > i { display: block; height: 100%; width: 62%; background: #f5cd30; }
+  .ui-menu { background: #2a2f3b; border: 0.25rem solid #111; }
+  .ui-menu-head { background: #3c9cff; }
+  .ui-menu-body { background: #161a22; }
+  .card { border-radius: 0.75rem; background: #2c3243; padding: 0.75rem; display: flex; flex-direction: column; gap: 0.5rem; }
+  .card .pic { height: 6rem; border-radius: 0.5rem; background: #45506a; }
+  .card b { font-size: 1.125rem; }
+  .ui-ad-slot { background: none; }
+  .ui-ad-slot.demo { outline: 1px dashed rgba(255, 255, 255, 0.35); }
+  /* A PHONE HELD UPRIGHT: the same keys, another ARRANGEMENT (rule 3), never other sizes. The stage title stands under
+   * the top row, the bar is shorter, so the bottom centre clears the AUTO key at the right. */
+  :root.ui-portrait .ui-tc { top: calc(var(--ui-pad) + env(safe-area-inset-top, 0px) + 6.75rem); }
+  :root.ui-portrait .bar { width: 14rem; }
+</style>
+</head>
+<body>
+  <div class="ui-layer">
+    <div class="ui-anchor ui-tl" data-ui-key>
+      <div class="chip">🏆 1,240</div>
+      <div class="chip">💎 85</div>
+    </div>
+    <div class="ui-anchor ui-tc" data-ui-key><div class="chip">STAGE 3 · Fern Meadow</div></div>
+    <div class="ui-anchor ui-tr" data-ui-key>
+      <div class="ui-row"><button class="key pink" data-open="gifts">GIFTS</button><button class="key blue" data-open="quests">QUESTS</button></div>
+    </div>
+    <div class="ui-anchor ui-cl" data-ui-key>
+      <button class="key" data-open="shop">SHOP</button>
+      <button class="key" data-open="pets">PETS</button>
+    </div>
+    <div class="ui-anchor ui-bc" data-ui-key><div class="bar"><i></i></div></div>
+    <div class="ui-anchor ui-br" data-ui-key><button class="ui-btn">AUTO</button></div>
+  </div>
+
+  <div class="ui-modal" id="modal">
+    <div class="ui-menu" data-ui-key>
+      <div class="ui-menu-head"><h2 id="title">Shop</h2><button class="ui-btn" id="close">✕</button></div>
+      <div class="ui-menu-body"><div class="ui-grid" id="grid"></div></div>
+      <div class="ui-menu-ad" id="ad"></div>
+    </div>
+  </div>
+
+<script type="module">
+  import { startUiScale, pickBanner } from './ui-scale.js';
+  startUiScale();
+
+  const MENUS = { shop: 14, pets: 6, gifts: 3, quests: 5 };
+  const modal = document.getElementById('modal');
+  const grid = document.getElementById('grid');
+  const ad = document.getElementById('ad');
+  function open(name) {
+    document.getElementById('title').textContent = name[0].toUpperCase() + name.slice(1);
+    grid.replaceChildren();
+    for (let i = 0; i < (MENUS[name] ?? 4); i++) {
+      const c = document.createElement('div');
+      c.className = 'card';
+      c.innerHTML = `<div class="pic"></div><b>Item ${i + 1}</b><span class="ui-small">A short line of text</span><button class="ui-btn">BUY</button>`;
+      grid.appendChild(c);
+    }
+    modal.classList.add('on');
+    /* The banner: the largest fixed size that fits the frame's width. Here a dashed box stands in for the real one. */
+    ad.replaceChildren();
+    const size = name === 'shop' ? pickBanner(modal.querySelector('.ui-menu').clientWidth - 24, window.innerHeight) : null;
+    if (size) {
+      const slot = document.createElement('div');
+      slot.className = 'ui-ad-slot demo';
+      slot.style.width = `${size.w}px`;
+      slot.style.height = `${size.h}px`;
+      ad.appendChild(slot);
+    }
+  }
+  function close() { modal.classList.remove('on'); }
+  document.querySelectorAll('[data-open]').forEach((b) => b.addEventListener('click', () => open(b.dataset.open)));
+  document.getElementById('close').addEventListener('click', close);
+  window.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+  /* The test hook the sweep uses (rule 11). Dev builds only, in a real project. */
+  window.__ui = { menus: Object.keys(MENUS), open, close };
+</script>
+</body>
+</html>

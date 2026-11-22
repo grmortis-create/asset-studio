@@ -256,6 +256,21 @@ def info():
     }
 
 
+@router.get("/dev-servers")
+def dev_servers_list():
+    """Every local dev server on the PC: project, folder, port, age, memory. Sync on purpose, so
+    FastAPI runs it in the threadpool; it reads processes, which must not run on the event loop."""
+    from .. import dev_servers
+    return {"servers": dev_servers.scan(), "at": time.time()}
+
+
+@router.post("/dev-servers/{pid}/stop")
+def dev_servers_stop(pid: int):
+    """End one listed dev server and the launchers under it. Never the Studio, never by name."""
+    from .. import dev_servers
+    return dev_servers.stop(pid)
+
+
 @router.get("/gpu")
 def gpu_status():
     """Live VRAM usage + how long until idle models are auto-released."""

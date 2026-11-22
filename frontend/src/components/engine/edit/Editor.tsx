@@ -25,7 +25,10 @@ import { X, Image as ImageIcon, Boxes, BoxSelect, Trash2, CopyPlus, Plus,
 import { api } from "../../../api/client";
 import { cls, useSticky as useLocal } from "../../ui";
 import { buildStudio, loadEngine, runGeneration, type EngineKind, type Studio } from "../studio";
-import { placedIdOf, PRIMITIVES, pcSnapshot, threeToPcPlace } from "./ops";
+import { manifoldReady, placedIdOf, PRIMITIVES, pcSnapshot, threeToPcPlace } from "./ops";
+// The boolean library (geomwasm.ts) loads in the background, so the Edit tab's booleans are the ones
+// that matched Blender. build:ops copies manifold.wasm to the root the Studio serves.
+void manifoldReady("/manifold.wasm");
 import { dressForGame } from "./gamedress";
 import { type PlacedRef, type PlacedItem,
   applyParams, countEdits, emptyEdits, insertKey, keyFrames, loaderThreeRef, normaliseEdits, removeKeysAt,
@@ -1002,7 +1005,10 @@ export default function Editor({ source, notice, prefs, aim }: Props) {
       while (el.firstChild) el.removeChild(el.firstChild);
     };
     // Only a change of asset rebuilds the world; everything else edits the one already open.
-  }, [source?.code, source?.path, source?.moduleUrls?.join("|")]);   // eslint-disable-line react-hooks/exhaustive-deps
+    // The SERVER counts as part of the asset: the agent's bench appears before the list of open
+    // tabs has loaded, so it was built with no server, `import('/cuteOutfit.js')` failed against
+    // the Studio, and the address that arrived a moment later never got a second build.
+  }, [source?.code, source?.path, source?.moduleUrls?.join("|"), source?.devUrl]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   // ---- the sidecar ---------------------------------------------------------------------
   useEffect(() => {

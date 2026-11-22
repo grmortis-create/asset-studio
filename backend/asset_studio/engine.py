@@ -19,6 +19,7 @@ would be a bad citizen on a machine that is already running a game, a build and 
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -136,7 +137,75 @@ def generation(gid: str) -> dict:
     rec = _read(path)
     if not rec:
         return {"ok": False, "error": "no such generation"}
+    if not rec.get("models"):
+        found = _models_named(str(rec.get("project") or ""), str(rec.get("code") or ""),
+                              float(rec.get("ts") or 0))
+        if found:
+            rec["models"] = found
     return {"ok": True, **rec}
+
+
+_GLB_NOTE = re.compile(r"/\* GLB: ([^*/\\]+?) \*/")
+_SKIP_DIRS = {"node_modules", ".git", ".venv", "venv", "__pycache__", ".cache", "Library", "Temp"}
+
+
+def _models_named(project: str, code: str, ts: float = 0.0) -> list:
+    """The files behind the "/* GLB: name.glb */" notes of a run recorded before runs kept their
+    files. Only the name was written down, so look for it: in the project first, then in the
+    Studio's own scratch folders, where an agent often exports. Bounded, because a click waits.
+
+    ONE NAME, MANY FILES. An agent writes the same name in several folders (a test export, the
+    real one, a published copy). The run saw the copy that existed when it ran, so the newest
+    copy written before the run wins; with none from before it, the oldest after it."""
+    names = list(dict.fromkeys(m.strip() for m in _GLB_NOTE.findall(code or "")))
+    if not names:
+        return []
+    key = (project.lower(), tuple(names), int(ts))
+    hit = _MODELS_SEEN.get(key)
+    if hit and all(Path(m["path"]).is_file() for m in hit):
+        return [dict(m) for m in hit]
+    want = {n.lower() for n in names}
+    cands: dict = {}
+    roots = [Path(project)] if project else []
+    # C:	mp is where agents export on this machine ("C:/tmp/forge/q/hh167.glb").
+    roots += [_LIVE_DIR.parent / "tmp", Path(Path.home().anchor or "C:\\") / "tmp"]
+    seen = 0
+    for root in roots:
+        if not root.is_dir() or seen > 60000:
+            continue
+        for dirpath, dirs, files in os.walk(root):
+            dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
+            seen += len(files)
+            for f in files:
+                k = f.lower()
+                if k in want:
+                    pth = Path(dirpath) / f
+                    try:
+                        v = pth.stat().st_mtime
+                    except OSError:
+                        continue
+                    cands.setdefault(k, []).append({"name": f, "path": str(pth), "v": int(v), "_t": v})
+            if seen > 60000:
+                break
+
+    def best(lst: list) -> dict:
+        if not ts:
+            return max(lst, key=lambda m: m["_t"])
+        before = [m for m in lst if m["_t"] <= ts + 5]
+        return max(before, key=lambda m: m["_t"]) if before else min(lst, key=lambda m: m["_t"])
+    found = []
+    for n in names:
+        lst = cands.get(n.lower())
+        if lst:
+            m = dict(best(lst))
+            m.pop("_t", None)
+            found.append(m)
+    if found:
+        _MODELS_SEEN[key] = found
+    return found
+
+
+_MODELS_SEEN: dict = {}
 
 
 def _slug(name: str) -> str:
@@ -201,7 +270,7 @@ def _review_rows() -> list[dict]:
 
 
 def history(project: str = "", limit: int = 80, kind: str = "", type: str = "", subject: str = "",
-            q: str = "") -> dict:
+            q: str = "", hide: str = "", tests: bool = True) -> dict:
     """Everything that has been made, newest first, with the shelves the window sorts it onto.
 
     Four facets: project, type (asset / scene / picture / sheet), subject (what it depicts) and a
@@ -232,6 +301,21 @@ def history(project: str = "", limit: int = 80, kind: str = "", type: str = "", 
         rows += [r for r in sheets if ps and _slug(r["project_name"]) == ps]
     else:
         rows = rows + sheets
+    # PROJECTS THE PERSON HID, AND THE STUDIO'S OWN TEST RUNS, LEAVE BEFORE THE LIMIT. Filtered in
+    # the window instead, a hidden project that made the newest 200 runs left an empty shelf over
+    # 3,000 models: the window had been sent nothing else.
+    gone = {_norm(h) for h in str(hide or "").split("|") if h.strip()}
+    if gone or not tests:
+        gone_names = {_slug(Path(h).name) for h in gone}
+
+        def kept(r: dict) -> bool:
+            p = _norm(str(r.get("project") or ""))
+            if p and p in gone:
+                return False
+            if not p and gone_names and _slug(str(r.get("project_name") or "")) in gone_names:
+                return False
+            return tests or not _TEST_DIR.search(p)
+        rows = [r for r in rows if kept(r)]
     if kind and kind not in ("", "all"):
         rows = [r for r in rows if r["kind"] == kind]
     needle = str(q or "").strip().lower()
@@ -263,6 +347,14 @@ def history(project: str = "", limit: int = 80, kind: str = "", type: str = "", 
     return {"ok": True, "total": len(rows), "items": rows[:max(1, min(500, int(limit or 80)))],
             "by_project": by_project, "by_day": by_day, "by_kind": by_kind,
             "by_type": by_type, "by_subject": by_subject}
+
+
+def _norm(p: str) -> str:
+    """A path as the window keys it: one slash, one case, no trailing slash."""
+    return str(p or "").replace("\\", "/").rstrip("/").lower()
+
+
+_TEST_DIR = re.compile(r"/(data/(tmp|enginetest)|temp)(/|$)")
 
 
 def retag(gid: str, subject: str = "", tags: Optional[list] = None) -> dict:
@@ -770,7 +862,10 @@ VENDOR = Path(__file__).resolve().parent / "vendor"
 # the forge writes a bench out with. Vendored rather than looked for, because half these games do
 # not install three at all — they drop a single `three.module.js` into a `vendor/` folder, and a
 # package that is not there has no examples in it.
-_LOADER_FILES = {"GLTFLoader.js", "BufferGeometryUtils.js", "SkeletonUtils.js", "GLTFExporter.js"}
+_LOADER_FILES = {"GLTFLoader.js", "BufferGeometryUtils.js", "SkeletonUtils.js", "GLTFExporter.js",
+                 # KTX2 textures: the loader and what it imports. See routers/engine.py `basis`.
+                 "KTX2Loader.js", "WorkerPool.js", "ktx-parse.module.js", "zstddec.module.js",
+                 "ColorSpaces.js"}
 
 
 def _own_three(url: str) -> str:

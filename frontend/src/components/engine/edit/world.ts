@@ -10,6 +10,7 @@
 // would be a different editor wearing the same buttons.
 
 import { buildFrom, importAny, openAsset, toObject, type AssetRef, type OpenResult } from "./assetOpen";
+import { ktx2LoaderFor } from "../ktx2";
 import { evalClip, type Clip, type Edits, type Mod, type PartOverride, type V3, type WorldOverride } from "./kit";
 import { applyEdits, applyPlaced, applyVerts, makeOps, placedIdOf, restBuffer, sceneReport, stableKeys, type Defects, type Ops, type PcSnapshot, type SceneReport } from "./ops";
 import { buildPcMirror, hideRevealed, revealPlan } from "./pcmirror";
@@ -1336,7 +1337,11 @@ export class EditWorld {
     const mod: any = await import(/* @vite-ignore */ (this.loaderUrl || "/api/engine/loader"));
     const L = mod.GLTFLoader || mod.default;
     if (!L) throw new Error("the loader did not export GLTFLoader");
-    const gltf: any = await new Promise((res, rej) => new L().load(url, res, undefined, rej));
+    const gl = new L();
+    // KTX2 textures need a decoder the game sets up at startup; see ../ktx2.ts.
+    const k = await ktx2LoaderFor(this.loaderUrl || "", this.renderer);
+    if (k) gl.setKTX2Loader(k);
+    const gltf: any = await new Promise((res, rej) => gl.load(url, res, undefined, rej));
     const scene = gltf?.scene || (gltf?.scenes || [])[0] || null;
     // BUILT BY THIS THREE, OR REFUSED WITH THE REASON. A mesh from a second copy of three is not
     // an error to three: it loads, it counts, it fills the outliner — and the renderer throws on
@@ -4186,7 +4191,15 @@ function transparentFaces(T: any): any {
 // is known the root- and dot-relative specifiers are pointed back at it.
 function retargetImports(code: string, devUrl: string): string {
   const base = devUrl.replace(/\/+$/, "");
-  return code.replace(/import\(\s*(['"`])(?:\.\/|\/(?!\/))/g, (_m, q: string) => `import(${q}${base}/`);
+  // `location.origin + '/cuteOutfit.js'`: in the agent's page that is the game's own server; run
+  // here it was the Studio's, which has no such file ("Failed to fetch dynamically imported
+  // module: http://127.0.0.1:8777/cuteOutfit.js"). It means the game's server, so it says so.
+  let origin = "";
+  try { origin = new URL(base).origin; } catch { /* not a URL: leave location alone */ }
+  const out = origin
+    ? code.replace(/\b(?:(?:window|self|globalThis|document)\.)?location\.origin\b/g, JSON.stringify(origin))
+    : code;
+  return out.replace(/import\(\s*(['"`])(?:\.\/|\/(?!\/))/g, (_m, q: string) => `import(${q}${base}/`);
 }
 
 /** The forge's environment: sky over ground with one warm blob, so a metal has something to

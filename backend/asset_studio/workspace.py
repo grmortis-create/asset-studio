@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import re
 import shutil
 import time
@@ -485,8 +486,57 @@ _VIEW_SKIP_DIRS = {".venv", "venv", "env", "node_modules", ".git", "__pycache__"
                    ".cache", ".idea", ".vscode", "site-packages", ".mypy_cache", ".pytest_cache"}
 
 
+# ONE WALK, SHARED. A chat that names twenty pictures by file name asked for twenty previews at
+# once, and each walked the whole project tree, seven levels deep, on a worker thread. A card game
+# took seconds per walk: every thread filled, the health check timed out, and the desktop app
+# restarted a backend that was only busy. Now the names of a tree are read once and kept. A name
+# that is not there reads the tree again, but at most once every two seconds, so a file an agent
+# has just written is still found.
+_NAME_INDEX: "dict[tuple, tuple[float, dict]]" = {}
+_NAME_LOCKS: "dict[tuple, threading.Lock]" = {}
+_NAME_GUARD = threading.Lock()
+_NAME_FRESH_S = 2.0
+_NAME_KEEP_S = 300.0
+
+
+def _name_index(root: Path, maxdepth: int, skipset: "set[str]", rebuild_after: float) -> "dict[str, list[Path]]":
+    key = (str(root).lower(), maxdepth, frozenset(skipset))
+    with _NAME_GUARD:
+        lock = _NAME_LOCKS.setdefault(key, threading.Lock())
+    with lock:                                        # a second caller waits for the first walk
+        hit = _NAME_INDEX.get(key)
+        now = time.time()
+        if hit and now - hit[0] < rebuild_after:
+            return hit[1]
+        base = len(root.parts)
+        idx: "dict[str, list[Path]]" = {}
+        for dirpath, dirnames, filenames in os.walk(root):
+            if len(Path(dirpath).parts) - base >= maxdepth:
+                dirnames[:] = []
+            dirnames[:] = [d for d in dirnames if d.lower() not in skipset and not d.startswith(".")]
+            for fn in filenames:
+                idx.setdefault(fn.lower(), []).append(Path(dirpath) / fn)
+        _NAME_INDEX[key] = (time.time(), idx)
+        return idx
+
+
 def _find_by_name(root: Path, name: str, cap: int = 60, maxdepth: int = 7,
                   skip: "set[str] | None" = None) -> list[Path]:
+    skipset = skip if skip is not None else _SKIP_DIRS
+    root = root.resolve()
+    target = name.lower()
+    idx = _name_index(root, maxdepth, skipset, _NAME_KEEP_S)
+    hits = [h for h in idx.get(target, []) if h.exists()]
+    if not hits:
+        # Not in the kept index: maybe new. Read the tree again, at most once per two seconds.
+        idx = _name_index(root, maxdepth, skipset, _NAME_FRESH_S)
+        hits = [h for h in idx.get(target, []) if h.exists()]
+    return hits[:cap]
+
+
+def _find_by_name_walk(root: Path, name: str, cap: int = 60, maxdepth: int = 7,
+                       skip: "set[str] | None" = None) -> list[Path]:
+    """The old walk, kept for a caller that must see the disk as it is this instant."""
     skipset = skip if skip is not None else _SKIP_DIRS
     root = root.resolve()
     base = len(root.parts)
@@ -640,6 +690,25 @@ def _best_by_name(root: Path, p: Path) -> "Optional[Path]":
     return hits[0].resolve()
 
 
+_HOME_DIRS = {"downloads", "desktop", "documents", "pictures", "videos", "music", "onedrive",
+              "appdata", "saved games", "3d objects"}
+
+
+def _from_user_home(p: Path) -> Optional[Path]:
+    """`Downloads/x/y.mp4` -> C:/Users/<you>/Downloads/x/y.mp4, when that exists. Only for a
+    path whose first folder is one of the user's own folders, so a project's `docs/x.md` is never
+    taken for something in the home folder."""
+    if p.is_absolute() or not p.parts:
+        return None
+    if p.parts[0].lower() not in _HOME_DIRS:
+        return None
+    try:
+        cand = (Path.home() / p).resolve()
+    except Exception:
+        return None
+    return cand if cand.exists() else None
+
+
 def _locate_for_view(path: str, prefer: str = "") -> Path:
     """Resolver for REVEAL / OPEN (viewing) — NOT for run. Viewing a file the assistant put in the
     chat is safe even when it lives OUTSIDE any project (renders, output/ dirs, temp shots, sibling
@@ -648,7 +717,7 @@ def _locate_for_view(path: str, prefer: str = "") -> Path:
 
     ``prefer`` names the workspace the link came from, so an ambiguous name resolves inside its
     own project instead of the first project that happens to hold that name."""
-    p = Path(path)
+    p = Path(os.path.expandvars(os.path.expanduser(str(path))))
     if p.is_absolute():
         try:
             rp = p.resolve()
@@ -656,6 +725,12 @@ def _locate_for_view(path: str, prefer: str = "") -> Path:
             rp = p
         if rp.exists():
             return rp                   # any existing absolute path is fine to reveal/open
+    # A PATH FROM THE USER'S OWN FOLDER. An agent writes `Downloads\KAPOW-gifs\x.mp4` or
+    # `Desktop\game\shot.png`: relative to C:\Users\<you>, not to the project. Searched by name
+    # inside the project it was "couldn't find x.mp4 in kappow", for a file that was right there.
+    mine = _from_user_home(p)
+    if mine is not None:
+        return mine
     roots = _view_search_roots(prefer)
     home = roots[0] if (prefer and roots and _within(Path(prefer), [roots[0]])) else None
     rest = roots[1:] if home is not None else roots

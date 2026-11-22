@@ -239,6 +239,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # ON by default — re-discovery (re-grepping what's already mapped) is the #1 token sink on code
     # projects; toggle off per taste from the chat box.
     "cc_graphify": True,
+    # RTK: compresses the output of test runs, builds, linters and git push/pull before the agent
+    # reads it (rtk_tool.py). ON by default: the commands it touches are the ones whose long output
+    # is noise, and it never touches a read, a search, a diff or a status the agent edits from.
+    "cc_rtk": True,
     # Read a page that refuses robots, and search without an API key. ON by default: a blocked
     # page is invisible otherwise — the agent writes up whatever was not blocked and nothing
     # says a source was missing. Costs one short note in the prompt and nothing when unused.
@@ -309,6 +313,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # THE DEBUGGER. Stop asset code where it threw and read the variables in scope. Off by
     # default because it pauses the shared page for a moment, which nothing else does.
     "cc_debugger": False,
+    # ENGINE NOTES ONLY WHEN ASKED. On: the engine's long notes (live link, forge, modelling tools,
+    # scene tools...) leave every message's standing prompt, and a message that starts with /SE
+    # carries them instead. The switches above still decide which notes exist and keep their tools
+    # working; this only decides WHEN an agent is told. A chat about anything else costs nothing.
+    "cc_engine_on_demand": False,
     # ANIMATION REVIEW. Run a cycle and photograph it on one fixed camera, with the feet measured
     # against a ground that does not move. Off by default: most assets do not animate, and an
     # agent building a static prop never needs to be told this exists.
@@ -414,6 +423,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 # command) and every key or token. The comments above say why each switch exists; this says how
 # the team runs it.
 TEAM_DEFAULTS: dict[str, Any] = {
+    "cc_engine_on_demand": True,
     "cc_debugger": True,
     "cc_engine_view": {
         "w": 1920,
@@ -439,7 +449,7 @@ TEAM_DEFAULTS: dict[str, Any] = {
         "forge_checks": False
     },
     "needs_you": False,
-    "perf_fast": False,
+    "perf_fast": True,
     "plugins": {
         "compare": False,
         "texture": False,

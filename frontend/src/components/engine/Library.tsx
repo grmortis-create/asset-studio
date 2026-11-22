@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Camera, Music, Box, Code2, ExternalLink, FolderOpen, Image as ImageIcon, Loader2, RefreshCw, Search, Table2, X } from "lucide-react";
+import { Camera, Music, Box, Code2, ExternalLink, FolderOpen, Image as ImageIcon, LayoutGrid, Loader2, Play, RefreshCw, Search, Table2, X } from "lucide-react";
 import { api } from "../../api/client";
 import type { EngineProject, LibraryAsset } from "../../types";
 import { cls } from "../ui";
@@ -48,6 +48,52 @@ interface Props {
   onOpenFile: (path: string) => void;
   /** Build THIS entry and look at it, rather than opening the file that declares it. */
   onOpenAsset?: (asset: LibraryAsset) => void;
+  /** The game's running dev server, if any: its own asset pages are shown from it. */
+  devUrl?: string;
+}
+
+type Page = { file: string; title: string; full_title: string; rank: number };
+const pageKey = (path: string) => "engine.libPage." + String(path || "").replace(/\\/g, "/").toLowerCase();
+
+/**
+ * THE GAME'S OWN ASSET PAGE, IN THE STUDIO. A game with a model bench (models.html) or an art
+ * gallery shows its assets the way players see them: its renderer, its light, its stage, its
+ * animations, its own pictures. No generic shelf can match that, so the Library shows that page
+ * itself, from the game's dev server. `?noplaytest` keeps a game's feedback and stats untouched.
+ */
+function GamePage({ devUrl, page, project, onFiles }: { devUrl: string; page: Page; project: EngineProject; onFiles: () => void }) {
+  const [starting, setStarting] = useState(false);
+  const [note, setNote] = useState("");
+  const src = devUrl ? devUrl.replace(/\/+$/, "") + "/" + page.file + "?noplaytest" : "";
+  if (!src) {
+    return (
+      <div className="h-full flex items-center justify-center text-center text-sm text-muted px-8">
+        <div className="max-w-md space-y-3">
+          <div className="text-text">{page.title} needs the game's dev server.</div>
+          <div>It is not running now. Start it here, or run <span className="font-mono">npm run {project.dev_script || "dev"}</span> in the project.</div>
+          <div className="flex justify-center gap-2">
+            <button className="btn btn-sm inline-flex items-center gap-1.5" disabled={starting}
+              onClick={async () => {
+                setStarting(true); setNote("");
+                try { const r = await api.liveOpen(project.path); setNote(r.error || "started: the page loads in a moment"); }
+                catch (e: any) { setNote(e?.message || "could not start it"); }
+                finally { setStarting(false); }
+              }}>
+              {starting ? <Loader2 size={12} className="animate-spin" /> : <Play size={12} />} Start the game's server
+            </button>
+            <button className="btn btn-sm" onClick={onFiles}>Show the files</button>
+          </div>
+          {note && <div className="text-[11px]">{note}</div>}
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="h-full flex flex-col">
+      <iframe key={src} src={src} title={page.full_title || page.title} className="flex-1 w-full border-0 bg-black"
+        allow="autoplay; fullscreen; gamepad" />
+    </div>
+  );
 }
 
 /** A project-relative path made absolute, with the slashes the file API expects. */
@@ -67,8 +113,16 @@ function openable(a: LibraryAsset): boolean {
   return a.type === "code" || a.type === "spec" || a.type === "model" || !!a.model;
 }
 
-export function Library({ project, game = "", onOpenFile, onOpenAsset }: Props) {
+export function Library({ project, game = "", onOpenFile, onOpenAsset, devUrl = "" }: Props) {
   const [items, setItems] = useState<LibraryAsset[]>([]);
+  const [pages, setPages] = useState<Page[]>([]);
+  // Which view: "" = the files, or one of the game's pages. Remembered per project; a project
+  // with a model bench opens on it, because that is how its assets are meant to be seen.
+  const [view, setViewState] = useState<string | null>(null);
+  const setView = (v: string) => {
+    setViewState(v);
+    try { if (project?.path) localStorage.setItem(pageKey(project.path), v || "files"); } catch { /* ignore */ }
+  };
   const [byType, setByType] = useState<Record<string, number>>({});
   const [bySubject, setBySubject] = useState<Record<string, number>>({});
   const [type, setType] = useState("");
@@ -145,6 +199,7 @@ export function Library({ project, game = "", onOpenFile, onOpenAsset }: Props) 
       const r = await api.engineAssets(project.path, { type, subject, q: dq, fresh, root: game });
       if (!r.ok) throw new Error(r.error || "could not scan the project");
       setItems(r.items || []);
+      setPages(r.pages || []);
       setByType(r.by_type || {});
       setBySubject(r.by_subject || {});
       setMeta({ files: r.files_seen || 0, truncated: !!r.truncated,
@@ -155,7 +210,17 @@ export function Library({ project, game = "", onOpenFile, onOpenAsset }: Props) 
   }, [project, type, subject, dq, game]);
   useEffect(() => { load(); }, [load]);
   // A different project: the selection and the search belong to the old one.
-  useEffect(() => { setSel(null); setQuery(""); setType(""); setSubject(""); }, [project?.path]);
+  useEffect(() => { setSel(null); setQuery(""); setType(""); setSubject(""); setPages([]); setViewState(null); }, [project?.path]);
+  const page = useMemo(() => {
+    if (!pages.length) return null;
+    let want = view;
+    if (want === null) {
+      try { want = project?.path ? localStorage.getItem(pageKey(project.path)) : null; } catch { want = null; }
+      // Unchosen: the page that shows assets, if the game has one.
+      if (want === null) want = pages[0].rank === 0 ? pages[0].file : "files";
+    }
+    return want && want !== "files" ? pages.find((p) => p.file === want) || null : null;
+  }, [pages, view, project?.path]);
 
   const subjects = useMemo(() => {
     const s = SUBJECT_ORDER.filter((k) => (bySubject[k] || 0) > 0 || k === subject);
@@ -188,8 +253,43 @@ export function Library({ project, game = "", onOpenFile, onOpenAsset }: Props) 
     );
   }
 
+  const tabs = pages.length > 0 && (
+    <div className="h-9 shrink-0 flex items-center gap-1 px-3 border-b border-line bg-panel/40">
+      <span className="text-[10px] uppercase tracking-wide text-muted mr-1">{project.name}</span>
+      {pages.map((p) => (
+        <button key={p.file} onClick={() => setView(p.file)} title={`${p.full_title || p.title} · ${p.file}, from the game's own server`}
+          className={cls("px-2.5 py-1 rounded-md text-[12px] transition-colors",
+            page?.file === p.file ? "bg-panel2 text-text ring-1 ring-line" : "text-muted hover:text-text")}>
+          {p.title}
+        </button>
+      ))}
+      <button onClick={() => setView("files")} title="Every file and builder the Studio found in the project"
+        className={cls("px-2.5 py-1 rounded-md text-[12px] inline-flex items-center gap-1.5 transition-colors",
+          !page ? "bg-panel2 text-text ring-1 ring-line" : "text-muted hover:text-text")}>
+        <LayoutGrid size={12} /> All files
+      </button>
+      {page && devUrl && (
+        <a href={devUrl.replace(/\/+$/, "") + "/" + page.file + "?noplaytest"} target="_blank" rel="noopener"
+          className="ml-auto text-muted hover:text-text inline-flex items-center gap-1 text-[11px]" title="Open this page in its own window">
+          <ExternalLink size={12} /> open
+        </a>
+      )}
+    </div>
+  );
+
+  if (page) {
+    return (
+      <div className="h-full flex flex-col min-w-0">
+        {tabs}
+        <div className="flex-1 min-h-0"><GamePage devUrl={devUrl} page={page} project={project} onFiles={() => setView("files")} /></div>
+      </div>
+    );
+  }
+
   return (
-    <div className="h-full flex min-w-0">
+    <div className="h-full flex flex-col min-w-0">
+    {tabs}
+    <div className="flex-1 min-h-0 flex min-w-0">
       <div className="flex-1 min-w-0 flex flex-col">
         <div className="shrink-0 border-b border-line">
           <div className="h-9 flex items-center gap-2 px-3">
@@ -259,12 +359,14 @@ export function Library({ project, game = "", onOpenFile, onOpenAsset }: Props) 
                       className={cls("w-36 text-left rounded-lg border bg-panel2 overflow-hidden transition-colors",
                         active ? "border-brand ring-1 ring-brand/50" : "border-line hover:border-muted/60")}>
                       <div className="h-20 bg-black/40 flex items-center justify-center text-muted overflow-hidden">
-                        {thumbs[a.id]
+                        {a.thumb
+                          ? <img src={api.wsRaw(a.thumb)} loading="lazy" decoding="async" alt="" className="w-full h-full object-cover" />
+                          : thumbs[a.id]
                           ? <img src={api.engineSheetUrl(thumbs[a.id])} loading="lazy" decoding="async" alt=""
                               className="w-full h-full object-contain" />
                           : a.model || a.type === "model"
                           ? <ModelViewer src={api.engineModelUrl(project.path, a.model || a.file)}
-                              className="h-full w-full" />
+                              className="h-full w-full" queued />
                           : a.type === "image" || a.type === "texture"
                           ? <img src={api.wsRaw(a.path)} loading="lazy" decoding="async" alt="" className="w-full h-full object-contain" />
                           : <Icon a={a} size={22} />}
@@ -356,6 +458,7 @@ export function Library({ project, game = "", onOpenFile, onOpenAsset }: Props) 
           )}
         </aside>
       )}
+    </div>
     </div>
   );
 }

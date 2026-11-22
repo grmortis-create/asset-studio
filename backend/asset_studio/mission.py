@@ -2807,10 +2807,12 @@ def project_feed(project_id: str, limit: int = 150, session: str = "", kinds: st
     for o in entries:
         _stamp(_prev[0], _prev[1])          # whatever the LAST pass appended, however it exited
         typ = o.get("type")
-        ts = (o.get("timestamp") or "")[11:19]
         # ...and the same instant as a number, stamped onto whatever this entry appends. See
         # `_turn_rows`: a display clock cannot be compared with the CLI's, or with a subagent's.
         _at = _iso_epoch(o.get("timestamp") or "")
+        # THE PC'S OWN CLOCK. The transcript stamps are UTC; cut straight out of them, every row read
+        # two hours early on a PC in UTC+2. The backend runs on the PC whose clock the person reads.
+        ts = time.strftime("%H:%M:%S", time.localtime(_at)) if _at else (o.get("timestamp") or "")[11:19]
         _prev = (len(events), _at)
         # A LIVE /btw is delivered by the PostToolUse hook, so the transcript records it as an
         # `attachment` carrying the hook's stdout — NOT as a `user` message. Every consumer that

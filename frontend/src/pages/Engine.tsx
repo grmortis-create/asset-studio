@@ -19,6 +19,7 @@ import Editor, { type EditorSource } from "../components/engine/edit/Editor";
 import { FilePicker, type Picked } from "../components/engine/edit/FilePicker";
 import { cachePrefs, mergePrefs, readCachedPrefs, watchPrefs, type EnginePrefs } from "../components/engine/prefs";
 import { Library } from "../components/engine/Library";
+import { EngineSettings } from "../components/engine/EngineSettings";
 import { editEngineFor } from "../components/engine/edit/assetOpen";
 
 // The Studio Engine window: a viewer over what the agents are making, in its own native window.
@@ -153,7 +154,12 @@ export default function Engine() {
   // The shelves: what kind of thing (3D asset, scene, picture, review sheet), what it depicts, and
   // a search. The backend answers all of them over the whole history, so a chip counts everything
   // ever made, not only the page that happens to be loaded.
-  const [typeF, setTypeF] = useState<TypeFilter>("");
+  // 3D models first: most of the history is pictures of pages and review sheets, which buried the
+  // models. The choice is remembered, so somebody who wants everything picks "all" once.
+  const [typeF, setTypeF] = useState<TypeFilter>(() => {
+    try { const v = localStorage.getItem("engine.typeF"); return (v === null ? "asset" : v) as TypeFilter; } catch { return "asset"; }
+  });
+  useEffect(() => { try { localStorage.setItem("engine.typeF", typeF); } catch { /* ignore */ } }, [typeF]);
   const [subjectF, setSubjectF] = useState("");
   const [query, setQuery] = useState("");
   const [dq, setDq] = useState("");
@@ -164,7 +170,7 @@ export default function Engine() {
   // WHAT THE AGENT HAS ON THE BENCH, polled while watching. `sig` changes when the scene changes,
   // and only then; the camera changes far more often and must not cost a rebuild.
   const [bench, setBench] = useState<BenchState | null>(null);
-  const [inspector, setInspector] = useState(true);
+  const [inspector, setInspector] = useSticky("engine.inspector", true);
   const [live, setLive] = useState<LiveInfo | null>(null);
   /** An asset opened from its own source file. Only this can be written back to. */
   const [editFile, setEditFile] = useState<(Picked & { asset?: LibraryAsset }) | null>(null);
@@ -250,15 +256,22 @@ export default function Engine() {
     try { setProjects((await api.engineProjects()).projects || []); } catch (e) { fail(e, "the project list"); }
     finally { setProjLoading(false); }
   }, [fail]);
+  // Projects the person hid with a right-click on the list: they leave the list, the shelf and
+  // the Live page. Kept in this window's storage, so the choice stays. The backend drops them
+  // (and the Studio's own test runs) BEFORE its limit, so the shelf is never empty by accident.
+  const [hiddenList, setHiddenList] = useState<string[]>(() => {
+    try { return JSON.parse(localStorage.getItem("engine.hiddenProjects") || "[]"); } catch { return []; }
+  });
   const loadHistory = useCallback(async () => {
     try {
-      const r = await api.engineHistory(selProject, limitRef.current, "", { type: typeF, subject: subjectF, q: dq });
+      const r = await api.engineHistory(selProject, limitRef.current, "",
+        { type: typeF, subject: subjectF, q: dq, hide: hiddenList, noTests: true });
       setItems(r.items || []);
       setTotal(r.total || 0);
       setFacets({ by_type: r.by_type || {}, by_subject: r.by_subject || {}, by_project: r.by_project || {} });
     } catch (e) { fail(e, "the history"); }
     finally { setHistLoading(false); }
-  }, [fail, selProject, typeF, subjectF, dq]);
+  }, [fail, selProject, typeF, subjectF, dq, hiddenList]);
   // A file from the Library opens in the Edit tab, the same way a deep link does.
   const openInEditor = useCallback(async (p: string) => {
     try {
@@ -608,7 +621,19 @@ export default function Engine() {
   // ---- derived -----------------------------------------------------------------------------
   const selP = useMemo(() => projects.find((p) => normPath(p.path) === normPath(selProject)) || null, [projects, selProject]);
   // The backend already filtered by project, type, subject and search; the strip shows what came back.
-  const visible = items;
+  // The Studio's own test runs live in temporary folders; they are not anybody's models.
+  const hidden = useMemo(() => new Set(hiddenList), [hiddenList]);
+  const setHidden = useCallback((path: string, hide: boolean) => {
+    setHiddenList((l) => {
+      const k = normPath(path);
+      const next = hide ? Array.from(new Set([...l, k])) : l.filter((x) => x !== k);
+      try { localStorage.setItem("engine.hiddenProjects", JSON.stringify(next)); } catch { /* ignore */ }
+      return next;
+    });
+    if (hide && normPath(selProject) === normPath(path)) setSelProject("");
+  }, [selProject]);
+  const visible = useMemo(() => items.filter((g) => !hidden.has(normPath(g.project || ""))
+    && !/[\\/](data[\\/](tmp|enginetest)|temp)([\\/]|$)/i.test(g.project || "")), [items, hidden]);
   // Per-project counts come from the backend too, over everything ever made. Forge runs are
   // counted under the project's folder name; review sheets under the slug they were rendered as.
   const railCounts = useMemo(() => {
@@ -640,12 +665,19 @@ export default function Engine() {
     return all.find((v) => typeof v === "string" && v.includes("az=")) || "";
   }, [gen, bench?.view]);
 
+  // A RUN THAT LOOKED AT A GLB IS A FILE, NOT CODE. Its code is only "/* GLB: hh167.glb */", so
+  // replayed as code it was an empty grey viewport with 0 triangles. The record carries the files
+  // (or the backend found them by name), and they are loaded first, as the live bench does. A run
+  // of files only is three's, whatever the project is built with.
+  const genGlbOnly = !!gen?.models?.length && onlyGlbComments(gen.code);
+  const genEngine = genGlbOnly ? "three" : gen?.engine || "";
+  const genCode = gen ? (gen.models?.length && genEngine === "three" ? benchModelCode(gen.models) : "") + gen.code : "";
   const replay = useMemo<Replay | null>(() => gen
-    ? { id: gen.id, label: gen.label, code: gen.code, engine: gen.engine, project: gen.project }
-    : null, [gen]);
+    ? { id: gen.id, label: gen.label, code: genCode, engine: genEngine, project: gen.project }
+    : null, [gen, genCode, genEngine]);
   const moduleUrls = useMemo(() => {
     if (!gen) return [];
-    const k: EngineKind | "" = gen.engine === "three" || gen.engine === "playcanvas" ? gen.engine : "";
+    const k: EngineKind | "" = genEngine === "three" || genEngine === "playcanvas" ? genEngine : "";
     const urls: string[] = [];
     const push = (p?: string) => {
       if (!p) return;
@@ -667,7 +699,7 @@ export default function Engine() {
     // nothing to draw with, and every PlayCanvas asset in the Edit tab read "the asset did not
     // build ... loaded, but it is not three".
     return withStudioThree(urls);
-  }, [gen, projects, genDev]);
+  }, [gen, genEngine, projects, genDev]);
 
   // The bench's own engine list. The bench can belong to another project than the selected run,
   // so it cannot borrow `moduleUrls`: a PlayCanvas bench beside a three.js run found no
@@ -681,6 +713,11 @@ export default function Engine() {
   // A string, so the source below is rebuilt when the FILES change and not on every poll. A
   // PlayCanvas bench builds in a hidden PlayCanvas app, which has no loadGLB; its code is kept.
   const benchGlbCode = benchEngine === "three" && bench?.models?.length ? benchModelCode(bench.models) : "";
+  const benchDev = useMemo(() => {
+    if (!bench?.project) return "";
+    const k = normPath(bench.project);
+    return (state?.tabs || []).find((t) => normPath(t.project) === k)?.url || "";
+  }, [bench?.project, state?.tabs]);
   const benchUrls = useMemo(() => {
     if (!bench?.project) return moduleUrls;
     const urls: string[] = [];
@@ -788,7 +825,10 @@ export default function Engine() {
       return {
         // The GLB files first: the code of a `clear:false` build was run on top of them.
         kind: "generation", code: benchGlbCode + bench.code, path: "", project: bench.project,
-        label: bench.label + " · live", devUrl: genDev || "", moduleUrls: benchUrls,
+        // THE BENCH'S OWN SERVER: the page the agent's tab has open for that project. `genDev`
+        // belongs to the run selected in the strip, which can be another project or none at all,
+        // and then `location.origin + '/cuteOutfit.js'` was fetched from the Studio and failed.
+        label: bench.label + " · live", devUrl: benchDev || genDev || "", moduleUrls: benchUrls,
         // The engine that BUILT it, not a guess. "three" was hard-coded here, so every
         // PlayCanvas bench asked the viewport for a three module and was refused.
         engine: benchEngine,
@@ -796,13 +836,14 @@ export default function Engine() {
     }
     if (gen?.code) {
       return {
-        kind: "generation", code: gen.code, path: "", project: gen.project,
-        label: gen.label || gen.id, devUrl: genDev || "", moduleUrls, engine: gen.engine,
+        kind: "generation", code: genCode, path: "", project: gen.project,
+        label: gen.label || gen.id, devUrl: genDev || "", moduleUrls, engine: genEngine,
       };
     }
     return null;
   }, [editFile, gen, genDev, moduleUrls, selP, detail, projects, liveProject, workGames, basesFor,
-      bench?.sig, bench?.code, bench?.project, bench?.label, benchEngine, benchUrls, benchGlbCode]);
+      bench?.sig, bench?.code, bench?.project, bench?.label, benchEngine, benchUrls, benchGlbCode, benchDev,
+      genCode, genEngine]);
 
   // The Game tab into the Edit tab: open the game in the shared live tab, and if it is a three.js
   // game whose scene the shim can reach, mirror that scene in the editor.
@@ -848,7 +889,7 @@ export default function Engine() {
         <span className="font-semibold text-sm shrink-0 whitespace-nowrap">Studio Engine</span>
         <div className="flex items-center gap-0.5 ml-1 shrink-0">
           <button className={cls("tab", mode === "asset" && "tab-active")} onClick={() => setMode("asset")}
-            title="What agents have made: forge renders and review sheets. Pictures of past runs, not the game's own assets.">Runs</button>
+            title="Watch agents build, live, and open what they made">Live</button>
           <button className={cls("tab", mode === "edit" && "tab-active")} onClick={() => setMode("edit")}
             title="Move around it, change its parameters, rig it and pose it">Edit</button>
           <button className={cls("tab", mode === "game" && "tab-active")} onClick={() => setMode("game")}>Game</button>
@@ -947,8 +988,6 @@ export default function Engine() {
         ))}
 
         <div className="ml-auto flex items-center gap-2 text-[11px] text-muted">
-          <span className="chip">{games} game{games === 1 ? "" : "s"}</span>
-          <span className="chip">{total} generation{total === 1 ? "" : "s"}</span>
           <button onClick={onLiveChip}
             title={bench?.code && (mode !== "edit" || editFile || liveProject)
               ? "An agent's bench is live: click to watch it in the 3D viewport, where you can orbit it"
@@ -957,15 +996,16 @@ export default function Engine() {
             <Radio size={11} /> {bench ? "live · " + (bench.tris ? bench.tris.toLocaleString() + " tris" : "empty")
               : follow ? "watching" : "watch agent"}
           </button>
-          <button onClick={() => setMatchCam(!matchCam)}
-            title="Open each run at the angle the agent rendered it from, instead of this window's default view. Orbiting is still yours."
-            className={cls("chip transition-colors", matchCam ? "text-brand border-brand/40 bg-brand/10" : "hover:text-text")}>
-            <Camera size={11} /> {matchCam ? "agent's angle" : "own angle"}
-          </button>
-          <button onClick={() => setInspector((v) => !v)} title={inspector ? "Hide the inspector" : "Show the inspector"}
-            className={cls("p-1 rounded-md hover:bg-panel2", inspector ? "text-text" : "text-muted")}>
-            <PanelRight size={14} />
-          </button>
+          <EngineSettings windowSwitches={[
+            { key: "follow", label: "Watch agents live", on: follow, set: setFollow,
+              what: "Whatever an agent builds opens here the moment it changes, in 3D you can turn." },
+            { key: "matchCam", label: "Start at the agent's camera", on: matchCam, set: setMatchCam,
+              what: "Open each model at the angle the agent looked from. Turning it is still yours." },
+            { key: "rail", label: "Project list", on: railOpen, set: setRailOpen, what: "The games on the left." },
+            { key: "strip", label: "Model shelf", on: stripOpen, set: setStripOpen, what: "What agents made, along the bottom." },
+            { key: "inspector", label: "Details panel", on: inspector, set: setInspector,
+              what: "Size, triangles, code and checks of the model you open, on the right." },
+          ]} />
         </div>
       </header>
 
@@ -983,7 +1023,7 @@ export default function Engine() {
               className="absolute top-1.5 right-1.5 z-10 p-0.5 rounded text-muted hover:text-text hover:bg-panel2">
               <PanelLeftClose size={13} />
             </button>
-            <GameRail projects={projects} selected={selProject} onSelect={setSelProject} counts={railCounts}
+            <GameRail projects={projects} selected={selProject} onSelect={setSelProject} counts={railCounts} hidden={hidden} onHide={setHidden}
               openPaths={openPaths} total={total} loading={projLoading} />
           </aside>
         ) : (
@@ -997,7 +1037,8 @@ export default function Engine() {
           {mode === "game" ? (
             <GameFrame project={selP} detail={detail} loading={detailLoading} onRefresh={() => loadDetail(selProject)} />
           ) : mode === "library" ? (
-            <Library project={selP} game={gameSub} onOpenFile={openInEditor} onOpenAsset={openAsset} />
+            <Library project={selP} game={gameSub} onOpenFile={openInEditor} onOpenAsset={openAsset}
+              devUrl={detail?.dev_url || ""} />
           ) : mode === "edit" ? (
             <Editor source={editSource} prefs={prefs}
               aim={matchCam && editSource?.kind === "generation" ? agentAim : undefined}
@@ -1006,13 +1047,19 @@ export default function Engine() {
                 : ""} />
           ) : notReplayable && selected ? (
             <SheetView item={selected} />
+          ) : !selected && !gen ? (
+            <LiveHome agents={state?.agents || []} bench={bench} follow={follow} onWatch={onLiveChip}
+              recent={visible.filter((g) => g.type === "asset" && g.sheet && g.subject !== "test"
+                // tests run in temporary folders; real projects never live there
+                && !!g.label && !/[\\/](data[\\/](tmp|enginetest)|temp)([\\/]|$)/i.test(g.project || "")).slice(0, 8)}
+              onOpen={(g) => selectItem(g, true)} />
           ) : (
             <AssetViewport replay={genDev === null ? null : replay} moduleUrls={moduleUrls} devUrl={genDev || ""}
               justMade={selected ? isJustMade(selected) : false} notice={notice} onLive={setLive} />
           )}
         </main>
 
-        {inspector && mode !== "edit" && mode !== "library" && (
+        {inspector && selected && mode !== "edit" && mode !== "library" && (
           <aside className="w-[22rem] shrink-0 border-l border-line bg-panel overflow-y-auto">
             <Inspector item={selected} gen={gen} live={live} loading={genLoading} error={genErr} onTagged={onTagged}
               justMade={selected ? isJustMade(selected) : false} />
@@ -1167,9 +1214,11 @@ function AssetStrip({ project, game = "", onOpen }: {
             <div className="h-14 bg-black/40 flex items-center justify-center overflow-hidden">
               {thumbs[a.id]
                 ? <img src={api.engineSheetUrl(thumbs[a.id])} loading="lazy" decoding="async" alt="" className="w-full h-full object-contain" />
+                : a.thumb
+                ? <img src={api.wsRaw(a.thumb)} loading="lazy" decoding="async" alt="" className="w-full h-full object-cover" />
                 : a.model || a.type === "model"
                 ? <ModelViewer src={api.engineModelUrl(project.path, String(a.model || a.file))}
-                    className="h-full w-full" />
+                    className="h-full w-full" queued />
                 : a.type === "image" || a.type === "texture"
                 ? <img src={api.wsRaw(a.path, project.path)} loading="lazy" decoding="async" alt="" className="w-full h-full object-cover" />
                 : <Box size={14} className="text-muted" />}
@@ -1180,6 +1229,86 @@ function AssetStrip({ project, game = "", onOpen }: {
             </div>
           </button>
         ))}
+      </div>
+    </div>
+  );
+}
+
+/** THE LIVE TAB WITH NOTHING OPEN: what is happening now, whether this window can show it, and
+ *  the newest models. It replaced "Pick a generation in the strip below", which left the middle of
+ *  the window empty and said nothing about why nothing was live. */
+function LiveHome({ agents, bench, follow, onWatch, recent, onOpen }: {
+  agents: any[]; bench: BenchState | null; follow: boolean; onWatch: () => void;
+  recent: EngineGen[]; onOpen: (g: EngineGen) => void;
+}) {
+  const [forge, setForge] = useState<boolean | null>(null);
+  useEffect(() => { api.settings().then((r: any) => setForge(!!r?.cc_forge)).catch(() => setForge(null)); }, []);
+  const moving = agents.filter((a) => a.moving);
+  const turnOn = async () => {
+    setForge(true);
+    try { await api.updateSettings({ cc_forge: true }); } catch { setForge(false); }
+  };
+  return (
+    <div className="absolute inset-0 overflow-y-auto">
+      <div className="max-w-4xl mx-auto px-6 py-8 space-y-5">
+        <div className="flex items-center gap-3">
+          <span className={cls("w-2.5 h-2.5 rounded-full", bench?.code ? "bg-ok animate-pulse" : moving.length ? "bg-brand animate-pulse" : "bg-muted/40")} />
+          <div className="text-lg text-text font-semibold">
+            {bench?.code ? "An agent is building now" : moving.length ? `${moving.length} agent${moving.length > 1 ? "s" : ""} working` : "No agent is building right now"}
+          </div>
+          {bench?.code && (
+            <button onClick={onWatch} className="ml-auto px-3 py-1.5 rounded-md bg-ok/15 text-ok ring-1 ring-ok/40 hover:bg-ok/25 text-sm flex items-center gap-1.5">
+              <Radio size={13} /> Watch it live
+            </button>
+          )}
+        </div>
+
+        {moving.length > 0 && (
+          <div className="space-y-1">
+            {moving.slice(0, 4).map((a) => (
+              <div key={a.agent_id} className="flex items-center gap-2 text-[12px] text-muted">
+                <Loader2 size={12} className="animate-spin text-brand shrink-0" />
+                <span className="truncate text-text/90">{a.description || a.agent_id.slice(0, 8)}</span>
+                <span className="shrink-0 font-mono text-[11px]">{a.tool ? a.tool.replace(/^mcp__\w+__/, "") : a.phase || ""}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {forge === false && (
+          <div className="rounded-lg border border-warn/40 bg-warn/5 p-4 flex items-start gap-3">
+            <div className="flex-1 text-[13px] text-text/90">
+              <div className="font-medium mb-1">Agents build in Blender now, so this window cannot show their work.</div>
+              <div className="text-muted text-[12px]">Switch on building in the engine: agents then model on the engine's bench, and every step opens here live, in 3D you can turn.</div>
+            </div>
+            <button onClick={turnOn} className="shrink-0 px-3 py-1.5 rounded-md bg-brand/15 text-brand ring-1 ring-brand/40 hover:bg-brand/25 text-sm">Switch on</button>
+          </div>
+        )}
+        {forge && !bench?.code && !follow && (
+          <div className="text-[12px] text-muted">Watching is off. Switch on "Watch agents live" in the settings (the gear, top right).</div>
+        )}
+
+        <div>
+          <div className="text-[11px] uppercase tracking-wide text-muted mb-2">Newest models</div>
+          {recent.length === 0 ? (
+            <div className="text-[12px] text-muted">No models yet. When an agent builds one, it appears here.</div>
+          ) : (
+            <div className="grid grid-cols-4 gap-3">
+              {recent.map((g) => (
+                <button key={keyOf(g)} onClick={() => onOpen(g)} title={`${g.label}\n${g.project_name}`}
+                  className="rounded-lg border border-line hover:border-brand/60 bg-panel overflow-hidden text-left transition-colors">
+                  <div className="aspect-square bg-black/30 flex items-center justify-center overflow-hidden">
+                    <img src={api.engineSheetUrl(g.sheet)} loading="lazy" decoding="async" alt="" className="w-full h-full object-cover" />
+                  </div>
+                  <div className="px-2 py-1.5">
+                    <div className="truncate text-[12px] text-text">{g.label}</div>
+                    <div className="truncate text-[10px] text-muted">{g.project_name}</div>
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

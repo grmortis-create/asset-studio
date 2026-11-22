@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { Check, CornerDownRight, Folder, FolderOpen, GitBranch, Loader2 } from "lucide-react";
+import { Check, CornerDownRight, GitBranch } from "lucide-react";
 import type { WorkspaceRoot } from "../types";
 import { cls } from "./ui";
 
@@ -18,6 +18,17 @@ import { cls } from "./ui";
 // disagree about what belongs to what.
 
 export interface TreeRow { r: WorkspaceRoot; kids: WorkspaceRoot[] }
+
+/** What a project is doing, for its colour in the list (2026-11-22, the owner's layout: a colour
+ *  marker and an icon per state, the list itself left in the owner's own order).
+ *  working = an agent runs · asks = its last turn ended on a question to you · done = finished
+ *  while you looked elsewhere · idle · sleeping = nothing for 7 days. */
+export type WsState = "working" | "asks" | "asks_old" | "done" | "idle" | "sleeping";
+
+/** The marker colour on the left edge of a row; none for idle and sleeping. */
+export const WS_MARK: Record<WsState, string> = {
+  working: "rgb(var(--c-brand))", asks: "rgb(var(--c-warn))", asks_old: "", done: "rgb(var(--c-ok))", idle: "", sleeping: "",
+};
 
 /** Group roots into heads and their repository siblings, keeping the caller's order. */
 export function buildTree(all: WorkspaceRoot[], shown?: WorkspaceRoot[]): TreeRow[] {
@@ -41,8 +52,10 @@ export interface WorkspaceTreeProps {
   onToggle: (key: string) => void;
   onSelect: (r: WorkspaceRoot) => void;
   onContext?: (r: WorkspaceRoot, x: number, y: number) => void;
-  /** "working" | "done" | "idle" for a workspace id */
-  statusOf: (id: string) => "working" | "done" | "idle";
+  /** the state of a workspace id — see WsState */
+  statusOf: (id: string) => WsState;
+  /** the short time on the right of a row: how long it has worked, or how long since it did */
+  timeOf?: (id: string) => string;
   /** subagents in flight in that workspace */
   fanoutOf: (id: string) => number;
   /** of those, how many are quiet rather than writing - for the tooltip only */
@@ -110,23 +123,25 @@ function Row({ p, x, kids, openKids, child }: {
       onDrop={d?.path ? (e) => { e.preventDefault(); if (d.path !== x.path) d.onDropRow(d.path!, x.path); d.onEnd(); } : undefined}
       onDragEnd={d ? () => d.onEnd() : undefined}
       onContextMenu={p.onContext ? (e) => { e.preventDefault(); e.stopPropagation(); p.onContext!(x, e.clientX, e.clientY); } : undefined}
+      style={WS_MARK[st] ? { boxShadow: `inset 3px 0 0 ${st === "working" && colour ? colour : WS_MARK[st]}` } : undefined}
       className={cls("group w-full flex items-center gap-1.5 rounded text-xs text-left cursor-pointer",
         child ? "pl-2 pr-2 py-1" : "px-2 py-1",
         p.activePath === x.path ? "bg-brand/15 text-text" : "text-muted hover:bg-panel2 hover:text-text",
+        st === "sleeping" && p.activePath !== x.path && "opacity-50",
         d?.path === x.path && "opacity-50")}>
       {child ? (
         x.kind === "worktree"
           ? <GitBranch size={12} className="text-brand shrink-0" />
           : <CornerDownRight size={12} className="text-accent shrink-0" />
       ) : kids.length > 0 ? (
-        <button className="p-0 -m-0.5 rounded shrink-0 text-warn hover:text-brand"
+        <button className="p-0 -m-0.5 rounded shrink-0 text-muted/60 hover:text-brand"
           title={openKids
             ? "Hide this repository's other folders"
             : `Show this repository's ${kids.length} other folder${kids.length > 1 ? "s" : ""} — worktrees and scoped folders`}
           onClick={(e) => { e.stopPropagation(); p.onToggle(x.repo || x.path); }}>
-          {openKids ? <FolderOpen size={13} /> : <Folder size={13} />}
+          <StateIcon st={st} colour={colour} who={p.agentOf ? p.agentOf(x.id) : ""} />
         </button>
-      ) : <Folder size={13} className="text-warn shrink-0" />}
+      ) : <StateIcon st={st} colour={colour} who={p.agentOf ? p.agentOf(x.id) : ""} />}
 
       <span className="truncate flex-1 min-w-0">{x.name}</span>
 
@@ -152,15 +167,44 @@ function Row({ p, x, kids, openKids, child }: {
           title={q ? `${n} subagent${n > 1 ? "s" : ""} here: ${n - q} writing, ${q} quiet inside a long step`
                    : `${n} subagent${n > 1 ? "s" : ""} running here`}>{n}</span>
       )}
-      {st === "working" ? (
-        <span className="shrink-0 flex" title={`${(p.agentOf ? p.agentOf(x.id) : "") || "claude"} is working here`}>
-          <Loader2 size={12} style={colour ? { color: colour } : undefined}
-            className={cls("animate-spin", colour ? "" : "text-brand")} />
-        </span>
-      ) : st === "done" ? <Check size={12} className="text-ok shrink-0" />
-        : <span className="w-1.5 h-1.5 rounded-full bg-muted/30 shrink-0" title="idle" />}
+      {/* The time, where the spinner used to be (2026-11-22, the owner's layout): how long a
+          working one has run, otherwise how long ago it last did anything. */}
+      {st === "asks" || st === "asks_old"
+        ? <span className={cls("shrink-0 text-[10px]", st === "asks" ? "text-warn" : "text-muted/60")}>asks</span>
+        : p.timeOf && p.timeOf(x.id) ? (
+          <span className={cls("shrink-0 text-[10px] font-mono tabular-nums",
+            st === "working" ? "text-brand" : st === "done" ? "text-ok/80" : "text-muted/60")}>{p.timeOf(x.id)}</span>
+        ) : null}
     </div>
   );
+}
+
+/** The shape at the left of a project row: what it is doing, in place of the folder
+ *  (2026-11-22, the owner's pick from mockup D). One shape per state, so it reads without colour
+ *  too: a pulsing dot works, a diamond asks, a tick is done, a ring is idle, a faint ring sleeps. */
+function StateIcon({ st, colour, who }: { st: WsState; colour: string; who: string }) {
+  const box = "shrink-0 flex items-center justify-center w-[13px] h-[13px]";
+  if (st === "working") {
+    const c = colour || "rgb(var(--c-brand))";
+    return (
+      <span className={box} title={`${who || "claude"} is working here`}>
+        <span className="relative flex h-[9px] w-[9px]">
+          <span className="absolute inline-flex h-full w-full rounded-full opacity-60 animate-ping" style={{ background: c }} />
+          <span className="relative inline-flex h-[9px] w-[9px] rounded-full" style={{ background: c }} />
+        </span>
+      </span>
+    );
+  }
+  if (st === "asks")
+    return <span className={box} title="Its last answer ends with a question to you"><span className="h-[8px] w-[8px] rotate-45 rounded-[1.5px] bg-warn" /></span>;
+  // A question left unanswered for over an hour: still a question, no longer urgent - grey.
+  if (st === "asks_old")
+    return <span className={box} title="It asked you something more than an hour ago"><span className="h-[8px] w-[8px] rotate-45 rounded-[1.5px] bg-muted/50" /></span>;
+  if (st === "done")
+    return <span className={box} title="Finished while you looked at another project"><Check size={13} strokeWidth={2.6} className="text-ok" /></span>;
+  if (st === "sleeping")
+    return <span className={box} title="Nothing for 7 days or more"><span className="h-[8px] w-[8px] rounded-full border-[1.5px] border-muted/40" /></span>;
+  return <span className={box} title="idle"><span className="h-[9px] w-[9px] rounded-full border-2 border-muted/60" /></span>;
 }
 
 /** Convenience for the caller that only has the flat list. */

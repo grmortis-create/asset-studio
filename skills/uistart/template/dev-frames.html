@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>UI frame sizes (dev page)</title>
+<!--
+  DEV PAGE (keep it out of the build). The game in a frame of the exact CSS size reviewers play it at, and the real
+  full screen. For a 125% case, zoom this page to 125% (Ctrl and +): the game then gets the reviewer's pixel ratio too.
+  Open it from the dev server, e.g. http://localhost:5173/dev-frames.html, and set the game's address in the bar.
+-->
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #0b0d12; color: #e8eaf0; font: 13px/1.3 system-ui, Segoe UI, Arial, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  #bar { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 7px 10px; background: #171a22; border-bottom: 1px solid #2a2f3b; }
+  .grp { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+  .sep { width: 1px; height: 22px; background: #2f3542; margin: 0 2px; }
+  button, input { font: inherit; color: inherit; }
+  button.p { background: #232836; border: 1px solid #3a4152; border-radius: 6px; padding: 4px 8px; cursor: pointer; white-space: nowrap; }
+  button.p:hover { background: #2c3243; }
+  button.p.on { background: #2d6cdf; border-color: #5b8ef0; }
+  button.p small { opacity: 0.75; margin-left: 4px; }
+  input { background: #232836; border: 1px solid #3a4152; border-radius: 6px; padding: 3px 5px; }
+  input[type=number] { width: 64px; }
+  #src { width: 280px; }
+  #info { flex: none; padding: 5px 10px; background: #12151c; border-bottom: 1px solid #222734; color: #b9c0d0; min-height: 26px; }
+  #info b { color: #fff; }
+  #info .warn { color: #ffcc4d; font-weight: 600; margin-left: 10px; }
+  #area { flex: 1 1 auto; overflow: auto; display: flex; }
+  #stage { margin: auto; padding: 14px; display: flex; flex-direction: column; align-items: center; gap: 6px; }
+  #tag { color: #8d96aa; font-size: 12px; }
+  #frame { display: block; border: 0; outline: 1px solid #3b4253; background: #000; }
+  #stage:fullscreen { padding: 0; background: #000; }
+  #stage:fullscreen #tag { display: none; }
+  #stage:fullscreen #frame { width: 100vw !important; height: 100vh !important; outline: 0; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <div class="grp" id="presets"></div>
+  <span class="sep"></span>
+  <div class="grp">
+    <input type="number" id="cw" min="200" max="4000" title="Width (CSS px)" /> ×
+    <input type="number" id="ch" min="200" max="3000" title="Height (CSS px)" />
+    <button class="p" id="custom">Use this size</button>
+  </div>
+  <span class="sep"></span>
+  <div class="grp">
+    <input id="src" title="The game's address" />
+    <button class="p" id="reload">Reload</button>
+    <button class="p" id="full">Full screen (this screen)</button>
+  </div>
+</div>
+<div id="info"></div>
+<div id="area">
+  <div id="stage">
+    <div id="tag"></div>
+    <iframe id="frame" allow="fullscreen; pointer-lock; autoplay; gamepad; clipboard-write" allowfullscreen></iframe>
+  </div>
+</div>
+<script>
+  const PRESETS = [
+    { id: 'cg100', w: 1091, h: 570, zoom: 1, name: 'CG page, Chromebook 100%' },
+    { id: 'cg125', w: 896, h: 463, zoom: 1.25, name: 'CG page, Chromebook 125%' },
+    { id: 'cgmin', w: 825, h: 419, zoom: 1, name: 'CG smallest frame' },
+    { id: 'cgqa', w: 1241, h: 657, zoom: 1, name: 'CG QA page' },
+    { id: 'hd', w: 1280, h: 720, zoom: 1, name: '1280×720' },
+    { id: 'fs100', w: 1366, h: 768, zoom: 1, name: 'Full screen, Chromebook' },
+    { id: 'phoneL', w: 844, h: 390, zoom: 1, name: 'Phone landscape' },
+    { id: 'phoneP', w: 390, h: 844, zoom: 1, name: 'Phone portrait' },
+  ];
+  const $ = (id) => document.getElementById(id);
+  const frame = $('frame'), stage = $('stage');
+  let state = { id: 'cg100', w: 1091, h: 570, src: location.origin + '/' };
+  try { Object.assign(state, JSON.parse(localStorage.getItem('dev-frames') || '{}')); } catch (e) {}
+  const save = () => { try { localStorage.setItem('dev-frames', JSON.stringify(state)); } catch (e) {} };
+  for (const p of PRESETS) {
+    const b = document.createElement('button');
+    b.className = 'p';
+    b.dataset.id = p.id;
+    b.innerHTML = `${p.name}<small>${p.w}×${p.h}</small>`;
+    b.onclick = () => { state = { ...state, id: p.id, w: p.w, h: p.h }; apply(); };
+    $('presets').appendChild(b);
+  }
+  $('custom').onclick = () => {
+    const w = Math.round(+$('cw').value), h = Math.round(+$('ch').value);
+    if (w >= 200 && h >= 200) { state = { ...state, id: 'custom', w, h }; apply(); }
+  };
+  $('src').onchange = () => { state.src = $('src').value.trim(); load(); };
+  $('reload').onclick = () => load();
+  $('full').onclick = () => stage.requestFullscreen().catch(() => {});
+  document.addEventListener('fullscreenchange', info);
+  window.addEventListener('resize', info);
+  function load() { save(); frame.src = state.src; info(); }
+  function apply() {
+    frame.style.width = state.w + 'px';
+    frame.style.height = state.h + 'px';
+    $('cw').value = state.w;
+    $('ch').value = state.h;
+    for (const b of document.querySelectorAll('#presets button')) b.classList.toggle('on', b.dataset.id === state.id);
+    save();
+    info();
+  }
+  function info() {
+    const full = !!document.fullscreenElement;
+    const dpr = Math.round(window.devicePixelRatio * 100) / 100;
+    const p = PRESETS.find((x) => x.id === state.id);
+    let text = `The game now: <b>${frame.clientWidth} × ${frame.clientHeight}</b> CSS px, pixel ratio <b>${dpr}</b>` + (full ? ' (full screen)' : '');
+    if (!full && p && Math.abs(dpr - p.zoom) > 0.01) text += `<span class="warn">This size was seen at pixel ratio ${p.zoom}: ${p.zoom > dpr ? 'Ctrl and +' : 'Ctrl and −'} until it shows ${p.zoom} (Ctrl and 0 resets).</span>`;
+    const area = $('area');
+    if (!full && (state.w + 28 > area.clientWidth || state.h + 40 > area.clientHeight)) text += '<span class="warn">The window is smaller than the frame: maximize it, or press F11.</span>';
+    $('info').innerHTML = text;
+    $('tag').textContent = full ? '' : `${state.w} × ${state.h}` + (p ? ` · ${p.name}` : '');
+  }
+  $('src').value = state.src;
+  apply();
+  load();
+</script>
+</body>
+</html>
