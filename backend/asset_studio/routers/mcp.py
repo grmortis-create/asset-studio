@@ -7,6 +7,7 @@ to the ordinary endpoint, so the MCP tools and the curl calls are the same calls
 from __future__ import annotations
 
 from fastapi import APIRouter, Request
+from pydantic import BaseModel, Field
 
 from .. import mcp_catalog
 from ..config import settings
@@ -19,3 +20,18 @@ def catalog(request: Request, cwd: str = "") -> dict:
     if settings.get("cc_mcp", True) is False:
         return {"ok": True, "instructions": "", "tools": [], "off": True}
     return mcp_catalog.catalog(request.app, cwd)
+
+
+class TeamRequest(BaseModel):
+    token: str
+    task: str = Field("", max_length=32000)
+    agent: str = Field("", max_length=120)
+    model: str = Field("default", max_length=250)
+    job_id: str = ""
+    history: bool = False
+
+
+@router.post("/team")
+def team_request(body: TeamRequest):
+    from ..agent_runtime import team
+    return team.delegate(**body.model_dump())

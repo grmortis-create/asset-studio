@@ -27,6 +27,7 @@ import { api } from "../api/client";
 import { useStore } from "../store/useStore";
 import { notesToPrompt } from "./diffNotes";
 import { FEED_DETAILS, detailSummary } from "./feedDetail";
+import { AgentMark, ExplorerAgents } from "./ExplorerAgents";
 import type { AgentInfo, ScheduledJob, SearchEntry, SlashCommand, WorkspaceRoot } from "../types";
 import { cls, pollWhileVisible } from "./ui";
 import { agentKey, folderAgent, modeFallback, pinnedAgent, readEffort, readPref, writeEffort, writePref } from "./sendPrefs";
@@ -55,6 +56,11 @@ const KIMI_MODELS: [string, string][] = [["default", "Kimi K3"], ["kimi-k3", "Ki
 // Every id below was verified live against the endpoint before being listed here.
 const QWEN_MODELS: [string, string][] = [["default", "Qwen3.8 Max"], ["qwen3.8-max", "Qwen3.8 Max (pinned)"], ["qwen3-max", "Qwen3 Max"], ["qwen3-coder-plus", "Qwen3 Coder Plus"], ["qwen3-max-preview", "Qwen3 Max Preview"]];
 const EFFORTS: [string, string][] = [["default", "Default"], ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["xhigh", "X-High"], ["max", "Max"], ["ultracode", "Ultracode"]];
+// The reading name of each tier, for the per-engine effort menu an OpenAI-protocol provider drives
+// (see effortOptions): a provider names tiers by id, and the menu needs the human word for each.
+const EFFORT_LABEL: Record<string, string> = {
+  none: "Off", low: "Low", medium: "Medium", high: "High", xhigh: "X-High", max: "Max", ultracode: "Ultracode",
+};
 const MODES = ["default", "plan", "acceptEdits", "bypassPermissions"];
 // Models where fast mode actually engages. Checked against the CLI: opus-5, opus-5[1m] and
 // opus-4-8 report fast_mode_state "on"; the Fable models, sonnet and haiku stay "off" —
@@ -130,10 +136,14 @@ function readDraft(projectId: string): { msg: string; files: string[]; images: s
 let takenInsert = 0;
 
 export function ChatComposer({
-  projectId, rootPath, rootName, variant = "panel", disabled, onSendingChange,
+  projectId, paneAgent, paneFeed, onPaneAgent, acceptInsert=true, rootPath, rootName, variant = "panel", disabled, onSendingChange,
   session = "", newSession = false, onSent, onClear, cliLook, onTerminalCommand,
 }: {
   projectId: string;
+  paneAgent?: string;
+  paneFeed?: string;
+  onPaneAgent?: (agent:string)=>void;
+  acceptInsert?: boolean;
   rootPath?: string;
   rootName?: string;
   variant?: "card" | "panel";
@@ -168,12 +178,12 @@ export function ChatComposer({
   const [sending, setSending] = useState(false);
   const [cfg, setCfg] = useState(false);
   const [agentMenu, setAgentMenu] = useState(false);
-  const [model, setModel] = useState(() => readPref("model", projectId, initialAgent(projectId), "default"));
+  const [model, setModel] = useState(() => readPref("model", projectId, (paneAgent || initialAgent(projectId)), "default"));
   const [effort, setEffort] = useState(() => {
-    const a = initialAgent(projectId);
+    const a = (paneAgent || initialAgent(projectId));
     return readEffort(projectId, a, readPref("model", projectId, a, "default"));
   });
-  const [mode, setMode] = useState(() => { const a = initialAgent(projectId); return readPref("mode", projectId, a, modeFallback(a)); });
+  const [mode, setMode] = useState(() => { const a = (paneAgent || initialAgent(projectId)); return readPref("mode", projectId, a, modeFallback(a)); });
   const [fork, setFork] = useState(() => localStorage.getItem("cc-fork") === "1");
   const [thinking, setThinking] = useState(() => localStorage.getItem("cc-thinking") === "1");
   const [autolearn, setAutolearn] = useState(() => localStorage.getItem("cc-autolearn") !== "0");
@@ -201,14 +211,26 @@ export function ChatComposer({
   const [ostyles, setOstyles] = useState<Awaited<ReturnType<typeof api.outputStyles>>["styles"]>([]);
   // voice input mode: "translate" = any speech → English (incl. Greek); "transcribe" = keep spoken language
   const [voiceTask, setVoiceTask] = useState(() => localStorage.getItem("cc-voice-task") || "translate");
-  const [agentId, setAgentId] = useState(() => initialAgent(projectId));
-  // dual-agent: extra co-agents that run alongside the primary. They see each other's messages
-  // and review each other. Options are stored per-agent (cc-<key>-<id>) so each keeps its own.
+  useEffect(() => {
+    if (paneAgent) return;
+    const sync = () => { const agent = pinnedAgent(projectId); if (agent) setAgentId(agent); };
+    window.addEventListener("cc-agent", sync);
+    return () => window.removeEventListener("cc-agent", sync);
+  }, [projectId,paneAgent]);
+  const [localAgent, setAgentId] = useState(() => (paneAgent || initialAgent(projectId)));
+  // Co-run sends this request to each selected peer after the lead accepts it.
   const [companions, setCompanions] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem("cc-companions") || "[]"); } catch { return []; } });
   const [compNonce, setCompNonce] = useState(0);
   const toggleCompanion = (cid: string) => setCompanions((cs) => { const next = cs.includes(cid) ? cs.filter((x) => x !== cid) : [...cs, cid]; try { localStorage.setItem("cc-companions", JSON.stringify(next)); } catch { /* ignore */ } return next; });
   const compGet = (cid: string, key: string, def: string) => localStorage.getItem(`cc-${key}-${cid}`) || def;
   const compSet = (cid: string, key: string, v: string) => { localStorage.setItem(`cc-${key}-${cid}`, v); setCompNonce((n) => n + 1); };
+  const agentId = paneAgent || localAgent;
+  const channel = paneFeed || projectId;
+  const changeAgent = (id:string) => {
+    if (onPaneAgent) onPaneAgent(id);
+    else { setAgentId(id); rememberAgent(projectId,id); }
+  };
+  const [explorerAgents,setExplorerAgents] = useState(false);
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   // Codex: installed? signed in? its models. Polled only while Codex is the agent or a co-agent.
   const codex = useCodex(agentId === "codex" || companions.includes("codex"));
@@ -240,7 +262,7 @@ export function ChatComposer({
 
   // messages already fired into the live session, draining as Claude works through them.
   // Kept per-project in the store so they persist across workspace/tab switches.
-  const inflight = useStore((s) => s.inflight[projectId] || EMPTY_INFLIGHT);
+  const inflight = useStore((s) => s.inflight[channel] || EMPTY_INFLIGHT);
   const pushInflight = useStore((s) => s.pushInflight);
   const dropInflight = useStore((s) => s.dropInflight);
   const clearInflight = useStore((s) => s.clearInflight);
@@ -260,8 +282,9 @@ export function ChatComposer({
   const myNotes = useMemo(() => allNotes.filter((n) => n.projectId === projectId), [allNotes, projectId]);
   useEffect(() => {
     const ins = composerInsert;
-    if (!ins || ins.projectId !== projectId || ins.nonce <= takenInsert) return;
+    if (!acceptInsert || !ins || ins.projectId !== projectId || ins.nonce <= takenInsert) return;
     takenInsert = ins.nonce;
+    if (ins.image) setImages(current => [...current, ins.image!]);
     setMsg((m) => (m.trim() ? m.replace(/\s*$/, "\n\n") : "") + ins.text + "\n\n");
     // The caret goes to the end, so what the user types next follows what was pasted in.
     requestAnimationFrame(() => {
@@ -271,17 +294,26 @@ export function ChatComposer({
       el.selectionStart = el.selectionEnd = el.value.length;
       el.scrollTop = el.scrollHeight;
     });
-  }, [composerInsert, projectId]);
+  }, [composerInsert, projectId, acceptInsert]);
 
   const poll = useRef<number | null>(null);
   const searchTimer = useRef<number | null>(null);
   const lastSend = useRef(0);
   const setLS = (k: string, v: string, f: (v: string) => void) => {
+    if (k === "cc-agent") return changeAgent(v);
     f(v); localStorage.setItem(k, v);
-    if (k === "cc-agent") { rememberAgent(projectId, v); window.dispatchEvent(new Event("cc-agent")); }
   };
 
   const agent = agents.find((a) => a.id === agentId) || null;
+  // The effort menu offers exactly the tiers this engine really has. An Anthropic endpoint takes
+  // the CLI's whole scale (low…max…ultracode). An OpenAI-protocol provider (River's DeepSeek) takes
+  // `reasoning_effort`, whose vocabulary the provider names — so a DeepSeek chat shows none/low/high/
+  // max and never an `xhigh` or `ultracode` the model would reject.
+  const effortOptions: [string, string][] = (() => {
+    const list = agent?.efforts;
+    if (!list || !list.length) return EFFORTS;
+    return [["default", "Default"], ...list.map((e) => [e, EFFORT_LABEL[e] || e] as [string, string])];
+  })();
   // Codex needs a sign-in as well as the CLI; until the status is in, "installed" is the answer
   const agentAvail = agentId === "codex" && codex.status ? codexReady
     : agent ? agent.available : agentId === "claude" ? !disabled : true;
@@ -345,7 +377,7 @@ export function ChatComposer({
   // transcripts say which engine actually ran in that folder, so a workspace you have used before
   // lands on the right agent the first time rather than after you re-pick in every one.
   useEffect(() => {
-    if (!projectId) return;
+    if (!projectId || paneAgent) return;
     const stored = pinnedAgent(projectId);
     if (stored) { setAgentId(stored); rememberAgent(projectId, stored); return; }
     if (!rootPath) return;
@@ -360,7 +392,7 @@ export function ChatComposer({
     }).catch(() => {});
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectId, rootPath, agents.length]);
+  }, [projectId, rootPath, agents.length,paneAgent]);
 
   // model / effort / approval follow BOTH the agent and the workspace
   useEffect(() => {
@@ -480,10 +512,10 @@ export function ChatComposer({
   // message died with it — and Ctrl+Z could not bring back something that no longer existed.
   // Both the draft and the undo stack live in localStorage, per project, so leaving and coming
   // back restores exactly what was there. Attachments ride along: losing those is the same bug.
-  const draftKey = `cc-draft-${projectId}`;
-  const undoKey = `cc-undo-${projectId}`;
+  const draftKey = `cc-draft-${channel}`;
+  const undoKey = `cc-undo-${channel}`;
   function persistUndo() {
-    if (!projectId) return;
+    if (!channel) return;
     try { localStorage.setItem(undoKey, JSON.stringify(undoRef.current.slice(-30))); } catch { /* quota */ }
   }
   // Restore DURING render, not in an effect. React's sanctioned "adjust state when a prop changes"
@@ -491,24 +523,28 @@ export function ChatComposer({
   // observe the previous project's text. An effect here would run AFTER the save effect had already
   // seen the old text paired with the new project's key, and written one project's draft onto another.
   const draftFor = useRef("");
-  if (projectId && draftFor.current !== projectId) {
-    draftFor.current = projectId;
-    const d = readDraft(projectId);
+  if (channel && draftFor.current !== channel) {
+    draftFor.current = channel;
+    const d = readDraft(channel);
     setMsg(d.msg); setFiles(d.files); setImages(d.images);
     undoRef.current = d.undo;
     redoRef.current = [];
   }
+  const pendingDraft = useRef<(()=>void)|null>(null);
+  useEffect(()=>()=>{pendingDraft.current?.();},[channel]);
   useEffect(() => {                                  // save, debounced — this fires per keystroke
-    if (!projectId || draftFor.current !== projectId) return;
-    const t = window.setTimeout(() => {
+    if (!channel || draftFor.current !== channel) return;
+    const saveDraft = () => {
       try {
         if (msg || files.length || images.length) localStorage.setItem(draftKey, JSON.stringify({ msg, files, images }));
         else localStorage.removeItem(draftKey);
       } catch { /* out of quota — a lost draft beats a broken composer */ }
-    }, 250);
+    };
+    pendingDraft.current = saveDraft;
+    const t = window.setTimeout(()=>{saveDraft();pendingDraft.current=null;}, 250);
     return () => window.clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [msg, files, images, projectId]);
+  }, [msg, files, images, channel]);
 
   function snapshot(text: string, force = false) {
     const stack = undoRef.current;
@@ -585,12 +621,15 @@ export function ChatComposer({
   }
 
   // ---- send (messages stream into the live session right away, like VS Code) ----
-  function done() { setSending(false); onSendingChange?.(false); clearInflight(projectId); if (poll.current) { window.clearInterval(poll.current); poll.current = null; } }
+  function checkSending() {
+    return paneFeed ? api.liveStatus().then(r=>({sending:!!r.work?.[channel]})) : api.sessionSending(projectId);
+  }
+  function done() { setSending(false); onSendingChange?.(false); clearInflight(channel); if (poll.current) { window.clearInterval(poll.current); poll.current = null; } }
   function startPoll() {
     if (poll.current) window.clearInterval(poll.current);
     poll.current = window.setInterval(async () => {
       if (document.hidden) return;   // resume on refocus; the next tick settles the chips
-      const s = await api.sessionSending(projectId).catch(() => null);
+      const s = await checkSending().catch(() => null);
       if (!s) return;
       if (s.sending) { setSending(true); onSendingChange?.(true); }
       else if (Date.now() - lastSend.current > 1500) { done(); }   // settled → idle: clear the chips
@@ -604,7 +643,17 @@ export function ChatComposer({
       mode: readPref("mode", projectId, a, modeFallback(a)),
     };
   }
-  async function dispatch(payload: { full: string; images: string[] }, ov?: { agent: string; model: string; effort: string; mode: string }) {
+  // Persist before clearing the editor. Network failure does not tell us whether
+  // the agent accepted the message, so only restore on an explicit click.
+  const deliveryKey = JSON.stringify([channel, agentId, session]);
+  const [recoveries, setRecoveries] = useState<Delivery[]>([]);
+  useEffect(() => {
+    const refresh = () => setRecoveries(deliveries().filter(d => d.key === deliveryKey && !sendingIds.has(d.id)));
+    refresh();
+    window.addEventListener("studio-delivery", refresh);
+    return () => window.removeEventListener("studio-delivery", refresh);
+  }, [deliveryKey]);
+  async function dispatch(payload: { full: string; images: string[]; deliveryId: string }, ov?: { agent: string; model: string; effort: string; mode: string }) {
     lastSend.current = Date.now();
     setSending(true); onSendingChange?.(true);
     startPoll();
@@ -618,13 +667,14 @@ export function ChatComposer({
         // only has a command to copy
         if (r.agent === "codex" && (r.needs_login || r.needs_install)) refreshCodex(true);
         else if (r.needs_install) setAgentMenu(true);
-        dropInflight(projectId, payload);   // pull the failed one back out
+        dropInflight(channel, payload);   // pull the failed one back out
         return;
       }
+      forgetDelivery(payload.deliveryId);
       if ((r as any).btw_live) {
         // delivered INTO the running turn via the hook (not stdin) — it never echoes back as a
         // user message in the transcript, so drop the optimistic bubble and confirm instead
-        dropInflight(projectId, payload);
+        dropInflight(channel, payload);
         toast("Side-note delivered live — Claude sees it at its next step (watch for the acknowledgment)", "ok");
       } else if ((r as any).btw) {
         // queued path (idle chat, or the hook file couldn't be written): it DOES echo back as a
@@ -635,7 +685,10 @@ export function ChatComposer({
       onSent?.();
     } catch (e: any) {
       toast(e.message, "danger");
-      dropInflight(projectId, payload);
+      dropInflight(channel, payload);
+    } finally {
+      sendingIds.delete(payload.deliveryId);
+      window.dispatchEvent(new Event("studio-delivery"));
     }
   }
   function send() {
@@ -650,7 +703,7 @@ export function ChatComposer({
       if (a !== agentId) ov = { agent: a, ...agentCfg(a) };
       // bare "/codex" (no prompt) → just switch the active agent
       if (!text && images.length === 0 && files.length === 0) {
-        setAgentId(a); rememberAgent(projectId, a);
+        changeAgent(a);
         setMsg(""); setTrigger(null);
         return;
       }
@@ -664,7 +717,7 @@ export function ChatComposer({
       if (effAgent === "codex") {
         toast(codex.status?.installed ? "Sign in to Codex first — the box above the chat does it in one click"
           : "Install Codex first — the box above the chat does it in one click", "warn");
-        if (agentId !== "codex") { setAgentId("codex"); rememberAgent(projectId, "codex"); }
+        if (agentId !== "codex") { changeAgent("codex"); }
         refreshCodex(true);
         return;
       }
@@ -691,10 +744,13 @@ export function ChatComposer({
     }
     let full = text || "(see attached)";
     if (files.length) full += "\n\nReferenced files — please Read:\n" + files.map((f, i) => `  ${i + 1}. ${f}`).join("\n");
-    const payload = { full, images: [...images] };
+    const deliveryId = Date.now() + "-" + Math.random();
+    sendingIds.add(deliveryId);
+    saveDeliveries([...deliveries(), { id: deliveryId, key: deliveryKey, msg, files, images }]);
+    const payload = { full, images: [...images], deliveryId };
     snapshot(msg, true);      // Ctrl+Z after sending brings the message back to edit or re-send
     setMsg(""); setImages([]); setFiles([]); setTrigger(null);   // clear instantly — keep typing
-    pushInflight(projectId, payload);
+    pushInflight(channel, payload);
     dispatch(payload, ov);   // fire now — Claude queues it; no waiting for the previous turn
   }
   // Is a CLI process alive for this workspace, whoever started it? `sending` only knows about
@@ -707,13 +763,13 @@ export function ChatComposer({
     if (!projectId) { setLiveSession(false); return; }
     let alive = true;
     const tick = () => api.liveStatus()
-      .then((r) => { if (alive) setLiveSession(!!(r.statuses || {})[projectId]); })
+      .then((r) => { if (alive) setLiveSession(paneFeed ? !!r.work?.[channel] : !!r.statuses?.[projectId]); })
       .catch(() => {});
     const stop = pollWhileVisible(tick, 2000);
     return () => { alive = false; stop(); };
-  }, [projectId]);
+  }, [projectId,channel,paneFeed]);
 
-  async function stop() { await api.sessionCancel(projectId, agentId === "codex" ? "codex" : "").catch(() => {}); done(); }
+  async function stop() { await api.sessionCancel(agentId === "codex" ? projectId : channel, agentId).catch(() => {}); done(); }
 
   // ---- scheduled (delayed) send ----
   const loadSched = () => api.scheduledList().then((r) => setSched(r.jobs || [])).catch(() => {});
@@ -873,14 +929,14 @@ export function ChatComposer({
     if (poll.current) { window.clearInterval(poll.current); poll.current = null; }
     setSending(false); onSendingChange?.(false);   // keep inflight chips — they live per-project in the store
     let alive = true;
-    api.sessionSending(projectId).then((s) => {
+    checkSending().then((s) => {
       if (!alive) return;
       if (s.sending) { setSending(true); onSendingChange?.(true); startPoll(); }
-      else if ((useStore.getState().inflight[projectId] || []).length) startPoll();   // drain leftover chips
+      else if ((useStore.getState().inflight[channel] || []).length) startPoll();   // drain leftover chips
     }).catch(() => {});
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectId]);
+  }, [projectId,channel,paneFeed]);
 
   const btn = compact
     ? "inline-flex items-center justify-center h-[34px] w-8 rounded-lg border border-line bg-panel2 hover:bg-line text-muted shrink-0"
@@ -897,7 +953,7 @@ export function ChatComposer({
 
   return (
     <div className={cls("composer-box relative shrink-0", compact ? "" : "border-t border-line bg-panel/70 p-2")}
-      onDragOver={(e) => { if (rootPath) { e.preventDefault(); setDropping(true); } }}
+      onDragOver={(e) => { if (rootPath && e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDropping(true); } }}
       onDragLeave={() => setDropping(false)} onDrop={onDrop}>
 
       {/* drag to set how tall the input can grow */}
@@ -1044,7 +1100,7 @@ export function ChatComposer({
           {(agentId === "claude" || isAltEngine(agent)) && <>
             <div><label className="label !mb-0.5 flex items-center gap-1">Effort <span className="text-muted/60 font-normal normal-case">· thinking depth</span></label>
               <select className="input !py-1 text-xs" value={effort} onChange={(e) => pickEffort(e.target.value)}>
-                {EFFORTS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
+                {effortOptions.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
             {/* extended-thinking toggle — maps to Claude Code's `ultrathink` (max thinking budget per message) */}
             <button className="w-full flex items-center gap-2 rounded-md border border-line bg-panel2/40 px-2 py-1.5 hover:bg-panel2"
               onClick={() => { const v = !thinking; setThinking(v); localStorage.setItem("cc-thinking", v ? "1" : "0"); }}>
@@ -1192,7 +1248,7 @@ export function ChatComposer({
           {agentId !== "claude" && agentId !== "codex" && <p className="text-[10px] text-muted/70 leading-snug">{agent?.note}</p>}
           {companions.filter((c) => c !== agentId).length > 0 && (
             <div className="border-t border-line pt-1.5 mt-0.5 space-y-2" key={`comp-${compNonce}`}>
-              <div className="text-[10px] text-muted uppercase tracking-wide">Co-agents · run together &amp; review each other</div>
+              <div className="text-[10px] text-muted uppercase tracking-wide">Co-agents · answer in parallel in this chat</div>
               {companions.filter((c) => c !== agentId).map((cid) => { const ca = agents.find((a) => a.id === cid); return (
                 <div key={cid} className="space-y-1">
                   <div className="text-[11px] font-medium text-text flex items-center gap-1">
@@ -1207,9 +1263,7 @@ export function ChatComposer({
                       <select className="input !py-1 text-xs flex-1" title="reasoning effort" value={compGet(cid, "effort", "default")} onChange={(e) => compSet(cid, "effort", e.target.value)}>
                         {codexEffortRows(codex.models, codex.def, compGet(cid, "model", "default"), compGet(cid, "effort", "default")).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                       </select>
-                      <select className="input !py-1 text-xs flex-1" title="access (a co-agent review never edits)" value={codexModeOf(compGet(cid, "mode", "full"))} onChange={(e) => compSet(cid, "mode", e.target.value)}>
-                        {CODEX_ACCESS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-                      </select>
+                      <span className="text-[10px] text-muted self-center">Read only</span>
                     </div>
                   )}
                 </div>
@@ -1219,21 +1273,24 @@ export function ChatComposer({
         </div>
       )}
 
+      {explorerAgents && <ExplorerAgents agents={agents} onClose={()=>setExplorerAgents(false)}/>}
       {/* agent picker menu */}
       {agentMenu && (
-        <div className="absolute bottom-12 left-2 z-40 card p-1.5 w-72 space-y-0.5 text-xs shadow-card">
-          <div className="px-1.5 py-1 text-[10px] text-muted">Send this chat with…</div>
+        <div className="absolute bottom-12 left-2 z-40 card p-1.5 w-80 max-h-[72vh] overflow-y-auto space-y-0.5 text-xs shadow-card">
+          <div className="px-1.5 py-1 text-[10px] text-muted">
+            <button type="button" className="float-right text-brand hover:underline" onClick={()=>{setAgentMenu(false);setExplorerAgents(true);}}>Explorer agents</button>
+            Send this chat with…</div>
           {agents.map((a) => (
             <div key={a.id} className={cls("rounded px-1.5 py-1.5", a.id === agentId && "bg-panel2")}>
               <div className="flex items-center gap-2">
-                <span className="h-2.5 w-2.5 rounded-full shrink-0" style={{ background: a.color }} />
+                <AgentMark id={a.id} color={a.color} size={14}/>
                 <button className="font-medium hover:text-brand disabled:opacity-50" disabled={!a.available}
                   onClick={() => { setLS("cc-agent", a.id, setAgentId); setAgentMenu(false); }}>{a.name}</button>
                 <div className="ml-auto flex items-center gap-1.5 shrink-0">
                   {a.id !== agentId && (
                     <label className="flex items-center gap-1 text-[10px] text-muted cursor-pointer"
-                      title="Run together with the primary agent — they see & review each other's messages">
-                      <input type="checkbox" checked={companions.includes(a.id)} onChange={() => toggleCompanion(a.id)} /> co-run
+                      title="Send the same request to both agents in parallel. Each replies in this chat.">
+                      <input type="checkbox" disabled={!a.available && !companions.includes(a.id)} checked={companions.includes(a.id)} onChange={() => toggleCompanion(a.id)} /> co-run
                     </label>
                   )}
                   {a.available
@@ -1241,6 +1298,12 @@ export function ChatComposer({
                     : <span className="chip text-muted text-[9px]">not installed</span>}
                 </div>
               </div>
+              {a.id !== agentId && companions.includes(a.id) && a.streams && (
+                <select aria-label={a.name + " co-run model"} className="input w-full mt-1 !py-1 text-[11px]"
+                  value={compGet(a.id, "model", "default")} onChange={e => compSet(a.id, "model", e.target.value)}>
+                  {modelsFor(a.id).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                </select>
+              )}
               {!a.available && (
                 <div className="mt-1 flex items-center gap-1 pl-4">
                   <code className="flex-1 truncate bg-bg rounded px-1.5 py-1 text-[10px] text-muted font-mono">{a.install_cmd}</code>
@@ -1251,7 +1314,7 @@ export function ChatComposer({
               )}
             </div>
           ))}
-          <p className="px-1.5 pt-1 text-[10px] text-muted/70 leading-snug">Claude and Codex stream live into the feed, each with its own conversation. Others run headless in the project folder; their output shows in the agent console.</p>
+          <p className="px-1.5 pt-1 text-[10px] text-muted/70 leading-snug">Co-run sends the same message and attachments to each selected agent. Replies appear together in this chat. Each agent uses its own quota.</p>
 
           {/* Terminal-only CLIs. Picking one turns this pane INTO that agent: its own
               full-screen interface, no composer. Stored under a "term:" prefix so no code
@@ -1383,6 +1446,20 @@ export function ChatComposer({
         </div>
       )}
 
+      {companions.some(id => id !== agentId) && (
+        <div className="flex items-center flex-wrap gap-1 mb-1 text-[10px] text-muted">
+          <span>Co-run with</span>
+          {companions.filter(id => id !== agentId).map(id => {
+            const peer = agents.find(a => a.id === id);
+            const selected = compGet(id, "model", "default");
+            const label = customModels[id]?.find(([v]) => v === selected)?.[1]?.split("/").pop();
+            return <button type="button" className="chip max-w-[220px] hover:text-danger" key={id}
+              title={"Remove " + id + " from co-run"} onClick={() => toggleCompanion(id)}>
+              <span className="truncate">{peer?.name || id}{label ? " / " + label : ""}</span><X size={10} />
+            </button>;
+          })}
+        </div>
+      )}
       {/* attachment chips */}
       {(images.length > 0 || files.length > 0) && (
         <div className="flex gap-1.5 flex-wrap mb-2">
@@ -1408,12 +1485,19 @@ export function ChatComposer({
         <CodexSignIn status={codex.status} />
       )}
 
+      {recoveries.map(d => <div key={d.id} className="flex items-center gap-2 px-2 py-1 text-xs text-warn">
+        <span className="min-w-0 flex-1 truncate" title={d.msg}>Delivery unconfirmed. Check chat before resending. {d.msg}</span>
+        <button className="hover:underline disabled:opacity-50" disabled={!!(msg || images.length || files.length)}
+          title="Restore into an empty message box" onClick={() => {
+            setMsg(d.msg); setFiles(d.files); setImages(d.images); forgetDelivery(d.id); ta.current?.focus();
+          }}>Restore</button>
+        <button className="text-muted hover:underline" onClick={() => forgetDelivery(d.id)}>Dismiss</button>
+      </div>)}
       <div className="composer-row flex items-end gap-1.5">
         <div className="flex flex-col gap-[3px] shrink-0 self-end">
         {/* agent picker button */}
         <button className={cls(btnSmall, "relative")} title={`Agent: ${agent?.name || agentId}${companions.filter((c) => c !== agentId).length ? ` + ${companions.filter((c) => c !== agentId).join(", ")} (co-run)` : ""}`} onClick={() => { setAgentMenu((v) => !v); setCfg(false); }}>
-          <Bot size={14} />
-          <span className="absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full border border-panel" style={{ background: agent?.color || "#888" }} />
+          <AgentMark id={agentId} color={agent?.color}/>
           {companions.filter((c) => c !== agentId).length > 0 && <span className="absolute -top-1 -right-1 min-w-[14px] h-[14px] px-0.5 rounded-full bg-accent text-[9px] text-white flex items-center justify-center font-semibold">+{companions.filter((c) => c !== agentId).length}</span>}
         </button>
         {/* (the Claude|Codex quick-switch lived here — removed: the agent button above already
@@ -1509,4 +1593,20 @@ function menuHint(agentId: string, name?: string, rootName?: string, alt?: boole
     ? (rootName ? `Message ${rootName}${agentId === "claude" ? "" : ` (${name || agentId})`}` : "Message this session")
     : `Ask ${name || agentId}`;
   return `${who}…  (@ files · / commands · Ctrl+V image · Enter to send)`;
+}
+
+type Delivery = { id: string; key: string; msg: string; files: string[]; images: string[] };
+const sendingIds = new Set<string>();
+let backup: Delivery[] | undefined;
+function deliveries(): Delivery[] {
+  if (backup) return backup;
+  try { return JSON.parse(sessionStorage.getItem("studio-delivery") || "[]"); } catch { return []; }
+}
+function saveDeliveries(rows: Delivery[]) {
+  try { sessionStorage.setItem("studio-delivery", JSON.stringify(rows)); backup = undefined; }
+  catch { backup = rows; }
+}
+function forgetDelivery(id: string) {
+  saveDeliveries(deliveries().filter(d => d.id !== id));
+  window.dispatchEvent(new Event("studio-delivery"));
 }

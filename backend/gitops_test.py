@@ -115,8 +115,12 @@ try:
     git(a, "checkout", "--", "notes.md")
     r = G.switch(a, "origin/feature/x")
     check("switch to a remote branch makes a local one that follows it", r["ok"] and r["branch"] == "feature/x", r)
-    check("...which now counts as tracked, not remote-only",
-          not any(x["name"] == "origin/feature/x" for x in G.branch_list(a)["remote"]))
+    rem = [x for x in G.branch_list(a)["remote"] if x["name"] == "origin/feature/x"]
+    check("...and the remote branch stays listed, saying which local branch follows it",
+          rem and rem[0]["tracked_by"] == ["feature/x"] and rem[0]["local"] == "feature/x", rem)
+    git(a, "switch", "main")
+    r = G.switch(a, "origin/feature/x")
+    check("checking out a remote again uses the local branch that has its name", r["ok"] and r["branch"] == "feature/x", r)
 
     write(os.path.join(a, "wip.js"), "w\n")
     r = G.create_branch(a, "my-work")

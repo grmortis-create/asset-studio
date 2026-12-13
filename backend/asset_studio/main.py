@@ -46,6 +46,7 @@ from .routers import web as web_router
 from .routers import worktrees as worktrees_router
 from .routers import mcp as mcp_router
 from .routers import codex as codex_router
+from .routers import video_loop as video_loop_router
 from .routers import ws
 from .system_stats import collect
 
@@ -68,7 +69,7 @@ for r in (system.router, providers.router, jobs.router, catalog.router,
           review_router.router, worktrees_router.router, git_router.router,
           web_router.router, live_router.router, live_stream_router.router, engine_router.router,
           tools_router.router, mcp_router.router, codex_router.router,
-          ws.router):
+          video_loop_router.router, ws.router):
     app.include_router(r)
 
 
@@ -302,6 +303,8 @@ async def _startup():
         print(f"[startup] SECONDARY backend — shared state left alone; serving after "
               f"{time.perf_counter() - boot:.2f}s")
         return
+    from . import agent_runtime
+    agent_runtime.attach()
     # Reap live claude streams orphaned by a previous backend (crash / hard restart) BEFORE
     # serving: a leftover duplicate on a project doubles its API calls and burns the rate limit
     # (429), which is what broke a workspace after a restart. This one genuinely cannot wait —
@@ -355,9 +358,8 @@ async def _shutdown():
             with contextlib.suppress(asyncio.CancelledError):
                 await task
     try:
-        # this process's own Codex app-server (a secondary backend has its own, not the primary's)
-        from . import codex_app
-        codex_app.shutdown()
+        from . import agent_runtime
+        agent_runtime.detach()
     except Exception:
         pass
     if SECONDARY:

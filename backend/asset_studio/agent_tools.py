@@ -32,6 +32,8 @@ import threading
 import time
 import uuid
 from pathlib import Path
+
+_NF = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 from typing import Callable, Optional
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -219,7 +221,7 @@ def _run_one(name: str, timeout: float) -> dict:
         return {"suite": name, "ok": False, "exit": -1, "error": "not a suite name"}
     try:
         p = subprocess.run(argv, cwd=str(cwd), capture_output=True, text=True,
-                           timeout=timeout, shell=(os.name == "nt"))
+                           timeout=timeout, shell=(os.name == "nt"), creationflags=_NF)
         got = _parse_suite(p.stdout or "", p.stderr or "", p.returncode)
     except subprocess.TimeoutExpired:
         got = {"ok": False, "exit": -1, "passed": None, "failed": None, "skipped": None,
@@ -352,7 +354,7 @@ def validate(path: str, timeout: float = 120.0) -> dict:
         try:
             r = subprocess.run([str(tsc), "--noEmit", "-p", "tsconfig.json"], cwd=str(FRONTEND),
                                capture_output=True, text=True, timeout=timeout,
-                               shell=(os.name == "nt"))
+                               shell=(os.name == "nt"), creationflags=_NF)
         except subprocess.TimeoutExpired:
             return {"ok": False, "checker": "tsc", "diagnostics": ["timed out"]}
         lines = [ln.strip() for ln in (r.stdout + r.stderr).splitlines() if "error TS" in ln]
@@ -553,7 +555,7 @@ def sidecar_apply(sidecar: str, module: str, export: str = "", args: Optional[li
     io.open(str(tmp), "w", encoding="utf-8", newline="").write(src)
     try:
         r = subprocess.run(["node", str(tmp)], cwd=str(ROOT), capture_output=True, text=True,
-                           timeout=timeout, shell=(os.name == "nt"))
+                           timeout=timeout, shell=(os.name == "nt"), creationflags=_NF)
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "node timed out after %ds" % int(timeout)}
     except FileNotFoundError:

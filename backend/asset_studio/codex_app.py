@@ -35,6 +35,7 @@ from __future__ import annotations
 import base64
 import collections
 import json
+import math
 import os
 import re
 import shutil
@@ -43,10 +44,12 @@ import sys
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from .config import DATA_DIR, settings
+from .command_progress import CommandProgress
 
 CODEX_PREFIX = "codex--"
 CLIENT_NAME = "asset_studio"
@@ -458,7 +461,11 @@ def server(start: bool = True) -> Optional[AppServer]:
         info = find_codex()
         if not info:
             return None
-        key = {"argv": info["argv"], "version": info.get("version", "")}
+        # The user-scope MCP servers ride the app-server's argv, so one process carries them for
+        # every thread. They are part of the cache key: a server added (or the Vids MCP installed)
+        # after start restarts the app-server on the next use instead of never loading.
+        user_mcp = _user_mcp_args()
+        key = {"argv": info["argv"], "version": info.get("version", ""), "mcp": user_mcp}
         if _SRV is not None and _SRV.alive() and _SRV_KEY.get("v") == key:
             return _SRV
         if _SRV is not None and _SRV.alive() and _SRV_KEY.get("v") != key and not _busy():
@@ -467,7 +474,7 @@ def server(start: bool = True) -> Optional[AppServer]:
             return _SRV
         if not start:
             return None
-        srv = AppServer(list(info["argv"]) + list(_EXTRA_ARGS), _env(info), _on_note, _on_request)
+        srv = AppServer(list(info["argv"]) + list(_EXTRA_ARGS) + user_mcp, _env(info), _on_note, _on_request)
         try:
             srv.start()
         except Exception as e:  # noqa: BLE001
@@ -490,7 +497,7 @@ def stop_server() -> None:
 
 
 def _busy() -> bool:
-    return any(c.working for c in list(_CONVS.values())) or bool(_WAITERS)
+    return bool(_WAITERS or live_rows())
 
 
 # ---------------------------------------------------------------------------
@@ -499,6 +506,9 @@ def _busy() -> bool:
 _ACCOUNT: dict = {}
 _LOGIN: dict = {}
 _LOGIN_LOCK = threading.Lock()
+_USAGE_LOCK = threading.Lock()
+_USAGE_EPOCH = object()
+_USAGE_CACHE: dict = {}
 
 
 def _read_account(srv: AppServer, fresh: bool = False) -> dict:
@@ -520,6 +530,72 @@ def _read_account(srv: AppServer, fresh: bool = False) -> dict:
 def ready_to_chat(v: dict) -> bool:
     """Signed in, or a provider that needs no OpenAI sign-in (a local model, a custom endpoint)."""
     return bool(v.get("signed_in") or not v.get("requires_auth"))
+
+
+def _invalidate_usage() -> None:
+    # Account notifications come from the RPC reader. It must not wait on the usage request.
+    global _USAGE_EPOCH
+    _USAGE_EPOCH = object()
+
+
+def _usage_summary(result: dict, account_plan: str, now: float) -> dict:
+    buckets = result.get("rateLimitsByLimitId") or {}
+    bucket = buckets.get("codex") or result.get("rateLimits") or {}
+    plan = str(bucket.get("planType") or account_plan).replace("_", " ").title()
+    windows = {}
+    if bucket.get("limitId") in (None, "codex"):
+        for field in ("primary", "secondary"):
+            window = bucket.get(field)
+            if not isinstance(window, dict):
+                continue
+            minutes, used = window.get("windowDurationMins"), window.get("usedPercent")
+            if minutes not in (300, 10080) or type(used) not in (int, float) or not math.isfinite(used):
+                continue
+            key, label = ("session", "Session (5h)") if minutes == 300 else ("weekly", "Weekly (7d)")
+            reset = window.get("resetsAt")
+            resets_at = None
+            if type(reset) in (int, float) and 0 < reset < 253402300800:
+                resets_at = datetime.fromtimestamp(reset, timezone.utc).isoformat()
+            windows.setdefault(key, {"key": key, "label": label, "percent": min(100, max(0, used)),
+                                     "resets_at": resets_at,
+                                     "reset_seconds": max(0, int(reset - now)) if resets_at else 0})
+
+    return {"available": bool(windows), "source": "codex", "plan": plan,
+            "windows": [windows[key] for key in ("session", "weekly") if key in windows],
+            **({"error": "No 5-hour or weekly limits reported for this account."} if not windows else {})}
+
+
+def account_usage() -> dict:
+    unavailable = {"available": False, "source": "codex", "windows": []}
+    try:
+        srv = server()
+        if srv is None:
+            return {**unavailable, "error": "Install OpenAI Codex to see plan usage."}
+        with _USAGE_LOCK:
+            now = time.time()
+            epoch = _USAGE_EPOCH
+            if (_USAGE_CACHE.get("key") == (srv, epoch) and now < _USAGE_CACHE["expires"]):
+                return _USAGE_CACHE["summary"]
+            for attempt in range(2):
+                epoch = _USAGE_EPOCH
+                account = _read_account(srv, fresh=bool(attempt))
+                if epoch is not _USAGE_EPOCH:
+                    continue
+                if account.get("auth") not in ("chatgpt", "chatgptTokens"):
+                    return {**unavailable, "error": "Sign in to Codex with ChatGPT to see plan usage."}
+                result = srv.request("account/rateLimits/read", {}, timeout=12) or {}
+                if epoch is _USAGE_EPOCH:
+                    break
+            else:
+                return {**unavailable, "error": "Codex sign-in changed. Checking usage again shortly."}
+            now = time.time()
+            summary = _usage_summary(result, account.get("plan", ""), now)
+            expiry = min((w["reset_seconds"] for w in summary["windows"] if w["reset_seconds"] > 0),
+                         default=30)
+            _USAGE_CACHE.update(key=(srv, epoch), expires=now + min(30, expiry), summary=summary)
+            return summary
+    except Exception:
+        return {**unavailable, "error": "Codex plan usage temporarily unavailable."}
 
 
 def _open_url(url: str) -> bool:
@@ -566,6 +642,7 @@ def login(kind: str, api_key: str = "", open_browser: bool = True) -> dict:
         except RpcError as e:
             return {"ok": False, "error": e.message}
         _ACCOUNT.clear()
+        _invalidate_usage()
         _MODELS.clear()
         with _LOGIN_LOCK:
             _LOGIN.update(kind="apikey", pending=False, success=True, at=time.time())
@@ -609,6 +686,7 @@ def logout() -> dict:
     except RpcError as e:
         return {"ok": False, "error": e.message}
     _ACCOUNT.clear()
+    _invalidate_usage()
     _MODELS.clear()
     return {"ok": True, "account": _read_account(srv, fresh=True)}
 
@@ -628,6 +706,7 @@ def _on_account_note(method: str, p: dict) -> None:
                               error=str(p.get("error") or ""))
     if method in ("account/login/completed", "account/updated"):
         _ACCOUNT.clear()
+        _invalidate_usage()
         _MODELS.clear()
 
 
@@ -935,6 +1014,8 @@ class _Conv:
         self.approvals: list[dict] = []
         self.queue: list[dict] = []
         self.subs: dict[str, dict] = {}
+        self.commands: dict[tuple[str, str], CommandProgress] = {}
+        self.images: dict[str, CommandProgress] = {}
         self.last_pub = 0.0
         self.done: collections.deque = collections.deque(maxlen=64)   # turns already finished
 
@@ -1056,6 +1137,61 @@ def _developer_notes() -> str:
     return "\n\n".join(parts)
 
 
+def _user_mcp_args() -> list[str]:
+    """`-c mcp_servers.<name>=...` for every user-scope MCP server, so Codex has the same tools
+    as a Claude session (the Vids MCP, for example). Read from the real Claude home on every
+    call, so a server added later is picked up at the next turn with no restart. A server Codex
+    already has configured is skipped, and a `blender` server is skipped always: it is started
+    for Blender work only, by its own switch.
+    """
+    try:
+        from .cc_session import _real_user_claude_json
+        real = _real_user_claude_json()
+        if real is None:
+            return []
+        servers = dict(json.loads(real.read_text(encoding="utf-8")).get("mcpServers") or {})
+    except (OSError, json.JSONDecodeError, ImportError):
+        return []
+    if not servers:
+        return []
+    try:
+        import tomllib
+        cfg = tomllib.loads((Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")) /
+                             "config.toml").read_text(encoding="utf-8"))
+        have = set((cfg.get("mcp_servers") or {}).keys())
+    except (OSError, ValueError, ImportError):
+        have = set()
+    out: list[str] = []
+    for name, spec in servers.items():
+        if not isinstance(spec, dict) or name.lower() == "blender" or name in have:
+            continue
+        cmd = str(spec.get("command") or "")
+        if not cmd:
+            continue
+        # `-c` values are parsed as TOML, NOT JSON: a JSON object string fails with
+        # `invalid type: string ..., expected struct RawMcpServerConfig`. Build TOML inline.
+        parts = [f'command = {_toml_str(cmd)}']
+        args = [str(a) for a in (spec.get("args") or [])]
+        if args:
+            parts.append("args = [" + ", ".join(_toml_str(a) for a in args) + "]")
+        env = spec.get("env")
+        if isinstance(env, dict) and env:
+            parts.append("env = { " + ", ".join(f"{_toml_key(k)} = {_toml_str(str(v))}"
+                                                for k, v in env.items()) + " }")
+        out += ["-c", f"mcp_servers.{name}={{ " + ", ".join(parts) + " }"]
+    return out
+
+
+def _toml_str(v: str) -> str:
+    """A TOML basic string. JSON's escaping is a superset for the characters a path or command
+    carries (backslash, quote, control), so json.dumps gives a valid TOML string."""
+    return json.dumps(v)
+
+
+def _toml_key(k: str) -> str:
+    return k if re.fullmatch(r"[A-Za-z0-9_-]+", k) else json.dumps(k)
+
+
 def _mcp_config() -> Optional[dict]:
     """The Studio's own tool server, the same one Claude sessions get (Settings -> Studio engine
     -> "Studio tools over MCP")."""
@@ -1072,18 +1208,33 @@ def _mcp_config() -> Optional[dict]:
         return None
 
 
-def _thread_params(cwd: str, mode: str, model: str) -> dict:
+def _thread_params(cwd: str, mode: str, model: str, pid: str = "") -> dict:
     approval, _pol = _policy(mode)
     p: dict = {"cwd": cwd, "approvalPolicy": approval, "sandbox": MODES[mode_of(mode)][1]}
     if model and model != "default":
         p["model"] = model
     notes = _developer_notes()
+    if pid:
+        from . import team
+        notes = (notes + "\n\n" + team.note("codex--" + bare(pid), cwd)).strip()
+        notes += ("\nFor multi-step work use update_plan if available. Otherwise send a standalone "
+                  "progress message headed 'Studio plan' with one Markdown checkbox per step on "
+                  "separate lines (- [x] done, - [-] active, - [ ] pending). Update the full list "
+                  "only on step changes, including completion. Keep the final answer separate.")
     if notes:
         p["developerInstructions"] = notes
     mcp = _mcp_config()
     if mcp:
         mcp["env"] = {**mcp["env"], "STUDIO_CWD": cwd}
+        if pid:
+            from . import team
+            mcp["env"]["STUDIO_TEAM"] = team.register("codex--" + bare(pid), cwd)
         p["config"] = {"mcp_servers": {"studio": mcp}}
+    if pid:
+        from . import connectors
+        extra = connectors.active(codex=True)
+        if extra:
+            p.setdefault("config", {}).setdefault("mcp_servers", {}).update(extra)
     return p
 
 
@@ -1151,6 +1302,10 @@ def send(project_id: str, message: str, cwd: str, model: str = "default", effort
     inputs = _inputs(text, images)
     if not inputs:
         return {"ok": False, "error": "empty message"}
+    from . import skills
+    note = skills.agent_note(conv.cwd)
+    if note:
+        inputs += _inputs(note, None)
     user_rec = {"t": "user", "id": uuid.uuid4().hex, "text": text,
                 "images": [str(Path(i).resolve()) for i in images or [] if i and Path(i).is_file()]}
     job = {"inputs": inputs, "rec": user_rec, "model": model, "effort": effort, "mode": mode, "fast": fast}
@@ -1220,7 +1375,7 @@ def _start_turn(conv: _Conv, srv: AppServer, inputs: list[dict], user_rec: dict,
     model, model_note = fit_model(model)
     idx = _index(pid)
     tid = "" if new_session else (session or idx.get("active") or "")
-    tp = _thread_params(conv.cwd, mode, model)
+    tp = _thread_params(conv.cwd, mode, model, pid)
     if tid and tid not in srv.loaded:
         _OWNER[tid] = pid
         try:
@@ -1305,7 +1460,7 @@ def _compact(conv: _Conv, srv: AppServer) -> dict:
         return {"ok": False, "agent": "codex", "error": "Nothing to compact yet."}
     try:
         if conv.thread_id not in srv.loaded:
-            srv.request("thread/resume", {"threadId": conv.thread_id, **_thread_params(conv.cwd, conv.mode, "")}, timeout=60)
+            srv.request("thread/resume", {"threadId": conv.thread_id, **_thread_params(conv.cwd, conv.mode, "", conv.project_id)}, timeout=60)
             srv.loaded.add(conv.thread_id)
         srv.request("thread/compact/start", {"threadId": conv.thread_id}, timeout=60)
     except RpcError as e:
@@ -1316,6 +1471,7 @@ def _compact(conv: _Conv, srv: AppServer) -> dict:
 
 def _begin(conv: _Conv) -> None:
     conv.working = True
+    conv.images.clear()
     conv.turn_started = time.time()
     conv.text, conv.kind, conv.activity, conv.retry = "", "", "Thinking", ""
     conv.gen_s, conv.msg_started = 0.0, 0.0
@@ -1377,6 +1533,9 @@ def _on_note(srv: AppServer, method: str, p: dict) -> None:
         if _SRV is not None and srv is not _SRV:
             return                          # an old process (before an update) ending: not ours now
         for c in list(_CONVS.values()):
+            for row in list(c.subs.values()):
+                if row.get("running"):
+                    row.update(running=False, status="interrupted", ended=time.time())
             if c.working:
                 _log(c.thread_id, {"t": "error", "message": "The Codex app-server stopped. Send again to continue."})
                 c.working = False
@@ -1475,6 +1634,45 @@ def _short_cmd(cmd: Any) -> str:
     return s
 
 
+def _track_command(conv: _Conv, tid: str, method: str, p: dict) -> None:
+    if method not in ("turn/started", "turn/completed", "thread/closed",
+                      "item/started", "item/completed", "item/commandExecution/outputDelta"):
+        return
+    item = p.get("item") or {}
+    with conv.lock:
+        if method in ("turn/started", "turn/completed", "thread/closed"):
+            for key in [key for key in conv.commands if key[0] == tid]:
+                conv.commands.pop(key, None)
+        elif method == "item/started" and item.get("type") == "commandExecution" and item.get("id"):
+            conv.commands[tid, item["id"]] = CommandProgress(
+                str(item.get("cwd") or conv.cwd), str(item.get("command") or ""), _activity(item))
+        elif method == "item/completed" and item.get("type") == "commandExecution":
+            command = conv.commands.pop((tid, item.get("id")), None)
+            if command is not None:
+                ms = item.get("durationMs")
+                command.finish(item.get("exitCode") == 0, ms / 1000 if isinstance(ms, (int, float)) else None)
+        elif method == "item/commandExecution/outputDelta":
+            command = conv.commands.get((tid, p.get("itemId")))
+            if command is not None:
+                command.output(str(p.get("delta") or ""))
+
+
+def _checklist(text: str) -> list:
+    lines = text.strip().splitlines()
+    if not 3 <= len(lines) <= 51 or lines[0].strip().rstrip(":") != "Studio plan":
+        return []
+    steps = []
+    for line in lines[1:]:
+        if not line.strip():
+            continue
+        match = re.fullmatch(r"[-*]\s+\[([xX -])\]\s+(.{1,500})", line.strip())
+        if not match:
+            return []
+        status = {"x": "completed", "-": "inProgress"}.get(match[1].lower(), "pending")
+        steps.append({"step": match[2], "status": status})
+    return steps if len(steps) >= 2 else []
+
+
 def _on_main_note(conv: _Conv, tid: str, method: str, p: dict) -> None:
     force = False
     if conv.thread_id and tid != conv.thread_id:
@@ -1488,6 +1686,7 @@ def _on_main_note(conv: _Conv, tid: str, method: str, p: dict) -> None:
             turn = p.get("turn") or {}
             _log(tid, {"t": "turn_end", "turn": str(turn.get("id") or ""), "status": str(turn.get("status") or "")})
         return
+    _track_command(conv, tid, method, p)
     if method == "turn/started":
         turn = p.get("turn") or {}
         turn_id = str(turn.get("id") or "")
@@ -1505,6 +1704,9 @@ def _on_main_note(conv: _Conv, tid: str, method: str, p: dict) -> None:
         typ = item.get("type")
         with conv.lock:
             conv.retry = ""
+            if typ == "imageGeneration" and item.get("id"):
+                conv.images.setdefault(item["id"], CommandProgress("codex-images", conv.model or "default",
+                                                                   "Generating image"))
             if typ != "userMessage":
                 conv.activity = _activity(item)
             if typ == "agentMessage":
@@ -1538,26 +1740,39 @@ def _on_main_note(conv: _Conv, tid: str, method: str, p: dict) -> None:
                 conv.text = ""
         if typ == "imageGeneration":
             item = _keep_image(conv, item)
+            with conv.lock:
+                image = conv.images.pop(item.get("id"), None)
+            if image is not None:
+                image.finish(bool(item.get("studioRel") or item.get("savedPath")) and not item.get("failure")
+                             and item.get("status") not in ("failed", "interrupted"))
         if typ == "subAgentActivity" and item.get("agentThreadId"):
             sub = str(item["agentThreadId"])
             _adopt(sub, tid)
             if str(item.get("kind")) in ("completed", "interrupted"):
                 s = conv.subs.get(sub)
                 if s is not None:
-                    s["running"] = False
-                    s["ended"] = time.time()
+                    s.update(running=False, status=str(item["kind"]), ended=time.time())
             if item.get("agentPath") and sub in conv.subs:
                 conv.subs[sub]["path"] = str(item["agentPath"])
         if typ == "collabAgentToolCall":
             for sub in item.get("receiverThreadIds") or []:
                 _adopt(str(sub), tid)
+                child = conv.subs.get(str(sub))
+                if child and item.get("tool") == "spawnAgent":
+                    for field in ("prompt", "model"):
+                        if item.get(field) and not child.get(field):
+                            child[field] = str(item[field])[:4000]
             for sub, st in (item.get("agentsStates") or {}).items():
                 s = conv.subs.get(str(sub))
                 if s is not None and isinstance(st, dict) and str(st.get("status")) in (
                         "completed", "errored", "shutdown", "interrupted", "notFound"):
-                    s["running"] = False
+                    s.update(running=False, status=str(st["status"]))
                     s.setdefault("ended", time.time())
-        _log(tid, {"t": "item", "turn": str(p.get("turnId") or conv.turn_id), "item": _slim(item)})
+        steps = _checklist(str(item.get("text") or "")) if typ == "agentMessage" else []
+        if steps:
+            _log(tid, {"t": "plan", "turn": str(p.get("turnId") or conv.turn_id), "plan": steps})
+        else:
+            _log(tid, {"t": "item", "turn": str(p.get("turnId") or conv.turn_id), "item": _slim(item)})
         force = True
     elif method == "turn/plan/updated":
         _log(tid, {"t": "plan", "turn": str(p.get("turnId") or ""), "explanation": p.get("explanation"),
@@ -1594,6 +1809,7 @@ def _on_main_note(conv: _Conv, tid: str, method: str, p: dict) -> None:
         with conv.lock:
             conv.done.append(rec["turn"])
             conv.working = False
+            conv.images.clear()
             conv.text, conv.activity, conv.retry = "", "", ""
             conv.approvals.clear()
             nxt = conv.queue.pop(0) if conv.queue else None
@@ -1640,19 +1856,35 @@ def _run_queued(conv: _Conv, job: dict) -> None:
 
 def _on_sub_note(conv: _Conv, sub: str, method: str, p: dict) -> None:
     s = conv.subs.setdefault(sub, {"started": time.time(), "running": True, "path": "", "parent": _PARENT.get(sub, "")})
-    if method == "turn/started":
-        s["running"] = True
+    _track_command(conv, sub, method, p)
+    if method == "thread/started":
+        thread = p.get("thread") or {}
+        for key, field in (("agentNickname", "nickname"), ("model", "model"), ("agentPath", "path")):
+            if thread.get(key):
+                s[field] = str(thread[key])
+    elif method == "turn/started":
+        s.update(running=True, status="running")
+        s.pop("ended", None)
+    elif method == "thread/closed":
+        s.update(running=False, status="completed", ended=time.time())
     elif method == "item/started":
         item = p.get("item") or {}
         if item.get("type") not in ("userMessage",):
             s["activity"] = _activity(item)
         if item.get("type") == "subAgentActivity" and item.get("agentThreadId"):
             _adopt(str(item["agentThreadId"]), sub)
+        if item.get("type") == "collabAgentToolCall":
+            for child in item.get("receiverThreadIds") or []:
+                _adopt(str(child), sub)
     elif method == "item/completed":
         item = p.get("item") or {}
         typ = item.get("type")
         if typ in ("hookPrompt", "functionCallOutput"):
             return
+        s.pop("activity", None)
+        if typ == "collabAgentToolCall":
+            for child in item.get("receiverThreadIds") or []:
+                _adopt(str(child), sub)
         if typ == "imageGeneration":
             item = _keep_image(conv, item)
         if typ == "agentMessage":
@@ -1831,10 +2063,15 @@ def _on_request(srv: AppServer, rid: Any, method: str, p: dict) -> None:
 # One-shot runs (the co-agent review after a Claude turn)
 # ---------------------------------------------------------------------------
 def _on_waiter_note(w: dict, method: str, p: dict) -> None:
-    if method == "item/completed":
-        item = p.get("item") or {}
+    item = p.get("item") or {}
+    report = w.get("report")
+    if method == "item/started" and report and item.get("type") == "commandExecution":
+        report("Shell", str(item.get("command") or ""))
+    elif method == "item/completed":
         if item.get("type") == "agentMessage" and item.get("text"):
             w["texts"].append(str(item["text"]))
+            if report:
+                report("", str(item["text"]))
     elif method == "error" and not p.get("willRetry"):
         w["error"] = str((p.get("error") or {}).get("message") or "error")
     elif method == "turn/completed":
@@ -1845,7 +2082,7 @@ def _on_waiter_note(w: dict, method: str, p: dict) -> None:
 
 
 def run_once(cwd: str, prompt: str, model: str = "default", effort: str = "default",
-             timeout: float = 900.0) -> str:
+             timeout: float = 900.0, images: Optional[list[str]] = None, report=None) -> str:
     """Ask Codex one question in a throwaway conversation and return its answer (read-only)."""
     if not find_codex():
         return "[Codex is not installed. Install it from the chat box: pick Codex, then Install.]"
@@ -1867,10 +2104,11 @@ def run_once(cwd: str, prompt: str, model: str = "default", effort: str = "defau
         return f"[Codex could not start a conversation: {e.message}]"
     tid = str(((r.get("thread") or {}).get("id")) or "")
     w = {"ev": threading.Event(), "texts": [], "error": ""}
+    w["report"] = report
     _WAITERS[tid] = w
     try:
         approval, pol = _policy("read-only")
-        params = {"threadId": tid, "input": _inputs(prompt, None), "approvalPolicy": "never", "sandboxPolicy": pol}
+        params = {"threadId": tid, "input": _inputs(prompt, images), "approvalPolicy": "never", "sandboxPolicy": pol}
         if model and model != "default":
             params["model"] = model
         fx = fit_effort(model, effort)
@@ -1896,6 +2134,17 @@ def run_once(cwd: str, prompt: str, model: str = "default", effort: str = "defau
 # ---------------------------------------------------------------------------
 # Live state (the answer being written, the working line)
 # ---------------------------------------------------------------------------
+def command_state(project_id: str) -> dict:
+    conv = _CONVS.get(bare(project_id))
+    if conv is None:
+        return {}
+    with conv.lock:
+        commands = [command for (tid, _), command in conv.commands.items()
+                    if (tid == conv.thread_id and conv.working) or conv.subs.get(tid, {}).get("running")]
+        command = max(commands, key=lambda command: (command.progress is not None, command.started), default=None)
+        return command.snapshot() if command is not None else {}
+
+
 def live_state(project_id: str) -> dict:
     c = _CONVS.get(bare(project_id))
     if c is None or not (c.working or c.approvals):
@@ -1905,12 +2154,13 @@ def live_state(project_id: str) -> dict:
         tokens = max(0, c.out_now - c.out_base)
         gen = c.gen_s + ((time.time() - c.msg_started) if c.msg_started else 0.0)
         activity = "Waiting for your answer" if c.approvals else (c.retry[:64] if c.retry else c.activity)
+        images = [{"id": item_id, **image.snapshot()} for item_id, image in c.images.items()]
         return {"working": True, "tokens": tokens, "activity": activity,
                 "elapsed": round(time.time() - c.turn_started, 1) if c.turn_started else 0.0,
                 "text": c.text[-6000:], "kind": c.kind if c.text else "",
                 "compacting": activity.startswith("Compacting"),
                 "tps": round(tokens / gen, 1) if gen > 0.4 and tokens else 0.0,
-                "gen_s": round(gen, 1), "model": c.model}
+                "gen_s": round(gen, 1), "model": c.model, "image_generations": images}
 
 
 def _publish(conv: _Conv, force: bool = False) -> None:
@@ -1924,9 +2174,15 @@ def _publish(conv: _Conv, force: bool = False) -> None:
         if bus.subscriber_count() > 0:
             pid = CODEX_PREFIX + conv.project_id
             bus.publish_threadsafe(ProgressEvent(type=WSEventType.cc_live,
-                                                 data={"project_id": pid, **live_state(pid)}))
+                                                 data={"project_id": pid, **live_state(pid),
+                                                       "command": command_state(pid)}))
     except Exception:
         pass
+
+
+def live_children(pid: str) -> dict:
+    c = _CONVS.get(bare(pid))
+    return {k: dict(v) for k, v in list(c.subs.items())} if c else {}
 
 
 def live_rows() -> list[tuple[str, bool, int]]:
@@ -1936,7 +2192,7 @@ def live_rows() -> list[tuple[str, bool, int]]:
     an idle Codex conversation has no process of its own to stop."""
     out = []
     for pid, c in list(_CONVS.items()):
-        subs = sum(1 for s in c.subs.values() if s.get("running"))
+        subs = sum(1 for s in list(c.subs.values()) if s.get("running"))
         busy = bool(c.working or c.approvals or c.queue)
         if busy or subs:
             out.append((pid, busy, subs))
@@ -2103,11 +2359,13 @@ def _agent_card(sub: str, info: dict, ts: str, at: float) -> dict:
     path = str(info.get("path") or "")
     name = path.rstrip("/").split("/")[-1] if path else ""
     started, ended = info.get("started"), info.get("ended")
-    card = {"agent_id": sub, "description": name or "agent",
+    card = {"agent_id": sub, "description": name or info.get("nickname") or str(info.get("prompt") or "")[:100] or "Codex agent",
             "agent_type": str(info.get("nickname") or "codex"),
             "prompt": info.get("prompt") or "", "result": info.get("result") or "",
             "running": bool(info.get("running")), "status": info.get("status") or ("running" if info.get("running") else "completed"),
             "tools": int(info.get("tools") or 0)}
+    if info.get("running") and info.get("activity"):
+        card["activity"] = {"tool": str(info["activity"]), "detail": "", "phase": "tool"}
     if info.get("tokens"):
         card["tokens"] = int(info["tokens"])
     if started and ended:
@@ -2170,6 +2428,13 @@ def _turn_end_last(recs: list[dict]) -> list[dict]:
 def events_for(thread_id: str, pid: str, root: str = "", tail_bytes: int = 0) -> list[dict]:
     """A Codex thread's log, drawn as feed events in the shape mission.project_feed returns."""
     recs = _turn_end_last(_read_log(thread_id, tail_bytes=tail_bytes))
+    # A worker or machine failure can leave a turn without its end marker.
+    # Only flag the current main conversation once there is no live owner.
+    owner = _CONVS.get(bare(pid))
+    last_marker = next((r for r in reversed(recs) if r.get("t") in ("turn_start", "turn_end", "user")
+                        and not r.get("steer")), {})
+    interrupted = (last_marker.get("t") == "turn_start" and not (owner and owner.working)
+                   and thread_id == _active_thread(bare(pid)))
     ev: list[dict] = []
     cards: dict[str, dict] = {}
     turn_rows: list[dict] = []
@@ -2275,14 +2540,14 @@ def events_for(thread_id: str, pid: str, root: str = "", tail_bytes: int = 0) ->
                            "icon": "tool", "subtitle": f"{secs:g} s" if secs else ""})
             elif typ == "imageView":
                 ev.append({"kind": "tool", "ts": ts, "at": at, "tool": "Read", "title": "View image",
-                           "icon": "search", "subtitle": _rel(str(it.get("path") or ""), root)[:220]})
+                           "imagePath": str(it.get("path") or ""), "icon": "search", "subtitle": _rel(str(it.get("path") or ""), root)[:220]})
                 tools += 1
             elif typ == "imageGeneration":
                 fail = it.get("failure")
+                rel = it.get("studioRel") or it.get("savedPath") or ""
                 ev.append({"kind": "tool", "ts": ts, "at": at, "tool": "ImageGen", "title": "Generate image",
                            "icon": "tool", "subtitle": str(it.get("revisedPrompt") or "")[:220],
-                           **({"ok": False} if fail else {})})
-                rel = it.get("studioRel") or it.get("savedPath") or ""
+                           "ok": bool(rel) and not fail and it.get("status") not in ("failed", "interrupted")})
                 if rel:
                     ev.append({"kind": "text", "ts": ts, "at": at, "text": str(rel)})
                 elif fail:
@@ -2338,7 +2603,7 @@ def events_for(thread_id: str, pid: str, root: str = "", tail_bytes: int = 0) ->
                      for s in r.get("plan") or [] if isinstance(s, dict)]
             if todos:
                 ev.append({"kind": "tool", "ts": ts, "at": at, "tool": "TodoWrite", "title": "Phases", "icon": "check",
-                           "todos": todos[:14], **({"subtitle": str(r['explanation'])[:200]} if r.get("explanation") else {})})
+                           "todos": todos, **({"subtitle": str(r['explanation'])[:200]} if r.get("explanation") else {})})
         elif t == "ask":
             pass                                   # the live card is drawn from memory while it waits
         elif t == "approval":
@@ -2386,6 +2651,9 @@ def events_for(thread_id: str, pid: str, root: str = "", tail_bytes: int = 0) ->
                     card["agent"]["result"] = str(live["result"])[:4000]
                 if live.get("tools"):
                     card["agent"]["tools"] = int(live["tools"])
+    if interrupted:
+        ev.append({"kind": "result", "ts": "", "at": recs[-1].get("at", 0), "ok": False,
+                   "text": "No completion was recorded. Check the last changes before resending your message."})
     return ev
 
 
@@ -2410,6 +2678,13 @@ def feed(project_id: str, limit: int = 150, session: str = "", kinds: str = "") 
     cwd = (c.cwd if c else "") or str((_index(pid).get("threads") or {}).get(tid, {}).get("cwd") or "")
     kb = min(24576, 200 + limit * 8)
     events = events_for(tid, pid, cwd, tail_bytes=kb * 1024) if tid else []
+    plan = []
+    for row in reversed(events):
+        if row.get("todos"):
+            plan = row["todos"]
+            break
+        if row.get("kind") == "user" and not row.get("btw"):
+            break
     events += _approval_events(pid)
     try:
         from .mission import _filter_kinds
@@ -2418,9 +2693,10 @@ def feed(project_id: str, limit: int = 150, session: str = "", kinds: str = "") 
         pass
     working = bool(c and (c.working or c.approvals))
     subs = sum(1 for s in (c.subs.values() if c else []) if s.get("running"))
-    return {"btw_pending": "", "lines": events[-limit:], "working": working,
+    from . import team
+    return {"btw_pending": "", "plan": plan, "lines": events[-limit:], "working": working,
             "tokens": max(0, (c.out_now - c.out_base)) if c and c.working else 0,
-            "agents_active": subs, "agent": "", "agent_log": "", "companions": {}, "session": tid,
+            "agents_active": subs, "agent": "", "agent_log": "", "companions": team.state("codex--" + pid, tid), "session": tid,
             "awaiting_input": bool(c and c.approvals)}
 
 
@@ -2500,7 +2776,7 @@ def subagents(project_id: str) -> dict:
     c = _CONVS.get(pid)
     subs = dict((_index(pid).get("subs") or {}))
     if c is not None:
-        for k, v in c.subs.items():
+        for k, v in list(c.subs.items()):
             subs[k] = {**subs.get(k, {}), **v}
     rows = []
     for sub, info in subs.items():

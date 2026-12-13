@@ -22,6 +22,7 @@ const PAGES: Record<string, React.LazyExoticComponent<React.FC>> = {
   plans: lazy(() => import("./pages/Plans")),
   image: lazy(() => import("./pages/ImageStudio")),
   studio2d: lazy(() => import("./pages/Studio2D")),
+  videostudio: lazy(() => import("./pages/VideoStudio")),
   studio3d: lazy(() => import("./pages/Studio3D")),
   texture: lazy(() => import("./pages/Texture")),
   rig: lazy(() => import("./pages/Rig")),
@@ -30,6 +31,7 @@ const PAGES: Record<string, React.LazyExoticComponent<React.FC>> = {
   jobs: lazy(() => import("./pages/Jobs")),
   compare: lazy(() => import("./pages/Compare")),
   servers: lazy(() => import("./pages/Servers")),
+  videoloop: lazy(() => import("./pages/VideoLoop")),
   settings: lazy(() => import("./pages/Settings")),
 };
 
@@ -91,7 +93,7 @@ function MainApp() {
   const fullBleed = effTab === "workspace" || effTab === "chat" || effTab === "workflows" || effTab === "plans";
   return (
     <div className="h-screen flex flex-col bg-bg text-text">
-      <TopNav />
+      <TopNav showJobProgress={effTab !== "workspace"} />
       <main className={cls("flex-1 min-h-0", fullBleed ? "overflow-hidden" : "overflow-y-auto")}>
         <Suspense fallback={<PageLoading />}>
           {fullBleed ? (

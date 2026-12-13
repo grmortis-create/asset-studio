@@ -10,6 +10,7 @@ import asyncio
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from ..events import bus
+from ..jobs.queue import queue
 from ..models import ProgressEvent, WSEventType
 
 router = APIRouter()
@@ -23,6 +24,9 @@ async def ws_endpoint(websocket: WebSocket):
         await websocket.send_text(ProgressEvent(type=WSEventType.hello).model_dump_json())
         for ev in bus.recent():
             await websocket.send_text(ev.model_dump_json())
+        await websocket.send_text(ProgressEvent(type=WSEventType.hello, data={
+            "jobs": [job.model_dump(mode="json") for job in queue.active()],
+        }).model_dump_json())
         while True:
             ev = await q.get()
             await websocket.send_text(ev.model_dump_json())

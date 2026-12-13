@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Activity,
   AlertTriangle,
-  Bot,
+  Bot, Box, FolderOpen, Images,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -26,6 +26,8 @@ import {
   XCircle,
   Zap,
 } from "lucide-react";
+import BlenderWatch from "../components/BlenderWatch";
+import ModelViewer from "../components/ModelViewer";
 import { api } from "../api/client";
 import { cls } from "../components/ui";
 import type { WorkflowAgent, WorkflowAgentEvent, WorkflowDetail, WorkflowPhase, WorkflowRun } from "../types";
@@ -155,8 +157,10 @@ export default function Workflows() {
   const [q, setQ] = useState("");
   const [onlyLive, setOnlyLive] = useState(false);
   const [agent, setAgent] = useState<WorkflowAgent | null>(null);
-  const selRef = useRef(sel);
-  selRef.current = sel;
+  const [focus, setFocus] = useState(() => localStorage.getItem("workflow-3d") === "1");
+  const [failed, setFailed] = useState(false);
+  const [detailFailed, setDetailFailed] = useState(false);
+  const pinned = useRef(false);
 
   // poll the run list (fast when something is live)
   useEffect(() => {
@@ -166,12 +170,11 @@ export default function Workflows() {
       if (document.hidden) { timer = window.setTimeout(loop, 2000); return; }
       const r = await api.workflows(120).catch(() => null);
       if (!alive) return;
+      setFailed(!r);
       if (r) {
         setRuns(r.workflows || []);
         setLiveCount(r.live || 0);
         setTotal(r.total || 0);
-        if (!selRef.current && r.workflows?.length)
-          setSel({ pid: r.workflows[0].project_id, rid: r.workflows[0].runId });
       }
       timer = window.setTimeout(loop, r && r.live ? 2500 : 6000);
     };
@@ -179,28 +182,45 @@ export default function Workflows() {
     return () => { alive = false; window.clearTimeout(timer); };
   }, []);
 
+  const selectedLive = runs.find(r => r.runId === sel?.rid && r.project_id === sel.pid)?.live;
   // poll the selected run's detail (fast while it's live, lazy when finished)
   useEffect(() => {
-    if (!sel) { setDetail(null); return; }
+    setDetail(prev => prev?.project_id === sel?.pid && prev?.runId === sel?.rid ? prev : null);
+    setDetailFailed(false);
+    if (!sel) return;
     let alive = true;
     let timer = 0;
     const loop = async () => {
       if (document.hidden) { timer = window.setTimeout(loop, 2000); return; }
       const d = await api.workflow(sel.pid, sel.rid).catch(() => null);
       if (!alive) return;
+      setDetailFailed(!d);
       if (d) setDetail(d);
       timer = window.setTimeout(loop, d && d.live ? 1200 : 12000);
     };
     loop();
     return () => { alive = false; window.clearTimeout(timer); };
-  }, [sel?.pid, sel?.rid]);
+  }, [sel?.pid, sel?.rid, selectedLive]);
 
   const filtered = useMemo(() => {
     const needle = q.trim().toLowerCase();
     return runs.filter((r) =>
-      (!onlyLive || r.live) &&
-      (!needle || `${r.name} ${r.task} ${r.project_name}`.toLowerCase().includes(needle)));
-  }, [runs, q, onlyLive]);
+      (!focus || r.modeling) && (!onlyLive || r.live) &&
+      (!needle || `${r.name} ${r.defaultModel || ""} ${r.task} ${r.project_name}`.toLowerCase().includes(needle)));
+  }, [runs, q, onlyLive, focus]);
+
+  useEffect(() => {
+    const current = filtered.find(r => sel?.pid === r.project_id && sel.rid === r.runId);
+    if (current && (pinned.current || agent || current.live || !filtered[0]?.live)) return;
+    if (agent) setAgent(null);
+    const first = filtered[0];
+    pinned.current = false;
+    setSel(first ? { pid: first.project_id, rid: first.runId } : null);
+  }, [filtered, sel, agent]);
+
+  const selected = detail?.runId === sel?.rid && detail?.project_id === sel?.pid ? detail : null;
+  const opened = selected?.agents.find(a => a.agentId === agent?.agentId);
+
 
   return (
     <div className="h-full flex bg-bg text-text overflow-hidden">
@@ -210,16 +230,27 @@ export default function Workflows() {
           <div className="flex items-center gap-2">
             <WorkflowIcon size={17} className="text-brand" />
             <h1 className="font-semibold text-[15px]">Workflows</h1>
-            {liveCount > 0 && (
+            {(focus ? filtered.some(r => r.live) : liveCount > 0) && (
               <span className="ml-auto inline-flex items-center gap-1 text-[11px] text-ok font-medium">
                 <span className="relative flex h-2 w-2">
                   <span className="absolute inline-flex h-full w-full rounded-full bg-ok opacity-60 animate-ping" />
                   <span className="relative inline-flex h-2 w-2 rounded-full bg-ok" />
-                </span>{liveCount} live
+                </span>{focus ? filtered.filter(r => r.live).length : liveCount} live
               </span>
             )}
           </div>
-          <p className="text-[11px] text-muted mt-1">Multi-agent runs — agents working through phases.</p>
+          <div className="mt-3 grid grid-cols-2 gap-1 rounded-lg bg-bg border border-line p-1">
+            {[false, true].map(mode => (
+              <button key={String(mode)} aria-pressed={focus === mode} onClick={() => {
+                setFocus(mode); setAgent(null); pinned.current = false;
+                localStorage.setItem("workflow-3d", mode ? "1" : "0");
+              }} className={cls("rounded-md text-xs py-1.5 flex items-center justify-center gap-1.5",
+                focus === mode ? "bg-brand/15 text-brand font-medium" : "text-muted hover:text-text")}>
+                {mode ? <Box size={14} /> : <Layers size={14} />}{mode ? "3D models" : "All work"}
+              </button>
+            ))}
+          </div>
+          {failed && <p className="text-xs text-warn mt-2">Could not refresh runs. Retrying...</p>}
           <div className="mt-2 flex items-center gap-1.5">
             <div className="relative flex-1">
               <Search size={12} className="absolute left-2 top-1/2 -translate-y-1/2 text-muted/60" />
@@ -236,29 +267,35 @@ export default function Workflows() {
         <div className="flex-1 overflow-y-auto min-h-0 p-1.5 space-y-1">
           {filtered.length === 0 ? (
             <div className="text-muted/60 text-xs text-center mt-8 px-3">
-              {runs.length === 0 ? "No workflow runs yet. Run one (e.g. /code-review ultra or a research workflow) and it shows up here, live." : "No runs match."}
+              {focus ? "No matching 3D runs." : runs.length === 0 ? "Workspace activity will appear here." : "No runs match."}
             </div>
           ) : filtered.map((r) => (
             <RunRow key={`${r.project_id}/${r.runId}`} run={r}
               active={sel?.rid === r.runId && sel?.pid === r.project_id}
-              onClick={() => { setSel({ pid: r.project_id, rid: r.runId }); setAgent(null); }} />
+              onClick={() => { pinned.current = true; setSel({ pid: r.project_id, rid: r.runId }); setAgent(null); }} />
           ))}
         </div>
       </aside>
 
       {/* ── right: detail ── */}
-      <main className="flex-1 min-w-0 relative overflow-hidden">
-        {!detail ? (
-          <div className="h-full flex flex-col items-center justify-center text-muted/60 gap-3">
-            <Network size={40} className="opacity-40" />
-            <p className="text-sm">{runs.length ? "Select a workflow run." : "Workflow runs will appear here."}</p>
+      <main className="flex-1 min-w-0 relative overflow-hidden flex flex-col">
+        {focus && <BlenderWatch />}
+        <div className="flex-1 min-h-0 relative">
+        {detailFailed && <p className="absolute top-2 right-3 z-10 rounded bg-panel p-2 text-xs text-warn">Could not refresh this run. Retrying...</p>}
+        {!selected ? (
+          <div className="h-full flex flex-col items-center justify-center text-muted gap-3 text-center px-6">
+            {focus ? <Box size={40} /> : <Network size={40} />}
+            <p className="text-sm">{sel ? "Loading workflow..." : focus ? "Blender activity, model exports and renders will appear here." : "Workflow runs will appear here."}</p>
           </div>
+        ) : focus ? (
+          <ModelWork key={selected.project_id + selected.runId} d={selected} onAgent={setAgent} />
         ) : (
-          <WorkflowView key={`${detail.project_id}/${detail.runId}`} d={detail} onAgent={setAgent} />
+          <WorkflowView key={selected.project_id + selected.runId} d={selected} onAgent={setAgent} />
         )}
-        {agent && detail && (
-          <AgentDrawer agent={agent} pid={detail.project_id} rid={detail.runId} onClose={() => setAgent(null)} />
+        {opened && selected && (
+          <AgentDrawer key={selected.project_id + selected.runId + opened.agentId} agent={opened} pid={selected.project_id} rid={selected.runId} onClose={() => setAgent(null)} />
         )}
+        </div>
       </main>
     </div>
   );
@@ -282,6 +319,7 @@ function RunRow({ run, active, onClick }: { run: WorkflowRun; active: boolean; o
         <span className="font-medium text-[13px] truncate flex-1">{run.name}</span>
         <span className="text-[10px] text-muted/70 shrink-0">{timeAgo(run.updatedMs)}</span>
       </div>
+      {run.defaultModel && <p className="pl-3.5 text-[11px] text-brand truncate">{modelShort(run.defaultModel)}</p>}
       {run.task && <p className="text-[11px] text-muted mt-0.5 line-clamp-1 pl-3.5">{run.task}</p>}
       <div className="mt-1.5 pl-3.5 flex items-center gap-2 text-[10px] text-muted/80">
         <span className="inline-flex items-center gap-0.5"><Bot size={10} />{run.agentCount}</span>
@@ -465,7 +503,7 @@ function AgentBoard({ agents, phases, onAgent }: { agents: WorkflowAgent[]; phas
     for (const k of byPhase.keys()) if (!order.includes(k)) order.push(k);
     return order.filter((k) => byPhase.has(k)).map((k) => ({
       index: k,
-      title: phases.find((p) => p.index === k)?.title || (k ? `Phase ${k}` : "Agents"),
+      title: phases.find((p) => p.index === k)?.title || byPhase.get(k)?.[0]?.phaseTitle || (k ? `Phase ${k}` : "Agents"),
       agents: byPhase.get(k)!,
     }));
   }, [agents, phases]);
@@ -608,21 +646,30 @@ function AgentDrawer({ agent, pid, rid, onClose }: { agent: WorkflowAgent; pid: 
   const [tools, setTools] = useState<{ name: string; count: number }[]>([]);
   const [files, setFiles] = useState<{ path: string; count: number }[]>([]);
   const [tab, setTab] = useState<"timeline" | "tools" | "prompt">("timeline");
+  const scroll = useRef<HTMLDivElement>(null);
+  const follow = useRef(agent.state === "running");
+  useEffect(() => {
+    if (scroll.current && tab === "timeline" && follow.current)
+      scroll.current.scrollTop = scroll.current.scrollHeight;
+  }, [events, tab]);
   const [loading, setLoading] = useState(true);
   useEffect(() => {
     let alive = true;
-    setLoading(true); setEvents(null); setFullPrompt(""); setShowFull(false);
-    setTools([]); setFiles([]); setTab("timeline");
-    api.workflowAgent(pid, rid, agent.agentId).then((r) => {
+    // The drawer is keyed by agent. A final refresh keeps the current tab and scroll position.
+    let timer = 0;
+    const refresh = () => api.workflowAgent(pid, rid, agent.agentId).then((r) => {
       if (!alive) return;
       setEvents(r.events || []);
       setFullPrompt(r.prompt || "");
       setTools(r.toolCounts || []);
       setFiles(r.files || []);
       setLoading(false);
-    }).catch(() => { if (alive) { setEvents([]); setLoading(false); } });
-    return () => { alive = false; };
-  }, [pid, rid, agent.agentId]);
+    }).catch(() => { if (alive) setLoading(false); }).finally(() => {
+      if (alive && agent.state === "running") timer = window.setTimeout(refresh, 1500);
+    });
+    refresh();
+    return () => { alive = false; window.clearTimeout(timer); };
+  }, [pid, rid, agent.agentId, agent.state]);
   const st = AG[agent.state as AgState] || AG.queued;
 
   return (
@@ -659,7 +706,11 @@ function AgentDrawer({ agent, pid, rid, onClose }: { agent: WorkflowAgent; pid: 
             </button>
           ))}
         </div>
-        <div className="flex-1 overflow-y-auto p-3 space-y-3">
+        <div ref={scroll} className="flex-1 overflow-y-auto p-3 space-y-3"
+          onScroll={e => {
+            const el = e.currentTarget;
+            if (tab === "timeline") follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+          }}>
           {tab === "timeline" && (
             <>
               {loading ? (
@@ -777,4 +828,69 @@ function AgentEventRow({ e }: { e: WorkflowAgentEvent }) {
       </div>
     );
   return <div className="text-[12px] text-text/85 whitespace-pre-wrap break-words border-l-2 border-brand/50 pl-2">{e.text}</div>;
+}
+
+function ModelWork({ d, onAgent }: { d: WorkflowDetail; onAgent: (a: WorkflowAgent) => void }) {
+  const [picked, setPicked] = useState("");
+  const files = d.outputs || [];
+  const file = files.find(f => f.path === picked) || files[0];
+  const model = file?.kind === "model";
+  const canOrbit = model && /\.(glb|obj|stl|ply)$/i.test(file.name);
+  const url = file && (/\.(obj|stl|ply)$/i.test(file.name) ? api.wsModel(file.path) : api.wsRaw(file.path)) + "&v=" + file.modified;
+  return (
+    <div className="h-full overflow-y-auto p-4 space-y-4">
+      <div className="flex items-center gap-2">
+        <Box className="text-brand" size={19} />
+        <h2 className="font-semibold truncate">{d.project_name}</h2>
+        <StatusBadge status={d.status} live={d.live} />
+        <span className="ml-auto text-xs text-muted">{files.length} saved outputs</span>
+      </div>
+      <div className="grid gap-2 grid-cols-[repeat(auto-fit,minmax(min(100%,240px),1fr))]">
+        {d.agents.filter(a => a.modeling || a.agentId === "main" || !d.agents.some(x => x.modeling)).map(a => (
+          <button key={a.agentId} onClick={() => onAgent(a)}
+            className="rounded-xl border border-line bg-panel p-3 text-left min-w-0 hover:border-brand/50">
+            <div className="flex items-center gap-2 text-sm"><AgentDot state={a.state} />
+              <b className="truncate">{a.label}</b>
+              <span className="ml-auto truncate text-xs text-brand" title={a.model}>{modelShort(a.model)}</span>
+            </div>
+            <p className="text-xs mt-1.5 text-muted truncate" title={a.lastToolSummary}>
+              {a.lastTool} {a.lastToolSummary || a.resultPreview || a.promptPreview}
+            </p>
+          </button>
+        ))}
+      </div>
+      <section className="rounded-xl border border-line bg-panel/40 overflow-hidden">
+        <div className="flex items-center justify-center h-[clamp(240px,49vh,740px)] bg-black/30">
+          {!file ? (
+            <div className="text-center text-muted text-xs space-y-2 px-4">
+              <Images className="mx-auto text-brand/70" size={30} />
+              <p>{d.live ? "Waiting for a saved render or model export..." : "No saved previews found for this run."}</p>
+              <p>Previews update when the agent saves a file.</p>
+            </div>
+          ) : !model ? <img key={url} alt={file.name} src={url} className="object-contain w-full h-full" />
+            : canOrbit ? <ModelViewer src={url} />
+            : <button className="text-sm text-brand hover:underline" onClick={() => api.wsOpen(file.path)}>Open {file.name} in its desktop app</button>}
+        </div>
+        {file && <div className="flex items-center gap-3 text-xs px-3 py-2 border-t border-line">
+          <span className="truncate" title={file.path}>{file.name}</span>
+          <span className="text-muted shrink-0">{timeAgo(file.modified)}</span>
+          <button onClick={() => setPicked("")} className={cls("ml-auto shrink-0", picked ? "text-muted hover:text-text" : "text-brand")}>
+            {picked ? "Follow latest" : "Following latest"}
+          </button>
+          <button title="Show in folder" onClick={() => api.wsReveal(file.path)}><FolderOpen size={16} /></button>
+        </div>}
+      </section>
+      <div className="flex gap-2 overflow-x-auto pb-2">
+        {files.map(f => (
+          <button key={f.path} onClick={() => setPicked(f.path)} title={f.path}
+            className={cls("w-32 shrink-0 rounded-lg border bg-panel overflow-hidden text-xs",
+              file === f ? "border-brand text-brand" : "border-line text-muted hover:text-text")}>
+            {f.kind === "image" ? <img src={api.wsRaw(f.path) + "&w=256&v=" + f.modified} loading="lazy"
+              alt="" className="h-20 w-full object-cover" /> : <Box className="mx-auto h-20" />}
+            <div className="truncate px-2 py-1">{f.name}</div>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
 }

@@ -2,6 +2,7 @@
 
 export type StageType =
   | "image2d"
+  | "video2d"
   | "process2d"
   | "gen3d"
   | "texture"
@@ -13,6 +14,7 @@ export type ProviderKind = "local" | "api";
 export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "canceled";
 export type AssetType =
   | "image"
+  | "video"
   | "model"
   | "texture"
   | "atlas"
@@ -78,8 +80,10 @@ export interface Job {
   provider_id: string;
   status: JobStatus;
   progress: number;
+  progress_known?: boolean;
   step: string;
   eta_seconds?: number | null;
+  eta_updated_at?: number | null;
   params: Record<string, any>;
   inputs: string[];
   label: string;
@@ -171,13 +175,31 @@ export type WSEventType =
   | "agent_update"
   | "cc_live";
 
+export interface LiveWork {
+  agent: string;
+  activity: string;
+  elapsed: number;
+  subagents?: number;
+  progress?: number | null;
+  eta_seconds?: number | null;
+  command?: {
+    activity?: string;
+    elapsed?: number;
+    progress?: number | null;
+    eta_seconds?: number | null;
+    estimated_seconds?: number | null;
+  } | null;
+}
+
 export interface WSEvent {
   type: WSEventType;
   job_id?: string | null;
   status?: JobStatus | null;
   progress?: number | null;
+  progress_known?: boolean | null;
   step?: string | null;
   eta_seconds?: number | null;
+  eta_updated_at?: number | null;
   message?: string | null;
   asset?: Asset | null;
   job?: Job | null;
@@ -355,7 +377,10 @@ export interface GitBranches {
   ok: boolean;
   error?: string;
   local: GitBranch[];
-  remote: { name: string; when: string; ts: number; subject: string; sha: string; author: string }[];
+  /** every remote branch; `tracked_by` = local branches that follow it, `local` = the name a
+   *  check-out gives it (origin/demo -> demo) */
+  remote: { name: string; when: string; ts: number; subject: string; sha: string; author: string;
+            tracked_by?: string[]; local?: string }[];
   fetched_at?: number;
 }
 
@@ -474,6 +499,7 @@ export interface FeedEvent {
   subtitle?: string;
   command?: string;
   icon?: string;
+  imagePath?: string;
   ok?: boolean;
   tokens?: number;
   /** the model stopped at its output limit (stop_reason: max_tokens) — the answer really is cut */
@@ -563,7 +589,7 @@ export interface FeedResponse {
   agents_active?: number;
   agent?: string;
   agent_log?: string;
-  companions?: Record<string, { text: string; ts: number; running: boolean }>;
+  companions?: Record<string, TeamReply>;
 }
 
 export interface UsageWindow {
@@ -637,6 +663,8 @@ export interface AgentInfo {
   install_url: string;
   custom?: boolean;      // added by the user in Settings → Models
   protocol?: string;     // "anthropic" | "openai"
+  efforts?: string[];    // the reasoning tiers this engine really has, for the effort menu
+  default_effort?: string;   // the tier the provider pins; "" means the model's own default
 }
 
 /** Codex in the chat box (GET /api/codex/status): installed, which version, signed in and how,
@@ -711,6 +739,9 @@ export interface ChatProvider {
   key_url: string;
   preset?: string;
   force_stream?: boolean;   // stream to the provider even when the caller wants one whole answer
+  reasoning_effort?: string;    // openai providers: tier sent as `reasoning_effort` (none/low/high/max)
+  efforts?: string[];           // the tiers this model really has, driving the chat's effort menu
+  max_output_tokens?: number;   // openai providers: output budget to ask for; 0 = bridge default
   session_with?: string;             // id of the provider whose chat history this one shares
   fallback_models?: string[];        // tried, in order, when the first cannot serve the request
   provider_routing?: Record<string, unknown>;   // the gateway's own `provider` object, verbatim
@@ -865,6 +896,7 @@ export interface WorkflowPhase {
   state: "pending" | "running" | "done";
 }
 export interface WorkflowAgent {
+  modeling?: boolean;
   index: number; agentId: string; label: string; phaseIndex: number; phaseTitle: string;
   model: string; state: WfState; rawState: string;
   tokens: number; toolCalls: number; durationMs: number;
@@ -872,12 +904,14 @@ export interface WorkflowAgent {
   startedAt?: number; queuedAt?: number; lastProgressAt?: number; attempt: number;
 }
 export interface WorkflowRun {
+  modeling?: boolean; defaultModel?: string;
   runId: string; project_id: string; project_name: string; name: string; task: string;
   description: string; status: string; live: boolean; agentCount: number;
   done: number; error: number; running: number; phaseCount: number; curPhase: number;
   totalTokens: number; totalToolCalls: number; durationMs: number; startMs: number; updatedMs: number; errorMsg: string;
 }
 export interface WorkflowDetail extends WorkflowRun {
+  outputs?: { path: string; name: string; modified: number; kind: "image" | "model" }[];
   phases: WorkflowPhase[]; agents: WorkflowAgent[]; logs: string[];
   defaultModel: string; scriptName: string; taskFull: string; summary: string; result: string;
 }
@@ -977,4 +1011,10 @@ export interface EngineGame {
   dev_url: string;
   dev_script: string;
   servers: Array<{ url: string; port: number; proc: string; title: string }>;
+}
+
+
+export interface TeamReply {
+  agent?: string; model?: string; task?: string; text: string; ts: number;
+  running: boolean; delegated?: boolean; error?: boolean; ended?: number;
 }

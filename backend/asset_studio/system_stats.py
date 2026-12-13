@@ -28,8 +28,13 @@ def _nvidia_smi_path() -> str | None:
 
 # nvidia-smi can stall for seconds under GPU load; cache its result briefly so the 2s stats
 # broadcaster + the /system endpoints + job preflight never pile up overlapping nvidia-smi calls.
+#
+# The TTL must be LONGER than the 2 s tick or the cache never hits: at 1.5 s every tick reached the
+# uncached path and shelled out again, which is how one bad spawn became a window on screen every
+# two seconds. 4 s means one nvidia-smi per two ticks, and nothing a person can see in a GPU readout
+# changes meaningfully in 4 seconds.
 _GPU_CACHE: dict = {"t": 0.0, "v": []}
-_GPU_TTL = 1.5
+_GPU_TTL = 4.0
 
 
 def _gpu_stats() -> list[GPUStat]:
@@ -42,11 +47,16 @@ def _gpu_stats() -> list[GPUStat]:
         return []
     query = "index,name,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw"
     try:
+        # CREATE_NO_WINDOW, or every tick flashes a console window on the user's screen:
+        # nvidia-smi is a console program, the backend has no console to lend it, and this runs
+        # on the 2 s stats broadcaster. Seen by the owner 2026-12-13 as a cmd window that
+        # appeared for about a second and vanished. Every other spawn in this package hides.
         out = subprocess.run(
             [exe, f"--query-gpu={query}", "--format=csv,noheader,nounits"],
             capture_output=True,
             text=True,
             timeout=3,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except Exception:
         # keep the last good reading on a transient stall instead of flickering to empty

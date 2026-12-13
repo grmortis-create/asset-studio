@@ -40,7 +40,7 @@ def _git(path: str, args: list[str], timeout: float = 6.0) -> tuple[bool, str]:
     """Run git in `path`. Returns (ok, output-or-error). Never raises."""
     try:
         r = subprocess.run(["git", "-C", path, *args],
-                           capture_output=True, text=True, timeout=timeout)
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), capture_output=True, text=True, timeout=timeout)
     except FileNotFoundError:
         return False, "git is not installed, or not on PATH"
     except Exception as e:                                    # noqa: BLE001 — a probe never raises

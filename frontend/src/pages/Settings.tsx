@@ -1,3 +1,4 @@
+import { useSkillFilters } from "../components/SkillFilters";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -1406,7 +1407,7 @@ const NOTE_CATALOG: NoteRow[] = [
   { key: "cc_graphify", label: "Code graph", group: "studio", default: true, tokens: 544,
     why: "Where a symbol is and what calls it, from the live graph instead of grep." },
   { key: "cc_phases", label: "Build phases panel", group: "studio", default: true, tokens: 213,
-    why: "The phase list beside the chat, kept current by the agent." },
+    why: "Show Build phases in the left sidebar and let the agent update the phase list." },
   { key: "cc_review", label: "Visual review", group: "studio", default: false, tokens: 687, needs: "a page a browser can open",
     why: "Contact sheets of the running game at the size the player sees." },
   { key: "cc_live", label: "Live game link", group: "studio", default: false, tokens: 438, needs: "a page a browser can open",
@@ -1436,7 +1437,7 @@ const NOTE_CATALOG: NoteRow[] = [
   { key: "cc_scene_edit", label: "Scene edit for agents", group: "forge", default: true, tokens: 715, needs: "the live link, and a game a browser can open",
     why: "The running game's objects as an agent's own tools: each one's key, world size and the code line that named it; move, turn, scale, hide and place the game's own assets, undo, and save a change to studio.edits.json. The answer says whether the thing now floats, sinks or overlaps." },
   { key: "cc_new_game", label: "New game template", group: "forge", default: true, tokens: 189, needs: "a folder with no game in it yet",
-    why: "In a folder with no game yet, the agent is told it can start one that every Studio tool works on from the first minute, instead of wiring its own screenshots and test pages." },
+    why: "Show New game in the left sidebar and project picker. In a folder with no game yet, the agent is told it can start one that every Studio tool works on from the first minute, instead of wiring its own screenshots and test pages." },
   { key: "cc_debugger", label: "Debugger", group: "forge", default: false, tokens: 163, needs: "a page a browser can open",
     why: "Stop asset code where it threw and read every local variable, with real line numbers. Godot's is the only other one and it needs the Godot editor open; Blender's and Unity's cannot have one at all." },
   { key: "cc_code_tools", label: "Code tools and tests", group: "studio", default: false, tokens: 241,
@@ -1806,9 +1807,10 @@ function PlanningPane() {
 
 function SkillsSection() {
   const [skills, setSkills] = useState<import("../types").Skill[]>([]);
+  const { shown, controls } = useSkillFilters(skills);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState("");
-  const [q, setQ] = useState("");
+
   const [err, setErr] = useState("");
 
   const load = () => api.skillsList()
@@ -1825,24 +1827,19 @@ function SkillsSection() {
     } catch (e: any) { setErr(String(e?.message || e)); } finally { setBusy(""); }
   };
 
-  const needle = q.trim().toLowerCase();
-  const shown = needle
-    ? skills.filter((s) => (s.name + " " + s.description + " " + (s.category || "")).toLowerCase().includes(needle))
-    : skills;
   // On first, because "what is switched on" is the question this page answers.
   const sorted = [...shown].sort((a, b) => (Number(b.enabled) - Number(a.enabled)) || a.name.localeCompare(b.name));
   const on = skills.filter((s) => s.enabled).length;
 
   return (
     <Section title="Skills"
-      desc="Instructions Claude loads only when it needs them. A skill that is off cannot be loaded at all, so it costs nothing but the one line of description below its name."
+      desc="Active skills are available to workspace agents. Each agent can read the instructions when relevant."
       right={<div className="text-xs text-muted text-right">
         <div><span className="text-text tabular-nums">{on}</span> of {skills.length} on</div>
         <button className="text-brand hover:underline inline-flex items-center gap-1"
           onClick={() => { setLoading(true); load(); }}><RefreshCw size={11} /> refresh</button>
       </div>}>
-      <input className="input w-full text-sm mb-3" value={q} placeholder="filter by name, description or category"
-        onChange={(e) => setQ(e.target.value)} />
+      {controls}
       {err && <div className="text-xs text-danger mb-2">{err}</div>}
       {loading ? (
         <div className="text-xs text-muted py-3">loading…</div>
@@ -1981,7 +1978,7 @@ const FIND: Find[] = [
     what: "A reading in the bottom bar: how many projects stopped to ask you a question, and how many are working. Nothing is drawn while they are all quiet." },
   { label: "Send a page element", pane: "engine",
     also: "inspect click element css html screenshot crop design mode live_pick devtools picker",
-    what: "Click an element in the running page and send what it is — HTML, the CSS that applies, a crop — to the agent." },
+    what: "Test a page, watch a window, or add a marked screenshot and a note to chat." },
   { label: "Comment on a diff", pane: "engine",
     also: "review annotate diff_notes line comment feedback checkpoint changes remark",
     what: "Write a remark on a line of a diff, collect them, and hand the batch to the agent with the code quoted." },
@@ -2024,13 +2021,13 @@ const FIND: Find[] = [
 
   // Skills
   { label: "Skills", pane: "skills", also: "skill claude enable disable forge-director web-build-weight wand",
-    what: "Instructions Claude loads only when it needs them. Each with its own switch." },
+    what: "Manage the skills available to workspace agents." },
 
   // Planning & review — the agent notes
   { label: "Studio generators", pane: "planning", also: "2d 3d curl tools prompt", what: "The generators behind the tabs, callable by curl." },
   { label: "Blocked web pages and search", pane: "planning", also: "403 cloudflare stealth fetch scrapling", what: "A stealth fetch for pages that refuse robots, and a keyless search." },
   { label: "Code graph", pane: "planning", also: "graphify symbol callers grep", what: "Where a symbol is and what calls it, from the live graph instead of grep." },
-  { label: "Build phases panel", pane: "planning", also: "tasks steps progress", what: "The phase list beside the chat, kept current by the agent." },
+  { label: "Build phases panel", pane: "planning", also: "tasks steps progress", what: "Show Build phases in the left sidebar and let the agent update the phase list." },
   { label: "Keep the phase list short", pane: "planning", also: "tasks reminder archive tokens bloat finished phases", what: "Move a finished phase list out of the session's task list, which Claude Code repeats every few tool calls." },
   { label: "Engine notes for subagents", pane: "planning", also: "subagent fan-out tokens forge live scene navigate bloat", what: "Full engine notes for every subagent, or one line that says where they are." },
   { label: "Auto-learn skills", pane: "planning", also: "learned mining sessions qwen local", what: "Mine finished sessions for validated learnings, with no tokens." },

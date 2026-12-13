@@ -59,6 +59,15 @@ class SettingsPatch(BaseModel):
 def _side_effects(patch: dict[str, Any]) -> None:
     """Make a toggle that was just turned ON actually work, now — not on the next restart.
     Shared by the settings and the plugins routes so both behave the same."""
+    # Video Loop turned OFF: stop every running loop and end its critic and builder processes now,
+    # not when the current critic happens to finish. In a thread: it waits for the loops to close.
+    if isinstance(patch.get("plugins"), dict) and patch["plugins"].get("videoloop") is False:
+        try:
+            import threading
+            from .. import video_loop
+            threading.Thread(target=video_loop.stop_all, name="video-loop-off", daemon=True).start()
+        except Exception:
+            pass
     # Kick off the Studio-owned install right away (background; no-op if already present) so a
     # fresh PC doesn't sit there with Graphify on and never working.
     if patch.get("cc_graphify"):

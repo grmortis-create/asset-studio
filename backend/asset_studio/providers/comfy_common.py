@@ -15,10 +15,15 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlencode, urlsplit, urlunsplit
+
+from websockets.exceptions import WebSocketException
+from websockets.sync.client import ClientConnection, connect
 
 from ..config import DATA_DIR, settings
 
@@ -191,27 +196,92 @@ def interrupt(http: Any, base: str) -> None:
         pass
 
 
-def wait(http: Any, base: str, prompt_id: str, ctx: Any, timeout: float = 900.0) -> dict:
-    start = time.time()
-    deadline = start + timeout
-    while time.time() < deadline:
+def run_workflow(http: Any, base: str, graph: dict, ctx: Any, timeout: float = 900.0) -> dict:
+    client_id = new_client_id()
+    url = urlsplit(base)
+    ws_url = urlunsplit(("wss" if url.scheme == "https" else "ws", url.netloc,
+                         url.path.rstrip("/") + "/ws", urlencode({"clientId": client_id}), ""))
+    try:
+        socket = connect(ws_url, open_timeout=2, close_timeout=1, max_size=16 * 1024 * 1024)
+    except (OSError, WebSocketException):
+        socket = None
+    try:
+        prompt_id = submit(http, base, graph, client_id)
+        return wait(http, base, prompt_id, ctx, timeout, socket)
+    finally:
+        if socket is not None:
+            socket.close()
+
+
+def wait(http: Any, base: str, prompt_id: str, ctx: Any, timeout: float = 900.0,
+         socket: Optional[ClientConnection] = None) -> dict:
+    deadline = time.monotonic() + timeout
+    next_history = 0.0
+    node = None
+    sample = None
+    ctx.progress(0, "Waiting for ComfyUI", known=False)
+    while time.monotonic() < deadline:
         # Stop button / job cancel: tell ComfyUI to abort and bail out of the poll.
         if getattr(ctx, "canceled", None) and ctx.canceled():
             interrupt(http, base)
             raise RuntimeError("canceled")
-        h = http.get(f"{base}/history/{prompt_id}")
-        if h.status_code == 200:
-            j = h.json()
-            if prompt_id in j:
-                entry = j[prompt_id]
+        now = time.monotonic()
+        if now >= next_history:
+            next_history = now + 1
+            h = http.get(f"{base}/history/{prompt_id}")
+            entry = h.json().get(prompt_id) if h.status_code == 200 else None
+            if entry is not None:
                 st = entry.get("status") or {}
                 if st.get("status_str") == "error":
                     raise RuntimeError("ComfyUI reported an error — check the ComfyUI console.")
-                if entry.get("outputs"):
+                if st.get("completed") or entry.get("outputs"):
                     return entry
-        frac = (time.time() - start) / max(1.0, timeout)
-        ctx.progress(min(0.9, 0.2 + frac * 0.7), "rendering in ComfyUI")
-        time.sleep(1.0)
+
+        until_poll = max(0, min(next_history, deadline) - time.monotonic())
+        if socket is None:
+            time.sleep(until_poll)
+            continue
+        try:
+            raw = socket.recv(timeout=until_poll)
+        except TimeoutError:
+            continue
+        except (OSError, WebSocketException):
+            socket = None
+            ctx.progress(0, "ComfyUI running", known=False)
+            continue
+        if not isinstance(raw, str):
+            continue  # preview image
+        try:
+            event = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or not isinstance(data := event.get("data"), dict):
+            continue
+        if data.get("prompt_id") != prompt_id:
+            continue
+
+        kind = event.get("type")
+        if kind == "executing":
+            node, sample = data.get("node"), None
+            ctx.progress(0, "ComfyUI running", known=False)
+            if node is None:
+                next_history = 0
+        elif kind in ("execution_success", "execution_error", "execution_interrupted"):
+            next_history = 0
+        elif kind == "progress":
+            value, total = data.get("value"), data.get("max")
+            if not (isinstance(value, (int, float)) and isinstance(total, (int, float))
+                    and math.isfinite(value) and math.isfinite(total) and 0 <= value <= total and total > 0):
+                continue
+            current_node = data.get("node", node)
+            now = time.monotonic()
+            if sample is None or sample[0] != current_node or sample[1] != total or value < sample[2]:
+                sample = (current_node, total, value, now)
+            steps = value - sample[2]
+            elapsed = now - sample[3]
+            eta = elapsed / steps * (total - value) if steps > 0 and elapsed > 0 else None
+            ctx.progress(value / total, f"ComfyUI step {value:g}/{total:g} (current node)",
+                         eta=eta, auto_eta=False)
     raise RuntimeError("ComfyUI timed out.")
 
 

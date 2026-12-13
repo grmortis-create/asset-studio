@@ -1,3 +1,4 @@
+import { useSkillFilters } from "../components/SkillFilters";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   AppWindow,
@@ -15,7 +16,7 @@ import {
   Eye,
   File as FileIcon,
   FilePlus,
-  Bot,
+  Bot, Server,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -30,7 +31,7 @@ import {
   Minimize2,
   MessageSquare,
   Pencil,
-  Pin,
+  Pin, PinOff,
   Play,
   Plus,
   RefreshCw,
@@ -45,10 +46,13 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
-import type { Checkpoint, CheckpointChange, EntryInfo, FileResult, Session, Skill, TreeEntry, WorkspaceRoot } from "../types";
+import { AgentMark, agentColor, ExplorerAgents } from "../components/ExplorerAgents";
+import type { AgentInfo, Checkpoint, CheckpointChange, EntryInfo, FileResult, Session, Skill, TreeEntry, WorkspaceRoot } from "../types";
 import { cls, pollWhileVisible, timeAgo, useSetting } from "../components/ui";
 import { folderAgent, sendSettings } from "../components/sendPrefs";
 import { WorktreeDialog } from "../components/WorktreeDialog";
+import { CHAT_DND, ProjectDropZone, ProjectChats, useProjectGroups } from "../components/ProjectGroups";
+import { ConnectorButton } from "../components/ConnectorButton";
 import { NewGameButton } from "../components/NewGameDialog";
 
 // Loaded on demand, not with the page.
@@ -79,7 +83,7 @@ import type { WsState } from "../components/WorkspaceTree";
 import { GitMarksContext, markLook, markOf, useGitMarks, useMarks } from "../components/gitMarks";
 import { RunningAgents } from "../components/RunningAgents";
 import { PANE_DND, PaneGrid, PresetButton, useLayout } from "../components/PaneGrid";
-import { preset, type Pane, type PresetId } from "../components/paneLayout";
+import { fitAgentPanes, preset, type Pane, type PresetId } from "../components/paneLayout";
 import { carriesFiles, openedMessage, planOpen, type Dropped } from "../components/dropFolder";
 
 /** What a tab sets while it is being dragged, so a pane can tell a file tab from a pane. */
@@ -188,6 +192,7 @@ export default function Workspace() {
   // A project being dragged out of the explorer, and the pane under the cursor. The project is
   // held in state rather than read from the drag payload because `getData` is unreadable during
   // a dragover — and without the name there is nothing useful to write on the pane you are over.
+  const [chatDrag,setChatDrag]=useState<{root:WorkspaceRoot;agents:AgentInfo[];session?:Session}>();
   const [rootDrag, setRootDrag] = useState<WorkspaceRoot | null>(null);
   const [dropHint, setDropHint] = useState("");
   // Which pane fills the window. Held here rather than inside the grid so that asking for a
@@ -206,7 +211,7 @@ export default function Workspace() {
   // A drag abandoned outside any drop target fires dragend and nothing else, so this is the only
   // place that can clear the highlight when you let go over the desktop.
   useEffect(() => {
-    const end = () => { setRootDrag(null); setDropHint(""); setFolderDrop(""); };
+    const end = () => { setChatDrag(undefined); setRootDrag(null); setPinDrag(null); setDropHint(""); setFolderDrop(""); };
     window.addEventListener("dragend", end);
     // A DROP THAT LANDS ON NOTHING MUST DO NOTHING. Without this, Electron treats an unclaimed
     // file drop as a navigation and replaces the whole Studio with a file:// listing of whatever
@@ -286,9 +291,14 @@ export default function Workspace() {
   // deliberate: those ids are not in AGENTS, so without it every lookup keyed on the agent
   // name would quietly return null and the chat would try to send to something that cannot
   // receive. With it, the branch below is the only place that has to know.
-  const termOf = (pid: string) => { const a = agentOf(pid); return a.startsWith("term:") ? a.slice(5) : ""; };
-  const feedOf = (root: WorkspaceRoot | null) =>
-    root ? altFeedPrefix(agentOf(root.id), customAgents) + root.id : "";
+  const paneProvider = (pane:Pane, pid:string) => pane.agent || agentOf(pid);
+  const selectedChat = (pid:string) => {
+    const matches = layout.panes.filter(p=>p.kind==="chat" && (p.ref || activeRoot?.id)===pid);
+    return matches.find(p=>p.id===focusPane) || matches[0];
+  };
+  const selectedProvider = (pid:string) => selectedChat(pid)?.agent || agentOf(pid);
+  const feedOf = (root: WorkspaceRoot | null, provider?:string) =>
+    root ? altFeedPrefix(provider || selectedProvider(root.id), customAgents) + root.id : "";
   const backToChat = (root: WorkspaceRoot | null) => {
     if (root?.id) localStorage.setItem(`cc-agent:${root.id}`, "claude");
     localStorage.setItem("cc-agent", "claude");
@@ -300,22 +310,38 @@ export default function Workspace() {
   const feedId = feedOf(activeRoot);
   // The Inspect button is hidden rather than left to fail: the endpoint behind it refuses when
   // the switch is off, and a button whose only answer is a refusal is worse than no button.
+  const phasesOn = useSetting("cc_phases", false);
+  const gameOn = useSetting("cc_new_game", false);
   const pickOn = useSetting("live_pick", true);
   // The bottom bar is global and the subagents are not, so tell it which project is in front.
   const setActiveProject = useStore((st) => st.setActiveProject);
   useEffect(() => { setActiveProject(feedId); }, [feedId, setActiveProject]);
   // keep the Phases badge live while Claude works (same visibility-gated poll the context meter uses)
   useEffect(() => {
-    if (!feedId) { setTodoCount(null); return; }
+    if (!phasesOn || !feedId) { setTodoCount(null); return; }
     let alive = true;
     const stop = pollWhileVisible(() => api.missionTodos(feedId)
       .then((r) => { if (alive) setTodoCount(r.total ? { done: r.done, total: r.total } : null); })
       .catch(() => {}), 8000);
     return () => { alive = false; stop(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [feedId]);
+  }, [feedId, phasesOn]);
   const togglePin = (r: WorkspaceRoot) => setPinned((ps) => { const k = wsNorm(r.path); const next = ps.includes(k) ? ps.filter((x) => x !== k) : [...ps, k]; try { localStorage.setItem("ws-pinned", JSON.stringify(next)); } catch { /* ignore */ } return next; });
   const [showTree, setShowTree] = useState(() => localStorage.getItem("ws-showtree") !== "0");
+  const [projectHeight, setProjectHeight] = useState<number | null>(() => {
+    const saved = Number(localStorage.getItem("ws-project-height"));
+    return saved >= 5 && saved <= 95 ? saved : null;
+  });
+  const splitBox = useRef<HTMLDivElement>(null);
+  const projectsBox = useRef<HTMLDivElement>(null);
+  const projectPercent = () => 100 * (projectsBox.current?.offsetHeight || 0) / (splitBox.current?.clientHeight || 1);
+  function resizeProjects(percent: number | null) {
+    setProjectHeight(percent === null ? null : Math.max(5, Math.min(95, percent)));
+  }
+  useEffect(() => {
+    if (projectHeight === null) localStorage.removeItem("ws-project-height");
+    else localStorage.setItem("ws-project-height", String(projectHeight));
+  }, [projectHeight]);
   const gitMarks = useGitMarks(showTree ? activeRoot?.path : undefined, reloadKey);
   // The pinned list folds away like Files, so the tree of the workspace you are in gets the room.
   const [showPinned, setShowPinned] = useState(() => localStorage.getItem("ws-showpinned") !== "0");
@@ -330,6 +356,7 @@ export default function Workspace() {
   // Subagents in flight per workspace. It rides on the same 1.5s poll as the spinner, because
   // "working" alone cannot tell one agent from a fan-out of nine, and those are the difference
   // between waiting a minute and waiting an hour.
+  const [agentFeeds,setAgentFeeds]=useState<Record<string,{root:string;agent:string;count:number}>>({});
   const [fanout, setFanout] = useState<Record<string, number>>({});
   // Of that fan-out, how many are quiet rather than typing. The badge counts every agent
   // still owed a result; this only feeds the tooltip that explains the number.
@@ -339,15 +366,14 @@ export default function Workspace() {
   const [agentsPanel, setAgentsPanel] = useState(false);
   const [wsPanel, setWsPanel] = useState(false);
   const [wsQuery, setWsQuery] = useState("");
-  const [agentColour, setAgentColour] = useState<Record<string, string>>({});
+  const [workspaceAgents,setWorkspaceAgents]=useState<AgentInfo[]>([]);
+  const [shortcutRoot,setShortcutRoot]=useState<WorkspaceRoot>();
   useEffect(() => {
-    api.missionAgents()
-      .then((r) => setAgentColour(Object.fromEntries(r.agents.map((a) => [a.id, a.color]))))
-      .catch(() => {});
+    api.missionAgents().then(r=>setWorkspaceAgents(r.agents)).catch(()=>{});
   }, []);
   const workingColour = (wid: string) => {
     const a = busyAgent[wid] || "claude";
-    return a === "claude" ? "" : (agentColour[a] || "#8b8b8b");
+    return agentColor(a, workspaceAgents.find(x=>x.id===a)?.color);
   };
   // Publish which workspace is on screen so the turn-end notifier (App -> useTurnEndNotifier)
   // can stay quiet about the one you are already watching, while still telling you about the
@@ -407,6 +433,7 @@ export default function Workspace() {
       setBusyMap(next);
       setBusyAgent(r.agents || {});
       setFanout(r.running_agents || {});
+      setAgentFeeds(r.agent_feeds || {});
       setQuiet(r.quiet_agents || {});
     }).catch(() => {});
     // THE POLL THAT EMPTIED THE CHAT. Every 1.5s, hand-rolled, with no idea whether the last
@@ -490,11 +517,18 @@ export default function Workspace() {
   // count an alternate-engine fan-out twice — only ids the workspace list actually knows are
   // counted, which is also what makes each row clickable.
   const agentBusy = useMemo(() => {
-    const known = new Set(roots.map((r) => r.id));
-    return Object.entries(fanout)
-      .filter(([id, n]) => n > 0 && known.has(id))
-      .map(([id, count]) => ({ id, count }));
-  }, [fanout, roots]);
+    const feeds = Object.entries(agentFeeds);
+    if(feeds.length) return feeds.map(([id,entry])=>({id,count:entry.count}));
+    // Older backends only provide aggregate and prefixed counts.
+    return roots.flatMap(r=>{
+      const prefixed=Object.entries(fanout).filter(([pid,n])=>n>0 && pid.endsWith("--"+r.id));
+      const count=(fanout[r.id]||0)-prefixed.reduce((sum,[,n])=>sum+n,0);
+      return [...prefixed.map(([id,n])=>({id,count:n})),...(count>0?[{id:r.id,count}]:[])];
+    });
+  }, [agentFeeds,fanout,roots]);
+  function feedRoot(feed:string) {
+    return roots.find(r=>r.id===feed) || roots.find(r=>feed.endsWith("--"+r.id));
+  }
   const agentCount = agentBusy.reduce((a, b) => a + b.count, 0);
 
   // Every workspace, with the folders of its repository under it. A root is only a HEAD when no
@@ -563,18 +597,25 @@ export default function Workspace() {
     return o;
   }, [pinOpen, wsFiltered, wsQuery]);
 
+  const groups = useProjectGroups(gitRoots);
+  const { groupOf } = groups;
+  function leaveCategory(root: WorkspaceRoot, keepPinned: boolean) {
+    groups.removeFromCategory(root.path);
+    if (pinned.includes(wsNorm(root.path)) !== keepPinned) togglePin(root);
+    if (keepPinned && !showPinned) togglePinned();
+  }
   const pinnedRows = useMemo(() => {
-    const shown = gitRoots.filter((r) => pinned.includes(wsNorm(r.path)));
+    const shown = gitRoots.filter((r) => pinned.includes(wsNorm(r.path)) && !groupOf(r.path));
     return shown.map((r) => ({
       r,
       kids: r.kind === "primary" && r.repo
         ? gitRoots
-            .filter((x) => x.repo === r.repo && x.path !== r.path)
+            .filter((x) => x.repo === r.repo && x.path !== r.path && !groupOf(x.path))
             .sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name)
               : a.kind === "worktree" ? -1 : 1))
         : [],
     }));
-  }, [gitRoots, pinned]);
+  }, [gitRoots, pinned, groupOf]);
   const [wtFor, setWtFor] = useState<WorkspaceRoot | null>(null);
   const [gitFor, setGitFor] = useState<WorkspaceRoot | null>(null);
   const activeGit = activeRoot ? gitInfo[wsNorm(activeRoot.path)] : undefined;
@@ -654,20 +695,14 @@ export default function Workspace() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [workspaceTarget, roots]);
 
-  // A subagent picked in the bottom bar's list → watch it live, in a pane of its own. Its project
-  // first: switching project and opening the pane in the same tick would let one layout write lose
-  // the other, so a different project is opened and this runs again once it is the active one.
   const agentTarget = useStore((s) => s.agentTarget);
   const clearAgentTarget = useStore((s) => s.clearAgentTarget);
   useEffect(() => {
-    if (!agentTarget || roots.length === 0) return;
-    // The bar knows the FEED id: the project's own id, or "<engine>--<id>" for another engine.
-    const r = roots.find((x) => x.id === agentTarget.projectId || feedOf(x) === agentTarget.projectId);
-    if (r && r.id !== activeRoot?.id) { openInPane(r); return; }
-    openAgentPane(agentTarget.agentId);
+    if (!agentTarget || !roots.length) return;
+    openAgentPane(agentTarget.agentId,agentTarget.projectId);
     clearAgentTarget();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agentTarget, roots, activeRoot?.id]);
+  }, [agentTarget, roots]);
 
   // restore previously-open files across refresh
   useEffect(() => {
@@ -686,6 +721,8 @@ export default function Workspace() {
         ? Promise.resolve<OpenTab>({ path: PROMPTS_TAB, name: "Prompts", kind: "prompts", text: "", dirty: false, mtime: 0 })
         : p === CKPT_TAB
         ? Promise.resolve<OpenTab>({ path: CKPT_TAB, name: "Checkpoints", kind: "checkpoints", text: "", dirty: false, mtime: 0 })
+        : p === INSPECT_TAB && pickOn
+        ? Promise.resolve<OpenTab>({ path: INSPECT_TAB, name: "Inspect", kind: "inspect", text: "", dirty: false, mtime: 0 })
         : p === SKILLS_TAB
         ? Promise.resolve<OpenTab>({ path: SKILLS_TAB, name: "Skills", kind: "skills", text: "", dirty: false, mtime: 0 })
         : p === TODOS_TAB
@@ -1131,8 +1168,7 @@ export default function Workspace() {
   // Pre-build this workspace's code graph the moment it's opened, so graphify is ready BEFORE your
   // first message (backend no-ops if the toggle is off; installs graphify if missing; rate-limited).
   useEffect(() => { if (activeRoot?.path) api.graphifyPrebuild(activeRoot.path).catch(() => {}); }, [activeRoot?.path]);
-  const ccDefaults = (pid: string) => {
-    const chatAgent = agentOf(pid);
+  const ccDefaults = (pid: string, chatAgent=selectedProvider(pid)) => {
     // agent-aware: when the composer is set to an alternate engine, sends (compact / answering a
     // question) go to THAT engine with ITS saved model/effort/mode — not Claude's. This used to
     // name Kimi only, so a Qwen or custom-provider chat quietly sent its follow-ups to Claude.
@@ -1145,10 +1181,10 @@ export default function Workspace() {
     return { model: s.model, permission_mode: s.permission_mode, effort: s.effort, fork: s.fork, agent };
   };
   const [ctxNonce, setCtxNonce] = useState(0);
-  async function compactNow(root: WorkspaceRoot | null) {
+  async function compactNow(root: WorkspaceRoot | null, provider:string) {
     if (!root?.id) return;
     try {
-      const r = await api.sessionSend(root.id, { message: "/compact", ...ccDefaults(root.id) });
+      const r = await api.sessionSend(root.id, { message: "/compact", path:root.path, ...ccDefaults(root.id,provider) });
       if (r.ok) { toast("Sent /compact — compacting this session…", "ok"); setCtxNonce((n) => n + 1); }
       else toast(r.error || "compact failed", "danger");
     } catch (e: any) { toast(e.message, "danger"); }
@@ -1159,7 +1195,7 @@ export default function Workspace() {
     try {
       // `path`: a folder that has only talked to Codex has no Claude transcript for the backend to
       // find the folder in, so an answer sent without it could not be delivered
-      const r = await api.sessionSend(root.id, { message: text, ...ccDefaults(root.id), path: root.path,
+      const r = await api.sessionSend(root.id, { message: text, ...ccDefaults(root.id,layout.panes.find(p=>p.id===paneId)?.agent), path: root.path,
         session: mode.type === "session" ? mode.id : "", new_session: mode.type === "new" });
       if (r.ok) setSess(paneId, { type: "live" }); else toast(r.error || "send failed", "danger");
     } catch (e: any) { toast(e.message, "danger"); }
@@ -1226,6 +1262,7 @@ export default function Workspace() {
         } catch { /* ignore */ }
       }
       if (wsNorm(localStorage.getItem("ws-root") || "") === oldN) localStorage.setItem("ws-root", r.path);
+      groups.rename(oldN,newN);
       setPinned((ps) => ps.map((x) => (x === oldN ? newN : x)));
       // open editor tabs keep working inside the renamed folder
       const oldP = root.path.replace(/\\/g, "/").toLowerCase();
@@ -1239,14 +1276,14 @@ export default function Workspace() {
       toast(`Renamed to ${r.name} — Claude's context moved with it (${r.migrated_sessions} session folder${r.migrated_sessions === 1 ? "" : "s"} migrated)`, "ok");
     } catch (e: any) { toast(`Rename failed: ${e.message}`, "danger"); }
   }
-  function reorderRoots(fromPath: string, toPath: string) {
+  function reorderRoots(fromPath: string, toPath: string, after:boolean) {
     setRoots((rs) => {
       const from = rs.findIndex((x) => x.path === fromPath);
       const to = rs.findIndex((x) => x.path === toPath);
       if (from < 0 || to < 0 || from === to) return rs;
       const next = rs.slice();
       const [moved] = next.splice(from, 1);
-      next.splice(to, 0, moved);
+      next.splice(to - (from < to ? 1 : 0) + (after ? 1 : 0), 0, moved);
       try { localStorage.setItem("ws-order", JSON.stringify(next.map((x) => wsNorm(x.path)))); } catch { /* ignore */ }
       return next;
     });
@@ -1282,7 +1319,7 @@ export default function Workspace() {
   /** Point one agent pane at a project. */
   function retarget(paneId: string, root: WorkspaceRoot) {
     setLayout({ ...layout, panes: pinAll(layout.panes).map((p) =>
-      p.id === paneId ? { ...p, ref: root.id } : p) });
+      p.id === paneId ? { ...p, ref: root.id, agent:undefined } : p) });
     setSess(paneId, { type: "live" });
     setFocusPane(paneId);
     setActiveRoot(root);
@@ -1294,46 +1331,32 @@ export default function Workspace() {
    *  somebody's running conversation. */
   const openAgents = () => setAgentsPanel((v) => !v);
 
-  function openAgentPane(agentId: string) {
-    const spare = layout.panes.find((p) => p.kind === "editor" && !tabsIn(p.id).length)
-      || layout.panes.find((p) => p.kind === "editor" && p.id === focusPane)
-      || layout.panes.find((p) => p.kind === "editor");
-    if (!spare) {
-      // Every pane is taken. Grow rather than evict, then land in the pane that appears.
-      pick(GROW[presetId]);
-      setPendingAgent(agentId);
-      return;
-    }
-    setLayout({ ...layout, panes: layout.panes.map((p) =>
-      p.id === spare.id ? { ...p, kind: "agent" as const, ref: agentId } : p) });
-    setFocusPane(spare.id);
-    flash(spare.id);
+  function openAgentPane(agentId:string, ownerFeed:string) {
+    const current=layout.panes.find(p=>p.kind==="agent" && p.ref===agentId && p.ownerFeed===ownerFeed);
+    setMaxPane(null);
+    if(current){setFocusPane(current.id);flash(current.id);return;}
+    const spare=layout.panes.find(p=>p.kind==="editor" && !tabsIn(p.id).length);
+    const next=fitAgentPanes(layout,spare ? 0 : 1);
+    const slot=spare || next.panes.find(p=>!layout.panes.some(old=>old.id===p.id));
+    if(!slot)return;
+    const panes=next.panes.map(p=>p.id===slot.id
+      ? {...p,kind:"agent" as const,ref:agentId,ownerFeed,agent:undefined} : p);
+    setLayout({...next,panes},shapeFor(next.panes.length));
+    setFocusPane(slot.id);
+    flash(slot.id);
   }
-  /** An agent asked for while the grid was still growing. */
-  const [pendingAgent, setPendingAgent] = useState("");
-  // A command handed over from the chat box, waiting for the terminal to come up and type it.
   const [handOff, setHandOff] = useState<Record<string, string>>({});
-  useEffect(() => {
-    if (!pendingAgent) return;
-    const spare = layout.panes.find((p) => p.kind === "editor" && !tabsIn(p.id).length);
-    if (!spare) return;
-    setPendingAgent("");
-    setLayout({ ...layout, panes: layout.panes.map((p) =>
-      p.id === spare.id ? { ...p, kind: "agent" as const, ref: pendingAgent } : p) });
-    setFocusPane(spare.id);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingAgent, layout.panes.length]);
 
   /** Send a subagent more work.
    *
    *  Through the parent, not to the agent: the id is only meaningful to SendMessage, and
    *  SendMessage is a tool the conversation holds, not an endpoint the Studio can call. */
-  function continueAgent(root: WorkspaceRoot | null, aid: string, text: string) {
+  function continueAgent(root: WorkspaceRoot | null, aid: string, text: string, provider:string) {
     if (!root?.id || !text.trim()) return;
     const msg = `Use SendMessage with to: '${aid}' to continue that agent. Message:
 
 ${text.trim()}`;
-    api.sessionSend(root.id, { message: msg, ...ccDefaults(root.id) })
+    api.sessionSend(root.id, { message: msg, ...ccDefaults(root.id,provider), path:root.path })
       .then((r) => { if (!r.ok) toast(r.error || "send failed", "danger"); })
       .catch((e: any) => toast(e.message, "danger"));
   }
@@ -1342,7 +1365,7 @@ ${text.trim()}`;
   function makeAgent(paneId: string) {
     const target = activeRoot;
     setLayout({ ...layout, panes: pinAll(layout.panes).map((p) =>
-      p.id === paneId ? { ...p, kind: "chat" as const, ref: target?.id || "" } : p) });
+      p.id === paneId ? { ...p, kind: "chat" as const, agent:undefined, ref: target?.id || "" } : p) });
     setSess(paneId, { type: "live" });
     setFocusPane(paneId);
   }
@@ -1351,7 +1374,7 @@ ${text.trim()}`;
   function closeAgent(paneId: string) {
     if (chatPanes.length < 2) return;
     setLayout({ ...layout, panes: layout.panes.map((p) =>
-      p.id === paneId ? { ...p, kind: "editor" as const, ref: undefined } : p) });
+      p.id === paneId ? { ...p, kind: "editor" as const, agent:undefined, ref: undefined } : p) });
   }
   /** Picking a project in the rail.
    *
@@ -1365,7 +1388,7 @@ ${text.trim()}`;
    *  Dragging is left alone: that gesture names a pane out loud, so it is obeyed even when it
    *  means having one project open twice. */
   function openInPane(r: WorkspaceRoot) {
-    const already = chatPanes.find((p) => rootOf(p)?.id === r.id);
+    const already = selectedChat(r.id);
     if (already) {
       setFocusPane(already.id);
       setActiveRoot(r);
@@ -1443,7 +1466,7 @@ ${text.trim()}`;
   // light up for a project or a file tab without being told which one until the drop.
   const paneOver = (paneId: string, takesTabs: boolean) => (e: React.DragEvent) => {
     const t = e.dataTransfer.types;
-    if (!(t.includes(PANE_DND) || t.includes(ROOT_DND) || (takesTabs && t.includes(TAB_DND)))) return;
+    if (!(t.includes(CHAT_DND) || t.includes(PANE_DND) || t.includes(ROOT_DND) || (takesTabs && t.includes(TAB_DND)))) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = "move";
     // dragover fires many times a second; only ever set state when it actually changed.
@@ -1454,6 +1477,14 @@ ${text.trim()}`;
   };
   const paneDrop = (paneId: string, takesTabs: boolean) => (e: React.DragEvent) => {
     setDropHint("");
+    if (chatDrag && e.dataTransfer.types.includes(CHAT_DND)) {
+      e.preventDefault(); e.stopPropagation();
+      const {root,agents,session}=chatDrag;
+      if(agents.length===1) placeChat(paneId,root,agents[0].id,session?.id);
+      else openGroup(root,agents,paneId);
+      setChatDrag(undefined);
+      return;
+    }
     const path = e.dataTransfer.getData(ROOT_DND);
     if (path) {
       e.preventDefault(); e.stopPropagation();
@@ -1468,6 +1499,51 @@ ${text.trim()}`;
     if (other) { e.preventDefault(); e.stopPropagation(); trade(other, paneId); }
   };
 
+  function placeChat(paneId:string, root:WorkspaceRoot, agent:string, session?:string) {
+    const panes = pinAll(layout.panes).map(p=>{
+      if(p.id===paneId)return {...p,kind:"chat" as const,ref:root.id,agent};
+      if(p.kind==="chat" && p.ref===root.id && !p.agent)return {...p,agent:agentOf(root.id)};
+      return p;
+    });
+    setLayout({...layout,panes});
+    setSess(paneId,session ? {type:"session",id:session} : {type:"live"});
+    setFocusPane(paneId);
+    setActiveRoot(root);
+    if(maxPane && maxPane!==paneId)setMaxPane(paneId);
+    setWsPanel(false);
+  }
+
+  function shapeFor(count:number):PresetId {
+    return count===layout.panes.length ? presetId : count===3 ? "mainSide" : FIT[Math.min(count,6)-1];
+  }
+
+  function openGroup(root:WorkspaceRoot, agents:AgentInfo[], target?:string) {
+    const existing = pinAll(layout.panes);
+    const matches = existing.filter(p=>p.kind==="chat" && p.ref===root.id);
+    const missing = agents.filter(a=>!matches.some(p=>paneProvider(p,root.id)===a.id));
+    const empty = existing.filter(p=>p.kind==="editor" && !tabsIn(p.id).length);
+    const next = fitAgentPanes({...layout,panes:existing},missing.length-empty.length);
+    const free = next.panes.filter(p=>empty.some(x=>x.id===p.id) || !existing.some(x=>x.id===p.id));
+    const first = free.findIndex(p=>p.id===target);
+    if(first>0)free.unshift(...free.splice(first,1));
+    const added = new Map(missing.map((a,i)=>[free[i].id,a.id]));
+    const panes = next.panes.map(p=>{
+      const agent=added.get(p.id);
+      if(agent)return {...p,kind:"chat" as const,ref:root.id,agent};
+      if(p.kind==="chat" && p.ref===root.id)return {...p,agent:paneProvider(p,root.id)};
+      return p;
+    });
+    setLayout({...next,panes},shapeFor(next.panes.length));
+    for(const id of added.keys())setSess(id,{type:"live"});
+    const visibleMatches = matches.filter(p=>agents.some(a=>a.id===paneProvider(p,root.id)));
+    const focus = free.find(p=>p.id===target && added.has(p.id)) || visibleMatches.find(p=>p.id===focusPane)
+      || visibleMatches[0] || free[0];
+    if(focus)setFocusPane(focus.id);
+    setActiveRoot(root);
+    setMaxPane(null);
+    setWsPanel(false);
+  }
+
   /** Drop a project into a pane: that pane becomes its agent.
    *
    *  One write, not "make it an agent" followed by "point it at the project" — two calls in a row
@@ -1476,7 +1552,7 @@ ${text.trim()}`;
    *  of their own, so nothing is dropped on the floor. */
   function dropProjectInto(paneId: string, root: WorkspaceRoot) {
     setLayout({ ...layout, panes: pinAll(layout.panes).map((p) =>
-      p.id === paneId ? { ...p, kind: "chat" as const, ref: root.id } : p) });
+      p.id === paneId ? { ...p, kind: "chat" as const, agent:undefined, ref: root.id } : p) });
     setSess(paneId, { type: "live" });
     setFocusPane(paneId);
     setActiveRoot(root);
@@ -1492,6 +1568,10 @@ ${text.trim()}`;
     return (
       <div className="absolute inset-0 z-30 pointer-events-none flex items-center justify-center
         ring-2 ring-inset ring-brand/70 bg-brand/10">
+        {chatDrag && <span className="px-3 py-1.5 rounded-md bg-panel border border-brand/50 text-xs font-medium shadow-card flex items-center gap-2">
+          {chatDrag.agents.map(a=><AgentMark key={a.id} id={a.id} color={a.color}/>)}
+          {chatDrag.root.name} / {chatDrag.agents.length===1 ? chatDrag.agents[0].name : "Open all in panes"}
+        </span>}
         {rootDrag && (
           <span className="px-3 py-1.5 rounded-md bg-panel border border-brand/50 text-brand text-xs font-medium shadow-card flex items-center gap-1.5">
             <Folder size={13} /> open {rootDrag.name} here
@@ -1506,8 +1586,14 @@ ${text.trim()}`;
   function chatPane(pane: Pane, isMax: boolean, toggleMax: () => void) {
     const root = rootOf(pane);
     const rid = root?.id || "";
-    const feed = feedOf(root);
-    const term = termOf(rid);
+    const provider = paneProvider(pane,rid);
+    // A saved provider can be restored before the custom provider catalogue arrives.
+    const feed = pane.agent && pane.agent!=="claude" && !pane.agent.startsWith("term:")
+      ? pane.agent+"--"+rid : feedOf(root,provider);
+    const term = provider.startsWith("term:") ? provider.slice(5) : "";
+    const changeProvider = (agent:string) => {
+      if(root)placeChat(pane.id,root,agent);
+    };
     const mode = sessOf(pane.id);
     const git = root ? gitInfo[wsNorm(root.path)] : undefined;
     const served = servedUrls[rid] || "";
@@ -1516,7 +1602,7 @@ ${text.trim()}`;
     const cli = cliOf(rid);
     return (
       <div className="relative flex-1 min-h-0 flex flex-col bg-bg text-text"
-        data-skin={cli ? "cli" : undefined}
+        data-skin={cli ? "cli" : undefined} data-chat-feed={feed}
         onMouseDownCapture={() => {
           setFocusPane(pane.id);
           if (root && root.id !== activeRoot?.id) setActiveRoot(root);
@@ -1555,13 +1641,14 @@ ${text.trim()}`;
               <span className="truncate max-w-[8rem]">{root?.name || "pick a project"}</span>
               <ChevronDown size={10} className="shrink-0 opacity-60" />
             </button>
+            {rid && !term && <AgentMark id={provider} color={workspaceAgents.find(a=>a.id===provider)?.color} size={14}/>}
             {rid && <ModelBadge projectId={feed} folderId={rid} cli={cli} />}
             {/* Goes before the branch does. Which branch an agent is on is the thing you cannot
                 afford to be wrong about with two of them side by side; which saved conversation
                 it is on, you rarely change. */}
             {root && (
               <span data-opt="3" className="min-w-0">
-                <ConversationControl root={root} mode={mode} setMode={(m) => setSess(pane.id, m)} />
+                <ConversationControl root={{...root,id:feed}} mode={mode} setMode={(m) => setSess(pane.id, m)} />
               </span>
             )}
             {/* feed (not root.id) so the working indicator tracks the SAME session the feed
@@ -1644,8 +1731,8 @@ ${text.trim()}`;
               </button>
             )}
             {rid && !term && <span data-opt="1"><SpeedMeter projectId={feed} cli={cli} /></span>}
-            {rid && !term && <ContextMeter projectId={feed} folderId={rid} className="ml-1" onCompact={() => compactNow(root)} refreshSignal={ctxNonce} cli={cli} ring={!cli} />}
-            <PresetButton current={presetId} onPick={pick} className="ml-1" />
+            {rid && !term && <ContextMeter paneAgent={provider} projectId={feed} folderId={rid} className="ml-1" onCompact={() => compactNow(root,provider)} refreshSignal={ctxNonce} cli={cli} ring={!cli} />}
+            <PresetButton current={presetId} onPick={(id) => { setMaxPane(null); pick(id); }} className="ml-1" />
             {paneChrome(pane, isMax, toggleMax)}
           </div>
         </div>
@@ -1680,7 +1767,7 @@ ${text.trim()}`;
           // "open THIS conversation in a terminal". Every other CLI has no session of ours
           // to resume, so they keep starting fresh.
           <Suspense fallback={<PaneLoading label="starting the terminal…" />}>
-          <AgentTerminal embedded agentId={term} cwd={root.path} onExit={() => backToChat(root)}
+          <AgentTerminal embedded agentId={term} cwd={root.path} onExit={() => pane.agent ? changeProvider("claude") : backToChat(root)}
             typeOnReady={handOff[rid] || ""}
             onTyped={() => setHandOff((h) => { const n = { ...h }; delete n[rid]; return n; })}
             resumeProjectId={term === "claude" ? root.id : undefined}
@@ -1692,9 +1779,12 @@ ${text.trim()}`;
             <SessionFeed id={feed} rootPath={root.path} active fast font={wsFont} cliLook={cli}
               notesProjectId={root.id} folderId={root.id}
               onAnswer={(t) => answerQuestion(pane.id, root, t)}
-              onOpenAgent={openAgentPane}
+              onOpenAgent={(id)=>openAgentPane(id,feed)}
               session={mode.type === "session" ? mode.id : ""} fresh={mode.type === "new"} />
-            <ChatComposer projectId={root.id} rootPath={root.path} rootName={root.name} variant="panel"
+            <ChatComposer paneAgent={pane.agent} paneFeed={feed}
+              onPaneAgent={pane.agent ? changeProvider : undefined}
+              acceptInsert={selectedChat(rid)?.id===pane.id}
+              projectId={root.id} rootPath={root.path} rootName={root.name} variant="panel"
               cliLook={cli}
               session={mode.type === "session" ? mode.id : ""} newSession={mode.type === "new"}
               onSent={() => setSess(pane.id, { type: "live" })}
@@ -1703,6 +1793,7 @@ ${text.trim()}`;
                 // Same conversation, real interface. The terminal handoff already moves the
                 // session across; all this adds is the command, typed on arrival.
                 setHandOff((h) => ({ ...h, [rid]: cmd + ENTER }));
+                if (pane.agent) return changeProvider("term:claude");
                 localStorage.setItem(`cc-agent:${rid}`, "term:claude");
                 localStorage.setItem("cc-agent", "term:claude");
                 window.dispatchEvent(new Event("cc-agent"));
@@ -1726,10 +1817,11 @@ ${text.trim()}`;
     const rest = layout.panes.filter((p) => p.id !== paneId);
     if (tabs.length || rest.some((p) => p.kind === "agent")) {
       setLayout({ ...layout, panes: layout.panes.map((p) =>
-        p.id === paneId ? { ...p, kind: "editor" as const, ref: undefined } : p) });
+        p.id === paneId ? { ...p, kind: "editor" as const, agent:undefined, ref: undefined } : p) });
       return;
     }
     const chats = rest.filter((p) => p.kind === "chat");
+    if(chats.length>6){setLayout({...layout,panes:layout.panes.map(p=>p.id===paneId?{...p,kind:"editor" as const,ref:undefined,ownerFeed:undefined}:p)});return;}
     const want = FIT[Math.min(Math.max(1, chats.length), 6) - 1];
     setLayout(preset(want).build(chats), want);
     const first = chats[0];
@@ -1738,16 +1830,18 @@ ${text.trim()}`;
 
   /** One subagent, live. */
   function agentPane(pane: Pane, isMax: boolean, toggleMax: () => void) {
-    const root = activeRoot;
+    const owner=pane.ownerFeed || feedOf(activeRoot);
+    const root=feedRoot(owner) || null;
+    const provider=root && owner!==root.id ? owner.slice(0,-root.id.length-2) : "claude";
     return (
       <div className="relative flex-1 min-h-0 flex flex-col"
         onMouseDownCapture={() => setFocusPane(pane.id)}
         onDragOver={paneOver(pane.id, false)} onDragLeave={paneLeave} onDrop={paneDrop(pane.id, false)}>
         {dropVeil(pane.id)}
-        <SubAgentPanel projectId={feedOf(root)} agentId={pane.ref || ""} cli={cliOf(root?.id || "")}
+        <SubAgentPanel key={owner+":"+pane.ref} projectId={owner} agentId={pane.ref || ""} cli={cliOf(root?.id || "")}
           chrome={paneChrome(pane, isMax, toggleMax)}
           onClose={() => closeAgentPane(pane.id)}
-          onContinue={(aid, text) => continueAgent(root, aid, text)} />
+          onContinue={provider==="codex" || pane.ref?.startsWith("team-") ? undefined : (aid, text) => continueAgent(root, aid, text, provider)} />
       </div>
     );
   }
@@ -1851,12 +1945,12 @@ ${text.trim()}`;
     if (tab.previewable && previewOn[tab.path]) return <HtmlPreview path={tab.path} nonce={previewNonce} />;
     if (tab.kind === "prompts") return activeRoot ? <PromptHistory root={activeRoot} /> : null;
     if (tab.kind === "checkpoints") return activeRoot ? <CheckpointsPanel root={activeRoot} /> : null;
-    if (tab.kind === "skills") return activeRoot ? <SkillsPanel root={activeRoot} /> : null;
+    if (tab.kind === "skills") return activeRoot ? <SkillsPanel key={activeRoot.path} root={activeRoot} /> : null;
     // `activeRoot.id`, NOT `feedId`: the composer is given `root.id`, and the feed id can carry
     // an agent prefix ("kimi--…"). The insert is matched on the composer's own key, so a
     // mismatch here would put the text nowhere and look like a button that does nothing.
     if (tab.kind === "inspect") return activeRoot
-      ? <LivePick projectId={activeRoot.id} rootPath={activeRoot.path} rootName={activeRoot.name} /> : null;
+      ? <LivePick key={activeRoot.path} projectId={activeRoot.id} rootPath={activeRoot.path} rootName={activeRoot.name} /> : null;
     if (tab.kind === "todos") return <TodosPanel projectId={feedId} />;
     if (tab.kind === "model") {
       return (
@@ -1892,6 +1986,56 @@ ${text.trim()}`;
       </div>
     );
   }
+
+  const chatRows = {
+    category: (r:WorkspaceRoot)=>groups.groupOf(r.path)?.color,
+    toggleChats: groups.toggle,
+    chats: (r:WorkspaceRoot)=>groups.isExpanded(r) && <ProjectChats root={r} agents={workspaceAgents}
+      selected={activeRoot?.id===r.id ? selectedProvider(r.id) : undefined}
+      onDragChat={(e,agents,session)=>{
+        e.stopPropagation();
+        e.dataTransfer.setData(CHAT_DND,r.id);
+        e.dataTransfer.effectAllowed="move";
+        setChatDrag({root:r,agents,session});
+      }}
+      onOpenAll={agents=>openGroup(r,agents)}
+      manage={()=>setShortcutRoot(r)} busy={busyMap[r.id] ? busyAgent[r.id] : undefined} onPick={(agent,session)=>{
+      const match = chatPanes.find(p=>rootOf(p)?.id===r.id && paneProvider(p,r.id)===agent);
+      const pane = match || selectedChat(r.id) || chatPanes.find(p=>p.id===focusPane) || chatPanes[0];
+      if(!pane)return;
+      if(match && !session){
+        setFocusPane(match.id);setActiveRoot(r);setWsPanel(false);flash(match.id);
+        if(maxPane)setMaxPane(match.id);
+      }else placeChat(pane.id,r,agent,session?.id);
+    }}/>
+  };
+  function finishProjectDrop(path:string,anchor:string,after:boolean) {
+    if(anchor && anchor!==path)reorderRoots(path,anchor,after);
+    setPinDrag(null);
+    setRootDrag(null);
+    setDropHint("");
+  }
+  const projectList = (rows:typeof pinnedRows) => (
+    <WorkspaceTree {...chatRows}
+                rows={rows} activePath={activeRoot?.path} open={pinOpen} onToggle={togglePinOpen}
+                onSelect={openInPane} onContext={(r, x, y) => openRootMenu(r, x, y)}
+                statusOf={wsStatus} timeOf={wsTime} fanoutOf={(id) => fanout[id] || 0}
+                quietOf={(id) => quiet[id] || 0}
+                agentOf={(id) => busyAgent[id] || ""} colourOf={workingColour}
+                drag={{
+                  path: pinDrag,
+                  onStart: (r, e) => {
+                    setPinDrag(r.path);
+                    // Two meanings for one gesture: dropped on another row it reorders the list,
+                    // dropped on a pane it opens the project there. The row drop reads component
+                    // state, the pane drop reads this payload, so neither sees the other's.
+                    e.dataTransfer.setData(ROOT_DND, r.path);
+                    e.dataTransfer.effectAllowed = "move";
+                    setRootDrag(r);
+                  },
+                  onEnd: () => { setPinDrag(null); setRootDrag(null); setDropHint(""); },
+                }} />
+  );
 
   return (
     // data-skin here, not on <html>: the console palette and face cascade down this pane only.
@@ -1973,6 +2117,10 @@ ${text.trim()}`;
           </>
         );
       })()}
+      {groups.dialog}
+      {shortcutRoot && <ExplorerAgents root={shortcutRoot} agents={workspaceAgents}
+        onClose={()=>setShortcutRoot(undefined)}
+        onSave={()=>{if(!groups.isExpanded(shortcutRoot))groups.toggle(shortcutRoot);}}/>}
       {menu && (() => {
         const e = menu.entry;
         const isRoot = !!menu.isRoot;
@@ -2038,7 +2186,20 @@ ${text.trim()}`;
                 },
               }] : []),
               { label: "Open in new window", icon: AppWindow, on: () => detachWorkspace(e.path) },
-              ...(root ? [{ label: pinned.includes(wsNorm(root.path)) ? "Unpin from quick list" : "Pin to quick list", icon: Pin, on: () => togglePin(root) }] : []),
+              ...(root ? [
+                { label: groups.isExpanded(root) ? "Collapse agents" : "Expand agents", icon: Bot, on: () => {
+                  if (!groups.isExpanded(root) && !groups.groupOf(root.path) && !pinned.includes(wsNorm(root.path))) { setWsQuery(root.name); setWsPanel(true); }
+                  groups.toggle(root);
+                }},
+                { label: "Add or remove agents", icon: Bot, on: () => setShortcutRoot(root) },
+                { label: "Move to category...", icon: FolderPlus, on: () => groups.setTarget(root) },
+                ...(groupOf(root.path) ? [
+                  { label: "Move to Pinned", icon: Pin, on: () => leaveCategory(root, true) },
+                  { label: "Unpin from Explorer", icon: PinOff, on: () => leaveCategory(root, false) },
+                ] : [
+                  { label: pinned.includes(wsNorm(root.path)) ? "Unpin from quick list" : "Pin to quick list", icon: Pin, on: () => togglePin(root) },
+                ]),
+              ] : []),
               ...(root ? [{ label: "Rename project…", icon: Pencil, on: () => renameRoot(root) }] : []),
               ...(root ? [{ label: "Remove from workspace", icon: X, on: () => removeRoot(root), danger: true }] : []),
             ];
@@ -2049,11 +2210,11 @@ ${text.trim()}`;
           ]),
         ];
         const left = Math.min(menu.x, window.innerWidth - 224);
-        const top = Math.min(menu.y, window.innerHeight - (items.length * 34 + 16));
+        const top = Math.max(4, Math.min(menu.y, window.innerHeight - (items.length * 34 + 16)));
         return (
           <>
             <div className="fixed inset-0 z-[90]" onClick={() => setMenu(null)} onContextMenu={(ev) => { ev.preventDefault(); setMenu(null); }} />
-            <div className="fixed z-[91] card p-1 w-52 shadow-card text-sm" style={{ left, top }}>
+            <div className="fixed z-[91] max-h-[98vh] overflow-y-auto card p-1 w-52 shadow-card text-sm" style={{ left, top }}>
               {items.map((it, i) => {
                 const Icon = it.icon;
                 return (
@@ -2070,13 +2231,13 @@ ${text.trim()}`;
       {/* "Who needs you" used to be a line here. It moved to the bottom bar, beside the CPU:
           a strip that is on screen with nothing to report stops being read, and the bar already
           lets the user choose which readings deserve a permanent place. */}
-      <UsageLimitsBar cli={chromeCli} />
+      <UsageLimitsBar cli={chromeCli} provider={selectedProvider(activeRoot?.id || "") === "codex" ? "codex" : "claude"} />
       <div className="flex-1 flex min-h-0">
         {/* activity bar */}
         <div className="w-11 shrink-0 bg-panel border-r border-line flex flex-col items-center py-2 gap-1 select-none relative">
           <button className={cls("p-2 rounded", showExplorer ? "text-brand bg-panel2" : "text-muted hover:text-text")} title="Toggle the file explorer" onClick={toggleExplorer}><FolderTree size={20} /></button>
           {/* Phases — the TodoWrite plan behind the "3/9" counter. The badge shows it without opening. */}
-          <button className={cls("p-2 rounded relative", todoCount ? "text-brand hover:text-brand-600" : "text-muted hover:text-text")}
+          {phasesOn && <button className={cls("p-2 rounded relative", todoCount ? "text-brand hover:text-brand-600" : "text-muted hover:text-text")}
             title={todoCount ? `Build phases — ${todoCount.done}/${todoCount.total} done. Click to read them.` : "Build phases — the plan Claude is working through"}
             onClick={openTodos}>
             <ListChecks size={20} />
@@ -2085,16 +2246,16 @@ ${text.trim()}`;
                 {todoCount.done}/{todoCount.total}
               </span>
             )}
-          </button>
+          </button>}
           <button className="p-2 rounded text-muted hover:text-text" title="Prompt history — list of every prompt you sent (click to jump the feed)" onClick={openPrompts}><History size={20} /></button>
           <button className="p-2 rounded text-muted hover:text-text" title="Checkpoints — review & undo what Claude changed" onClick={openCheckpoints}><RotateCcw size={20} /></button>
           {/* Inspect — click a thing in the running page and hand the agent what it is: the
               element, the CSS that applies, a crop of it. The live link's own switch decides
               whether the page can be opened at all; this only asks for a frame. */}
           {pickOn && (
-            <button className="p-2 rounded text-muted hover:text-text" title="Inspect — click an element in the running page and send it to the agent" onClick={openInspect}><Crosshair size={20} /></button>
+            <button className="p-2 rounded text-muted hover:text-text" title="Inspect — test an app, watch a window or mark up a screenshot for chat" onClick={openInspect}><Crosshair size={20} /></button>
           )}
-          <button className="p-2 rounded text-muted hover:text-text" title="Skills — enable/disable Claude skills (game-dev, UI/UX…)" onClick={openSkills}><Wand2 size={20} /></button>
+          <button className="p-2 rounded text-muted hover:text-text" title="Skills — manage workspace skills (game-dev, UI/UX…)" onClick={openSkills}><Wand2 size={20} /></button>
           {/* Agents. The bottom bar has carried this count for a while, and the bottom bar is
               the one strip people hide. It belongs here, beside the phases badge, in the same
               shape: the ring turns while anything is running, and the number sits to its left. */}
@@ -2110,36 +2271,26 @@ ${text.trim()}`;
               </span>
             )}
           </button>
-          {/* Workspaces. This used to be an OS folder picker and nothing else, so the only way to
-              see a repository's worktrees was to open the dropdown inside the explorer — which is
-              hidden whenever the explorer is. Now it opens the list itself, worktrees nested under
-              the checkout they came from, and the folder picker is one of the actions at the foot
-              of it rather than the whole button. */}
-          <button className={cls("p-2 rounded", wsPanel ? "text-brand bg-panel2" : "text-muted hover:text-text",
-                                 folderDrop === "rail" && "ring-2 ring-brand/70 bg-brand/10 text-brand")}
-            {...folderTarget("rail")}
-            title="Workspaces — every project, with its worktrees under it. Drop a folder here to open it."
-            onClick={() => { setWsPanel((v) => !v); setWsQuery(""); }}><FolderOpen size={20} /></button>
+          <ConnectorButton />
           <button className="p-2 rounded text-muted hover:text-text" title="New project (created & opened here)" onClick={newProject}><FolderPlus size={20} /></button>
-          <NewGameButton variant="rail" current={activeRoot} onCreated={selectRoot} />
+          {gameOn && <NewGameButton variant="rail" current={activeRoot} onCreated={selectRoot} />}
 
           {agentsPanel && (
             <RunningAgents busy={agentBusy} onClose={() => setAgentsPanel(false)}
-              nameOf={(pid) => roots.find((r) => r.id === pid)?.name || pid}
-              onOpen={(pid, agentId) => {
-                // Switch to the workspace that owns it first, or the pane would open an agent
-                // whose transcript belongs to a project this window is not looking at.
-                const r = roots.find((x) => x.id === pid);
-                if (r && r.path !== activeRoot?.path) openInPane(r);
-                openAgentPane(agentId);
-              }} />
+              nameOf={pid=>{
+                const r=feedRoot(pid);
+                const provider=agentFeeds[pid]?.agent || (r && pid!==r.id ? pid.slice(0,-r.id.length-2) : "claude");
+                return (r?.name || pid)+" / "+(workspaceAgents.find(a=>a.id===provider)?.name || provider);
+              }}
+              onOpen={(pid,agentId)=>openAgentPane(agentId,pid)} />
           )}
 
           {wsPanel && (
             <>
-              <div className="fixed inset-0 z-[70]" onClick={() => setWsPanel(false)} />
+              <div className={cls("fixed inset-0 z-[70]",chatDrag && "pointer-events-none")} onClick={() => setWsPanel(false)} />
               {/* Drop a folder anywhere on this card and it becomes a workspace. */}
               <div className={cls("absolute left-full top-0 ml-1 z-[71] card p-0 w-72 max-h-[70vh] overflow-auto shadow-card",
+                                  chatDrag && "pointer-events-none opacity-0",
                                   folderDrop === "panel" && "ring-2 ring-inset ring-brand/70 bg-brand/5")}
                 {...folderTarget("panel")}>
                 <div className="sticky top-0 bg-panel border-b border-line">
@@ -2182,7 +2333,7 @@ ${text.trim()}`;
                   {wsRows.length > 0 && wsFiltered.length === 0 && (
                     <div className="px-2 py-3 text-muted/60 text-xs">nothing matches “{wsQuery}”</div>
                   )}
-                  <WorkspaceTree
+                  <WorkspaceTree {...chatRows}
                     rows={wsFiltered} activePath={activeRoot?.path} open={wsOpen} onToggle={togglePinOpen}
                     onSelect={(r) => { openInPane(r); setWsPanel(false); }}
                     onContext={(r, x, y) => { setWsPanel(false); openRootMenu(r, x, y); }}
@@ -2200,7 +2351,6 @@ ${text.trim()}`;
                         setRootDrag(r);
                         setWsPanel(false);
                       },
-                      onDropRow: () => {},
                       onEnd: () => { setRootDrag(null); setDropHint(""); },
                     }} />
                 </div>
@@ -2215,7 +2365,7 @@ ${text.trim()}`;
                     onClick={() => { setWsPanel(false); newProject(); }}>
                     <FolderPlus size={13} className="text-warn shrink-0" /> New project
                   </button>
-                  <NewGameButton variant="row" current={activeRoot} onCreated={selectRoot} onOpen={() => setWsPanel(false)} />
+                  {gameOn && <NewGameButton variant="row" current={activeRoot} onCreated={selectRoot} onOpen={() => setWsPanel(false)} />}
                 </div>
               </div>
             </>
@@ -2239,6 +2389,7 @@ ${text.trim()}`;
           <div className="px-2 py-1.5 flex items-center justify-between">
             <span className="text-[11px] font-semibold tracking-wide text-muted">EXPLORER</span>
             <div className="flex items-center gap-0.5">
+              {groups.visibilityButton}
               <button className="p-1 rounded hover:bg-panel2 text-muted hover:text-text" title="New file" onClick={newFile}><FilePlus size={14} /></button>
               <button className="p-1 rounded hover:bg-panel2 text-muted hover:text-text" title="New folder" onClick={newFolder}><FolderPlus size={14} /></button>
               <button className="p-1 rounded hover:bg-panel2 text-muted hover:text-text" title="Refresh" onClick={() => setReloadKey((k) => k + 1)}><RefreshCw size={14} /></button>
@@ -2246,29 +2397,28 @@ ${text.trim()}`;
                 onClick={() => activeRoot && detachWorkspace(activeRoot.path)} disabled={!activeRoot}><AppWindow size={14} /></button>
             </div>
           </div>
-          {/* One line, not a second tree: which workspace this explorer is showing, and the way
-              into every other one. The list itself lives in the Workspaces panel on the activity
-              bar — drawing it here as well put the same tree twice on the same screen, one above
-              the other, and pushed the file explorer down the column. Right-click still opens the
-              workspace menu, exactly as it did on the picker this replaces. */}
           <div className="px-2 mb-1">
-            <button className="input !py-1 text-xs flex items-center gap-1.5 w-full text-left"
+            <button className="input !py-1.5 text-xs flex items-center gap-2 w-full text-left hover:bg-panel2"
               onClick={() => { setWsPanel(true); setWsQuery(""); }}
               onContextMenu={(e) => { e.preventDefault(); if (activeRoot) openRootMenu(activeRoot, e.clientX, e.clientY); }}
-              title={activeRoot ? `${activeRoot.path}
-click to switch workspace` : "choose a workspace"}>
-              <Folder size={13} className="text-muted/60 shrink-0" />
-              <span className="truncate flex-1 min-w-0">{activeRoot?.name || "pick a project"}</span>
-              {activeRoot?.branch && (
-                <span className="shrink-0 text-[10px] font-mono text-muted/60 truncate max-w-[6rem]">{activeRoot.branch}</span>
-              )}
-              <ChevronRight size={13} className="text-muted shrink-0" />
+              title="All projects on this computer. Drop a folder into Explorer to open it.">
+              <Server size={14} className="text-muted" /> Local PC
+              <span className="rounded-full bg-panel2 px-1.5 text-muted text-[10px]">{gitRoots.length}</span>
+              <ChevronRight size={13} className="ml-auto text-muted" />
             </button>
           </div>
-          {/* Pinned workspaces — one click to switch, no dropdown (★ a workspace in the
-              picker to add it). Drag a row above/below another to reorder (ws-order). The tree
-              itself is WorkspaceTree, shared with the Workspaces panel on the activity bar. */}
-          {pinnedRows.length > 0 && (
+          <div ref={splitBox} className="flex flex-col flex-1 min-h-0">
+          <div ref={projectsBox} className={cls("explorer-projects min-h-0 overflow-y-auto overflow-x-hidden", !showTree && "flex-1")}
+            style={showTree ? projectHeight === null ? {maxHeight:"55%"} :
+              {height:"clamp(28px, " + projectHeight + "%, 100% - 60px)"} : undefined}>
+            {groups.sections(rs=>projectList(rs.map(r=>({r,kids:[]}))), {dragType:ROOT_DND,onMove:finishProjectDrop})}
+          <ProjectDropZone name="Pinned" color="#699dff" dragType={ROOT_DND}
+            onMove={(path,anchor,after)=>{
+              const root=gitRoots.find(r=>r.path===path);
+              if(root)leaveCategory(root,true);
+              finishProjectDrop(path,anchor,after);
+            }}>
+          {(pinnedRows.length > 0 || rootDrag) && (
             <button onClick={togglePinned} title="Show / hide the pinned folders"
               className="px-2 py-1 flex items-center gap-1 text-[10px] uppercase tracking-wide text-muted/70 hover:text-text shrink-0">
               {showPinned ? <ChevronDown size={11} /> : <ChevronRight size={11} />} Pinned
@@ -2276,29 +2426,34 @@ click to switch workspace` : "choose a workspace"}>
             </button>
           )}
           {pinnedRows.length > 0 && showPinned && (
-            <div className="px-1 mb-1 shrink-0">
-              <WorkspaceTree
-                rows={pinnedRows} activePath={activeRoot?.path} open={pinOpen} onToggle={togglePinOpen}
-                onSelect={openInPane} onContext={(r, x, y) => openRootMenu(r, x, y)}
-                statusOf={wsStatus} timeOf={wsTime} fanoutOf={(id) => fanout[id] || 0}
-                quietOf={(id) => quiet[id] || 0}
-                agentOf={(id) => busyAgent[id] || ""} colourOf={workingColour}
-                drag={{
-                  path: pinDrag,
-                  onStart: (r, e) => {
-                    setPinDrag(r.path);
-                    // Two meanings for one gesture: dropped on another row it reorders the list,
-                    // dropped on a pane it opens the project there. The row drop reads component
-                    // state, the pane drop reads this payload, so neither sees the other's.
-                    e.dataTransfer.setData(ROOT_DND, r.path);
-                    e.dataTransfer.effectAllowed = "move";
-                    setRootDrag(r);
-                  },
-                  onDropRow: (from, to) => { reorderRoots(from, to); setPinDrag(null); },
-                  onEnd: () => { setPinDrag(null); setRootDrag(null); setDropHint(""); },
-                }} />
+            <div className="pl-1 mb-1 shrink-0">
+              {projectList(pinnedRows)}
             </div>
           )}
+          </ProjectDropZone>
+          </div>
+          {showTree && <div role="separator" aria-orientation="horizontal" aria-label="Resize Explorer and Files"
+            tabIndex={0} title="Drag to resize Explorer and Files. Double-click to reset."
+            className="group flex items-center justify-center h-2 shrink-0 touch-none cursor-row-resize select-none focus-visible:bg-brand/20"
+            onDoubleClick={()=>resizeProjects(null)}
+            onKeyDown={e=>{
+              if (e.key === "Home") resizeProjects(null);
+              else if (e.key === "ArrowUp" || e.key === "ArrowDown")
+                resizeProjects(projectPercent() + (e.key === "ArrowDown" ? 5 : -5));
+              else return;
+              e.preventDefault();
+            }}
+            onPointerDown={e=>{
+              if(e.button !== 0) return;
+              e.currentTarget.setPointerCapture(e.pointerId);
+            }}
+            onPointerMove={e=>{
+              if(!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+              const bounds = splitBox.current!.getBoundingClientRect();
+              resizeProjects(100 * (e.clientY - bounds.top - 4) / bounds.height);
+            }}>
+            <span className="h-px w-full bg-line group-hover:bg-brand group-active:bg-brand" />
+          </div>}
           <button onClick={toggleTree} title="Show / hide the file tree"
             className="px-2 py-1 flex items-center gap-1 text-[10px] uppercase tracking-wide text-muted/70 hover:text-text shrink-0">
             {showTree ? <ChevronDown size={11} /> : <ChevronRight size={11} />} Files
@@ -2338,6 +2493,7 @@ click to switch workspace` : "choose a workspace"}>
             {rootEntries.length === 0 && <div className="text-xs text-muted px-2 py-3">empty</div>}
           </div>
           )}
+          </div>
         </div>
         )}
 
@@ -2802,10 +2958,11 @@ function ConversationControl({ root, mode, setMode }: {
 // your next message.
 function SkillsPanel({ root }: { root: WorkspaceRoot }) {
   const [skills, setSkills] = useState<Skill[]>([]);
+  const { shown, controls } = useSkillFilters(skills);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
   const toast = useStore((s) => s.toast);
-  const load = () => api.skillsList(root.id).then((r) => setSkills(r.skills)).catch(() => {}).finally(() => setLoading(false));
+  const load = () => api.skillsList(root.id, root.path).then((r) => setSkills(r.skills)).catch(e => toast(e.message, "danger")).finally(() => setLoading(false));
   useEffect(() => { setLoading(true); load(); /* eslint-disable-next-line */ }, [root.id]);
 
   async function toggle(sk: Skill) {
@@ -2826,6 +2983,7 @@ function SkillsPanel({ root }: { root: WorkspaceRoot }) {
         <span className="text-muted">· {skills.length}</span>
         <button className="ml-auto chip hover:text-text" onClick={() => { setLoading(true); load(); }} title="Refresh"><RefreshCw size={11} /></button>
       </div>
+      {controls}
       <div className="flex-1 min-h-0 overflow-auto p-2 space-y-1.5">
         {loading ? (
           <div className="text-muted text-xs px-1 py-3">loading…</div>
@@ -2834,14 +2992,14 @@ function SkillsPanel({ root }: { root: WorkspaceRoot }) {
             No skills installed. Add them under <span className="font-mono text-text">~/.claude/skills/&lt;name&gt;/SKILL.md</span> and they'll appear here, usable in every project.
           </div>
         ) : (
-          skills.map((sk) => (
+          shown.length === 0 ? <p className="text-xs text-muted p-3">No skills match these filters.</p> : shown.map((sk) => (
             <div key={sk.id} className={cls("rounded-md border p-2.5", sk.enabled ? "border-line bg-panel/40" : "border-line bg-panel2/30")}>
               <div className="flex items-center gap-2">
                 <Wand2 size={13} className={cls("shrink-0", sk.enabled ? "text-brand" : "text-muted/60")} />
                 <span className={cls("font-medium text-[13px] truncate", !sk.enabled && "text-muted")}>{sk.name}</span>
                 {sk.category && <span className="chip text-[9px] shrink-0">{sk.category}</span>}
                 <span className="chip text-[9px] shrink-0">{sk.scope}</span>
-                <button className="ml-auto shrink-0 disabled:opacity-50" disabled={busy === sk.id}
+                <button className="ml-auto shrink-0 disabled:opacity-50" disabled={!!busy} role="switch" aria-checked={sk.enabled} aria-label={sk.name}
                   onClick={() => toggle(sk)} title={sk.enabled ? "Disable" : "Enable"}>
                   <span className={cls("flex items-center h-5 w-9 rounded-full transition-colors px-0.5", sk.enabled ? "bg-brand-600 justify-end" : "bg-line justify-start")}>
                     <span className="h-4 w-4 rounded-full bg-white shadow" />
@@ -2860,7 +3018,7 @@ function SkillsPanel({ root }: { root: WorkspaceRoot }) {
         )}
       </div>
       <div className="shrink-0 px-2 py-1 border-t border-line text-[10px] text-muted/70">
-        New skills arrive <span className="text-muted">off</span> — enable the ones you want. Applies to your next message, every project. Newest added first.
+        Active skills are shared with workspace agents on the next message. Project skills apply in this folder.
       </div>
     </div>
   );

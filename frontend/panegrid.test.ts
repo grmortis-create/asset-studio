@@ -1,4 +1,4 @@
-import { GUTTER, MIN_TRACK, PRESETS, even, normalise, placement, preset, resize, swap, tracks, valid } from "./src/components/paneLayout";
+import { fitAgentPanes, GUTTER, MIN_TRACK, PRESETS, even, normalise, placement, preset, resize, swap, tracks, valid } from "./src/components/paneLayout";
 
 let ok = 0, fail = 0;
 const check = (l: string, c: boolean, e?: unknown) => {
@@ -110,6 +110,20 @@ check("valid() accepts a real preset", valid(preset("six").build([])));
   const back = preset("threeCols").build(s.panes);
   check("reading order survives a rebuild", back.panes.map((p) => p.id).join() === [ids[2], ids[1], ids[0]].join(),
     back.panes.map((p) => p.id));
+}
+{
+  const single = preset("single").build([]);
+  single.panes[0].agent = "codex";
+  single.panes[0].ref = "studio";
+  const triple = fitAgentPanes(single,2);
+  check("opening three agents gives the first one full height",triple.panes.length===3 && triple.panes[0].rowSpan===2);
+  check("existing layout stays intact when empty slots suffice", fitAgentPanes(triple,0)===triple);
+  triple.panes[1].agent="claude";
+  triple.panes[2].agent="river";
+  const six = fitAgentPanes(triple,3);
+  check("another workspace retains all three agent bindings",six.panes.slice(0,3).map(p=>p.agent).join()==="codex,claude,river");
+  const large = fitAgentPanes(six,1);
+  check("extra providers never evict a workspace",valid(large) && large.panes.length>=7 && large.panes[0].ref==="studio");
 }
 console.log(`\n  ${ok} passed, ${fail} failed  (with swap)`);
 process.exit(fail ? 1 : 0);

@@ -33,6 +33,9 @@ import time
 import zipfile
 from pathlib import Path
 
+# rtk.exe is a console program; hide its window or every call flashes one.
+_NF = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 VERSION = "v1.2.1"
 ASSET = "rtk-oss-x86_64-pc-windows-msvc.zip"
 BASE = f"https://github.com/rtk-ai/rtk/releases/download/{VERSION}/"
@@ -185,7 +188,8 @@ def version() -> str:
     if not e:
         return ""
     try:
-        r = subprocess.run([e, "--version"], capture_output=True, text=True, timeout=5)
+        r = subprocess.run([e, "--version"], capture_output=True, text=True, timeout=5,
+                           creationflags=_NF)
         return (r.stdout or "").strip()
     except Exception:
         return ""
@@ -198,7 +202,7 @@ def saved() -> dict:
         return {}
     try:
         r = subprocess.run([e, "gain", "--format", "json"], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=8)
+                           encoding="utf-8", errors="replace", timeout=8, creationflags=_NF)
         import json
         d = json.loads(r.stdout or "{}")
         s = d.get("summary") or d

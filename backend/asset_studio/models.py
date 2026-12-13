@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 # ---------------------------------------------------------------------------
 class StageType(str, Enum):
     image2d = "image2d"      # text/image -> 2D image
+    video2d = "video2d"      # text/image -> video clip (short-drama shots)
     process2d = "process2d"  # bg removal, upscale, slice, atlas, webp
     gen3d = "gen3d"          # image/text -> 3D mesh
     texture = "texture"      # mesh -> textured mesh
@@ -41,6 +42,7 @@ class JobStatus(str, Enum):
 
 class AssetType(str, Enum):
     image = "image"
+    video = "video"
     model = "model"
     texture = "texture"
     atlas = "atlas"
@@ -126,8 +128,10 @@ class Job(BaseModel):
     provider_id: str
     status: JobStatus = JobStatus.queued
     progress: float = 0.0           # 0..1
+    progress_known: bool = True
     step: str = ""                  # human-readable current step
     eta_seconds: Optional[float] = None
+    eta_updated_at: Optional[float] = None
     params: dict[str, Any] = Field(default_factory=dict)
     inputs: list[str] = Field(default_factory=list)
     label: str = ""
@@ -161,8 +165,10 @@ class ProgressEvent(BaseModel):
     job_id: Optional[str] = None
     status: Optional[JobStatus] = None
     progress: Optional[float] = None
+    progress_known: Optional[bool] = None
     step: Optional[str] = None
     eta_seconds: Optional[float] = None
+    eta_updated_at: Optional[float] = None
     message: Optional[str] = None
     asset: Optional[Asset] = None
     job: Optional[Job] = None

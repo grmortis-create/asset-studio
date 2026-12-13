@@ -176,10 +176,23 @@ def _custom_agents() -> list[dict]:
             keyed = False
         model = p.get("default_model") or "a model of your choice"
         where = "on this PC" if local else str(p.get("vendor") or p.get("name") or pid)
+        protocol = str(p.get("protocol", "anthropic"))
+        # The effort menu offers exactly the tiers this engine really has. An Anthropic endpoint
+        # takes the CLI's whole scale (low…max); one served through the OpenAI bridge takes
+        # `reasoning_effort`, whose vocabulary the provider names — River's DeepSeek publishes
+        # none/low/high/max and nothing else, so its chat must not offer an `xhigh` the model would
+        # reject. `force_stream` counts as bridged: a provider saved before it was switched to the
+        # OpenAI protocol still reaches the model through this backend.
+        bridged = protocol == "openai" or bool(p.get("force_stream"))
+        efforts = [str(e) for e in (p.get("efforts") or [])]
+        if not efforts and bridged:
+            from . import chat_providers as _cp
+            efforts = list(_cp.DEFAULT_EFFORTS)
         out.append({
             "id": pid, "name": str(p.get("name") or pid), "color": str(p.get("color") or "#8b8b8b"),
             "available": bool(exe and keyed), "path": (exe or "") if keyed else "",
-            "streams": True, "custom": True, "protocol": str(p.get("protocol", "anthropic")),
+            "streams": True, "custom": True, "protocol": protocol,
+            "efforts": efforts, "default_effort": str(p.get("reasoning_effort") or ""),
             "note": f"{model} ({where}) through the Claude Code engine — separate sessions & context, "
                     f"same live chat/effort/permission controls.",
             "install_cmd": (f"Add an API key in Settings → Models → {p.get('name') or pid}"
@@ -273,6 +286,14 @@ def build_args(agent_id: str, exe: str, message: str, cwd: str,
         if eff:
             args += ["-c", f'model_reasoning_effort="{eff}"']
         args += _codex_approval(permission_mode)  # sandbox/approval (default: workspace-write)
+        # The user-scope MCP servers (the Vids MCP, for example), in the form this CLI takes them.
+        # `codex exec` starts its own process per turn, so they stay per call here - unlike the
+        # chat's app-server, where they ride the server's argv (see codex_app.server).
+        try:
+            from .codex_app import _user_mcp_args
+            args += _user_mcp_args()
+        except Exception:                                    # noqa: BLE001
+            pass
         # Codex refuses to start outside a Git repo ("Not inside a trusted directory and
         # --skip-git-repo-check was not specified"), which would break every Studio project
         # folder that isn't a repo. Harmless inside one — it still uses git when present.

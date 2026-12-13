@@ -64,10 +64,10 @@ def _default_specs() -> list[ServiceSpec]:
     comfy_cmd, comfy_cwd = _detect_comfyui(_port_of(comfy))
     return [
         ServiceSpec(
-            id="comfyui", name="ComfyUI (SDXL/Flux/Qwen, Hunyuan3D, TRELLIS2 texture)",
+            id="comfyui", name="ComfyUI (SDXL/Flux/Qwen, Wan/H3 video, Hunyuan3D, TRELLIS2 texture)",
             health_url=f"{comfy}/system_stats", port=_port_of(comfy),
             command=comfy_cmd, cwd=comfy_cwd,
-            powers=["comfyui", "comfyui-3d", "trellis-texture"],
+            powers=["comfyui", "comfyui-workflow", "local-video", "comfyui-3d", "trellis-texture"],
             docs=("Auto-detected your ComfyUI install — just press Start. If it's elsewhere, set the "
                   "launch command (e.g.  python main.py --port 8188) + its folder below."),
         ),

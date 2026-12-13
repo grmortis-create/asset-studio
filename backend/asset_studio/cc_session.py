@@ -11,6 +11,9 @@ typing in the integrated terminal would do); nothing leaves the machine.
 """
 from __future__ import annotations
 
+from . import skills as studio_skills, connectors
+from .agent_runtime import team
+
 import itertools
 import json
 import os
@@ -25,6 +28,7 @@ from pathlib import Path
 from typing import Optional
 
 from .config import DATA_DIR, claude_home, settings
+from .command_progress import CommandProgress
 from . import perf
 from . import mission
 from . import agent_profiles
@@ -48,6 +52,7 @@ _BREAKAWAY = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0) if os.name == "
 
 _procs: dict[str, subprocess.Popen] = {}
 _logfiles: dict[str, object] = {}      # keep the stdout handle so we can close it on reap
+cli_runs: dict[str, dict] = {}  # latest headless command per workspace, for Workflows
 _last_agent: dict[str, str] = {}       # which agent last ran in a project (for the feed)
 
 # Persistent streaming `claude` sessions (one long-lived process per project).
@@ -86,7 +91,7 @@ class _Live:
                  # True while the current turn is a /compact (so the UI shows "Compacting…")
                  "compacting",
                  # WS push throttle: last publish ts + "a message just completed" flag
-                 "last_pub", "msg_done",
+                 "last_pub", "msg_done", "commands",
                  # a /btw note file is waiting for the hook — turn end queues it if unconsumed
                  "btw_pending")
 
@@ -123,6 +128,7 @@ class _Live:
         self.compacting = False      # this turn is a /compact — show "Compacting…" not "Working…"
         self.last_pub = 0.0          # last cc_live WS publish (throttles the push to ~16/s)
         self.msg_done = False        # a message completed since the last publish → push NOW
+        self.commands: dict[str, CommandProgress] = {}
         self.btw_pending = False     # a /btw note awaits the mid-turn hook (or turn-end fallback)
 
 # Pinned ids first, then the aliases. `claude-fable-5-1` arrived with CLI 2.1.257 and
@@ -322,7 +328,8 @@ def live_status() -> dict:
     # for every live session and costs about a millisecond.
     fanout: dict[str, int] = {}
     waiting: dict[str, int] = {}      # of those, the ones dispatched and quiet rather than typing
-    total_agents = 0
+    work: dict[str, dict] = {}
+    feeds: dict[str, dict] = {}
     for pid in list(_live.keys()):
         try:
             stream = is_sending(pid)
@@ -363,39 +370,63 @@ def live_status() -> dict:
             pass
         n = moving + quiet
         busy = stream or n > 0
-        out[pid] = busy
+        out[pid] = out.get(pid, False) or busy
         pfx = mission.alt_prefix(pid)
         bare = pid[len(pfx):] if pfx else pid
         if bare != pid:
             out[bare] = out.get(bare, False) or busy
         if busy or bare not in who:
             who[bare] = pfx[:-2] if pfx else "claude"
+        if busy:
+            live = live_state(pid)
+            work[pid] = {"agent": pfx[:-2] if pfx else "claude",
+                         "activity": live.get("activity") or "Working with agents",
+                         "elapsed": live.get("elapsed") or 0, "subagents": n, "command": live.get("command")}
         if n:
-            fanout[pid] = n
-            fanout[bare] = n
-            total_agents += n
+            feeds[pid] = {"root": bare, "agent": pfx[:-2] if pfx else "claude", "count": n}
         if quiet:
-            waiting[pid] = quiet
-            waiting[bare] = quiet
+            if pid != bare:
+                waiting[pid] = quiet
+            waiting[bare] = waiting.get(bare, 0) + quiet
     # Codex conversations run in the Codex app-server, not in `_live`; they report the same way,
     # under "codex--<folder>" and the bare folder id.
     try:
-        from . import codex_app
+        from .agent_runtime import codex_app
         for bare, busy, n in codex_app.live_rows():
-            out["codex--" + bare] = busy
+            busy = bool(busy or n)
+            pid = "codex--" + bare
+            out[pid] = out.get(pid, False) or busy
             out[bare] = out.get(bare, False) or busy
             if busy or bare not in who:
                 who[bare] = "codex"
+            if busy or n:
+                live = codex_app.live_state(pid)
+                command = codex_app.command_state(pid)
+                work[pid] = {"agent": "codex", "activity": live.get("activity") or "Working with agents",
+                             "elapsed": live.get("elapsed") or 0, "subagents": n, "command": command}
             if n:
-                fanout["codex--" + bare] = n
-                fanout[bare] = fanout.get(bare, 0) + n
-                total_agents += n
+                feeds[pid] = {"root": bare, "agent": "codex", "count": n}
     except Exception:
         pass
+    for pid, n in team.running_counts().items():
+        pfx = "codex--" if pid.startswith("codex--") else mission.alt_prefix(pid)
+        bare = pid[len(pfx):]
+        agent = pfx[:-2] if pfx else "claude"
+        feeds.setdefault(pid, {"root": bare, "agent": agent, "count": 0})["count"] += n
+        if not out.get(bare):
+            who[bare] = agent
+        out[pid] = out[bare] = True
+    total_agents = 0
+    for pid, entry in feeds.items():
+        bare, n = entry["root"], entry["count"]
+        if pid != bare:
+            fanout[pid] = n
+        fanout[bare] = fanout.get(bare, 0) + n
+        total_agents += n
     # The map is keyed by BOTH ids so either lookup works, which makes summing its values wrong
     # for an alternate engine. The honest total is counted here, where the prefix is known.
-    return {"statuses": out, "agents": who, "running_agents": fanout,
-            "quiet_agents": waiting, "running_agents_total": total_agents}
+    return {"agent_feeds": feeds, "statuses": out, "agents": who, "running_agents": fanout,
+            "quiet_agents": waiting, "running_agents_total": total_agents, "work": work}
 
 
 def last_agent(project_id: str) -> str:
@@ -1064,7 +1095,7 @@ def agent_notes_catalog(cwd: str = "") -> dict:
         {"key": "cc_graphify", "label": "Code graph", "group": "studio", "default": dflt("cc_graphify", True),
          "tokens": size(_graphify_note), "why": "Where a symbol is and what calls it, from the live graph instead of grep."},
         {"key": "cc_phases", "label": "Build phases panel", "group": "studio", "default": dflt("cc_phases", True),
-         "tokens": size(lambda: _phases_note("x")), "why": "The phase list beside the chat, kept current by the agent."},
+         "tokens": size(lambda: _phases_note("x")), "why": "Show Build phases in the left sidebar and let the agent update the phase list."},
         {"key": "cc_review", "label": "Visual review", "group": "studio", "default": dflt("cc_review", False),
          "tokens": size(lambda: _review_note(cwd)), "why": "Contact sheets of the running game at the size the player sees.", "needs": "a page a browser can open"},
         {"key": "cc_live", "label": "Live game link", "group": "studio", "default": dflt("cc_live", False),
@@ -1091,7 +1122,7 @@ def agent_notes_catalog(cwd: str = "") -> dict:
          "tokens": size(lambda: _scene_note(cwd)), "why": "The running game's objects as an agent's own tools: each object's key, world size and the code line that named it; move, turn, scale, hide and place the game's own assets, undo, and save a change to studio.edits.json. With the answer: does it float, sink or overlap. Without it an agent writes its own eval, and the move is gone at the next reload.",
          "needs": "the live link, and a game a browser can open"},
         {"key": "cc_new_game", "label": "New game template", "group": "forge", "default": dflt("cc_new_game", True),
-         "tokens": size(lambda: _new_game_note(cwd or "C:/x/new")), "why": "In a folder with no game yet, tells the agent it can start one that is Studio-ready from the first minute, instead of wiring its own screenshots and test pages.",
+         "tokens": size(lambda: _new_game_note(cwd or "C:/x/new")), "why": "Show New game in the left sidebar and project picker. In a folder with no game yet, tells the agent it can start one that is Studio-ready from the first minute, instead of wiring its own screenshots and test pages.",
          "needs": "a folder with no game in it yet"},
         {"key": "cc_navigate", "label": "Navigate the running game", "group": "forge", "default": dflt("cc_navigate", False),
          "tokens": size(lambda: _navigate_note(cwd)), "why": "Go to a place in the running game and look at it: a camera the Studio owns that the game's follow-camera cannot fight, the named things in view with distances, and locate — a screenshot the user pasted turned into a camera pose by rendering candidate views and scoring them. Blender, Unity and Godot have a free camera in their editor; none can be told 'go where this picture was taken'.",
@@ -1848,7 +1879,7 @@ def _launch_problem(args: list) -> str:
 
 
 def _claude_args(exe: str, message: str, session_id: Optional[str], model: str,
-                 permission_mode: str, fork: bool, effort: str) -> list[str]:
+                 permission_mode: str, fork: bool, effort: str, cwd: str = "", project_id: str = "") -> list[str]:
     args: list[str] = [exe, "-p", message, "--output-format", "text"]
     if session_id:
         args += ["--resume", session_id]
@@ -1858,7 +1889,8 @@ def _claude_args(exe: str, message: str, session_id: Optional[str], model: str,
         args += ["--model", model]
     if permission_mode and permission_mode != "default":
         args += ["--permission-mode", permission_mode]
-    notes: list[str] = []
+    skill_note = studio_skills.agent_note(cwd)
+    notes = [t for t in (skill_note, team.note(project_id, cwd)) if t]
     # Two conditions, and the second is the one that was missing: the note only exists when a
     # generator is actually switched on. Turning the tabs off used to hide the buttons while
     # still telling the agent the API was there.
@@ -1892,8 +1924,11 @@ def _claude_args(exe: str, message: str, session_id: Optional[str], model: str,
     # Subagents do not inherit the session's system prompt — without this, every Task-tool agent
     # starts blind and re-greps the repo. Enabled by CLAUDE_CODE_ENABLE_APPEND_SUBAGENT_PROMPT,
     # which the spawn env sets.
+    sub_notes = [skill_note] if skill_note else []
     if settings.get("cc_graphify"):
-        args += ["--append-subagent-system-prompt", _graphify_subagent_note()]
+        sub_notes.append(_graphify_subagent_note())
+    if sub_notes:
+        args += ["--append-subagent-system-prompt", "\n\n".join(sub_notes)]
     if notes:
         args += ["--append-system-prompt", "\n\n".join(notes)]
     # One-shot send: it has no project of its own, so the fingerprint lives under a shared key.
@@ -1921,7 +1956,8 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
             pass
     # The Studio engine as MCP tools, beside the notes (see mcp_engine.py). One small file per
     # project names the stdio server; the CLI starts it for this session and every subagent.
-    if project_id and _mcp_on():
+    # The Blender MCP server rides the same file, and only while the Blender switch is on.
+    if project_id and (_mcp_on() or settings.get("cc_blender_kiln") or connectors.active()):
         try:
             args += ["--mcp-config", str(_mcp_config_file(project_id, cwd))]
         except Exception:
@@ -1936,7 +1972,8 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
         args += ["--model", model]
     if permission_mode and permission_mode != "default":
         args += ["--permission-mode", permission_mode]
-    notes: list[str] = []
+    skill_note = studio_skills.agent_note(cwd)
+    notes = [t for t in (skill_note, team.note(project_id, cwd)) if t]
     # Two conditions, and the second is the one that was missing: the note only exists when a
     # generator is actually switched on. Turning the tabs off used to hide the buttons while
     # still telling the agent the API was there.
@@ -2042,6 +2079,8 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
     # and its one-line alternative, which is what a fan-out actually needs — see the docstring
     # on _browser_rule_note for what leaving it out cost.
     sub_notes = [_browser_rule_note()]
+    if skill_note:
+        sub_notes.append(skill_note)
     if settings.get("cc_graphify"):
         sub_notes.append(_graphify_subagent_note(cwd))
     # A research fan-out is exactly where a blocked page costs most: N agents each writing up
@@ -2138,6 +2177,25 @@ def _live_progress(live: "_Live", typ: str, ev: dict) -> None:
     Text — `text_delta` carries the real visible answer; we append it to `cur_text` so the UI can
     show the answer being written live (thinking stays hidden because the CLI doesn't expose it)."""
     try:
+        if typ in ("assistant", "user"):
+            content = (ev.get("message") or {}).get("content")
+            for block in content if isinstance(content, list) else ():
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "tool_use" and block.get("name") in ("Bash", "PowerShell"):
+                    tool_id, args = block.get("id"), block.get("input") or {}
+                    command = args.get("command")
+                    if tool_id and isinstance(command, str) and command and not args.get("run_in_background"):
+                        if tool_id not in live.commands:
+                            live.commands[tool_id] = CommandProgress(
+                                str(live.sig[1] if len(live.sig) > 1 else live.project_id),
+                                command, "Running: " + command.splitlines()[0][:64])
+                            live.msg_done = True
+                elif block.get("type") == "tool_result":
+                    tracked = live.commands.pop(block.get("tool_use_id"), None)
+                    if tracked is not None:
+                        tracked.finish(not block.get("is_error"))
+                        live.msg_done = True
         if typ == "assistant":
             act = _activity_from_content((ev.get("message") or {}).get("content"))
             if act:
@@ -2209,7 +2267,7 @@ def live_state(project_id: str) -> dict:
     """Instant live progress (real-time tokens + current activity + elapsed) read straight
     from the live session — no transcript parse, so it updates the moment Claude does."""
     if project_id.startswith("codex--"):
-        from . import codex_app
+        from .agent_runtime import codex_app
         return codex_app.live_state(project_id)
     live = _live.get(project_id)
     if live is None or not live.alive:
@@ -2230,11 +2288,13 @@ def live_state(project_id: str) -> dict:
         # `elapsed` instead would rate a model by how slow its TOOLS were.
         gen = live.gen_s + ((time.time() - live.msg_started) if live.msg_started else 0.0)
         model = live.turn_model
+        command = max(live.commands.values(), key=lambda item: item.started, default=None) if busy else None
+        command_state = command.snapshot() if command is not None else None
     tps = round(tokens / gen, 1) if (busy and gen > 0.4 and tokens > 0) else 0.0
     return {"working": busy, "tokens": int(tokens), "activity": activity, "compacting": compacting,
             "elapsed": round(elapsed, 1), "text": text, "kind": kind,
             # live output speed — what the model is actually producing per second right now
-            "tps": tps, "gen_s": round(gen, 1), "model": model}
+            "tps": tps, "gen_s": round(gen, 1), "model": model, "command": command_state}
 
 
 def note_graph_read(root: str, symbol: str) -> None:
@@ -2468,6 +2528,7 @@ def _live_reader(live: "_Live") -> None:
                 _reg_checkpoint(live)          # a new backend may safely resume from here
                 with live.lock:
                     live.turn_active = False   # turn finished
+                    live.commands.clear()
                     live.last_result = time.time()   # busy clears unless a newer write is pending
                     live.turn_committed += live.cur_tokens   # bank any uncommitted live tokens
                     if live.msg_started:                     # a window left open by an aborted message
@@ -2638,6 +2699,13 @@ def _alt_env(prefix: str, model: str) -> dict:
     key = keychain.get_key(str(spec["key"])) or ""
     home = spec["home"]()          # type: ignore[operator]
     home.mkdir(parents=True, exist_ok=True)
+    # Every engine sees the user's MCP servers and the user's skills, with the user's switches.
+    # See _alt_home_sync: same CLI, its own CLAUDE_CONFIG_DIR, otherwise an empty world.
+    with _ENGINE_SYNC_LOCK:
+        try:
+            _alt_home_sync(home)
+        except Exception:
+            pass                   # a sync failure must never stop a session from starting
     m = _alt_model(prefix, model)
     # A local engine (Ollama, LM Studio) has no key, but the CLI refuses to start without
     # some token — send a placeholder. The bridge ignores it and uses the stored key, if any.
@@ -3623,10 +3691,19 @@ def _mcp_config_file(project_id: str, cwd: str = "") -> Path:
     at /api/mcp/catalog, with the same switches as the notes, so this file never changes shape."""
     _MCP_DIR.mkdir(parents=True, exist_ok=True)
     script = Path(__file__).resolve().parent / "mcp_engine.py"
-    cfg = {"mcpServers": {"studio": {
-        "type": "stdio", "command": sys.executable, "args": [str(script)],
-        "env": {"STUDIO_BASE": _base_url(), "STUDIO_CWD": str(cwd or ""), "PYTHONIOENCODING": "utf-8"},
-    }}}
+    cfg: dict = {"mcpServers": connectors.active()}
+    if _mcp_on():
+        cfg["mcpServers"]["studio"] = {
+            "type": "stdio", "command": sys.executable, "args": [str(script)],
+            "env": {"STUDIO_BASE": _base_url(), "STUDIO_CWD": str(cwd or ""), "STUDIO_TEAM": team.register(project_id, cwd), "PYTHONIOENCODING": "utf-8"},
+        }
+    # Blender MCP only for Blender work (2026-11-22, the owner's rule). It used to be a GLOBAL
+    # server in ~/.claude.json, so every session in every project started it, it kept trying to
+    # reach a Blender that was not open, and each connect/disconnect re-sent its 25 tool names
+    # into the conversation (~600 tokens a time). Now the Blender switch adds it to this session.
+    bmcp = _blender_mcp_server()
+    if settings.get("cc_blender_kiln") and bmcp:
+        cfg["mcpServers"]["blender"] = bmcp
     path = _MCP_DIR / f"{project_id}.json"
     text = json.dumps(cfg, indent=1)
     try:
@@ -3638,6 +3715,227 @@ def _mcp_config_file(project_id: str, cwd: str = "") -> Path:
     tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
     return path
+
+
+def _blender_mcp_server() -> dict:
+    """The Blender MCP server entry: Settings -> blender_mcp if set, else the blender-mcp the
+    owner installed (pipx puts it in ~/.local/bin). {} if it is not installed."""
+    own = settings.get("blender_mcp")
+    if isinstance(own, dict) and own.get("command"):
+        return own
+    exe = Path.home() / ".local" / "bin" / ("blender-mcp.exe" if os.name == "nt" else "blender-mcp")
+    found = str(exe) if exe.exists() else (shutil.which("blender-mcp") or "")
+    return {"type": "stdio", "command": found, "args": [], "env": {}} if found else {}
+
+
+# ---------------------------------------------------------------- MCP for every engine
+# The alternate engines (Kimi, Qwen, River, any provider added in Settings -> Models) run the same
+# `claude` CLI with their OWN CLAUDE_CONFIG_DIR. A user-scope MCP server lives in that home's
+# .claude.json, so a server added with `claude mcp add --scope user` reached the real Claude home
+# and NONE of the engines: River asked for a Vids tool and there was no tool to call. A skill has
+# the same gap (the engine homes had no skills folder at all).
+#
+# The Studio's own server and Blender still travel in THIS session's --mcp-config, which the CLI
+# merges with the home's .claude.json. Only the user-scope servers are copied here.
+#
+# GLOBAL MCP servers are deliberately excluded: the Blender comment above says why - a global
+# server starts for every session in every project and re-sends its tool names every time. The
+# rule already in this codebase is "Blender MCP only for Blender work"; this copy keeps it.
+_GLOBAL_MCP_SKIP = {"blender"}
+_ENGINE_SYNC_LOCK = threading.Lock()
+_ENGINE_HOMES_DIR = Path(__file__).resolve().parent.parent.parent / "data"
+
+
+def _user_home_skills_overrides() -> dict:
+    """The user's skill switches, read from the REAL Claude home.
+
+    ``config.claude_home()`` follows CLAUDE_CONFIG_DIR, which is the ENGINE's home inside an alt
+    session - reading it there would copy the engine's own (empty) settings instead of the user's
+    choices. The real home is ~/.claude unless the Studio itself was launched with the variable."""
+    home = os.environ.get("CLAUDE_CONFIG_DIR")
+    p = (Path(home) / "settings.json") if home else (Path.home() / ".claude" / "settings.json")
+    try:
+        return dict(json.loads(p.read_text(encoding="utf-8")).get("skillOverrides") or {})
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _alt_home_sync(home: Path) -> None:
+    """Make an alternate engine's Claude home see the user's MCP servers and skills.
+
+    Called whenever the engine's session env is built, so a switch flipped in the Settings tab
+    (or an MCP server added later) is picked up at the next session start - no restart of the
+    Studio and no manual step. Idempotent and cheap: files are rewritten only when the text
+    differs, and the skills link is created once."""
+    home = Path(home)
+    home.mkdir(parents=True, exist_ok=True)
+    _sync_mcp_home(home)
+    _sync_skills_home(home)
+
+
+def _real_user_claude_json() -> Optional[Path]:
+    """Claude Code's user-scope MCP file, wherever the user actually runs it.
+
+    ``config.claude_json()`` cannot answer this: it follows CLAUDE_CONFIG_DIR, and inside an alt
+    session that variable is the ENGINE's home - which is exactly the empty file we are trying to
+    fill. The real home is the one ``claude mcp add --scope user`` wrote to: ~/.claude.json, or the
+    ``.claude.json`` inside a CLAUDE_CONFIG_DIR that is not one of the Studio's engine homes.
+    """
+    cands: list[Path] = [Path.home() / ".claude.json"]
+    base = os.environ.get("CLAUDE_CONFIG_DIR")
+    if base:
+        cands.insert(0, Path(base) / ".claude.json")
+    for p in cands:
+        try:
+            if not p.is_file():
+                continue
+            resolved = p.resolve()
+            if resolved == _ENGINE_HOMES_DIR.resolve() or _ENGINE_HOMES_DIR.resolve() in resolved.parents:
+                continue                 # a Studio engine home, never the user's own
+            if json.loads(p.read_text(encoding="utf-8")).get("mcpServers"):
+                return p
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+    return None
+
+
+def _sync_mcp_home(home: Path) -> None:
+    """Copy the real home's user-scope MCP servers into this engine home's .claude.json."""
+    real = _real_user_claude_json()
+    if real is None:
+        return
+    try:
+        data_real = json.loads(real.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    servers = {k: v for k, v in (data_real.get("mcpServers") or {}).items()
+               if k.lower() not in _GLOBAL_MCP_SKIP}
+    if not servers:
+        return
+    cj = home / ".claude.json"
+    try:
+        data = json.loads(cj.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        data = {}
+    if data.get("mcpServers") == servers:
+        return
+    data["mcpServers"] = servers
+    tmp = cj.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    tmp.replace(cj)
+
+
+def _sync_skills_home(home: Path) -> None:
+    """Link this engine home's skills to the real home's skills folder.
+
+    DELIBERATELY NO OVERRIDES. A copy of skillOverrides would also copy studioSkillsSeen, and the
+    skills module would then re-apply `disable-model-invocation` to every off skill - a write path
+    into the user's real files. The flag already lives in each SKILL.md, so a plain link is
+    enough: on = the body loads, off = the CLI refuses, and the Skills tab still reads and writes
+    the one real folder."""
+    target = _real_user_skills_dir()
+    if target is None:
+        return
+    link = home / "skills"
+    if not target.exists():
+        return
+    if link.is_symlink() or (link.exists() and not link.is_dir()):
+        try:
+            if link.resolve() == target.resolve():
+                return
+        except OSError:
+            pass
+    if not link.exists() and not link.is_symlink():
+        if os.name == "nt":
+            r = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                               capture_output=True, text=True,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if r.returncode == 0:
+                return
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except OSError:
+            pass   # no link possible (a locked-down PC): the engine simply has no skills
+
+
+def _real_user_skills_dir() -> Optional[Path]:
+    """The user's own skills folder, for the same reason _real_user_claude_json exists: inside an
+    alt session CLAUDE_CONFIG_DIR names the ENGINE's home, not the folder the Skills tab owns."""
+    engines = _ENGINE_HOMES_DIR.resolve()
+    base = os.environ.get("CLAUDE_CONFIG_DIR")
+    cands: list[Path] = [Path.home() / ".claude" / "skills"]
+    if base:
+        cands.insert(0, Path(base) / "skills")
+    fallback: Optional[Path] = None
+    for p in cands:
+        try:
+            if not p.is_dir():
+                continue
+            if p.resolve() == engines or engines in p.resolve().parents:
+                continue                 # one of the Studio's engine homes, not the user's folder
+            if fallback is None:
+                fallback = p
+            if any(p.iterdir()):
+                return p                 # a folder with skills in it is certainly the real one
+        except OSError:
+            continue
+    return fallback
+
+
+def _external_mcp_env(agent: str) -> dict:
+    """Env that gives Gemini or Antigravity the user's MCP servers, or {}.
+
+    Both read ONE JSON file from their own home, in the Claude shape (`mcpServers`), so the same
+    copy that feeds the engine homes feeds them. The Studio's own server goes beside them: it is
+    the tool every chat agent is told about, and a chat agent that cannot call it greps the repo
+    blind. Guards the same as everywhere: Blender only while its switch is on."""
+    if agent not in ("gemini", "cursor"):
+        return {}
+    try:
+        real = _real_user_claude_json()
+        servers = {k: v for k, v in (json.loads(real.read_text(encoding="utf-8"))
+                                     .get("mcpServers") or {}).items()
+                   if k.lower() not in _GLOBAL_MCP_SKIP} if real else {}
+    except (OSError, json.JSONDecodeError):
+        servers = {}
+    if _mcp_on():
+        servers["studio"] = {"command": sys.executable,
+                             "args": [str(Path(__file__).resolve().parent / "mcp_engine.py")],
+                             "env": {"STUDIO_BASE": _base_url(), "PYTHONIOENCODING": "utf-8"}}
+    bmcp = _blender_mcp_server()
+    if settings.get("cc_blender_kiln") and bmcp:
+        servers["blender"] = bmcp
+    if not servers:
+        return {}
+    if agent == "gemini":
+        home = _ENGINE_HOMES_DIR / "gemini-home"
+        home.mkdir(parents=True, exist_ok=True)
+        sp = home / "settings.json"
+        try:
+            cur = json.loads(sp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            cur = {}
+        if cur.get("mcpServers") != servers:
+            cur["mcpServers"] = servers
+            tmp = sp.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(cur, indent=2), encoding="utf-8")
+            tmp.replace(sp)
+        return {"GEMINI_CLI_HOME": str(home)}
+    # Antigravity (Cursor Agent). The folder variable is not documented for every build, and an
+    # unknown variable is harmless: the agent then runs with its own config, as it did before.
+    home = _ENGINE_HOMES_DIR / "antigravity-home"
+    home.mkdir(parents=True, exist_ok=True)
+    mp = home / "mcp_config.json"
+    try:
+        cur = json.loads(mp.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        cur = {}
+    if cur.get("mcpServers") != servers:
+        cur["mcpServers"] = servers
+        tmp = mp.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(cur, indent=2), encoding="utf-8")
+        tmp.replace(mp)
+    return {"CURSOR_CONFIG_DIR": str(home), "ANTIGRAVITY_CONFIG": str(home)}
 
 
 def _btw_note_file(project_id: str) -> Path:
@@ -3807,7 +4105,7 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
                 # without this the toggle would appear to do nothing until something else respawned
                 bool(settings.get("cc_fast_mode")),
                 # ...and so does every switch that adds or removes a note.
-                _note_sig(),
+                _note_sig(), connectors.signature(), studio_skills.agent_note(cwd), team.register(project_id, cwd),
                 # The agents a session can launch are read when it starts: the Studio's profiles and
                 # the user's own .claude/agents files. A new or edited one restarts the session at the
                 # next idle send (resumed, so the conversation continues) instead of never loading.
@@ -3989,131 +4287,8 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
 
 
 # --- multi-agent ("both agents in one chat") companions ----------------------
-_companion_out: dict[str, dict] = {}   # project_id -> {agent_id: {"text","ts","running"}}
-
-
-def set_companion(project_id: str, agent: str, text: str, running: bool) -> None:
-    _companion_out.setdefault(project_id, {})[agent] = {"text": text, "ts": time.time(), "running": running}
-
-
-def companion_state(project_id: str) -> dict:
-    """Latest output of each co-agent (Codex/…) for this project — shown in the feed."""
-    return _companion_out.get(project_id, {})
-
-
-def _companion_context(project_id: str, companion_ids: list[str]) -> str:
-    """The co-agents' last outputs, appended to the primary's prompt so it 'sees' them."""
-    prev = companion_state(project_id)
-    chunks = []
-    for c in companion_ids:
-        t = ((prev.get(c) or {}).get("text") or "").strip()
-        if t and not t.startswith("("):
-            chunks.append(f"\n\n[{c} (your co-agent) wrote last turn — take it into account]:\n{t[:4000]}")
-    return "".join(chunks)
-
-
-def _last_assistant_text(project_id: str) -> str:
-    try:
-        from . import mission
-        fb = mission.project_feed(project_id, limit=40)
-        for e in reversed(fb.get("lines", []) or []):
-            if e.get("kind") == "text" and (e.get("text") or "").strip():
-                return e["text"]
-    except Exception:
-        pass
-    return ""
-
-
-def _companion_prompt(user_message: str, peer_resp: str, comp: str) -> str:
-    parts = [f"You are {comp}, collaborating with Claude in the SAME workspace and chat — you are peers "
-             f"(not a fallback). The user's message:\n{user_message}\n"]
-    if peer_resp:
-        parts.append(f"\nClaude (your co-agent) just responded:\n---\n{peer_resp[:6000]}\n---")
-    parts.append("\nReview Claude's response and the task: confirm what's correct, catch mistakes or gaps, and "
-                 "add your own perspective or a better approach. Be concise and complementary — build on it, "
-                 "don't just repeat it.")
-    return "".join(parts)
-
-
-def _run_one_companion(project_id: str, cwd: str, user_message: str, peer_resp: str,
-                       comp: str, model: str, effort: str, permission_mode: str) -> None:
-    from . import agents
-    set_companion(project_id, comp, "(reviewing…)", running=True)
-    if comp == "codex":
-        # through the Codex app-server: signed-in, current models, a read-only throwaway thread
-        from . import codex_app
-        text = codex_app.run_once(cwd, _companion_prompt(user_message, peer_resp, comp), model, effort)
-        set_companion(project_id, comp, text or "[no output]", running=False)
-        return
-    # An alternate engine (Kimi, Qwen, a user-added provider) IS the claude CLI, pointed at
-    # another endpoint — build_args has no entry for it, so route it explicitly.
-    alt = alt_agent(comp)
-    env = None
-    if alt:
-        prefix, keyname, need_key = alt
-        from . import keychain
-        if need_key and not keychain.has_key(keyname):
-            set_companion(project_id, comp, f"[{need_key}]", running=False)
-            return
-        exe = agents.detect("claude")
-        env = {**os.environ, **_alt_env(prefix, model)}
-    else:
-        exe = agents.detect(comp)
-    if not exe:
-        sp = agents.spec(comp) or {}
-        set_companion(project_id, comp,
-                      f"[{sp.get('name', comp)} isn't installed/logged-in here. Install it to enable review: "
-                      f"{sp.get('install_cmd', '')}]", running=False)
-        return
-    prompt = _companion_prompt(user_message, peer_resp, comp)
-    if alt:
-        args = [exe, "--print", "--permission-mode", permission_mode or "default"]
-        # A co-agent used to get NO system-prompt notes at all, so it grepped the repo blind while
-        # the primary agent had the graph. Give it the same instruction.
-        if settings.get("cc_graphify"):
-            args += ["--append-system-prompt", _graphify_note()]
-        args += [prompt]
-    else:
-        # codex / gemini / cursor run a different harness with no system-prompt flag — the only
-        # channel is the prompt itself, so the instruction rides in front of it.
-        if settings.get("cc_graphify"):
-            prompt = _graphify_note() + "\n\n---\n\n" + prompt
-        args = agents.build_args(comp, exe, prompt, cwd, model=model, effort=effort,
-                                 permission_mode=permission_mode)
-    nf = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    try:
-        # stdin MUST be closed: codex reads the prompt from stdin when one is attached
-        # ("Reading additional input from stdin..."), so an inherited stdin hangs the
-        # co-run until the 15-minute timeout instead of answering.
-        r = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=900,
-                           stdin=subprocess.DEVNULL, creationflags=nf, env=env)
-        text = (r.stdout or "").strip()
-        if r.returncode != 0 and (r.stderr or "").strip():
-            text = (text + "\n\n[stderr] " + r.stderr.strip()).strip()
-        set_companion(project_id, comp, text or "[no output]", running=False)
-    except subprocess.TimeoutExpired:
-        set_companion(project_id, comp, "[timed out after 15 min]", running=False)
-    except Exception as e:  # noqa: BLE001
-        set_companion(project_id, comp, f"[error running {comp}: {e}]", running=False)
-
-
-def _run_companions(project_id: str, cwd: str, user_message: str, companions: list[dict]) -> None:
-    """After Claude finishes its turn, run each co-agent to review/complement that turn."""
-    t0 = time.time()
-    while not is_sending(project_id) and time.time() - t0 < 8:
-        time.sleep(0.3)                       # wait for Claude's turn to actually start
-    t0 = time.time()
-    while is_sending(project_id) and time.time() - t0 < 900:
-        time.sleep(0.5)                       # …then for it to finish
-    time.sleep(1.0)                           # let the transcript flush
-    peer = _last_assistant_text(project_id)
-    for comp in companions:
-        cid = comp.get("id")
-        if not cid or cid == "claude":
-            continue
-        _run_one_companion(project_id, cwd, user_message, peer, cid,
-                           comp.get("model", "default"), comp.get("effort", "default"),
-                           comp.get("permission_mode", "default"))
+def companion_state(project_id: str, session: str = "") -> dict:
+    return team.state(project_id, session)
 
 
 def _plan_note() -> str:
@@ -4164,6 +4339,46 @@ def send(
     path: str = "",
     thinking: bool = False,
     companions: Optional[list[dict]] = None,
+) -> dict:
+    # Launch peers only after a primary accepted the message. Keep the primary's
+    # provider prefix and conversation id, even when the worker uses another CLI.
+    result = _send_primary(project_id, message, model, permission_mode, fork, images, effort,
+                           agent, new_session, session, path, thinking)
+    if (not companions or not result.get("ok") or result.get("approval") or result.get("compacting")
+            or _is_compact_cmd(message) or not (message.strip() or images)):
+        return result
+    from .agent_runtime import codex_app
+    alt = alt_agent(agent)
+    pid = ("codex--" + codex_app.bare(project_id) if agent == "codex" else
+           alt[0] + project_id if alt else project_id)
+    cwd = result.get("cwd") or path or (codex_app.known_cwd(pid) if agent == "codex" else "")
+    sid = result.get("session_id") or ("" if new_session or fork else session)
+    if not result.get("streams", True):
+        sid = "cli-" + str(result["pid"])
+    seen = {agent}
+    for spec in companions:
+        cid = spec.get("id") if isinstance(spec, dict) else None
+        if not isinstance(cid, str) or not cid or cid in seen:
+            continue
+        seen.add(cid)
+        team.launch(pid, sid, cwd, cid, message, spec.get("model") or "default",
+                    spec.get("effort") or "default", images)
+    return result
+
+
+def _send_primary(
+    project_id: str,
+    message: str,
+    model: str = "default",
+    permission_mode: str = "acceptEdits",
+    fork: bool = False,
+    images: Optional[list[str]] = None,
+    effort: str = "default",
+    agent: str = "claude",
+    new_session: bool = False,
+    session: str = "",
+    path: str = "",
+    thinking: bool = False,
 ) -> dict:
     from . import agents
     if agent == "codex":
@@ -4244,16 +4459,6 @@ def send(
         except Exception:
             pass
 
-    # dual-agent: run the enabled co-agents too. Prepend their last outputs so the primary
-    # 'sees' them, then after the primary's turn run each co-agent to review/complement it.
-    comps = [c for c in (companions or []) if isinstance(c, dict) and c.get("id") and c.get("id") != agent]
-    if agent == "claude" and comps:
-        user_msg = message
-        ctx = _companion_context(project_id, [c["id"] for c in comps])
-        if ctx:
-            message = message + ctx
-        threading.Thread(target=_run_companions, args=(project_id, cwd, user_msg, comps), daemon=True).start()
-
     # Claude: stream the message into a persistent session so several can be fired
     # back-to-back without a respawn (VS Code-style). Other CLIs run one-shot.
     if agent == "claude" and settings.get("cc_streaming", True):
@@ -4265,12 +4470,23 @@ def send(
         return {"ok": False, "error": "a turn is already running for this project"}
 
     if agent == "claude":
-        args = _claude_args(exe, message, session_id, model, permission_mode, fork, effort)
+        args = _claude_args(exe, message, session_id, model, permission_mode, fork, effort, cwd, project_id)
+        # An alt engine's one-shot send is still `agent == "claude"`, and _claude_args takes no
+        # project id (the streaming path passes it into _claude_stream_args instead). The home
+        # sync in _alt_env fills .claude.json with the user's servers; the Studio's own server
+        # and Blender are named here, so this send has the same tools as a streaming turn.
+        alt_pfx = mission.alt_prefix(project_id)
+        if project_id and ((alt_pfx and (_mcp_on() or settings.get("cc_blender_kiln"))) or connectors.active()):
+            try:
+                args += ["--mcp-config", str(_mcp_config_file(project_id, cwd))]
+            except Exception:
+                pass
     else:
         # Codex / Gemini / Cursor have no --append-system-prompt, so the graph instruction has to
         # ride in the message. Without this, switching agent silently dropped it and that agent
         # re-discovered the repo by grep — the exact waste the graph exists to remove.
         msg = (_graphify_note() + "\n\n---\n\n" + message) if settings.get("cc_graphify") else message
+        msg = (studio_skills.agent_note(cwd) + "\n\n" + msg).strip()
         args = agents.build_args(agent, exe, msg, cwd, model=model, effort=effort, permission_mode=permission_mode)
 
     # Bypass npm .cmd batch shims on Windows (they mangle newlines/%VARS%/spaces).
@@ -4282,13 +4498,21 @@ def send(
     flags = 0
     if os.name == "nt":
         flags = subprocess.CREATE_NO_WINDOW  # type: ignore[attr-defined]
+    # The user-scope MCP servers, written where THIS harness reads them. Claude reads its home's
+    # .claude.json (synced by _alt_env); Gemini and Antigravity read a settings.json or a
+    # mcp_config.json instead, and GEMINI_CLI_HOME / ANTIGRAVITY_CONFIG point them at a small home
+    # of ours. Codex gets the servers as -c args in agents.build_args. See _alt_home_sync.
+    agent_env: dict = _external_mcp_env(agent)
+    if agent == "claude" and alt_pfx:
+        agent_env.update(_alt_env(alt_pfx, model))
     try:
         proc = subprocess.Popen(
             args, cwd=cwd, stdout=logf, stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL, creationflags=flags,
             # same gate as the streaming path, or the subagent instruction is dropped here
             env={**os.environ, "CLAUDE_CODE_ENABLE_APPEND_SUBAGENT_PROMPT": "1",
-                 **({"CLAUDE_CODE_ENABLE_TODO_TOOLS": "1"} if settings.get("cc_phases", True) else {})},
+                 **({"CLAUDE_CODE_ENABLE_TODO_TOOLS": "1"} if settings.get("cc_phases", True) else {}),
+                 **agent_env},
         )
     except Exception as e:
         try:
@@ -4299,6 +4523,9 @@ def send(
     _procs[project_id] = proc
     _logfiles[project_id] = logf
     _last_agent[project_id] = agent
+    if not sp.get("streams"):
+        cli_runs[project_id] = dict(name=sp["name"], model=model, cwd=str(cwd),
+                                    task=message[:500], started=time.time(), proc=proc)
     return {
         "ok": True, "agent": agent, "streams": sp.get("streams", False),
         "session_id": session_id, "forked": bool(fork and session_id),
@@ -4312,7 +4539,7 @@ def _send_codex(project_id: str, message: str, model: str, permission_mode: str,
     """Codex goes through its own app-server (codex_app.py): signed in there, its own models,
     one conversation per folder, streamed into the feed under "codex--<folder>". Pictures travel
     as pictures, not as a list of paths to read."""
-    from . import codex_app
+    from .agent_runtime import codex_app
     project_id = codex_app.bare(project_id)
     cwd = path if (path and Path(path).is_dir()) else None
     if not cwd:

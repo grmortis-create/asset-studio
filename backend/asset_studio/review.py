@@ -681,11 +681,24 @@ def _headless_roots() -> list:
             "mb": round(rss / 1048576, 1),
             # A profile under our own prefix is ours by construction — nothing else creates one.
             "studio": _PROFILE_PREFIX in prof,
-            "kind": ("Playwright" if "ms-playwright" in cl else
+            "kind": ("Studio web fetch" if _from_web_fetch(p) else
+                     "Playwright" if "ms-playwright" in cl else
                      "Studio review" if _PROFILE_PREFIX in prof else "headless Chrome"),
         })
     out.sort(key=lambda b: -b["age_s"])
     return out
+
+
+def _from_web_fetch(p) -> bool:
+    """A browser the Studio's own web fetcher (Scrapling, in data/tools/scrapling-venv) started for
+    one page: its parent chain runs through that venv. It ends itself when the page is read."""
+    try:
+        for a in p.parents()[:3]:
+            if "scrapling-venv" in " ".join(a.cmdline()).lower():
+                return True
+    except Exception:
+        pass
+    return False
 
 
 def browsers() -> dict:

@@ -8,6 +8,7 @@ from typing import Optional
 THUMB_SIZE = (384, 384)
 _IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tga"}
 _MESH_EXT = {".glb", ".gltf", ".obj", ".fbx", ".ply", ".stl"}
+_VIDEO_EXT = {".mp4", ".webm", ".mov", ".mkv", ".avi"}
 
 
 def slugify(text: str, maxlen: int = 48) -> str:
@@ -28,6 +29,49 @@ def is_image(path: str | Path) -> bool:
 
 def is_mesh(path: str | Path) -> bool:
     return Path(path).suffix.lower() in _MESH_EXT
+
+
+def is_video(path: str | Path) -> bool:
+    return Path(path).suffix.lower() in _VIDEO_EXT
+
+
+def video_info(path: str | Path) -> dict:
+    """Duration, size and fps of a video, using PyAV (a ComfyUI dependency).
+    Returns {} when the file cannot be read."""
+    try:
+        import av
+
+        with av.open(str(path)) as c:
+            vs = next((s for s in c.streams if s.type == "video"), None)
+            if vs is None:
+                return {}
+            dur = float(c.duration / av.time_base) if c.duration else 0.0
+            fps = float(vs.average_rate) if vs.average_rate else 0.0
+            return {"duration": round(dur, 2), "fps": round(fps, 2),
+                    "width": int(vs.codec_context.width), "height": int(vs.codec_context.height)}
+    except Exception:
+        return {}
+
+
+def make_video_thumbnail(src: str | Path, dest: str | Path) -> Optional[str]:
+    """Write the first readable frame of a video as a PNG poster. Returns dest or None."""
+    try:
+        import av
+        from PIL import Image
+
+        with av.open(str(src)) as c:
+            vs = next((s for s in c.streams if s.type == "video"), None)
+            if vs is None:
+                return None
+            for frame in c.decode(vs):
+                im = frame.to_image()
+                im.thumbnail(THUMB_SIZE)
+                Path(dest).parent.mkdir(parents=True, exist_ok=True)
+                im.save(dest, "PNG")
+                return str(dest)
+    except Exception:
+        return None
+    return None
 
 
 def image_dims(path: str | Path) -> tuple[Optional[int], Optional[int]]:

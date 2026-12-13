@@ -1,0 +1,961 @@
+ASSET STUDIO — EVERY FEATURE, WHAT IT EXACTLY DOES
+==================================================
+Generated 2026-12-13 from the running code in the Asset Studio source tree
+Sources: frontend/src/pages/*.tsx, frontend/src/components/*.tsx (StageRunner, ProviderPicker,
+InputPicker, DevServers, RepoOverview, TopNav), backend/asset_studio/plugins.py,
+backend/asset_studio/routers/*.py, backend/asset_studio/cc_session.py, services.py, live.py, review.py,
+web_tools.py, ops.ts. Line references in [brackets] point at the code.
+
+How to read this file: one section per tab, then the shared systems (agents, settings, engine).
+
+WHAT IT IS
+- A local creative app on http://127.0.0.1:8777. One Python backend (FastAPI) and one React UI.
+- Its job: run AI coding agents on your own project folders, and generate/process 2D, 3D, texture,
+  rig and video assets with local models or paid APIs.
+- Everything runs on this PC. Nothing is hosted. Agents use your own signed-in CLIs.
+
+CONTENTS
+  1 Top bar            2 Dashboard         3 Mission Control   4 Workspace       5 Workflows
+  6 Ask AI             7 Plans             8 Image             9 2D Studio      10 Video Studio
+ 11 3D Studio         12 Texture          13 Rig & Animate    14 Pipeline      15 Catalog
+ 16 Jobs               17 Compare          18 Servers          19 Video Loop    20 Settings (10 panes)
+ 21 Agent engine       22 Live game link   23 Visual review    24 Web tools     25 3D editor
+ 26 Providers/queue    27 Git/worktrees    28 Prompt toggles   29 Local data    30 Backend systems
+ 31 Guards
+
+------------------------------------------------------------------------------------------------
+1. THE TOP BAR
+------------------------------------------------------------------------------------------------
+- 19 tab entries are defined, in order: Dashboard, Mission Control, Workspace, Workflows, Ask AI,
+  Plans, Image, 2D Studio, Video Studio, 3D Studio, Texture, Rig & Animate, Pipeline, Catalog,
+  Jobs, Compare, Servers, Video Loop, Settings. [TopNav.tsx ALL_TABS]
+- ON THIS PC, 5 tabs are enabled right now: Workspace, Settings, Mission Control, Workflows,
+  Dashboard. The other generation tabs are off in Settings -> Plugins, so they are hidden and their
+  code is not downloaded. [data/settings.json "plugins"; /api/plugins]
+- Only tabs enabled in Settings -> Plugins appear; a disabled tab is not even downloaded (its JS
+  chunk is never fetched). [plugins.py docstring]
+- Found gap: "Video Studio" is not in the plugin registry at all (confirmed on /api/plugins), and
+  the app's own fallback list of enabled tab ids does not contain it either. The tab is therefore
+  neither shown by Settings -> Plugins nor listed as enabled, so it cannot be switched on from that
+  pane. [plugins.py PLUGINS; frontend/src/store/useStore.ts:203; /api/plugins]
+- A running-jobs meter sits at the right; it opens the job progress list. A "more" menu appears
+  when the window is too narrow for all tabs.
+- Text-size stepper appears on Mission Control and Workspace (each keeps its own size).
+
+------------------------------------------------------------------------------------------------
+2. DASHBOARD  [pages/Dashboard.tsx]
+------------------------------------------------------------------------------------------------
+The landing overview of catalog, spend, provider readiness, dev servers and repositories.
+- Header chips: running jobs or agents, ready providers x/y, the keychain backend, the version.
+  [:220-231]
+- Five headline stats: Total assets, Generation cost, Agent spend, Jobs running / Agents running,
+  Non-commercial assets (with "review before shipping"). [:242-283]
+- Deliberate rule: generation cost and agent spend are NOT summed. They are different scales, and
+  summing would hide the larger number inside the smaller one's label. [:234-241]
+- Agent spend and live status poll every 10 s, both awaited together so ticks cannot overlap; a 404
+  renders a dash with "restart the backend to record it" instead of a spinner that never stops.
+  [:136-149]
+- Adapter load errors: a collapsible card, open by default, one block per adapter with its text.
+  [:286-310]
+- Quick actions: six buttons to 2D Studio, 3D Studio, Pipeline, Compare, Catalog and Settings.
+  [:320-336]
+- Provider readiness: a per-stage bar of available/total adapters, green/amber/red. [:338-369]
+- Recent assets: the newest 12, a Refresh, Open Catalog, and a click opens the asset in Catalog.
+  It refetches when a new asset streams in. [:374-412]
+- Dev servers panel (DevServers.tsx): every local server with a port link, project, kind, folder
+  (opens Explorer), age and memory; sort by memory, age or port; an "old only" filter (>7 days);
+  pin/keep (excluded from a bulk stop); a two-click stop of one server or "Stop N older than 7d";
+  the command line with a copy. The Studio's own server is shown but cannot be stopped.
+- Repositories panel (RepoOverview.tsx): branch, ahead/behind, changed count, last fetch; Fetch all;
+  "Pull N behind" (two-click, fast-forward only, clean upstream-tracking repos only); filters All,
+  Behind, Changes; a row opens the full Git panel.
+
+------------------------------------------------------------------------------------------------
+3. MISSION CONTROL  [pages/MissionControl.tsx, routers/mission.py — 35 endpoints]
+------------------------------------------------------------------------------------------------
+An overview board of every Claude Code project on the machine, as free-placed cards, with live
+session state and quick reply. Cards are dragged by a grip, resized from any edge or corner
+(minimum 280x180, 8 px snap), collapsed, and raised by a click. A double-click on the title opens
+that project in Workspace. [MissionControl.tsx:613-877, :793]
+- Header:
+  - Notify: asks the browser for notification permission, then shows "Needs your answer" and
+    "Turn finished" per project; a click opens that project in Workspace. [:149-184]
+  - auto-refresh checkbox (saved as mc-auto): polls the overview every 4 s when on. [:37, :206-213]
+  - Windows dropdown (all / none / per project): hides cards; the hidden list persists as
+    asset-studio-mission-layout-v2. [:407-441]
+  - Column snap to 2, 3 or 4 columns; Auto-arrange sorts cards by last activity; reset layout;
+    refresh now. [:120-144, :276-296]
+  - "Open all servers" opens every detected localhost URL in a tab. [:350-353]
+  - "N waiting" chip jumps to and raises the first visible card that is awaiting an answer.
+    [:330-341]
+- Stat tiles: Projects, Active now, Agents running, Live servers. [:465-470]
+- Sticky Plan usage bar: session, weekly, Opus and Sonnet percentages with the reset time; the
+  colour turns at 60% and 85%. [:529-565]
+- Each project card:
+  - Drag grip, resize, collapse, raise; double-click title opens the project. [:793]
+  - Folder button opens the project folder or VS Code (missionOpen). URL chip, branch chip,
+    "N uncommitted", the Claude CLI version, the last commit, and the current todo.
+  - SessionFeed with inline option buttons that quick-answer the agent through sessionSend, using
+    the composer's model, mode and effort. [:636-669]
+  - ChatComposer, disabled when the Claude CLI is unavailable; ModelBadge and ContextMeter.
+- Sections below the board: "Agents working right now" (max 30) and "Detected localhost servers"
+  (link, process, project match). [:472-512]
+- Guards: hidden cards do not count as waiting and are skipped by the jump; refresh pauses while a
+  card is dragged or resized; the layout auto-packs to avoid overlap. [:59-80, :145, :208]
+
+------------------------------------------------------------------------------------------------
+4. WORKSPACE  [pages/Workspace.tsx, routers/workspace.py, terminal.py, git.py, worktrees.py]
+------------------------------------------------------------------------------------------------
+The main multi-pane work surface: Claude Code chat, file editors and viewers, terminals, and
+subagent panes side by side.
+- Top: the usage limits bar. An activity rail with: explorer toggle, Phases (badge done/total),
+  Prompt history, Checkpoints, Inspect (only when the live_pick setting is on; the button is hidden
+  rather than failing), Skills, Agents (subagent count), Workspaces panel, New project, New Game.
+  [:2079-2126, :2097]
+- Explorer:
+  - Header: New file, New folder, Refresh, open in a new window. The workspace switcher opens the
+    Workspaces panel on a click and a project menu on a right-click.
+  - Pinned section toggle and Files section toggle.
+  - A lazy tree with a context menu, and drag-drop import (Electron copies by real OS path; the
+    browser falls back to a recursive upload). Dropping a folder on the explorer imports it;
+    dropping it on the rail or the panel opens it as a workspace. [:835-930]
+  - Workspaces panel: a search (Enter opens the only hit, Esc clears), nested worktrees, a context
+    menu, and a footer with Open a folder, New project, New game. [:2141-2225]
+- Context menu items: Open in File Explorer, New File/Folder, Copy, Cut, Paste, Copy Path, Open as
+  its own workspace, New worktree..., Delete this worktree (refuses when dirty; requires typing
+  DELETE), Open in new window, Pin/Unpin quick list, Rename project..., Remove from workspace,
+  Rename..., Delete. [:1979-2072]
+- Panes: presets One, Two, Stacked, Main+2, Three, Four, Six. A pane grip trades places; each pane
+  maximizes and restores; a tab drags to another pane; a project row drops onto a pane to retarget
+  it. [paneLayout.ts:127-179, :1458-1486]
+- Chat pane header: a project picker with working/asks/done marks per project; ModelBadge; a
+  conversation chip (New conversation, Latest, the saved list); a localhost chip and pages menu
+  (open a page, or "Start dev server — npm run X"); the git branch button (GitPanel); SpeedMeter; a
+  ContextMeter with Compact (sends "/compact"). [:1531-1653]
+- File pane: tabs marked dirty (dot) or changed on disk (arrow), dragged between panes, closed with
+  X. A Preview/Code toggle and reload for HTML (served over http from wsPreviewUrl); Save; Close all
+  for that pane; a "changed on disk" banner with Reload from disk. Tab kinds: text (Monaco),
+  image, model (3D viewer or a server convert), prompts, checkpoints, skills, inspect, todos.
+  [:1759-1837, :2490-2504]
+- Live sync: the tree refreshes from /api/workspace/changes every 1 s; each open file is stat-polled
+  every 2.5 s; a dirty tab is flagged, never overwritten. [:963-1023]
+- Panels:
+  - PromptHistory: jump to a prompt or an answer in the feed, show/hide answers, a pending /btw
+    note. [:2575-2692]
+  - CheckpointsPanel: list, Checkpoint now, a per-file diff, Restore with a confirm. Restore
+    overwrites changed files but keeps new ones. [:2876-2988]
+  - SkillsPanel: per-project enable switches (POST /api/skills/:id). [:2806-2872]
+  - TodosPanel: phases and earlier phase sets. [:2369-2486]
+  - LivePick (the Inspect panel).
+- Composer: model and effort selects, permission mode, thinking toggle, Memory.md toggle, fast mode,
+  CLI-look per project, command-output detail, a voice language chip and auto-learn. Drag an image
+  to attach; @ autocompletes a file; / autocompletes a slash command; @ comments add a batch of diff
+  notes. One send/stop button (Stop appears only when the box is empty mid-turn).
+- Guards: a file drop on nothing is swallowed at window level so Electron cannot navigate away; a
+  file opened with no editor pane grows the layout and never evicts an agent pane; the last agent
+  pane cannot be closed; closing the last file shrinks back to the remembered shape. [:213-231,
+  :1354-1358, :1420-1425]
+
+------------------------------------------------------------------------------------------------
+5. WORKFLOWS  [pages/Workflows.tsx, routers/workflows.py — read-only monitor]
+------------------------------------------------------------------------------------------------
+A read-only monitor of multi-agent Workflow runs: phases, agents, logs and outputs.
+- Header: "All work" / "3D models" toggle (saved as workflow-3d); an "N live" pulse; a live-only
+  filter; a search across name, model, task and project. [:242-264]
+- Run list: each row shows a status dot, the model, the task, the agent count, tokens and a
+  progress bar. A click pins the selection. [:305-335]
+- Detail header stats: agents done/total, new tokens (a tooltip explains that cache reads are
+  excluded), tool calls, phases, elapsed and total time, and the model. [:59-67]
+- "N working now" and "N stalled"; silence of 5 minutes or more counts as stalled. [STALL_MS]
+- Phase pipeline nodes with per-phase done counts and errors. [:446-490]
+- Collapsible agent groups; agent cards show state, last tool, retry count, tokens, tools, duration
+  and model. A click opens the AgentDrawer with three tabs:
+  - Timeline
+  - Tools: tool-call bars and files changed
+  - Prompt: see more/less, and copy
+  [:523-545, :641-818]
+- A narrator log panel, and a collapsible Result for finished runs. [:606-624]
+- 3D mode adds BlenderWatch and a ModelWork output browser: a thumbnail strip, Follow latest,
+  Show in folder (wsReveal), Open in its desktop app (wsOpen) for non-GLB models, and an orbit
+  ModelViewer for .glb/.obj/.stl/.ply. [:833-896]
+- Polling: 2.5 s while live and 6 s idle for the list; 1.2 s live and 12 s idle for a run; the
+  drawer polls 1.5 s while its agent runs. Polling skips hidden tabs. The selection follows the
+  first filtered run unless the user pinned one. [:212-219]
+
+------------------------------------------------------------------------------------------------
+6. ASK AI  [pages/AskAI.tsx, routers/chat.py, chat_models.py]
+------------------------------------------------------------------------------------------------
+A plain chat with any OpenRouter model; conversations are saved on the server.
+- Before a key is set, a gate card asks for one (password field + Save) and links to
+  openrouter.ai/keys. [:221-241]
+- Sidebar: New chat, and the conversation list (avatar, title, vendor, message count). The hover
+  trash deletes at once, with no confirm. [:262-280]
+- Header model picker popover: search, a "free only" filter, pinned models (a star on hover), the
+  context size of each, up to 250 results. [:290-320]
+- Composer: paperclip attach (images plus a fixed list of code and text extensions), thumbnail
+  attachments with remove, an auto-growing textarea (to 180 px), Send (disabled while streaming or
+  empty), Enter sends and Shift+Enter adds a line. [:373-406]
+- Message list: user bubbles, assistant text with fenced code and clickable links, hover Copy.
+  [:334-368]
+- Saved state: askai-model, askai-pins, askai-pins-v. The default pin list re-seeds when its
+  version changes. [:70-98]
+- Rules: a send without a key only shows a toast; the first send creates the conversation; streamed
+  lines are parsed one JSON object at a time (delta text, error toast, title refresh). [:180-203]
+- Endpoints: /api/chat/key, /models, /conversations (list, create, get, delete), /upload,
+  /file?name=, and the streaming send. [routers/chat.py]
+
+7. PLANS  [pages/Plans.tsx, routers/plans.py]
+------------------------------------------------------------------------------------------------
+Browse the plans an agent wrote in plan mode (~/.claude/plans/*.md) and hand one to the workspace.
+- Search across title, phases and root; refresh (spinner while loading).
+- Plan list: engine colour dot, relative time, phase count and the first three phases, and the
+  root's folder name. The detail pane shows phase chips and a small markdown renderer (headings,
+  bullets, numbered items, fenced code, inline code and bold). [:24-71]
+- Open project: opens that root in Workspace.
+- Send to build: copies "Build this plan:\n\n<text>" to the clipboard, opens the workspace, and
+  toasts the user to paste it and leave plan mode. It refuses with a warning when the plan names no
+  workspace root. [:105-114]
+- Delete asks for confirm first. Endpoints: /api/plans, /file?file=, POST /delete.
+
+------------------------------------------------------------------------------------------------
+8. IMAGE  [pages/ImageStudio.tsx]
+------------------------------------------------------------------------------------------------
+The image2d generator plus a gallery of recent image results. The form is the shared StageRunner,
+with multiInput: several reference images, image-only or image plus prompt. The recent panel shows
+the newest 24 images in a 6-column grid, with a refresh and a count; a thumbnail opens the full
+file in a new tab. Results auto-save to the Catalog. [ImageStudio.tsx:7-12, :30-41]
+
+9. 2D STUDIO  [pages/Studio2D.tsx]
+------------------------------------------------------------------------------------------------
+Text to image with Qwen, Flux or SDXL locally, or an API model (nanobanana, gpt-image-1). One image
+input, optional: with no image the run is text-to-image, with one it is an edit. [Studio2D.tsx:3-11]
+
+10. VIDEO STUDIO  [pages/VideoStudio.tsx]
+------------------------------------------------------------------------------------------------
+Text or image to a 5 s shot on the local GPU: Wan 2.2 or MiniMax H3. Feed a locked character image
+per shot to hold the face across a series; leave the input empty only for establishing shots.
+This tab is missing from the plugin registry, so it cannot be switched off (see §1). Its stage,
+video2d, is also absent from the shared STAGES list, so it is reachable only through this page and
+does not appear in the Pipeline or Compare stage menus or the Catalog stage filter.
+[VideoStudio.tsx:3-15; types.ts:3-11, :874-881]
+
+11. 3D STUDIO  [pages/Studio3D.tsx]
+------------------------------------------------------------------------------------------------
+Image or text to a mesh with TRELLIS or Hunyuan3D locally, or Tripo or Meshy over an API. One image
+input, optional: with an image it is image-to-3D. [Studio3D.tsx:3-12]
+
+12. TEXTURE  [pages/Texture.tsx]
+------------------------------------------------------------------------------------------------
+Project or paint textures onto a mesh with TRELLIS2 or Hunyuan locally, or Tripo or Meshy over an
+API. A mesh input is required. [Texture.tsx:3-12]
+
+13. RIG & ANIMATE  [pages/Rig.tsx]
+------------------------------------------------------------------------------------------------
+Auto-rig a mesh with Blender or UniRig locally, or Tripo auto-rig or Mixamo as a service. A mesh
+input is required. [Rig.tsx:3-12]
+
+8-13 SHARED SURFACE: THE STAGE RUNNER  [components/StageRunner.tsx, ProviderPicker.tsx, InputPicker.tsx]
+------------------------------------------------------------------------------------------------
+Every page above (and Video Studio) is the same surface with a different stage.
+- Provider picker: a Free/Local vs API toggle, then a dropdown per stage. An unavailable provider is
+  kept selectable on purpose, so the Start control appears instead of a greyed, dead row. It shows
+  the description, kind, cost hint, "key set" or "needs key", the commercial-OK flag and the reason
+  it is unavailable. [ProviderPicker.tsx:76-84]
+- Local server card: reachable or configured state; "Start now"; "Stop, free VRAM"; and a Configure
+  button that jumps to Servers when no launch command exists. Availability flips after start or
+  stop. [StageRunner.tsx:150-192]
+- Input picker: pick from the recent 60 catalog assets (filtered to image, mesh or any), or upload
+  and drag reference images. A value is an asset id or an absolute path, and the job resolves both.
+  [InputPicker.tsx:8-21]
+- Parameters: an auto-form built from each provider's declared params (bool, select, text, seed with
+  a dice button, int, float slider plus number), grouped by the provider's own groups.
+  [ParamForm.tsx]
+- Target game: free text, optional. Generate sends stage, provider, params, inputs and target game
+  to POST /api/jobs. [StageRunner.tsx:114-133]
+- Rule: Generate is enabled when the provider is available, OR when it is local with a configured
+  but stopped server, because the job auto-starts it. With a required input, at least one input is
+  mandatory. [StageRunner.tsx:104-112]
+- Live job: progress bar, ETA, cost, cancel, an error hint and the last 5 error lines.
+  [JobProgress.tsx:6-57]
+- Result grid: a model opens the interactive ModelViewer; other assets are cards with "use as
+  input". Below it are the newest 24 outputs for that stage and Open Catalog.
+
+14. PIPELINE  [pages/Pipeline.tsx, POST /api/pipeline]
+------------------------------------------------------------------------------------------------
+Chain stages into one sequential job where each step's output feeds the next.
+- Two templates: "Concept -> 3D -> Texture -> Optimize -> QA" and "Sprite -> Slice -> Atlas -> WebP"
+  (the second forces the placeholder-image, slicer, atlas and webp providers). Applying a template
+  replaces all steps and clears results. [:47-71]
+- Starting inputs: optional, any-type, multi-select, to seed the first step. [:278-283]
+- Add step (defaults to 2D Image). Per step: a stage select over STAGES, a provider select (an
+  unavailable one is disabled and labelled), move up, move down, remove. Changing the stage or the
+  provider resets that step's params. [:162-171, :290-368]
+- Provider defaulting: a forced provider, else the settings default if available, else the first
+  available, else the first. [:116-123]
+- Per-step chips: kind, cost hint, "non-commercial" when commercial_ok is false, and the reason a
+  provider is unavailable. Each step has its own parameter form. [:371-395]
+- Run pipeline is enabled only when every step has a provider. It posts steps, inputs, target game
+  and the run label pipeline-<id>. [:190-237]
+- Live progress: one progress row per step, matched by label; the backend names each step
+  "<label> [i/N] <stage>". A failure panel names the failed step and stage with the error text.
+  [:182-188, :222-229]
+- Final assets grid with Open Catalog; outputs are saved as each step completes. [:483-518]
+- Stages the app knows: image2d, process2d, gen3d, texture, rig, optimize, qa. [types.ts:874-882]
+
+15. CATALOG  [pages/Catalog.tsx, routers/catalog.py]
+------------------------------------------------------------------------------------------------
+The full asset library, with licensing review, editing and deletion.
+- Summary strip: assets, total cost, non-commercial count, Refresh. A non-commercial banner offers
+  "Hide them". [:266-323]
+- Filters: stage, search over name and prompt (350 ms debounce; Enter commits at once), target game,
+  tag, and "Clear (N)". [:94-97, :337-394]
+- "Commercial safe only" is a CLIENT-SIDE filter that hides commercial_ok === false assets; the
+  "x of y shown" count reflects it. [:141-148]
+- The grid loads up to 300 assets from /api/assets (with stage, game, tag and search) and refetches
+  when a new asset streams in. A card shows a type badge, a non-commercial badge, size, dimensions or
+  triangle count, cost and target game; hover reveals Download and Delete. [:112-128, :654-748]
+- A card opens a right-hand drawer: preview (ModelViewer for models), a red non-commercial warning,
+  read-only provider, cost, size, polygons or dimensions, seed, created time, prompt and absolute
+  path. [:449-627]
+- Editable fields: name, comma-separated tags, target game, license and a commercial-use select
+  (yes/no/unknown). Save is disabled until something is dirty and PATCHes /api/assets/{id}; a save
+  also refreshes the summary. [:168-235]
+- Drawer actions: Download the original file; QA turntable (models only) which submits a qa job with
+  the turntable provider; Delete with a confirm that says the file is removed from disk.
+  [:193-223]
+
+16. JOBS  [pages/Jobs.tsx, routers/jobs.py]
+------------------------------------------------------------------------------------------------
+The live queue plus the last 100 runs, with logs and outputs.
+- Active section: from the store, each an active job with progress and Cancel. [:146, :207-224]
+- History: GET /api/jobs?limit=100, refetched whenever an active job's id or status changes. Server
+  history merges with live store jobs, live wins, newest first. [:149-178]
+- Filter dropdown: All, Queued, Running, Succeeded, Failed, Canceled, each with a count.
+  [:226-245]
+- An expandable row: status icon, stage chip, label, provider, cost, age; expanded shows provider,
+  stage, step, progress percent, a full error block when failed, logs, and output chips that open
+  the asset in Catalog. [:39-138]
+- Endpoints: POST /api/jobs, GET /api/jobs, /jobs/active, /jobs/{id}, /jobs/{id}/cancel, /pipeline.
+
+17. COMPARE  [pages/Compare.tsx, POST /api/agent/compare]
+------------------------------------------------------------------------------------------------
+Run one prompt through two providers, judge both, and crown a winner.
+- Stage select (all STAGES), a prompt textarea, Provider A and B selects (unavailable disabled, each
+  with API/Local chip, cost and key state). The input picker appears only for process2d, gen3d and
+  texture. [:20-21, :204-208]
+- Run needs a non-empty prompt, both providers set, different from each other, and both available.
+  A duplicate pick shows a warning. Changing the stage clears the previous run, both picks and the
+  inputs. [:60-84, :198-200]
+- While running: two "working" cards and the latest agent message, streamed over the WebSocket.
+  [:223-245]
+- Verdict: the best-score chip, an error box if the run failed, otherwise two result cards matched to
+  the providers by id. Each card has a preview (model viewer or checkerboard image), an A/B badge, a
+  crown on the winner (best_asset_id), the judge score (green at 0.7 or above), the reasoning, the
+  suggestions, and "Use winner in Catalog" (which only toasts and switches tab).
+  [:249-295, :394-513]
+
+18. SERVERS  [pages/Servers.tsx, routers/services.py, services.py]
+------------------------------------------------------------------------------------------------
+Launch and configure the localhost backends that the free/local providers need: ComfyUI,
+TRELLIS/TRELLIS2 and Hunyuan3D-2. [services.py _default_specs]
+- Header: an "auto-start on Generate" checkbox (key auto_start_services), Refresh, and Start all
+  (disabled when nothing is configured). The list polls every 3 s while visible. [:34-101]
+- Per server card: a status dot (ok, starting, unreachable, idle), name and state, a port link, the
+  "powers" chips, Start (only when configured) or Stop, and a docs note when unconfigured, plus the
+  last error. [:166-194]
+- Editable: the launch command and working folder, a per-server autostart checkbox, the health URL,
+  a Logs toggle that loads the tail with its own refresh, and Save (PUT /api/services/{id}). Unsaved
+  edits are not overwritten by polling. [:138-238]
+- Auto-start waits for reachability before the provider runs. [:109-112]
+
+------------------------------------------------------------------------------------------------
+19. VIDEO LOOP  [pages/VideoLoop.tsx, video_loop.py — 1020 lines]
+------------------------------------------------------------------------------------------------
+"Build -> fresh critics -> fix -> critics again, until every shot passes."
+- Per film folder: a list of shots, each with a status: waiting, in review, fixing, passed,
+  approved, needs you, stopped, no builder, builder error, refused, no version.
+- Three enforced locks:
+  1. The runner decides the order, not the model.
+  2. A stop hook refuses to end the director's turn while a shot has no critic pass.
+  3. One door: approved/ and deliver/ are written only by promote(), only for a file set whose hash
+     has a recorded pass. The PreToolUse hook refuses agent writes there.
+- Each new version records its parent hash; a version whose lineage misses the last approval is
+  refused.
+- Critics must look: every frame is listed and must be reported on; a trap frame with a known defect
+  is mixed in under a neutral name, and a critic that passes it is discarded and replaced.
+- Critics are fresh agents on a chosen model (default claude-sonnet-5-5), checked against the brief.
+- The page: open a film by folder (remembered) or by ?root= link; the known films appear as chips
+  with passed/shots counts and the newest auto-opens. A Demo film builds a 4-shot test film with
+  defects, a trap frame and a fixing builder. [VideoLoop.tsx:29-51, :100-123]
+- Status chips: guard on or missing, the critics, the trap count, the model, and builder on or off.
+  Install guard writes the stop hook and the PreToolUse hook into the film folder. [:140-157]
+- Run the loop (disabled with no shots) or Stop; polling 2 s while running and 8 s idle, paused on a
+  hidden tab; exactly one toast when a run ends. [:56-71, :161-169]
+- Director view: while running, "Nothing to see yet"; on success, the delivered film, the delivered
+  files, and each shot's critics, rounds, version and sha256; if the job finished short, "Not
+  delivered — N of M passed" and nothing is shown. [:173-246]
+- Agents at work strip, read from .loop/live.json: the loop director, each current critic (attempt,
+  frames, traps, replaced), the builder and the gate. [:370-446]
+- Shot cards: the sprite sheet, the status chip with round, the approved version, the brief and the
+  failure reason, and verdict rows with expandable issues. [:252-334]
+- Per-shot actions: Approve a passed version (every later version must start from it), Send back
+  with a note (the loop makes a new version and re-runs all critics), New version from the last
+  approved version. [:274-310]
+- "What the loop did" event log, newest first and colour-coded. [:337-361]
+- Can be copied into a film folder as .loop/loop.py and run standalone:
+  python .loop/loop.py status | run | approve <shot> | install
+
+------------------------------------------------------------------------------------------------
+20. SETTINGS — THE 10 PANES IN DETAIL  [pages/Settings.tsx, SettingsPanes.tsx, SettingsEngine.tsx]
+------------------------------------------------------------------------------------------------
+The left rail has 10 panes. A "Find a setting" box searches them, opens the pane and highlights
+the row (landOn). The pane choice is remembered as settings-pane. A LookSwitcher sits at the
+bottom of the rail. [Settings.tsx:2059-2131]
+
+20.1 GENERAL — Appearance + Voice + Tools
+- Appearance: Look (Studio, or the Claude Code CLI look); Command output detail (Minimal, Normal,
+  Full; default Normal); Theme (inert while the CLI look is on); Show bottom status bar + its
+  editor; Tell me when a turn finishes (notify_turn_end, default on).
+- Voice: Engine local or groq (voice_engine, default local); Language en, el or auto
+  (voice_language, default en); Groq key (stored in the key slot voice:groq).
+- Tools: ComfyUI URL, Blender path, gltf-transform command, TRELLIS URL, Hunyuan3D URL and UniRig
+  path, saved together through updateSettings({tools}).
+
+20.2 MODELS — Chat models + API keys
+- The built-in agents, read-only, each with an availability dot and its install command.
+- Custom chat providers: each row shows the protocol, a key dot, the default model and the quota,
+  with Test, Edit and Delete (delete confirms). "Add provider" offers presets (direct or bridged)
+  and "Custom provider...".
+- The provider form has: id, display name, base_url, protocol (anthropic-messages or
+  openai-completions), api_key (one per line), key_url, the model list (radio picks the default, X
+  removes, an input adds), context_window (0 = assume 200k), chat-history sharing (session_with),
+  fallback models (empty = the chosen model only), force_stream, and, for OpenAI protocol, efforts,
+  reasoning_effort and max_output_tokens.
+- Fetch models needs a save first.
+- API keys: one password row per slot; Save writes it; the trash is disabled when none is stored.
+
+20.3 PLUGINS — every toggle, grouped, from /api/plugins
+- Core is locked. Background services carry a "background" tag. A change is written at once and
+  re-publishes the enabled tab list, so a disabled tab's code is never fetched.
+
+20.4 SKILLS — the installed Claude skills
+- Filter chips and a search, an on/off count, refresh, and a switch per skill (POST
+  /api/skills/:id). A "required" badge marks a skill a rule depends on. New skills arrive off.
+
+20.5 ASSET ENGINES — the local generation engines
+- One default provider per stage (default_providers); an unavailable provider is disabled in the
+  list.
+- Blender-Kiln: one checkbox (cc_blender_kiln, default off), whose copy says the addon and MCP
+  server are not set up.
+- Install engines: an Install button per task (a polled log), Restart backend, and a
+  needs-restart banner.
+- Local generators: a read-only ComfyUI catalogue with a running badge, refresh, VRAM and license
+  chips, and homepage links.
+
+20.6 CUSTOM ENGINES — your own providers over HTTP
+- A provider list (edit loads it into the form; delete).
+- The form: id, name, stage, method GET/POST, endpoint, requires_key + key_name, headers JSON
+  ({key} is substituted), body JSON, output mode binary | url_in_json | b64_in_json, json_path, ext,
+  result_type, cost_per_call, commercial_ok, license_note, and params JSON. "Use template" loads an
+  OpenAI gpt-image-1 spec. Save also reloads the providers.
+- A read-only overview grouped by stage, a load-errors panel, and Reload providers.
+
+20.7 COST
+- Tiles: total spend, assets, jobs running, non-commercial. A cost-by-provider table.
+- Web size budget (KB), key web_size_budget_kb, default 5000.
+
+20.8 PLANNING & REVIEW
+- Switches: cc_force_plan (off), cc_phases (on), cc_phase_archive (on, shown only when phases is
+  on), cc_review (off; disabled with a reason when no browser), cc_review_subagents (off),
+  cc_engine_subagents (off), cc_agent_profiles (on), cc_review_quality (draft, normal, high),
+  cc_review_gpu (on), cc_live (on; disabled when unavailable), and the live-tab count.
+- "What every agent is told": one checkbox per prompt note, with the running token total and one
+  fixed always-on Browser rule (~207 tokens, no switch). The 21 notes are those listed in §29.
+
+20.9 STUDIO ENGINE — the switchboard (22 switches, key -> default)
+- cc_live on, cc_forge on, cc_ops on, cc_mcp on, cc_vertedit off, cc_animate off, cc_navigate off,
+  cc_scene_edit on, cc_new_game on, cc_debugger off, cc_code_tools off, cc_review off, scene_look
+  on, live_sidecar on, forge_detail on, forge_colours on, forge_checks on, sweep_browser_windows on,
+  perf_fast on, needs_you on, live_pick on, diff_notes on.
+- Some are marked unavailable (blocked) when Chrome or the live game is missing: cc_live,
+  cc_animate, cc_navigate, cc_scene_edit, cc_review, cc_debugger.
+- Engine window: open_tab, and the engine view size cc_engine_view (default 1280x720; presets to
+  1920x1080, phone, tablet).
+- Watching the agent: live_watch_fps 8 (1-30), live_watch_quality 70 (30-95), live_watch_width 1280
+  (320-1920).
+- Editor: terrain on, terrain_chunks auto, terrain_instances on, shading (material), solid_light
+  (studio), solid_color (material), space (global), weights (envelope), overlays grid/axes/outline/
+  bones/extras (all on), bake_size 256, bake_rays 24, rebake_ms 600, undo_max 60.
+- Viewport: pixel_ratio 2, shadows on, fov 38, orbit_speed 1, zoom_speed 1, invert_orbit off,
+  nav_scheme blender|unity, zoom_to_cursor on.
+- New games: new_game_engine three|playcanvas, new_game_parent (empty = beside the open project),
+  new_game_install on.
+- Forge: forge_quality normal, forge_margin 1.06 (1-2), forge_views ["3q"] of ten cameras (the last
+  cannot be switched off).
+- Review and browser: cc_review_subagents, cc_review_quality normal, cc_review_gpu on,
+  browser_idle_min 10, live_tab_idle_min 10.
+- Saving: nested keys go through updateSettings({engine:{...}}) and flat keys directly; some rows
+  say the backend reads the value after its next restart.
+
+20.10 CODING AGENTS
+- Codex account card: install Codex, sign in (ChatGPT, a device code, or an API key), check again,
+  sign out, update.
+- An embedded agent terminal for launching the other CLIs.
+
+20.11 PLUGINS — THE FULL SWITCH LIST  [plugins.py PLUGINS]
+Tabs (a tab off = hidden and never downloaded):
+  Core: workspace, settings (always on).
+  AI agents: mission, workflows, chat, plans.
+  Asset generation: dashboard, image, studio2d, studio3d, texture, rig, pipeline, catalog, compare.
+  System: jobs, servers, videoloop.
+Services:
+  Chat helpers: cc_streaming, cc_graphify, cc_memory, cc_autolearn, cc_1m, cc_fable_efficient,
+  cc_prompt_snapshot, studio_tools_prompt.
+  Background services: voice_enabled, sweep_browser_windows, auto_start_services, telemetry.
+- Unknown plugin ids read as ON, so a newer build's feature never disappears on an older settings
+  file.
+
+------------------------------------------------------------------------------------------------
+21. THE AGENT SESSION ENGINE  [cc_session.py — 4,842 lines, the core]
+------------------------------------------------------------------------------------------------
+Drives the user's own installed `claude` CLI headless inside a project folder, resumes that
+project's conversation, and mirrors progress to the UI. Same as typing in a terminal; nothing
+leaves the machine. [cc_session.py:1-11]
+
+21.1 TWO EXECUTION PATHS
+- Streaming: `claude -p --input-format stream-json --output-format stream-json
+  --include-partial-messages --verbose`; one long-lived process per project, messages written to
+  stdin. Model, effort, permission and prompt notes are fixed for the life of the process, so a
+  settings change respawns at the next IDLE send, never mid-turn. [:1925]
+- One-shot: `claude -p <msg> --output-format text`, for non-Claude agents or when cc_streaming is
+  off. [:1867, :4355]
+
+21.2 ENTRY POINTS
+- send(): the primary agent plus optional companions (dual-agent chat); companions launch only
+  after the primary accepted. [:4314]
+- _send_primary(): dispatch to Codex, to an alternate engine, or to streaming; snapshots a
+  checkpoint in a background thread before every turn; refreshes the code graph when on.
+  [:4355-4520]
+- cancel(): kills the live process; the next send resumes the same conversation. [:4560]
+- rewind(): truncates the transcript to before a user message (after a backup), optionally restores
+  the checkpoint taken just before that turn; Codex refuses with "not available yet".
+  [:4753-4790]
+- become_terminal(): hands the conversation to a real TUI terminal, rebuilding the same arg list
+  without the headless flags so model, effort and notes match. Refuses mid-turn, refuses with a
+  background agent open, refuses for an alternate engine. [:4621]
+- Status: live_status, live_state, is_sending, pending, status (models, modes, efforts, model
+  access, agents), log_tail, last_agent. [:206-307, :2252]
+
+21.3 MODELS, EFFORT, PERMISSION
+- Model ids: default, opus-5-5, opus-5, opus-4-8, opus, fable 5.2 / 5.1 / 5, sonnet-5-5, sonnet,
+  haiku. [:140]
+- Permission modes: default, plan, acceptEdits, bypassPermissions. [:142]
+- Efforts: low, medium, high, xhigh, max; "ultracode" adds --effort xhigh and an instruction to
+  work exhaustively. [:432, :2032]
+- cc_force_plan injects plan mode for Claude and the alternate engines. [:4302]
+- cc_1m pins "[1m]" on the model (default becomes opus[1m]) so the CLI does not auto-compact at
+  200k. [:1658]
+
+21.4 ALTERNATE ENGINES
+- Built in: kimi-- -> Moonshot https://api.moonshot.ai/anthropic, keychain "moonshot", default
+  kimi-k3. qwen-- -> DashScope .../apps/anthropic, keychain "dashscope", default qwen3.8-max.
+  [:2632]
+- Any provider added in Settings -> Models joins through chat_providers.engines(). River is a
+  built-in OpenAI-protocol preset: base https://api.river.ai/v1, default model
+  deepseek-ai/DeepSeek-V4.1-Flash, reached through the local openai_bridge, not an Anthropic
+  endpoint. [chat_providers.py:54-66]
+- Isolation: each engine gets its own CLAUDE_CONFIG_DIR, so sessions, context and usage never mix.
+  The model rides ANTHROPIC_MODEL because --model accepts only Anthropic ids.
+  CLAUDE_CODE_MAX_CONTEXT_TOKENS is set from the provider's window. [:2678]
+- Identity note: corrects ONLY "you are not Claude", because the harness prompt otherwise makes
+  Qwen answer "I am Claude". [:2664]
+- MCP and skills: the user-scope MCP servers and the skills folder are synced into each engine
+  home; a "blender" server is always excluded. [:3730, :3749]
+
+21.5 STREAMING, RESUME, FORK
+- _resolve() reads the PINNED transcript (mission.active_transcript), not the newest file. [:216]
+- --resume <id>; --fork-session when fork is set. [:1925, :1990]
+- The real session id is captured from the system/init event and pinned. [:2491]
+- _stop_shared kills another engine holding the same transcripts, but never one with a background
+  agent open: two processes appending to one transcript interleave their writes. [:248]
+
+21.6 MCP CONFIG, SUBAGENTS, COMMAND LINE
+- --mcp-config names data/mcp/<project>.json: the Studio's stdio server mcp_engine.py with
+  STUDIO_BASE, STUDIO_CWD and STUDIO_TEAM; the Blender server only while its switch is on.
+  MCP_TOOL_TIMEOUT is 900 s so a forge build is not cut off. [:3672, :2965]
+- CLAUDE_CODE_ENABLE_APPEND_SUBAGENT_PROMPT plus --append-subagent-system-prompt, or every
+  Task-tool subagent starts blind and re-greps the repo. [:1915, :2970]
+- Windows command-line ceiling: _fit_command_line moves the subagent text to a prompt FILE above
+  30,000 chars, then the main prompt; cmd.exe shims get 8,000. This follows a real WinError 206 at
+  34,210 chars on 2026-09-23. [:1755-1769, :1827]
+
+21.7 BACKGROUND PROCESSES AND STATE
+- The streaming CLI: CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP, plus BREAKAWAY_FROM_JOB with a
+  retry without it. Its stdout goes to a FILE (data/sessions/<project>.log), not a pipe, so the
+  session survives a backend restart. [:2936]
+- A KEEPER process (session_keeper) holds the CLI's stdin. It must start BEFORE the CLI, or the
+  CLI sees EOF within a second. It has a mailbox per session in data/live/. Consequently a backend
+  restart does not end sessions, and the next backend adopts them. [:2792, :2815]
+- A reader thread per session drains the log; a reaper ends idle sessions after 900 s; a /btw
+  sweeper runs every 20 s. [:63, :2491, :3320, :3996]
+- Adopted at startup by adopt_orphans(). [:3586]
+- Files: data/sessions/*.log, data/live/*.json and backend.beat, data/live/*.inbox,
+  data/btw/<project>.note and .settings.json, data/mcp/<project>.json, data/prompts/*
+  (swept after 7 days), data/prompt_fingerprints.json.
+
+21.8 GUARDS
+- /compact is refused while any background agent is open: compaction interrupts the turn and
+  leaves no completion marker. [:4119]
+- Starting or switching a conversation is refused while agents are open; a model or settings change
+  is DEFERRED, not killed. [:4160, :4189]
+- A failed stdin write kills only a session that is already dead; a live session that is owed
+  agent results is refused, never replaced. [:4233]
+- The system-prompt snapshot flag is gated on a per-project fingerprint of the notes, so a note
+  that was switched off cannot linger. [:1679]
+- Graph activity is raised only mid-turn: the pulse is trusted because it is never invented.
+  [:2286]
+
+------------------------------------------------------------------------------------------------
+22. THE LIVE GAME LINK  [live.py — 6,102 lines, routers/live.py — 45 endpoints]
+------------------------------------------------------------------------------------------------
+A link into the RUNNING game: read it, drive it, change it while it runs. One tab of the real game
+in the headless Chrome that review already owns. Nothing holds a socket open between calls: the
+TAB persists and every request opens its own short-lived connection. A reaped tab is rebuilt on
+the next call. [live.py:1-27, :436]
+- Core: /eval runs an expression first, then statements, and returns a typed JSON value. Everything
+  else is a shortcut for a traversal an agent would write by hand.
+- Read: /status, /scene, /find, /console (read from a mark, never drained), /perf, /ui, /state,
+  /anims, /objects, /where, /edits.
+- Drive: /input (keys, mouse), /goto, /locate, /aim (solves a camera), /place, /pick, /debug.
+- Visual: /shot, /look, /pictures, /batch (max 20 calls), /compare.
+- Create and change: /forge (builds asset code in a lit studio; import() works; import healing),
+  /forge/clear, /glb, /export, /terrain, /edit, /animate.
+- Reproduce bugs: /moments, /repro, /repros, /crash, /try_css, /watch, /start, /starts, /profile.
+- Library introspection: /api, via apireflect.
+- Guards: refuses when cc_live or cc_forge is off, or the folder is missing. One answer is capped
+  at 120,000 characters. A bridge budget of 25 s means /open can never hang. A tab idle for 10
+  minutes (default) is reaped, but a tab a person is watching never is. [:564, :6017, :604-613]
+
+22.1 THE AGENT'S LIVE VIEW  [live_stream.py]
+- An MJPEG stream and a WebSocket of the agent's own tab. Three promises: watching never changes
+  the game (never opens, navigates or reloads); one screencast per tab is shared by all viewers;
+  frame acks are paced so the agent's frame rate is not degraded. [live_stream.py:10-25]
+- Limits: 6 viewers, 1-30 fps, quality 30-95, width 320-1920. A viewer sees 404 when no tab is
+  open. [live_stream.py:64-76]
+
+------------------------------------------------------------------------------------------------
+23. VISUAL REVIEW  [review.py, routers/review.py]
+------------------------------------------------------------------------------------------------
+Deterministic screenshots: a driven clock, not a better screenshot tool.
+- performance.now, Date, requestAnimationFrame and Math.random are replaced BEFORE any page script
+  runs, and the frame loop is stepped by hand. t=0, 0.25 and 0.5 are byte-identical every run, on
+  any engine that draws through requestAnimationFrame. [review.py:1-32]
+- Two modes: isolate (one target from review/targets.js) and scene (the real game with scripted
+  input).
+- Output: one contact sheet plus numeric rows: ink coverage, luminance, palette, silhouette and
+  motion. A clean plate can be rendered after and diffed; a dirty plate is discarded and reported.
+  [:1540-1570]
+- It uses the user's own headless Chrome over CDP on ports 9330-9369: no Playwright, no download.
+  One browser is kept alive and reaped after 10 idle minutes (Settings browser_idle_min); at most 2
+  renders run in parallel. Shutdown kills the whole process tree, learned because terminating only
+  the root once left 11 orphaned browsers holding 7.7 GB. [:405-560]
+- At boot, sweep_leftovers removes only profiles named studio-review-* and only when no live
+  browser holds them. browsers() lists our browser and every stray headless one, and refuses to
+  kill any pid it did not just report. [:704-834]
+- Sheet sizes: draft, normal and high, capped at 1568 px because a vision model resizes anything
+  longer. [:110-125]
+- Endpoints: GET /status, /actions, /targets, /browsers; POST /render, /browsers/kill (an empty
+  list means every stray, never our own), /stop.
+
+------------------------------------------------------------------------------------------------
+24. WEB TOOLS  [web_tools.py, tools/web_worker.py]
+------------------------------------------------------------------------------------------------
+- /api/web/fetch: read a page that blocks robots (a 403, or a page saying "just a moment" or
+  "verify you are human").
+- The work runs in a Scrapling worker inside its OWN venv (data/tools/scrapling-venv), driven as a
+  subprocess, so a bad dependency can never break the backend. It escalates: plain HTTP, then
+  StealthyFetcher, then a Cloudflare solve. A page that still contains a challenge phrase is
+  reported as NOT fetched. [web_tools.py:1-30, web_worker.py:1-43]
+- fetch(url, mode, chars): chars is a token budget, default 20,000.
+- /api/web/search: keyless web search.
+- enabled() needs the cc_web_tools setting AND the worker installed.
+- Endpoints: GET /api/web/status; POST /install, /fetch; GET /search.
+
+------------------------------------------------------------------------------------------------
+25. THE 3D EDITOR AND MESH TOOLS  [components/engine/edit/Editor.tsx, ops.ts, panels.tsx]
+------------------------------------------------------------------------------------------------
+A Blender-like editor for a game's scene, opened from the Engine/Library page (pages/Engine.tsx).
+The editable object is the model's parameters, parts and rig, not raw vertices; there is also a real
+Edit mode for corners, edges and faces (vertedit.ts). [Editor.tsx:1-20, :2590-2612]
+- Modes: Object, Pose, Edit, Paint, Terrain. [:2576-2584]
+- Toolbar: select, move, rotate, scale, with a gizmo and global/local space. Add palette. Duplicate.
+  Delete, or hide when the game's own code made the part. Frame selection and frame all. Drop to
+  ground. X-ray, selection outline, wireframe, face orientation (blue front, red back), on-screen
+  sizes. Add a bone from the selected part. Pose mode. Inverse kinematics with a reach of 0 to 6
+  bones. Insert a keyframe. Terrain toggle. [:2498-2558]
+- Add palette: 9 primitives (box, sphere, cylinder, cone, plane, torus, point light, spot light,
+  directional light) plus the project's own Specs, Builders, Models and Sprites, with search. A model
+  with no mesh is refused with a reason. [:3320-3396]
+- Panels:
+  - Outliner: search, visibility, focus.
+  - Transform: location, rotation, scale, and "back to what the code built".
+  - Light, Camera (including look-through), World override.
+  - Parameters: a slider per source constant, with presets and drag handles for configurator assets.
+  - Mesh, Bake, Rig, Animation.
+- Mesh panel: a defect report (triangles, vertices, open edges, holes, non-manifold, volume, notes)
+  and a modifier stack of 14 ops: skin, subsurf, bevel, unwrap, remesh, relax, weld, smooth,
+  subdivide, mirror, solidify, displace, simplify, flip. Each has numeric args, a per-part target and
+  an on/off toggle. [panels.tsx:395-406, :446-468]
+- Bake: ambient occlusion, curvature, and normal-from-smooth, with a size and previews.
+  [panels.tsx:772-815]
+- Paint: 7 tools (brush, eraser, smudge, blur, clone, fill, picker), brush presets, colour, layers
+  and blend modes, and texture make/scale. [PaintPanel.tsx:17-25, paintCore.ts:13-18]
+- Terrain: sculpt and paint the ground with 9 brushes (raise, lower, smooth, flatten, noise, erode,
+  paint, scatter, erase; the data model also has "river", which is not in the UI list), four layers,
+  a scatter palette, stats, and an emitter that writes a builder file. [terrainTool.ts:91-110]
+- Ops library (ops.ts): the Ops interface exposes 55 operations in groups: core mesh 13 (merge,
+  weld, smooth, subdivide, mirror, array, deform, displace, solidify, scatter, uv, simplify, flip),
+  analysis 2, boolean 1, convex hull 1, isosurface 2, IK 1, modelling 10 (subsurf, bevel, unwrap,
+  remesh, relax, heat weights, AO/curvature/normal bakes, texture), noise and rng 3, materials 6,
+  characters and garments 4, sculpt/decimate/sweep 7, modular kits 5. It also carries a PlayCanvas
+  section (15 exports) and a modular-kit section (26 exports).
+- Save writes changed parameters back into the source number by number, then a sidecar of parts, rig,
+  modifiers and moved vertices (emptied rather than deleted when everything is reset), plus separate
+  terrain and paint sidecars. Only a file or asset source with a path, or a live game, is writable.
+  [Editor.tsx:2413-2480, :607-608]
+- Export builds a .painted.glb with animation clips through the project's GLTFExporter and uploads it
+  beside the asset. [:2375-2409]
+- Live game sources: refresh (re-snapshot), "start game" (presses play in the Studio's copy and
+  re-snapshots), and a whole-level vs as-the-game-shows-it toggle. [:2644-2675, :3196-3240]
+- Undo/redo per context (edit stack, terrain stroke stack, paint stack), an overlays popover, four
+  shading modes, and keyboard shortcuts: Tab edit, Ctrl+Tab pose, P paint, T terrain, Q/W/E/R/S,
+  Shift+A add, I keyframe.
+
+------------------------------------------------------------------------------------------------
+26. PROVIDERS AND STAGES  [providers/registry.py, models.py]
+------------------------------------------------------------------------------------------------
+- A failed adapter is recorded in LOAD_ERRORS instead of crashing the app. Providers are found by
+  scanning the eight stage folders for any Provider subclass defined there, then custom providers
+  are loaded from settings. Availability is warmed concurrently with a 4 s timeout per check.
+  [registry.py:1-16, :98-143]
+- The 8 stages: image2d, video2d, process2d, gen3d, texture, rig, optimize, qa. [models.py:19-27]
+- Provider ids by stage (local or api):
+  - image2d: placeholder-image, comfyui, comfyui-workflow, diffusers (local); nanobanana (key
+    gemini), openai-image (key openai).
+  - video2d: local-video.
+  - process2d: rembg, sam2-cutout, realesrgan, slicer, atlas, webp.
+  - gen3d: placeholder-3d, arrow-medieval, comfyui-3d, triposr, trellis (key huggingface),
+    hunyuan3d; tripo (key tripo), meshy (key meshy), meshy_pipeline (sculpt -> remesh -> 4K
+    texture).
+  - texture: trellis-texture, hunyuan-paint (local); tripo-texture, meshy-texture (api).
+  - rig: blender-rig, unirig (local); tripo-rig, mixamo (api; mixamo needs no key).
+  - optimize: gltf-transform.
+  - qa: turntable.
+- A custom provider is a JSON spec that templates an HTTP request, stored in settings and in
+  providers/custom.py.
+- Endpoints /api/providers: GET "" (optional stage), /errors, POST /reload, GET /comfy-catalog,
+  /{id}, /custom/list, POST /custom, DELETE /custom/{id}.
+
+26.1 THE JOB QUEUE  [jobs/queue.py — concurrency 2]
+- A submit returns immediately, persists the job, and queues its id. Two async workers each run
+  one job. [queue.py:50-98]
+- Each job: resolve the provider, preflight, auto-start its local service, check availability,
+  resolve inputs (asset ids or paths), make a workdir, run the provider in a THREAD executor, then
+  publish an asset event per output.
+- Preflight refuses on low disk (min_free_gb, default 3) and on a monthly spend cap for api
+  providers.
+- Auto-start waits up to 120 s for the service's health URL when auto_start_services is on.
+- A provider that raises while its job is marked cancelled is recorded as canceled, not failed.
+  [queue.py:145-152]
+
+26.2 LOCAL MODEL SERVERS  [services.py]
+- Default specs: comfyui (health :8188/system_stats; powers comfyui, comfyui-workflow, local-video,
+  comfyui-3d, trellis-texture), trellis (:7860; powers trellis, trellis-texture), hunyuan3d
+  (:8080/health; powers hunyuan3d, hunyuan-paint). [services.py:60-87]
+- A user override merges over a default; a blank command does NOT erase an auto-detected one.
+- stop kills its own process tree AND anything holding the configured port, so Stop works even for
+  a server the Studio did not launch. [services.py:312]
+- "Reachable" means any HTTP response, not a specific body.
+
+26.3 INSTALLER  [setup_installer.py]
+- Background thread per task, real pip/npm/git commands with a streamed log, task list cached 4 s.
+- Tasks: ai-pack (rembg + onnxruntime), gpu-stack (torch, diffusers), gltf-transform, comfyui
+  (clone + venv + torch + requirements), comfyui-3d-pack, trellis2.
+- Endpoints: GET /api/setup/tasks; POST /install/{task}; GET /status/{task}.
+
+------------------------------------------------------------------------------------------------
+27. GIT, WORKTREES AND CODE GRAPH
+------------------------------------------------------------------------------------------------
+27.1 GIT  [routers/git.py, gitops.py]
+- Scope is deliberately exactly four things: see, commit, push, pull. Rebase, reset, force-push and
+  history rewriting are left out. [gitops.py:1-14]
+- Two rules: nothing implicit (every call is a button press) and refuse rather than improvise.
+- Every git call runs with GIT_TERMINAL_PROMPT=0, because a credential prompt would hang forever,
+  and with GIT_OPTIONAL_LOCKS=0 and UTF-8 decoding. [:31-41]
+- push is never forced and refuses a detached HEAD, no remote, or a diverged branch. pull is
+  --ff-only, and no longer requires a clean tree: git's own refusal is the safety, and requiring a
+  clean tree made the button never work on the always-dirty workspaces agents leave.
+  [:176-211]
+- fetch, branch list, history, switch (refused with uncommitted changes), create branch, a quick
+  overview (one row per repo, optional 8-way parallel fetch), pull-all, GitHub account and
+  create-repo. Creating a repo and pushing to it are separate decisions. [:234-447]
+- Endpoints /api/git: GET status, github, branches, history, overview; POST commit, push, pull,
+  fetch, switch, branch, pull-all, github/create. Every handler is sync, so it runs in the
+  threadpool.
+
+27.2 WORKTREES  [worktrees.py]
+- A worktree is just a folder, and the Studio's unit is a folder, so each one gets its own project
+  id and session with no change to the session layer. [worktrees.py:1-18]
+- create validates the branch name before git runs, refuses a non-empty target, and refuses a
+  branch already checked out elsewhere. It also registers the folder as a workspace root.
+  [:199]
+- remove never removes the primary checkout; it refuses a dirty worktree without force, then
+  prunes. It also unregisters the folder, and reports separately when the worktree is gone but the
+  unregister failed. [:244]
+- The grouping is cached 20 s.
+
+27.3 CODE GRAPH  [graphify_index.py, mcp_engine, tools.py]
+- The Studio keeps a live symbol graph of the project, refreshed in the background. An agent asks
+  it "where is X, what calls X, what does X use, how does A reach B" with one curl, instead of a
+  grep. The graph is queried through /api/graphify/query; /status and /prebuild also exist.
+- Tools endpoints: run the test suite, check a SHA, validate, edit a file with a guard, read and
+  apply a sidecar.
+
+27.4 TERMINALS  [terminal.py]
+- Real PTYs (pywinpty on Windows) for CLIs that draw their own TUI, deliberately kept apart from
+  cc_session. [terminal.py:1-11]
+- A terminal is killed after 1 h idle, keeps 256 KB of scrollback, and has a reaper thread. The
+  scrollback is cut at the first ESC so a wrapped buffer cannot render garbage. [terminal.py:25-31]
+- become_terminal hands a headless conversation into one of these.
+- Endpoints: GET /agents, /sessions; POST /launch, /claude; DELETE /{id}; WS /ws/{id}.
+  The WebSocket only sleeps against a buffer; blocking reads live on the terminal's own thread.
+
+------------------------------------------------------------------------------------------------
+28. TOGGLES THAT CHANGE WHAT THE AGENT IS TOLD  [cc_session.py notes]
+------------------------------------------------------------------------------------------------
+Each on makes the agent's system prompt carry a short instruction; each off removes it (and the
+cost).
+- Studio generators: tells the agent the local generation API exists, and only to use it when the
+  user explicitly asks for a generated image or model.
+- Blocked web pages and search: the stealth fetch and keyless search, with the curl commands.
+- Code graph: query the graph before any grep or glob.
+- Build phases panel: the TaskCreate/TaskUpdate tools.
+- Visual review: deterministic frames.
+- Live game link: the live endpoints.
+- Auto-learn skills: save reusable build knowledge into the right skill, with rules for when and
+  how (a 9 KB note).
+- Blender kiln: the Blender asset pipeline skill and what is installed locally.
+- 1M context: tell the CLI the real context window so it does not auto-compact early.
+- Fable token efficiency; Force plan mode; Memory (off adds a "memory is disabled" note);
+  Code tools and tests.
+- Forge group: the forge, mesh tools, vertex edit, animation review, navigate the running game,
+  scene edit, new game template, debugger.
+
+------------------------------------------------------------------------------------------------
+29. LOCAL DATA AND FILES IT OWNS
+------------------------------------------------------------------------------------------------
+- data/settings.json: every setting and plugin switch. data/kimi-home, qwen-home, river-home,
+  openrouter-home: one isolated Claude home per alternate engine (sessions, skills link, MCP copy).
+- data/sessions: live session logs and inputs; data/jobs: job records; data/catalog.db: the asset
+  library; data/assets, data/codex/threads, data/services/*.log.
+- .flow-mcp/chrome-profile: the shared Chrome profile for the vids and flow MCPs.
+- ~/vids-mcp and ~/flow-mcp: the two video MCP servers, built from GitHub.
+- ~/.claude/skills: the personal skills the Skills tab switches.
+
+------------------------------------------------------------------------------------------------
+30. THE REST OF THE BACKEND — SYSTEMS THE TABS USE
+------------------------------------------------------------------------------------------------
+30.1 MISSION AND SUBAGENTS  [mission.py — 3,009 lines; subagents.py]
+- mission reads ~/.claude/projects transcripts and inspects OS processes and ports. Parsing never
+  raises; missing data degrades. The overview is cached 3 s and may serve data up to 90 s old while
+  one background refresh runs. [mission.py:1-14, :908-932]
+- attention() has exactly three states: blocked, working, idle. Blocked means the last turn ended
+  on a question; the mark lasts 12 h. [:1054]
+- project_feed builds the event timeline: user, assistant, thinking, tool, result, diff, todo and
+  subagent cards; /btw notes; graph-hook rows. Codex projects route to the Codex feed. [:2777]
+- The pinned active conversation is stored in data/sessions/active_session.json; spawn counts in
+  data/cache/spawn_counts.json. [:510]
+- subagents joins the parent transcript with each agent-<id>.jsonl to give every subagent its own
+  timeline, token bill and exact files edited. [subagents.py:1-25]
+- Two windows, deliberately separate: a subagent is RUNNING after 90 s of silence but only OPEN up
+  to 1800 s. Quiet does not mean stopped. [subagents.py:39-45]
+- collisions lists files edited by more than one running subagent.
+- Tail reads count RECORDS, not bytes, because a Blender-driving agent's records reach 641 KB.
+
+30.2 WORKFLOW JOURNALS  [workflows.py]
+- Reads Claude Code's own Workflow journals in two shapes: a consolidated wf_<runId>.json written
+  when the run finishes, or live per-agent agent-*.jsonl files. A loose Task-tool fan-out with no
+  journal becomes a synthetic run named sub-<session>; those are kept 14 days, at most 15.
+  [workflows.py:1-44]
+- The live window is pinned to the same constant mission.py uses, so the two tabs always agree.
+
+30.3 SCRATCHPAD ITEMS THAT MATTER
+- Uploads: POST /api/uploads/image saves data/uploads/<ms>-<name><ext> and returns an absolute path
+  usable directly as a job input. (Router only; no implementation module.)
+- Scheduled sends live in data/scheduled.json, run on one daemon thread, and fire through
+  cc_session.send. A failed read QUARANTINES the file instead of rewriting it empty.
+  [scheduled.py:70-77]
+- System: /api/system/stats (CPU, RAM, disk, GPU via nvidia-smi; cached 1.5 s); /version returns a
+  UI hash, an md5 of every .py on disk, and code_stale, so the UI can say the serving process is
+  older than the code; POST /restart re-execs the backend. A restart does NOT stop sessions.
+  [routers/system.py:31-246]
+- Setup: the installer runs in a background thread per task with a streamed log.
+- Vendor MCP servers: `vids` (Vids MCP) and `flow` (Flow MCP) are registered user-scope and
+  synced into every engine home; both share one Chrome profile (~/.flow-mcp/chrome-profile) and
+  therefore one Google sign-in.
+- Engine: /api/engine is a read-only viewer over forge and review history; it stores the CODE of
+  each forge run beside its picture so a generation can be re-run; generation ids are
+  regex-validated before they touch the filesystem. [engine.py:1-25, :36]
+- The autonomous generate -> judge -> re-prompt loop lives in agent/loop.py and agent/judge.py,
+  exposed as /api/agent/run, /runs, /runs/{id} and /compare.
+- One WebSocket /ws: a hello, the bus's 200-event ring buffer, the active job list, then live
+  events.
+- Auth: /api/auth/claude plus /claude/limits, which returns the 5-hour, weekly and per-model usage
+  buckets.
+- The engine's mesh ops are a built frontend bundle forge-ops.js, introspected at runtime by
+  apireflect.py. There is no separate ops worker.
+
+30.4 MCP SERVERS AND SKILLS — WHAT THE AGENTS CAN REACH
+- The Studio's own MCP server (mcp_engine.py) gives an agent tools that call the Studio's HTTP
+  endpoints: forge, animate, debugger, live, scene, navigate, review, graphify and web. The
+  catalogue is built from the running app's routes, so one source of truth; a family is offered
+  only when its note switch is on. Each call is forwarded to the ordinary HTTP endpoint. A tool
+  answer can carry its main picture, and the server retries a refused connection for 45 s because
+  the Studio restarts its backend under live sessions. [mcp_catalog.py:1-12, mcp_engine.py:1-25]
+- Delegation tools (delegate_agent, agent_result) are added only when the session was given a team
+  id. [mcp_engine.py]
+- User-scope MCP servers (for example vids and flow) are copied into every engine home, so a Kimi,
+  Qwen or River agent sees the same tools as a Claude one. Blender's server is excluded from that
+  copy and added per session only while its switch is on. [cc_session.py:3730-3749]
+- Skills: ~/.claude/skills/<name>/SKILL.md, listed and toggled at /api/skills. Two enforcement
+  paths: `disable-model-invocation: true` in the frontmatter (the real one) and skillOverrides in
+  ~/.claude/settings.json (the Studio's mirror). A new skill starts off. A skill marked
+  `studio-required: true` starts on and a stray disable flag is removed, because a CLAUDE.md rule
+  depends on it. The skills folder is linked into every engine home, so one switch governs every
+  engine. [skills.py:1-21]
+- Auto-learn: a zero-token skill miner, gated on cc_autolearn. A pure-Python tailer mines approval
+  moments and error->fix pairs from transcripts into candidates; a distiller rewrites them into
+  learned-<category> skills, created disabled. The distiller prefers a local Qwen3-4B GGUF on the
+  CPU at below-normal priority, with a mechanical template fallback. [autolearn.py:1-64]
+
+31. GUARDS AND ODD RULES WORTH KNOWING
+------------------------------------------------------------------------------------------------
+- A disabled tab costs nothing: lazy() import, chunk never fetched.
+- A skill off is really off: disable-model-invocation in the SKILL.md, so the CLI refuses it.
+- A new skill starts off; a skill a CLAUDE.md rule depends on (studio-required) starts on.
+- Alternate engines are fully isolated; adding a provider creates a new isolation, not a second
+  code path.
+- The Blender MCP server starts only while its switch is on, never globally (it used to, and it
+  re-sent 25 tool names into every session).
+- Video Loop: an agent cannot end its turn with an unpassed shot; approved files are hash-locked;
+  a trap frame catches a lazy critic.
+- Live link: no socket is held between calls; a backend restart does not kill the game tab.
+- Web tools are opt-in per project through the switch, not always on.
+- The Video Studio tab is missing from the plugin registry (found while writing this file).
+- Settings -> Plugins can hide a tab, but the pages that other pages link to (e.g. Engine) still
+  load from their own routes.
+- On this PC most generation tabs are currently OFF, so the app shows only 5 tabs until they are
+  switched on in Settings -> Plugins. Turning one on needs no restart: the plugin patch is applied
+  immediately. [routers/settings.py update_plugins -> _side_effects]
+
+END OF FILE

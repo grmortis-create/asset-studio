@@ -60,7 +60,7 @@ async def _emit(run: AgentRun, message: str):
             type=WSEventType.agent_update,
             data={"run_id": run.id, "message": message,
                   "status": run.status.value, "best_score": run.best_score,
-                  "iterations": len(run.iterations)},
+                  "iterations": len(run.iterations), "created_at": run.created_at},
         )
     )
 

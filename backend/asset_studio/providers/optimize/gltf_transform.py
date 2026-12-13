@@ -17,6 +17,8 @@ from pathlib import Path
 from ...models import AssetType, ProviderKind, ProviderParam, StageType
 from ..base import JobContext, Provider
 
+_NF = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # hide the console window
+
 
 class GltfTransformProvider(Provider):
     id = "gltf-transform"
@@ -156,7 +158,7 @@ class GltfTransformProvider(Provider):
         argv += ["--texture-size", str(tex_size)]
 
         ctx.progress(0.25, "gltf-transform optimize")
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=600)
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=600, creationflags=_NF)
         if proc.returncode == 0 and out.exists():
             ctx.progress(0.9, "optimized")
             return "gltf-transform"
@@ -167,7 +169,7 @@ class GltfTransformProvider(Provider):
         )
         ctx.progress(0.45, "gltf-transform draco (fallback)")
         draco_argv = [cmd, "draco", str(mesh), str(out)]
-        proc2 = subprocess.run(draco_argv, capture_output=True, text=True, timeout=600)
+        proc2 = subprocess.run(draco_argv, capture_output=True, text=True, timeout=600, creationflags=_NF)
         if proc2.returncode == 0 and out.exists():
             ctx.progress(0.9, "compressed")
             return "gltf-transform"

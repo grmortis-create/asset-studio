@@ -92,7 +92,7 @@ def _busy_now() -> dict:
         from .. import cc_session
         st = cc_session.live_status()
         out["sessions"] = len(st.get("statuses") or {})
-        busy = [p for p, v in (st.get("statuses") or {}).items() if v]
+        busy = list(st.get("work") or {})
         out["turns"] = len(busy)
         out["projects"] = busy[:8]
         out["agents"] = int(st.get("running_agents_total") or 0)
@@ -125,7 +125,13 @@ def _sessions_without_a_keeper(st: dict) -> list:
     In practice this is only ever a session started by a backend older than the keeper. It empties
     itself: restart once, and every session after that has one."""
     try:
-        return [pid for pid in (st.get("statuses") or {}) if not _has_keeper(pid)][:12]
+        from .. import cc_session
+        from .. import agent_runtime
+        unsafe = [pid for pid in list(cc_session._live) if not _has_keeper(pid)]
+        unsafe.extend(pid for pid, proc in list(cc_session._procs.items()) if proc.poll() is None)
+        if not agent_runtime._connected:
+            unsafe.extend(pid for pid in st.get("work", {}) if pid.startswith("codex--"))
+        return list(dict.fromkeys(unsafe))[:12]
     except Exception:
         return []
 
@@ -148,7 +154,7 @@ def _stranded_by_restart(st: dict) -> list:
     try:
         from .. import subagents
         seen: set = set()
-        for pid in (st.get("statuses") or {}):
+        for pid in _sessions_without_a_keeper(st):
             if pid in seen or _has_keeper(pid):
                 continue
             seen.add(pid)
@@ -198,6 +204,10 @@ def restart(body: RestartBody | None = None):
                          "reporting channel open — they would be interrupted with no result "
                          "recorded. Restart anyway, or wait for them."
                          % (len(stranded), "s" if len(stranded) > 1 else "", names, more)}
+
+    if busy.get("unkeepered") and not (body and body.force):
+        return {"ok": False, "needs_force": True, "busy": busy,
+                "error": "Restarting may interrupt unprotected chats. Wait for them or confirm restart."}
 
     def _do():
         time.sleep(0.4)  # let this response flush first

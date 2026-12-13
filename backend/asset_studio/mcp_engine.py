@@ -107,6 +107,21 @@ def _get_catalog() -> dict:
             _log("catalog unavailable (%s): %s" % (status, body[:200]))
             cat["instructions"] = ("The Studio backend was not reachable when this session started, so "
                                    "its tools are not listed; the curl endpoints in your notes still work.")
+        if status == 200 and not cat.get("off") and os.environ.get("STUDIO_TEAM"):
+            cat["tools"].extend([
+                {"name": "delegate_agent", "method": "POST", "path": "/api/mcp/team",
+                 "description": "When the user requests delegation to another provider, start a read-only "
+                 "subagent in this workspace. The user sees the result in chat. Call agent_result with "
+                 "the returned job_id to retrieve its answer before synthesizing.",
+                 "inputSchema": {"type": "object", "required": ["agent", "task"], "properties": {
+                     "agent": {"type": "string", "description": "claude, codex, deepseek or a configured provider id"},
+                     "task": {"type": "string", "description": "Self-contained request and context"},
+                     "model": {"type": "string", "description": "Optional model id for this provider"}}}},
+                {"name": "agent_result", "method": "POST", "path": "/api/mcp/team",
+                 "description": "Wait up to 10 seconds for a delegated agent. Repeat while running is true.",
+                 "inputSchema": {"type": "object", "required": ["job_id"],
+                                 "properties": {"job_id": {"type": "string"}}}},
+            ])
         _catalog = cat
         return cat
 
@@ -136,6 +151,10 @@ def _call(name: str, arguments: dict) -> dict:
         return {"content": [{"type": "text", "text": "No Studio tool named %r in this session." % name}],
                 "isError": True}
     args = dict(arguments or {})
+    if name in ("delegate_agent", "agent_result"):
+        keys = ("job_id",) if name == "agent_result" else ("agent", "task", "model")
+        args = {k: args[k] for k in keys if k in args}
+        args["token"] = os.environ.get("STUDIO_TEAM", "")
     want_picture = args.pop("picture", True) is not False
     for a in tool.get("fills") or []:
         if not args.get(a):

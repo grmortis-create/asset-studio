@@ -9,7 +9,7 @@ from __future__ import annotations
 from fastapi import APIRouter
 from pydantic import BaseModel
 
-from .. import codex_app
+from ..agent_runtime import codex_app
 
 router = APIRouter(prefix="/api/codex", tags=["codex"])
 
@@ -52,6 +52,11 @@ def logout():
 def models(refresh: bool = False):
     """The models this Codex offers the signed-in account, each with its own reasoning efforts."""
     return codex_app.models(refresh=refresh)
+
+
+@router.get("/usage")
+def usage():
+    return codex_app.account_usage()
 
 
 class InstallBody(BaseModel):

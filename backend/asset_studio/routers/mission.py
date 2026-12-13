@@ -78,7 +78,11 @@ def project_todos(project_id: str):
 def project_subagents(project_id: str, session: str = "", files: bool = False):
     """Every subagent this project has run: its bill, its footprint and whether it is still going."""
     from .. import subagents
-    return subagents.list_for(project_id, session=session, with_files=files)
+    from ..agent_runtime import team
+    native = subagents.list_for(project_id, session=session, with_files=files)
+    peers = team.cards(project_id, session)
+    return {**native, "agents": [*reversed(peers), *native["agents"]],
+            "running": native.get("running", 0) + sum(a["running"] for a in peers)}
 
 
 @router.get("/projects/{project_id}/subagents/collisions")
@@ -92,6 +96,9 @@ def project_subagent_collisions(project_id: str, root: str = ""):
 def project_subagent(project_id: str, agent_id: str, limit: int = 400):
     """One subagent in full: its own timeline, drawn by the same builder as the main feed."""
     from .. import subagents
+    if agent_id.startswith("team-"):
+        from ..agent_runtime import team
+        return team.detail(project_id, agent_id)
     return subagents.detail(project_id, agent_id, limit=limit)
 
 
@@ -277,7 +284,7 @@ def checkpoint_restore(project_id: str, cid: str, body: RestoreBody):
 
 @router.get("/projects/{project_id}/sending")
 def sending(project_id: str):
-    from .. import codex_app
+    from ..agent_runtime import codex_app
     codex = codex_app.is_sending(project_id)
     return {"sending": cc_session.is_sending(project_id) or codex,
             "pending": cc_session.pending(project_id) or (1 if codex else 0)}
@@ -287,7 +294,7 @@ def sending(project_id: str):
 def cancel_send(project_id: str, agent: str = ""):
     """Stop the turn. `agent=codex` stops only Codex; a caller that names no agent stops the
     Claude session as it always did, and a Codex turn in the same folder with it."""
-    from .. import codex_app
+    from ..agent_runtime import codex_app
     if agent == "codex":
         return codex_app.cancel(project_id)
     out = cc_session.cancel(project_id)

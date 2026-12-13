@@ -45,7 +45,7 @@ from ..models import (
     StageType,
     WSEventType,
 )
-from ..util import file_size, image_dims, is_image, is_mesh, make_thumbnail, mesh_info, slugify
+from ..util import file_size, image_dims, is_image, is_mesh, is_video, make_thumbnail, make_video_thumbnail, mesh_info, slugify, video_info
 
 
 class JobContext:
@@ -105,23 +105,30 @@ class JobContext:
         step: Optional[str] = None,
         eta: Optional[float] = None,
         message: Optional[str] = None,
+        *,
+        known: bool = True,
+        auto_eta: bool = True,
     ) -> None:
         self.job.progress = max(0.0, min(1.0, float(p)))
+        self.job.progress_known = known
         if step is not None:
             self.job.step = step
         # auto-estimate ETA from elapsed/progress when not provided
-        if eta is None and 0.02 < self.job.progress < 0.99:
+        if known and auto_eta and eta is None and 0.02 < self.job.progress < 0.99:
             elapsed = time.time() - self._t0
             eta = elapsed * (1 - self.job.progress) / max(self.job.progress, 1e-3)
         self.job.eta_seconds = eta
+        self.job.eta_updated_at = time.time() if eta is not None else None
         self._emit(
             ProgressEvent(
                 type=WSEventType.job_update,
                 job_id=self.job.id,
                 status=self.job.status,
                 progress=self.job.progress,
+                progress_known=known,
                 step=self.job.step,
                 eta_seconds=eta,
+                eta_updated_at=self.job.eta_updated_at,
                 message=message,
             )
         )
@@ -173,6 +180,11 @@ class JobContext:
                 preview_path = make_thumbnail(path, thumb) or path
         elif is_mesh(path):
             meta.update({k: v for k, v in mesh_info(path).items() if k not in meta})
+        elif is_video(path):
+            meta.update({k: v for k, v in video_info(path).items() if k not in meta})
+            if preview_path is None:
+                poster = self.out_path(f"{Path(path).stem}.poster.png")
+                preview_path = make_video_thumbnail(path, poster) or None
 
         asset = Asset(
             name=name or Path(path).name,

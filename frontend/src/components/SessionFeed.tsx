@@ -1,3 +1,4 @@
+import type { TeamReply } from "../types";
 import { createContext, Fragment, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle, Bot, Brain, Check, ChevronDown, ChevronRight, ChevronUp, Clock, Copy, CornerDownRight, FileText, MessageSquarePlus, Network as NetworkIcon, FolderOpen, Globe, HelpCircle, Image as ImageIcon, ListChecks, Loader2, Pencil, Play, RotateCcw, Search, Terminal, Wrench, X } from "lucide-react";
@@ -79,6 +80,8 @@ function _answerLanded(eventText: string, live: string): boolean {
 const lastFeed = new Map<string, FeedEvent[]>();
 const LAST_FEED_KEEP = 6;          // a handful of conversations; each is a reference, not a copy
 
+type LiveImage = { id: string; startedAt: number; expected?: number; handoff?: boolean };
+
 // Live Claude Code conversation timeline (thinking, messages, edits w/ diffs,
 // commands, todos, results, questions). Shared by Mission Control + Workspace.
 export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, className, session = "", fresh = false, font: fontProp, cliLook, onOpenAgent, notesProjectId = "", folderId = "" }: {
@@ -101,6 +104,7 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
    *  edit-and-resend must send exactly those. Left out, `id` is the folder. */
   folderId?: string;
 }) {
+  const [reportedPlan, setReportedPlan] = useState<FeedTodo[]>();
   const [events, setEvents] = useState<FeedEvent[]>([]);
   const [working, setWorking] = useState(false);
   const [agents, setAgents] = useState(0);
@@ -108,9 +112,10 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
   // which only lands when a message COMPLETES) — so you watch it being written, token by token.
   const [liveText, setLiveText] = useState("");
   const [liveWorking, setLiveWorking] = useState(false);
+  const [liveImages, setLiveImages] = useState<LiveImage[]>([]);
   const [agent, setAgent] = useState("");
   const [agentOut, setAgentOut] = useState("");
-  const [companions, setCompanions] = useState<Record<string, { text: string; ts: number; running: boolean }>>({});
+  const [companions, setCompanions] = useState<Record<string, TeamReply>>({});
   // The live window. It only ever grew: "load earlier" adds 500, the prompt-history jump sets
   // 2000, "full history" sets 8000 — and nothing ever brought it back down, not even switching to
   // another conversation. Measured against this 100 MB transcript: 150 costs 82 KB and 0.04s,
@@ -187,12 +192,35 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
   const ccPush = useStore((s) => s.ccLive[id]);
   const wsAt = useRef(0);                         // when the last WS push for this project landed
   const prevHadText = useRef(false);              // detect a mid-turn message completing (text resets)
+  const prevImages = useRef<string[]>([]);
 
   // Apply a live-state snapshot (same shape from WS push or HTTP poll) to the overlay.
   // GOLDEN RULE: never blank the streamed answer to "" while a turn is live. The overlay stays
   // visible (sticky) until its persisted twin renders and _answerLanded() hides it in the SAME
   // frame — otherwise the answer vanishes for a beat and then pops back in whole (the "lag").
   function applyLive(s: any) {
+    if (id.startsWith("codex--") && !session && !fresh) {
+      const received = performance.now();
+      const images: LiveImage[] = s.working && Array.isArray(s.image_generations)
+        ? s.image_generations.map((image: { id: string; elapsed: number; estimated_seconds?: number }) => ({
+          id: image.id, startedAt: received - image.elapsed * 1000, expected: image.estimated_seconds,
+        }))
+        : s.working && s.activity === "Generating an image"
+          ? [{ id: "image", startedAt: received }] : [];
+      if (s.working && prevImages.current.some((key) => !images.some((image) => image.id === key)))
+        loadRef.current();
+      if (images.length || prevImages.current.length) {
+        setLiveImages((previous) => [
+          ...images.map((image) => {
+            const prior = previous.find((item) => item.id === image.id);
+            return prior ? { ...image, startedAt: prior.startedAt, expected: prior.expected ?? image.expected } : image;
+          }),
+          ...previous.filter((item) => !images.some((image) => image.id === item.id))
+            .map((item) => ({ ...item, handoff: true })),
+        ]);
+      }
+      prevImages.current = images.map((image) => image.id);
+    }
     if (s.working) {
       if (handoffTimer.current) { window.clearTimeout(handoffTimer.current); handoffTimer.current = null; }
       if (s.text) {
@@ -231,6 +259,12 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
   }
   const applyLiveRef = useRef(applyLive);
   applyLiveRef.current = applyLive;
+  const handoffPending = liveImages.some((image) => image.handoff);
+  useEffect(() => {
+    if (!handoffPending) return;
+    const timer = window.setTimeout(() => setLiveImages((images) => images.filter((image) => !image.handoff)), 2500);
+    return () => window.clearTimeout(timer);
+  }, [handoffPending]);
 
   // WS push → apply instantly (the moment Claude types, not a poll-interval later)
   useEffect(() => {
@@ -290,8 +324,10 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
   useEffect(() => {
     // Seeded from THIS conversation's own last answer when there is one (see `lastFeed` above),
     // empty otherwise. Either way the previous project's messages are gone in the same frame.
+    setReportedPlan(undefined);
     setEvents(lastFeed.get(`${id}|${session}`) || []);
     setWorking(false); setAgents(0); setAgentOut(""); setCompanions({}); setLiveText("");
+    setLiveImages([]); prevImages.current = [];
   }, [id, session]);
 
   // THE WINDOW IS RESET WHEN THE CONVERSATION CHANGES — AND ONLY THEN.
@@ -373,6 +409,7 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
         if (key !== convKey.current || rewinding.current) return;
         const lines = r.lines || [];
         setEvents(lines);
+        setReportedPlan((r as { plan?: FeedTodo[] }).plan);
         if (lines.length) {         // remembered so that coming back to this chat paints at once
           lastFeed.delete(key);
           lastFeed.set(key, lines);
@@ -386,7 +423,8 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
         // non-claude agents (Codex/Gemini/…) stream raw stdout — show it inline,
         // correctly attributed to whichever agent actually last ran in this project.
         setAgentOut((r.agent_log || "").trim());
-        setCompanions(r.companions || {});
+        const peers = r.companions || {};
+        setCompanions(prev => JSON.stringify(prev) === JSON.stringify(peers) ? prev : peers);
         setFeedErr("");
         setLoaded(true);
       }).catch((e: any) => {
@@ -441,7 +479,7 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
   }, [id, active, fast, limit, session, fresh]);
 
   // The cadence reads these; they must never be effect dependencies (see above).
-  workingRef.current = working;
+  workingRef.current = working || Object.values(companions).some(c => c.running);
   liveWorkingRef.current = liveWorking;
 
   // Every run of finished look/run tool calls folds into ONE dim line, the way the console does
@@ -450,7 +488,6 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
   // prints and the reason it stays readable through a long turn.
   const cliRows = useMemo<{ e?: FeedEvent; run?: FeedEvent[]; i: number }[]>(() => {
     const out: { e?: FeedEvent; run?: FeedEvent[]; i: number }[] = [];
-    if (!cli) return events.map((e, i) => ({ e, i }));
     let run: FeedEvent[] = [];
     let at = 0;
     const flush = () => {
@@ -458,14 +495,36 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
       out.push({ run, i: at });
       run = [];
     };
-    events.forEach((e, i) => {
-      if (isFoldableTool(e)) { if (!run.length) at = i; run.push(e); return; }
+    for (let i = 0; i < events.length; i++) {
+      const e = events[i];
+      if (cli && !e.imagePath && isFoldableTool(e)) { if (!run.length) at = i; run.push(e); continue; }
       flush();
       out.push({ e, i });
-    });
+      const next = events[i + 1];
+      if (e.tool === "ImageGen" && e.ok !== false && next?.kind === "text"
+        && next.at === e.at && next.text && /\.(?:png|jpe?g|webp|gif|avif)$/i.test(next.text)) {
+        out[out.length - 1].e = { ...e, imagePath: next.text };
+        i++;
+      }
+    }
     flush();
     return out;
   }, [events, cli]);
+
+  // Keep each peer with its turn, including after a reload or a second co-run.
+  const replies = useMemo(() => {
+    const groups = new Map<number, React.ReactNode[]>();
+    for (const [key, peer] of Object.entries(companions)) {
+      const first = events[0]?.at;
+      if (first && peer.ts < first - 2 && !peer.running) continue;
+      const next = cliRows.find(r => r.e?.kind === "user" && (r.e.at || 0) > peer.ts + .25);
+      const slot = next?.i ?? -1;
+      const items = groups.get(slot) || [];
+      items.push(<PeerReply key={key} peer={peer} fallback={key} onOpen={onOpenAgent} />);
+      groups.set(slot, items);
+    }
+    return groups;
+  }, [cliRows, companions, events, onOpenAgent]);
 
   // Live stream poll: the visible answer being written THIS instant + whether a turn is live.
   // Reads the in-memory session (not the transcript) so the text appears as Claude types it,
@@ -574,7 +633,7 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
     } else {
       window.setTimeout(() => { programmatic.current = false; }, 0);
     }
-  }, [events, agentOut, working, inflight, liveText]);
+  }, [events, companions, agentOut, working, inflight, liveText, liveImages.length]);
 
   // THE CHAT BOX BELOW GREW. A second line makes the box taller and this scroller shorter, and the
   // effect above never hears of it — no content changed — so the last lines slid under the box until
@@ -674,6 +733,7 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
   return (
     <FeedProject.Provider value={feedCtx}>
     <FeedPaths.Provider value={feedPaths}>
+    {!fresh && <ChatPlan key={id + "|" + session} events={events} plan={reportedPlan} />}
     <div
       ref={ref}
       // Wheel fires ONLY for real user input (never our auto-scroll), so an upward wheel
@@ -761,6 +821,7 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
             return (
               <div key={i} data-anchor={rowName(ev, String(i))} ref={k ? (el) => { rowEls.current[k] = el; } : undefined}
                 className={cls(k && hlKey === k && "rounded-md ring-2 ring-brand/70 bg-brand/5 transition-all")}>
+                {replies.get(i)}
                 {cli ? <CliRow e={ev} onAnswer={onAnswer} onRewind={rewindFrom} onOpenAgent={onOpenAgent} />
                      : <EventRow e={ev} onAnswer={onAnswer} onRewind={rewindFrom} onOpenAgent={onOpenAgent} />}
               </div>
@@ -789,15 +850,14 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
           <pre className="px-2.5 py-2 max-h-[60vh] overflow-auto whitespace-pre-wrap break-words text-text/85 font-mono text-[0.92em] leading-relaxed">{agentOut}</pre>
         </div>
       )}
-      {/* co-agents (dual-agent mode): each one's review of Claude's turn, in the same chat */}
-      {Object.entries(companions).map(([cid, c]) => (c && c.text ? (
-        <div key={cid} className="mt-2 rounded-md border border-accent/40 bg-accent/5">
-          <div className="px-2 py-1 text-[0.82em] text-accent font-semibold uppercase tracking-wide flex items-center gap-1">
-            <Bot size={12} /> {cid} · co-agent {c.running && <Loader2 size={11} className="animate-spin" />}
-          </div>
-          <pre className="px-2 pb-2 overflow-x-auto whitespace-pre-wrap break-words text-text/85 font-mono">{c.text}</pre>
+      {replies.get(-1)}
+      {!session && !fresh && liveImages.filter((image) => !image.handoff || !events.some((event) =>
+        event.tool === "ImageGen" && event.at != null && event.at * 1000 >= performance.timeOrigin + image.startedAt - 100
+      )).map((image) => (
+        <div key={image.id} className={cls("my-2", !cli && "pl-5")}>
+          <ImageGenerationCard live={image} />
         </div>
-      ) : null))}
+      ))}
       {/* the answer being written THIS moment — streamed live, before it lands in the transcript.
           (Thinking stays hidden: the CLI redacts it; you still see its live token count below.) */}
       {showLive && (cli ? (
@@ -1010,7 +1070,8 @@ function useNamedPath(path: string): string | null {
   // Where to look by NAME when no exact place exists: a file moved later into a subfolder.
   const under = useMemo(() => !relative ? ""
     : [...(dirs ? dirs.split("\n") : []), ...feed.dirs.slice(0, 4)].slice(0, 8).join("\n"), [feed, dirs, relative]);
-  const key = dirs + "|" + path;
+  const { path: workspace } = useContext(FeedProject);
+  const key = workspace + "|" + dirs + "|" + path;
   const [found, setFound] = useState<string | null>(relative && cands ? (namedSeen.get(key) ?? null) : path);
   useEffect(() => {
     if (!relative || !cands) { setFound(path); return; }
@@ -1129,7 +1190,7 @@ function ImageView({ src, name, onClose, onOpen, onReveal }: {
   );
 }
 
-function FileLink({ path: written, label }: { path: string; label?: string }) {
+function FileLink({ path: written, label, framedImage }: { path: string; label?: string; framedImage?: boolean }) {
   const { id: pid, path: projectPath } = useContext(FeedProject);
   const named = useNamedPath(written);
   const path = named || written;
@@ -1199,21 +1260,27 @@ function FileLink({ path: written, label }: { path: string; label?: string }) {
           : runnable
             ? `${path} · left-click: open in editor · right-click: run / show in folder / copy`
             : `Open ${path} in the editor · right-click for more (show in folder, copy path)`}
-        className="text-accent underline decoration-accent/40 hover:decoration-accent break-all font-mono text-[0.95em] align-baseline">
-        {label || written}
+        className={framedImage ? "absolute inset-0 w-full cursor-zoom-in"
+          : "text-accent underline decoration-accent/40 hover:decoration-accent break-all font-mono text-[0.95em] align-baseline"}>
+        {framedImage ? (
+          <img src={rawSrc} alt="Open generated image at full size"
+            className="h-full w-full object-contain" decoding="async" />
+        ) : label || written}
       </button>
       {viewing && <ImageView src={rawSrc} name={path} onClose={() => setViewing(false)}
         onOpen={() => { setViewing(false); openImageIt(); }} onReveal={() => { setViewing(false); revealIt(); }} />}
       {/* Inline thumbnail: seeing a generated render beats reading its filename. /raw resolves the
           same way the links do, so bare names and out-of-project outputs display too; a path that
           can't be resolved just hides itself instead of showing a broken-image icon. */}
-      {isImage && named !== null && (
+      {!framedImage && isImage && named !== null && (
+        // `w=640`: a small preview made by the backend. The full file (1.8 MB for one agent
+        // screenshot) is fetched only when it is opened full size.
         <img key={path} src={`/api/workspace/raw?path=${encodeURIComponent(path)}`
-          + (projectPath ? `&root=${encodeURIComponent(projectPath)}` : "")} alt={path} loading="lazy"
+          + (projectPath ? `&root=${encodeURIComponent(projectPath)}` : "") + "&w=640"} alt={path} loading="lazy" decoding="async"
           title="Click to view it full size"
           onClick={(ev) => { ev.stopPropagation(); setViewing(true); }}
           onError={(ev) => { (ev.currentTarget as HTMLImageElement).style.display = "none"; }}
-          className="block mt-1 mb-0.5 max-h-44 max-w-full rounded border border-line cursor-zoom-in hover:border-accent/60" />
+          className="block mt-1 mb-0.5 max-h-[min(48vh,420px)] max-w-full rounded-xl border border-line shadow-sm cursor-zoom-in hover:border-accent/60" />
       )}
       {menu && createPortal(
         // Portal to <body> so the fixed menu escapes the feed's `translateZ(0)` container
@@ -1293,7 +1360,7 @@ function Linkify({ text }: { text: string }) {
 }
 
 function parseInline(text: string): React.ReactNode[] {
-  const re = /(`[^`]+`)|(\[[^\]\n]+\]\((?:https?:\/\/|mailto:)[^\s)]+\))|(\*\*[^*]+?\*\*)|(https?:\/\/[^\s<>")]+)|(\*[^*\n]+?\*|_[^_\n]+?_)/g;
+  const re = /(`[^`]+`)|(\[[^\]\n]+\]\((?:https?:\/\/|mailto:)[^\s)]+\))|(\*\*[^*]+?\*\*)|(https?:\/\/[^\s<>")]+)|(\*[^*\n]+?\*|_[^_\n]+?_)|(!?\[[^\]\n]*\]\((?!https?:|data:|\/\/)(?:[^()\n]|\([^()\n]*\))+\.(?:png|jpe?g|gif|webp|bmp|avif|svg)\))/gi;
   const nodes: React.ReactNode[] = [];
   let last = 0;
   let m: RegExpExecArray | null;
@@ -1330,6 +1397,13 @@ function parseInline(text: string): React.ReactNode[] {
     else if (m[3]) nodes.push(<strong key={k++} className="font-semibold text-text">{parseInline(tok.slice(2, -2))}</strong>);
     else if (m[4]) nodes.push(<UrlAnchor key={k++} url={tok} />);
     else if (m[5]) nodes.push(<em key={k++}>{tok.slice(1, -1)}</em>);
+    else if (m[6]) {
+      const cut = tok.indexOf("](");
+      let path = tok.slice(cut + 2, -1).replace(/^file:\/\/\/(?=[a-z]:)/i, "").replace(/^file:\/\//i, "");
+      try { path = decodeURIComponent(path); } catch { /* literal percent in a filename */ }
+      if (/^(?:\\\\|\/\/|[a-z][a-z+.-]+:)/i.test(path)) nodes.push(tok);
+      else nodes.push(<FileLink key={k++} path={path} label={tok.slice(tok.indexOf("[") + 1, cut) || undefined} />);
+    }
     last = re.lastIndex;
   }
   if (last < text.length) nodes.push(...fileLinkNodes(text.slice(last), `p${k++}`));
@@ -1611,7 +1685,7 @@ function sameEvent(a: { e: FeedEvent }, b: { e: FeedEvent }) {
   const x = a.e, y = b.e;
   return x.kind === y.kind && x.ts === y.ts && x.text === y.text && x.tokens === y.tokens
     && x.ok === y.ok && x.id === y.id && x.tool === y.tool && x.title === y.title
-    && x.subtitle === y.subtitle && x.command === y.command && x.icon === y.icon
+    && x.subtitle === y.subtitle && x.command === y.command && x.icon === y.icon && x.imagePath === y.imagePath
     && x.diff === y.diff && x.todos === y.todos && x.options === y.options
     // A running subagent's card changes without any other field moving — its tokens tick up.
     && x.agent === y.agent;
@@ -1690,6 +1764,8 @@ const CLI_STAR = "✻";     // U+273B
 /** A tool call: `⏺ Edit(src/App.tsx)`, with its diff / todos / command under a ⎿. */
 function CliTool({ e }: { e: FeedEvent }) {
   const [showCmd, setShowCmd] = useState(false);
+  if (e.imagePath && e.tool !== "ImageGen") return <FileLink path={e.imagePath} />;
+  if (e.tool === "ImageGen") return <ImageGenerationCard failed={e.ok === false} path={e.imagePath} />;
   const sub = (e.subtitle || "").trim();
   // The console puts the COMMAND in the parentheses for a shell call, which is the line you
   // actually want to read; the Studio's plain-English description follows it, dimmed.
@@ -1764,7 +1840,7 @@ function CliTool({ e }: { e: FeedEvent }) {
 // so is anything carrying a diff, a todo list, a [background] tag or a long-runner allowance,
 // because each of those says something the summary line cannot.
 function isFoldableTool(e: FeedEvent): boolean {
-  if (e.kind !== "tool" || e.bg || e.slow) return false;
+  if (e.kind !== "tool" || e.imagePath || e.tool === "ImageGen" || e.bg || e.slow) return false;
   if (e.diff?.hunks?.length || e.todos?.length) return false;
   return e.icon === "terminal" || e.icon === "search" || e.icon === "tool";
 }
@@ -2091,12 +2167,68 @@ function QuestionEvent({ e, onAnswer }: { e: FeedEvent; onAnswer?: (t: string) =
   );
 }
 
+function ImageGenerationCard({ live, failed, path }: { live?: LiveImage; failed?: boolean; path?: string }) {
+  const [now, setNow] = useState(() => performance.now());
+  const active = !!live;
+  useEffect(() => {
+    if (!active) return;
+    const timer = window.setInterval(() => setNow(performance.now()), 120);
+    return () => window.clearInterval(timer);
+  }, [active]);
+  // The app-server reports start and completion. Use a timing estimate for the visual fill
+  // and reserve 100% for the completed feed event.
+  const estimateSeconds = live?.expected && Number.isFinite(live.expected) && live.expected > 0
+    ? live.expected : 60;
+  const elapsedRatio = live ? Math.max(0, (now - live.startedAt) / (estimateSeconds * 1000)) : 0;
+  const progress = elapsedRatio <= 1 ? elapsedRatio * 86 : 86 + 11 * (1 - Math.exp(1 - elapsedRatio));
+  const pct = live ? Math.floor(progress) : 100;
+  const title = live ? "Creating image" : failed ? "Image generation failed" : "Image generated";
+  return (
+    <figure className="my-1 w-full max-w-[42rem] overflow-hidden rounded-xl border border-line bg-panel shadow-card">
+      <figcaption className="flex h-12 items-center gap-2.5 border-b border-line px-3.5">
+        <span className={cls("grid h-7 w-7 shrink-0 place-items-center rounded-md",
+          failed ? "bg-danger/10 text-danger" : "bg-brand/10 text-brand")}>
+          <ImageIcon size={15} aria-hidden="true" />
+        </span>
+        <span className="min-w-0 flex-1 text-xs font-medium text-text">{title}</span>
+        {!active && !failed && (
+          <span className="flex items-center gap-1.5 font-mono text-xs tabular-nums text-ok">
+            <Check size={14} aria-hidden="true" />100%
+          </span>
+        )}
+      </figcaption>
+      {(active || path) && (
+        <div className="relative grid aspect-video place-items-center overflow-hidden bg-bg"
+          data-image-generation-frame>
+          {path ? <FileLink path={path} framedImage /> : (
+            <div className="absolute inset-0 bg-slate-950">
+              <div className="image-generation-dots absolute inset-x-4 bottom-12 top-3 sm:inset-x-5" aria-hidden="true" />
+              <div className="absolute inset-x-4 bottom-3 flex items-center gap-3 sm:inset-x-5 sm:bottom-4">
+                <div className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-white/10" role="progressbar"
+                  aria-label="Estimated image generation progress" aria-valuenow={pct}>
+                  <div className="h-full rounded-full bg-brand transition-[width] duration-300 ease-out motion-reduce:transition-none"
+                    style={{ width: `${progress}%` }} />
+                </div>
+                <span title="Estimated progress" className="min-w-[4rem] shrink-0 rounded-full border border-sky-400/20 bg-sky-950 px-2.5 py-1 text-center font-mono text-sm font-medium leading-none tabular-nums text-sky-200">
+                  ~{pct}%
+                </span>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </figure>
+  );
+}
+
 function ToolEvent({ e }: { e: FeedEvent }) {
   const Icon = toolIcon(e.icon);
   // The command is collapsed by default. The TITLE and the plain-English subtitle already say
   // what is happening; the shell line underneath is the part you only want when you are
   // checking or copying it, and a run of them turns the feed into a wall of quoting and pipes.
   const [showCmd, setShowCmd] = useState(false);
+  if (e.imagePath && e.tool !== "ImageGen") return <FileLink path={e.imagePath} />;
+  if (e.tool === "ImageGen") return <ImageGenerationCard failed={e.ok === false} path={e.imagePath} />;
   // NOTHING DESCRIBES IT, SO THE COMMAND DOES. Codex sends no plain-English line with a command,
   // and a card that said only "PowerShell" hid what ran behind a click. Its first line takes the
   // subtitle's place, the way the console look already prints it in the parentheses; the rest is
@@ -2369,6 +2501,35 @@ function StreamingMarkdown({ text }: { text: string }) {
   return <MessageDirs.Provider value={dirs}>{head && <Markdown text={head} />}<Markdown text={tail} /></MessageDirs.Provider>;
 }
 
+function ChatPlan({ events, plan }: { events: FeedEvent[]; plan?: FeedTodo[] }) {
+  const [open, setOpen] = useState(false);
+  const event = useMemo(() => {
+    for (let i = events.length - 1; i >= 0; i--) {
+      const row = events[i];
+      if (row.todos?.length) return row;
+      if (row.kind === "user" && !row.btw) break;
+    }
+  }, [events]);
+  const steps = plan ?? event?.todos;
+  if (!steps?.length) return null;
+  const done = steps.filter(t => t.status === "completed").length;
+  const current = steps.find(t => t.status === "in_progress") ?? steps.find(t => t.status !== "completed");
+  return <section className="shrink-0 min-w-0 border-b border-line bg-panel text-xs">
+    <button type="button" aria-expanded={open} onClick={() => setOpen(v => !v)}
+      className="flex items-center gap-2 w-full px-3 py-2 hover:bg-panel2 text-left">
+      <ListChecks size={15} className={current ? "text-brand" : "text-ok"} />
+      <span className="font-medium shrink-0">Plan</span>
+      <span className="text-muted tabular-nums">{done}/{steps.length}</span>
+      <span className="truncate flex-1 text-muted">{current?.content ?? "Complete"}</span>
+      {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+    </button>
+    {open && <div className="max-h-[22vh] overflow-y-auto px-4 pb-2 break-words"><TodoView todos={steps} /></div>}
+    <div role="progressbar" aria-label="Completed steps" aria-valuenow={done} aria-valuemax={steps.length}
+      className="h-0.5 bg-panel2"><div className={cls("h-full transition-all", current ? "bg-brand" : "bg-ok")}
+        style={{width: (100 * done / steps.length) + "%"}} /></div>
+  </section>;
+}
+
 function TodoView({ todos }: { todos: FeedTodo[] }) {
   const ic = (s: string) => (s === "completed" ? "✓" : s === "in_progress" ? "◐" : "○");
   const col = (s: string) => (s === "completed" ? "text-ok" : s === "in_progress" ? "text-brand" : "text-muted");
@@ -2381,5 +2542,25 @@ function TodoView({ todos }: { todos: FeedTodo[] }) {
         </div>
       ))}
     </div>
+  );
+}
+
+function PeerReply({ peer, fallback, onOpen }: { peer: TeamReply; fallback: string; onOpen?:(id:string)=>void }) {
+  const agent = peer.agent || fallback;
+  const name = ({ codex: "OpenAI Codex", claude: "Claude Code", deepseek: "DeepSeek" } as Record<string, string>)[agent] || agent;
+  return (
+    <section className="relative my-2 overflow-hidden rounded-xl border border-line bg-panel">
+      <div className="flex items-center gap-2 px-3 py-2 text-xs border-b border-line bg-panel2/50">
+        <Bot size={14} className="text-brand" />
+        <strong className="capitalize">{name}</strong>
+        {peer.model && peer.model !== "default" && <span className="truncate text-muted" title={peer.model}>{peer.model.split("/").pop()}</span>}
+        <span className="ml-auto shrink-0 text-muted">{peer.delegated ? "Subagent" : "Co-run"}</span>
+        {onOpen && peer.agent && <button className="text-brand shrink-0" onClick={()=>onOpen("team-"+fallback)}>Open pane</button>}
+        {peer.running ? <Loader2 size={13} className="animate-spin text-brand" /> :
+          <span className={peer.error ? "text-danger" : "text-ok"}>{peer.error ? "Failed" : "Done"}</span>}
+      </div>
+      {peer.task && <div className="px-3 pt-2 truncate text-xs text-muted" title={peer.task}>{peer.task}</div>}
+      <div className="px-3 py-2 break-words"><Markdown text={peer.text} /></div>
+    </section>
   );
 }

@@ -15,12 +15,11 @@ Everything stays local; nothing is uploaded and no key is required.
 """
 from __future__ import annotations
 
-import json
-import time
 import uuid
 
 from ...models import AssetType, ProviderKind, ProviderParam, StageType
 from ..base import JobContext, Provider, slugify
+from ..comfy_common import run_workflow
 
 _DEFAULT_URL = "http://127.0.0.1:8188"
 
@@ -163,7 +162,6 @@ class ComfyUIImageProvider(Provider):
         if seed < 0:
             seed = uuid.uuid4().int % (2**32)
 
-        client_id = uuid.uuid4().hex
         graph = self._build_graph(
             checkpoint=checkpoint, positive=prompt, negative=negative,
             width=width, height=height, steps=steps, cfg=cfg,
@@ -171,42 +169,10 @@ class ComfyUIImageProvider(Provider):
         )
 
         ctx.log(f"ComfyUI {model} '{checkpoint}' @ {base} (seed={seed})")
-        ctx.progress(0.1, "submitting graph")
+        ctx.progress(0.1, "submitting graph", known=False)
 
         with httpx.Client(timeout=120.0) as http:
-            try:
-                resp = http.post(f"{base}/prompt", json={"prompt": graph, "client_id": client_id})
-            except Exception as e:  # connection refused / DNS / timeout
-                raise RuntimeError(f"ComfyUI request failed ({base}): {e}") from e
-            if resp.status_code != 200:
-                raise RuntimeError(f"ComfyUI /prompt error {resp.status_code}: {resp.text[:500]}")
-            try:
-                prompt_id = resp.json()["prompt_id"]
-            except (json.JSONDecodeError, KeyError) as e:
-                raise RuntimeError(f"ComfyUI /prompt gave no prompt_id: {resp.text[:500]}") from e
-
-            # poll history until this prompt's entry materialises
-            ctx.progress(0.2, "rendering")
-            deadline = time.time() + 600  # 10 min hard cap for slow first loads
-            entry = None
-            while time.time() < deadline:
-                hist = http.get(f"{base}/history/{prompt_id}")
-                if hist.status_code == 200:
-                    data = hist.json()
-                    if prompt_id in data:
-                        entry = data[prompt_id]
-                        break
-                # creep progress toward 0.9 while we wait
-                frac = min(0.9, 0.2 + (time.time() - (deadline - 600)) / 600 * 0.7)
-                ctx.progress(frac, "rendering")
-                time.sleep(1.0)
-
-            if entry is None:
-                raise RuntimeError("ComfyUI render timed out (no history entry after 10 min).")
-
-            status = (entry.get("status") or {})
-            if status.get("status_str") == "error":
-                raise RuntimeError(f"ComfyUI execution error: {json.dumps(status)[:500]}")
+            entry = run_workflow(http, base, graph, ctx, timeout=600)
 
             # collect the first produced image from any SaveImage node
             images = []
@@ -218,7 +184,7 @@ class ComfyUIImageProvider(Provider):
                 raise RuntimeError("ComfyUI finished but produced no images.")
 
             img = images[0]
-            ctx.progress(0.92, "downloading image")
+            ctx.progress(0.92, "downloading image", known=False)
             view = http.get(
                 f"{base}/view",
                 params={
@@ -233,7 +199,7 @@ class ComfyUIImageProvider(Provider):
 
         out = ctx.out_path(f"{slugify(prompt) or 'image'}-{seed}.png")
         out.write_bytes(png_bytes)
-        ctx.progress(0.97, "saved")
+        ctx.progress(0.97, "saved", known=False)
 
         return [
             ctx.make_asset(

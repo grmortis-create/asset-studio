@@ -20,6 +20,8 @@ starts ON and a stray disable flag is removed. Only the user's own switch can tu
 from __future__ import annotations
 
 import datetime
+import hashlib
+import tempfile
 import json
 import os
 from pathlib import Path
@@ -173,21 +175,22 @@ def invalidate() -> None:
     _LIST_CACHE.clear()
 
 
-def list_skills(project_id: str = "") -> list[dict]:
+def list_skills(project_id: str = "", *, cwd: str = "") -> list[dict]:
     """Cached briefly. Building this walks ~/.claude/plugins for SKILL.md and parses the
     frontmatter of every hit — measured ~400 ms — and it is fetched whenever the composer or the
     Skills panel mounts. Skills change when the user toggles one, which invalidates the cache,
     so the only staleness is a file edited by hand outside the Studio."""
     import time as _t
-    hit = _LIST_CACHE.get(project_id)
+    key = ("", cwd) if cwd else (project_id, "")
+    hit = _LIST_CACHE.get(key)
     if hit and hit[0] > _t.monotonic():
         return hit[1]
-    out = _list_skills_uncached(project_id)
-    _LIST_CACHE[project_id] = (_t.monotonic() + _LIST_TTL, out)
+    out = _list_skills_uncached(project_id, cwd)
+    _LIST_CACHE[key] = (_t.monotonic() + _LIST_TTL, out)
     return out
 
 
-def _list_skills_uncached(project_id: str = "") -> list[dict]:
+def _list_skills_uncached(project_id: str = "", cwd: str = "") -> list[dict]:
     home = _claude_home()
     data = _load_settings()
     overrides = dict(data.get("skillOverrides") or {})
@@ -200,8 +203,8 @@ def _list_skills_uncached(project_id: str = "") -> list[dict]:
                 items.append(_entry(md.parent, md, "plugin"))
         except OSError:
             pass
-    if project_id:
-        cwd = _project_cwd(project_id)
+    if project_id or cwd:
+        cwd = cwd or _project_cwd(project_id)
         if cwd:
             items += _scan_dir(Path(cwd) / ".claude" / "skills", "project")
 
@@ -245,7 +248,8 @@ def _list_skills_uncached(project_id: str = "") -> list[dict]:
         if it["required"] and it["_dmi"] and it["scope"] == "personal" and overrides.get(it["id"]) != "off":
             if _set_dmi_flag(Path(it["_md"]), False):
                 it["_dmi"] = False
-        disabled = it["_dmi"] or overrides.get(it["id"], "on") == "off"
+        choice = overrides.get(it["id"])
+        disabled = choice == "off" or (it["_dmi"] and choice != "on")
         # make a disabled choice REAL on our own skills: a frontmatter flag actually keeps
         # Claude from auto-loading it (token savings), vs. the studio-only override map.
         if disabled and not it["_dmi"] and it["scope"] == "personal" and it.get("_md"):
@@ -254,7 +258,7 @@ def _list_skills_uncached(project_id: str = "") -> list[dict]:
         it["enabled"] = not disabled
         it["state"] = "off" if disabled else "on"
         it.pop("_dmi", None)
-        it.pop("_md", None)
+        it["path"] = it.pop("_md")
         out.append(it)
     out.sort(key=lambda x: x.get("created_ts") or 0, reverse=True)  # newest added first
     return out
@@ -275,3 +279,37 @@ def set_skill(skill_id: str, enabled: bool) -> dict:
     if md.exists():
         _set_dmi_flag(md, not enabled)
     return {"ok": True, "id": skill_id, "enabled": enabled, "state": ov[skill_id]}
+
+
+def agent_note(cwd: str) -> str:
+    """One current, workspace-specific catalog for every agent. Bodies are loaded on demand."""
+    if not cwd:
+        return ""
+    from .config import DATA_DIR
+    try:
+        active = [{k: row[k] for k in ("id", "name", "description", "path")}
+                  for row in list_skills(cwd=cwd) if row["enabled"]]
+        folder = DATA_DIR / "skill-index"
+        folder.mkdir(parents=True, exist_ok=True)
+        key = hashlib.sha256(os.path.normcase(os.path.abspath(cwd)).encode()).hexdigest()[:20]
+        dest = folder / (key + ".json")
+        payload = json.dumps(active, ensure_ascii=False, indent=2)
+        if not dest.exists() or dest.read_text(encoding="utf-8") != payload:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=folder, delete=False) as f:
+                f.write(payload)
+            try:
+                os.replace(f.name, dest)
+            finally:
+                Path(f.name).unlink(missing_ok=True)
+        if not active:
+            return "Asset Studio skills are off for this workspace. Ignore earlier Studio skill lists."
+        names = ", ".join(a["id"] for a in active)
+        revision = hashlib.sha256(payload.encode()).hexdigest()[:10]
+        return ("Asset Studio skills enabled for this workspace: " +
+                (names if len(names) <= 1500 else str(len(active)) + " skills") +
+                ". The current catalog (" + revision + ") with descriptions and exact SKILL.md paths is " + str(dest) +
+                ". Check the catalog for relevant skills, read their SKILL.md before using them, "
+                "and resolve supporting files relative to each skill folder. Only use enabled Studio "
+                "skills. Share this catalog path with any delegated agents.")
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""

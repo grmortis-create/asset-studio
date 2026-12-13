@@ -121,7 +121,8 @@ export function PluginsSection() {
 const EMPTY: ChatProvider & { api_key: string } = {
   id: "", name: "", vendor: "", protocol: "anthropic", base_url: "", models: [],
   default_model: "", context_window: 0, color: "#8b8b8b", note: "", key_url: "",
-  preset: "", force_stream: false, session_with: "", fallback_models: [], provider_routing: {},
+  preset: "", force_stream: false, reasoning_effort: "", efforts: [], max_output_tokens: 0,
+  session_with: "", fallback_models: [], provider_routing: {},
   api_key: "",
 };
 
@@ -350,6 +351,52 @@ function ProviderForm({ preset, editing, others = [], onDone, onCancel }: {
             </p>
           </span>
         </label>
+      )}
+
+      {f.protocol === "openai" && (
+        <div className="rounded-xl border border-line bg-panel2/40 p-3 space-y-3">
+          <div className="text-sm font-medium">Reasoning (thinking)</div>
+          <div className="grid sm:grid-cols-2 gap-3">
+            <div>
+              <label className="label">Effort tiers</label>
+              <input className="input font-mono text-xs" placeholder="none, low, high, max"
+                value={(f.efforts || []).join(", ")}
+                onChange={(e) => set({ efforts: e.target.value.split(",").map((x) => x.trim()).filter(Boolean) })} />
+              <p className="text-[11px] text-muted mt-1">
+                The tiers this model really has, comma-separated. The chat's Effort menu offers
+                exactly these — so a DeepSeek chat shows <span className="font-mono">none/low/high/max</span>
+                and never an <span className="font-mono">xhigh</span> the model would reject. Empty
+                uses the model's own four.
+              </p>
+            </div>
+            <div>
+              <label className="label">Default effort</label>
+              <select className="input" value={f.reasoning_effort || ""}
+                onChange={(e) => set({ reasoning_effort: e.target.value })}>
+                <option value="">Model default</option>
+                {(f.efforts?.length ? f.efforts : ["none", "low", "high", "max"]).map((e) => (
+                  <option key={e} value={e}>{e === "none" ? "none (off)" : e}</option>
+                ))}
+              </select>
+              <p className="text-[11px] text-muted mt-1">
+                Sent upstream as <span className="font-mono">reasoning_effort</span> on every turn,
+                which turns thinking ON for a model that is off by default (River's DeepSeek). The
+                chat's own effort rides on top: whichever is deeper wins.
+              </p>
+            </div>
+          </div>
+          <div className="max-w-xs">
+            <label className="label">Max output tokens</label>
+            <input className="input font-mono" inputMode="numeric" placeholder="0"
+              value={f.max_output_tokens || ""}
+              onChange={(e) => set({ max_output_tokens: parseInt(e.target.value.replace(/\D/g, ""), 10) || 0 })} />
+            <p className="text-[11px] text-muted mt-1">
+              The output budget to ask for, in tokens. Long-context models can write far past the
+              engine's default; naming it here stops a long answer being cut off. Leave 0 for the
+              default.
+            </p>
+          </div>
+        </div>
       )}
 
       <div className="flex items-center justify-end gap-2 pt-1">

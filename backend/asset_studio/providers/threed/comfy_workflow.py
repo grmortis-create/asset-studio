@@ -16,7 +16,7 @@ from ...models import AssetType, ProviderKind, ProviderParam, StageType
 from ..base import JobContext, Provider
 from ..comfy_common import (
     CATALOG_BY_ID, catalog_for, collect_outputs, comfy_available, comfy_base,
-    fetch, inject, load_preset_workflow, new_client_id, submit, upload_image, wait,
+    fetch, inject, load_preset_workflow, run_workflow, upload_image,
     WORKFLOWS_DIR,
 )
 
@@ -77,7 +77,7 @@ class ComfyWorkflow3DProvider(Provider):
         if seed < 0:
             seed = random.randint(0, 2**31 - 1)
         mapping = {"%seed%": seed, "%prompt%": str(ctx.param("prompt", ""))}
-        ctx.progress(0.05, "preparing workflow")
+        ctx.progress(0.05, "preparing workflow", known=False)
         with httpx.Client(timeout=180.0) as http:
             img = ctx.first_image()
             if img:
@@ -86,9 +86,8 @@ class ComfyWorkflow3DProvider(Provider):
                 except Exception as e:
                     ctx.log(f"image upload failed: {e}")
             g = inject(graph, mapping)
-            ctx.progress(0.15, "submitting to ComfyUI")
-            pid = submit(http, base, g, new_client_id())
-            entry = wait(http, base, pid, ctx, timeout=1200)  # 3D can take a while
+            ctx.progress(0.15, "submitting to ComfyUI", known=False)
+            entry = run_workflow(http, base, g, ctx, timeout=1200)
             imgs, files = collect_outputs(entry)
             if files:
                 ref = files[-1]
@@ -108,7 +107,7 @@ class ComfyWorkflow3DProvider(Provider):
                 raise RuntimeError("ComfyUI produced no output. Check your workflow's Save node.")
 
         # render a quick preview for real 3D files (best-effort; splats may not rasterize)
-        ctx.progress(0.95, "rendering preview")
+        ctx.progress(0.95, "rendering preview", known=False)
         preview = None
         try:
             from ...render.software_render import render_views

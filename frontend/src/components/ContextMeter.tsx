@@ -8,9 +8,9 @@ const k = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 100000 ? 0 : 1)
 
 // Context-window fill for a Claude Code session: % used + headroom until
 // auto-compact. Pass `data` (from the mission overview) or `projectId` to self-fetch.
-export function ContextMeter({ data, projectId, folderId, className, onCompact, refreshSignal, cli, ring }: {
+export function ContextMeter({ paneAgent, data, projectId, folderId, className, onCompact, refreshSignal, cli, ring }: {
   /** the pane-header form: a small ring with the % inside; details and "Compact now" on click */
-  ring?: boolean;
+  ring?: boolean; paneAgent?: string;
   data?: ContextInfo; projectId?: string; className?: string; onCompact?: () => void;
   /** The folder the chat box keeps its settings under (the pane's project id). `projectId` is the
    *  feed's id, which carries an "<engine>--" prefix for an alternate engine. */
@@ -45,7 +45,7 @@ export function ContextMeter({ data, projectId, folderId, className, onCompact, 
   // THIS folder's agent, not the last one picked anywhere: with Codex in one pane, the pane beside
   // it said "stateless" too.
   const folder = folderId || projectId || "";
-  const [agentSel, setAgentSel] = useState(() => folderAgent(folder));
+  const [folderSelection, setAgentSel] = useState(() => folderAgent(folder));
   useEffect(() => {
     const read = () => setAgentSel(folderAgent(folder));
     read();
@@ -58,6 +58,7 @@ export function ContextMeter({ data, projectId, folderId, className, onCompact, 
   // Kimi streams through the same engine with its own sessions → it gets the REAL context
   // meter (the parent passes the kimi-- prefixed project id); only one-shot agents are stateless.
   // An alternate engine's feed ("qwen--<folder>") is a real session with a real window.
+  const agentSel = paneAgent || folderSelection;
   if (agentSel && agentSel !== "claude" && agentSel !== "kimi" && feedAgent(projectId || folder, folder) === "claude") {
     const model = readPref("model", folder, agentSel, "default");
     const name = agentSel.charAt(0).toUpperCase() + agentSel.slice(1);

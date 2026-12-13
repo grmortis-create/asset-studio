@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Gauge } from "lucide-react";
 import { api } from "../api/client";
 import type { UsageSummary } from "../types";
+import { JobProgress } from "./TopJobProgress";
 import { cls, Meter, meterFill, meterTone, pollWhileVisible } from "./ui";
 
 const fmtDur = (s: number) => {
@@ -35,7 +36,9 @@ function rowsOf(usage: UsageSummary | null): Row[] {
   const wins = (usage?.windows || []).filter((w) => w.key === "session" || w.key === "weekly" || w.percent > 0);
   const out: Row[] = wins.map((w) => ({
     key: w.key, label: shortLabel(w.key), short: tinyLabel(w.key),
-    percent: w.percent, reset_seconds: w.reset_seconds,
+    percent: w.percent, reset_seconds: w.resets_at
+      ? Math.max(0, (Date.parse(w.resets_at) - Date.now()) / 1000)
+      : w.reset_seconds,
   }));
   const seen = new Set(out.map((r) => r.label.toLowerCase()));
   for (const l of usage?.limits || []) {
@@ -51,12 +54,31 @@ function rowsOf(usage: UsageSummary | null): Row[] {
   return out;
 }
 
-// Self-contained plan-usage bar (real /api/oauth/usage data, refreshed every 60s).
-export function UsageLimitsBar({ className, cli }: { className?: string; cli?: boolean }) {
-  const [usage, setUsage] = useState<UsageSummary | null>(null);
-  useEffect(() => pollWhileVisible(() => { api.missionUsage().then(setUsage).catch(() => {}); }, 60000), []);
+type UsageProvider = "claude" | "codex";
 
+export function UsageLimitsBar({ className, cli, provider }: {
+  className?: string;
+  cli?: boolean;
+  provider: UsageProvider;
+}) {
+  const [result, setResult] = useState<{ provider: UsageProvider; usage: UsageSummary } | null>(null);
+  const codex = provider === "codex";
+  useEffect(() => {
+    let active = true;
+    const fetchUsage = codex ? api.codexUsage : api.missionUsage;
+    const stop = pollWhileVisible(() => fetchUsage()
+      .then((usage) => { if (active) setResult({ provider, usage }); })
+      .catch(() => {
+        if (active && codex) {
+          setResult({ provider, usage: { available: false, windows: [], error: "Codex plan usage temporarily unavailable." } });
+        }
+      }), 60000);
+    return () => { active = false; stop(); };
+  }, [provider, codex]);
+
+  const usage = result?.provider === provider ? result.usage : null;
   const wins = rowsOf(usage);
+  const unavailable = codex ? usage?.error || "Codex plan usage unavailable." : null;
 
   // The console rendering: one row of characters, no chrome. A shaded <div> in a terminal is the
   // one thing that gives the skin away, and this is the same information without it.
@@ -64,11 +86,11 @@ export function UsageLimitsBar({ className, cli }: { className?: string; cli?: b
     return (
       <div className={cls("px-3 py-1 bg-panel border-b border-line text-[11px] font-mono", className)}>
         <div className="flex items-center gap-x-4 gap-y-0.5 flex-wrap">
-          <span className="text-brand shrink-0">✻ usage</span>
+          <span className="text-brand shrink-0">{codex ? "✻ codex usage" : "✻ usage"}</span>
           {usage?.available && usage.plan && <span className="text-muted/70">{usage.plan.toLowerCase()}</span>}
           {!usage ? <span className="text-muted">reading…</span>
             : !usage.available ? (
-              <span className="text-muted truncate" title={usage.error || ""}>unavailable — retrying</span>
+              <span className="text-muted truncate" title={usage.error || ""}>{unavailable || "unavailable — retrying"}</span>
             ) : wins.map((w) => {
               const pct = Math.max(0, Math.min(100, w.percent));
               return (
@@ -82,6 +104,7 @@ export function UsageLimitsBar({ className, cli }: { className?: string; cli?: b
               );
             })}
           {usage?.stale && <span className="text-muted/60" title={usage.error || ""}>[cached]</span>}
+          <JobProgress cli showIdle className="ml-auto" />
         </div>
       </div>
     );
@@ -91,7 +114,7 @@ export function UsageLimitsBar({ className, cli }: { className?: string; cli?: b
     <div className={cls("px-3 py-1.5 bg-panel border-b border-line", className)}>
       <div className="flex items-center gap-x-5 gap-y-1 flex-wrap text-xs">
         <span className="font-semibold flex items-center gap-1.5">
-          <Gauge size={14} className="text-brand" /> Plan usage
+          <Gauge size={14} className="text-brand" /> {codex ? "Codex plan usage" : "Plan usage"}
           {usage?.available && usage.plan && <span className="chip ml-0.5">{usage.plan}</span>}
           {usage?.available && usage.stale && <span className="chip text-muted/70" title={usage.error || "rate-limited — showing last known values"}>cached</span>}
         </span>
@@ -99,7 +122,7 @@ export function UsageLimitsBar({ className, cli }: { className?: string; cli?: b
           <span className="text-muted">loading…</span>
         ) : !usage.available ? (
           <span className="text-muted truncate" title={usage.error || ""}>
-            usage temporarily unavailable — retrying in the background
+            {unavailable || "usage temporarily unavailable — retrying in the background"}
           </span>
         ) : (
           wins.map((w) => {
@@ -120,6 +143,7 @@ export function UsageLimitsBar({ className, cli }: { className?: string; cli?: b
             );
           })
         )}
+        <JobProgress showIdle className="ml-auto" />
       </div>
     </div>
   );

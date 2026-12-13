@@ -57,6 +57,9 @@ class ProviderBody(BaseModel):
     key_url: str = ""
     preset: str = ""
     force_stream: bool = False         # anthropic providers only; see effective_base_url
+    reasoning_effort: str = ""         # openai providers: tier sent as `reasoning_effort`
+    efforts: list[str] = []            # the tiers this model really has, for the chat's effort menu
+    max_output_tokens: int = 0         # openai providers: output budget to ask for
     session_with: str = ""             # share another provider's chats; see home_dirname
     fallback_models: list[str] = []    # tried in order when the first cannot serve the request
     provider_routing: dict = {}        # the gateway's own `provider` object, passed through
@@ -204,6 +207,23 @@ def _bridge_provider(pid: str) -> dict:
     return p
 
 
+def _is_openai(p: dict) -> bool:
+    """Does this provider's upstream really speak OpenAI chat-completions?
+
+    The saved `protocol` is the answer, with one correction: a provider that names any OpenAI-only
+    reasoning knob (`reasoning_effort`, `efforts`, `max_output_tokens`) or was saved through the
+    OpenAI bridge preset is an OpenAI endpoint, whatever the field says. This is what a provider
+    added before the protocol field existed looks like — River saved as `anthropic` but reaching
+    the model through this bridge would otherwise be relayed as Anthropic Messages to `/v1/messages`
+    on an endpoint that only has `/chat/completions`, and every turn would 404.
+    """
+    if str(p.get("protocol")) == "openai":
+        return True
+    if str(p.get("protocol")) == "anthropic" and not p.get("force_stream"):
+        return False
+    return bool(p.get("reasoning_effort") or p.get("efforts") or p.get("max_output_tokens"))
+
+
 _RETRIES = 2                 # three tries in all
 _RETRY_WAIT = (1.5, 4.0)     # seconds before try 2 and try 3
 _SOFT_WAIT = (0.6, 1.8)      # a busy endpoint refuses in under a second; do not make the user wait
@@ -261,6 +281,18 @@ def _next_key(pid: str, request: Request) -> str:
 _counts_tokens: dict = {}
 
 
+def _bridge_opts(provider: dict) -> dict:
+    """The reasoning knobs the provider pinned, handed to the OpenAI translation.
+
+    Only two, and both optional: the reasoning tier to send as `reasoning_effort` (an
+    OpenAI-protocol extension the CLI cannot name itself) and the output budget to ask for. An
+    empty dict leaves the bridge's own defaults in place."""
+    return {
+        "reasoning_effort": str(provider.get("reasoning_effort") or ""),
+        "max_output_tokens": int(provider.get("max_output_tokens") or 0),
+    }
+
+
 def _resolve_model(body: dict, provider: dict) -> str:
     """The CLI sends whatever ANTHROPIC_MODEL held. If that still looks like an Anthropic
     id (an internal call the Studio did not set), fall back to the provider's default so
@@ -290,11 +322,19 @@ def _has_substance(msg: dict) -> bool:
 
 
 def _chunk_has_substance(raw) -> bool:
-    """The same question, asked of one raw SSE chunk on its way to the caller."""
+    """The same question, asked of one raw SSE chunk on its way to the caller.
+
+    A reasoning model thinks BEFORE it writes, so the first thing a bridge chunk carries is very
+    often a `thinking_delta` — River's DeepSeek at `max` effort spent ~50s that way on one short
+    question. Counting only text/tool deltas as substance meant every one of those chunks was held
+    (see `gen`), so the caller saw nothing, the feed showed no thinking, and the turn did not even
+    read as busy — which is why Stop looked broken on this provider. Thinking IS output the user
+    is watching, so it flushes the held opening events like any other.
+    """
     t = raw.decode("utf-8", "ignore") if isinstance(raw, (bytes, bytearray)) else str(raw)
     t = t.replace(" ", "")
     return ('"type":"text_delta"' in t or '"type":"input_json_delta"' in t
-            or '"type":"tool_use"' in t)
+            or '"type":"tool_use"' in t or '"type":"thinking_delta"' in t)
 
 
 def _same_model(want: str, got: str) -> bool:
@@ -597,12 +637,12 @@ async def _anthropic_relay(p: dict, pid: str, request: Request, body: dict):
 async def bridge_messages(pid: str, request: Request):
     p = _bridge_provider(pid)
     body = await request.json()
-    if str(p.get("protocol")) != "openai":
+    if not _is_openai(p):
         return await _anthropic_relay(p, pid, request, body)
     model = _resolve_model(body, p)
     key = _next_key(pid, request)      # a local server needs none and gets ""
     url = str(p["base_url"]).rstrip("/") + "/chat/completions"
-    payload = openai_bridge.to_openai(body, model)
+    payload = openai_bridge.to_openai(body, model, _bridge_opts(p))
     headers = openai_bridge.upstream_headers(key, p)
 
     # A busy endpoint answers `503 Endpoint is unavailable` in well under a second, and the next
@@ -653,6 +693,11 @@ async def bridge_messages(pid: str, request: Request):
         # needs immediately, and holding them is what makes a silent reply retryable: once
         # `message_stop` has gone out the turn is over and cannot be taken back. As soon as the
         # first token or tool call arrives everything is flushed and the rest streams live.
+        #
+        # Holding means this generator keeps draining the upstream even after the caller walked
+        # away — a Stop kills the CLI, whose socket to us drops, but the httpx stream to the
+        # provider would run on to the end of the turn (still billing). `is_disconnected` is read
+        # per upstream chunk so a stop actually stops the work, not just the display of it.
         sent = False
         last = f"{name} did not answer"
         for attempt in range(_RETRIES + 1):
@@ -667,6 +712,8 @@ async def bridge_messages(pid: str, request: Request):
                             raise _Retry()
                         async for chunk in openai_bridge.stream_anthropic(
                                 r, model, input_estimate=est_in):
+                            if await request.is_disconnected():
+                                return                      # caller gone — drop the upstream now
                             if sent:
                                 yield chunk
                                 continue
@@ -700,7 +747,7 @@ async def bridge_messages(pid: str, request: Request):
 async def bridge_count_tokens(pid: str, request: Request):
     p = _bridge_provider(pid)
     body = await request.json()
-    if str(p.get("protocol")) != "openai" and _counts_tokens.get(pid, True):
+    if not _is_openai(p) and _counts_tokens.get(pid, True):
         # The provider speaks this endpoint itself, and its own number is the one the agent's
         # context meter should show. Fall back to the local estimate only if the call fails.
         try:

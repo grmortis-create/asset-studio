@@ -10,8 +10,12 @@ router = APIRouter(prefix="/api/skills", tags=["skills"])
 
 
 @router.get("")
-def list_skills(project_id: str = ""):
-    return {"skills": skills.list_skills(project_id)}
+def list_skills(project_id: str = "", cwd: str = ""):
+    if cwd:
+        from ..workspace import _check_browse
+        from .workspace import _guard
+        cwd = str(_guard(_check_browse, cwd))
+    return {"skills": skills.list_skills(project_id, cwd=cwd)}
 
 
 class ToggleBody(BaseModel):

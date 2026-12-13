@@ -41,9 +41,27 @@ _ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
 
 PROTOCOLS = ("anthropic", "openai")
 
+# The reasoning tiers an OpenAI-protocol endpoint accepts as `reasoning_effort`, and what those
+# tier names mean for a person. River's DeepSeek-V4.1-Flash publishes exactly four (none/low/high/
+# max, off by default); GLM accepts three; most gateways take none/low/medium/high. A provider can
+# name its own list, and the chat's effort menu offers exactly that list for the engine — so a
+# DeepSeek chat never shows an `xhigh` or `ultracode` the model does not have.
+DEFAULT_EFFORTS = ["none", "low", "high", "max"]
+
 # One-click starting points. `base_url` is the vendor's documented endpoint; `models` only
 # seeds the picker — an id that is not listed can still be typed in and sent.
 PRESETS: list[dict[str, Any]] = [
+    {"id": "river", "name": "River AI", "vendor": "River AI", "protocol": "openai",
+     "base_url": "https://api.river.ai/v1", "color": "#4d8dff",
+     "models": ["deepseek-ai/DeepSeek-V4.1-Flash", "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                "moonshotai/Kimi-K3", "moonshotai/Kimi-K3.1-Pro", "zai-org/GLM-5.3"],
+     "default_model": "deepseek-ai/DeepSeek-V4.1-Flash",
+     # DeepSeek-V4.1-Flash: 1,048,576-token window, up to 393,216 output tokens, reasoning via
+     # `reasoning_effort`. Reasoning arrives as `reasoning_content`, which the bridge turns into
+     # thinking blocks; the CLI's `--effort` rides that same field.
+     "context_window": 1048576, "force_stream": True, "reasoning_effort": "max",
+     "efforts": ["none", "low", "high", "max"],
+     "key_url": "https://console.river.ai/keys"},
     {"id": "deepseek", "name": "DeepSeek", "vendor": "DeepSeek", "protocol": "anthropic",
      "base_url": "https://api.deepseek.com/anthropic", "color": "#4d6bfe",
      "models": ["deepseek-chat", "deepseek-reasoner"], "default_model": "deepseek-chat", "context_window": 128000,
@@ -93,6 +111,14 @@ PRESETS: list[dict[str, Any]] = [
 _PRESET_BY_ID = {p["id"]: p for p in PRESETS}
 
 
+def _int_or(value: Any, default: int = 0) -> int:
+    """A non-negative int from whatever a caller sent, never a raise."""
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return default
+
+
 # ---------------------------------------------------------------------------
 # store
 # ---------------------------------------------------------------------------
@@ -115,6 +141,9 @@ def _read() -> list[dict]:
     # _write() would persist the empty list. Keep the bad copy before that can happen.
     raw = quarantine.safe_load_json(STORE, [], expect=list)
     items = [p for p in raw if isinstance(p, dict) and p.get("id")]
+    for item in items:
+        if item["id"] in ("river", "deepseek") and item.get("color") == "#0f9d8f":
+            item["color"] = "#4d8dff"
     _cache["stamp"], _cache["items"] = stamp, items
     return items
 
@@ -212,6 +241,21 @@ def validate(spec: dict, *, updating: str = "") -> dict:
         # non-streaming (1.4s from being killed) and 166.6s streaming across 2414 chunks, never
         # at risk. Nothing about the model or the prompt size changes; only the silence does.
         "force_stream": bool(spec.get("force_stream", False)),
+        # OpenAI-protocol only: the reasoning tier to send upstream as `reasoning_effort`
+        # (none/low/high/max; River's DeepSeek-V4.1-Flash defaults to OFF, so a value here is
+        # what turns thinking on). The CLI does not know a third-party model's effort names, so
+        # this is the one place it can be named. Empty means the model's own default.
+        "reasoning_effort": str(spec.get("reasoning_effort", "")).strip().lower(),
+        # The tiers the chat's effort menu offers for this engine. Empty means the model's real
+        # four (none/low/high/max) for an OpenAI endpoint, or the CLI's full scale for an Anthropic
+        # one — that is decided where the menu is built, not here, so an unset provider inherits
+        # whatever is right for its protocol.
+        "efforts": [str(e).strip().lower() for e in (spec.get("efforts") or [])
+                    if str(e).strip()][:8],
+        # OpenAI-protocol only: the output budget to ask for (`max_tokens`/`max_completion_tokens`).
+        # A long-context model can write far past the CLI's default; naming it here lets the whole
+        # output window be used instead of being cut off mid-answer. 0 means leave it to the bridge.
+        "max_output_tokens": _int_or(spec.get("max_output_tokens")),
         # Share another provider's chats. Two routes to the same model -- a metered one and a
         # free one, say -- then keep ONE conversation, so switching between them continues the
         # work instead of opening an empty chat next to it.

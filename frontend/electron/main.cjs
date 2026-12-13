@@ -347,6 +347,54 @@ function showWindow() {
   focusFront();
 }
 
+// Keep capture local to the Studio main frame. Embedded games have no bridge.
+function studioFrame(event) {
+  const frame = event.senderFrame;
+  if (!frame || frame !== event.sender.mainFrame) return false;
+  return [BACKEND_ORIGIN, DEV_URL].filter(Boolean).some(url => new URL(url).origin === new URL(frame.url).origin);
+}
+
+ipcMain.handle("studio:connectors", (event,action,value) => {
+  if (!studioFrame(event)) throw Error("Desktop Studio only");
+  return require("./connectors.cjs")(action,value,async (label,name,detail)=>{
+    const choice=await dialog.showMessageBox(BrowserWindow.fromWebContents(event.sender),{
+      type:"warning",message:label+" MCP connector "+name+"?",
+      detail:"This affects all Studio projects. Local commands can run with your permissions. Only enable servers you trust.\n\n"+detail,
+      buttons:["Cancel",label],defaultId:0,cancelId:0
+    });
+    return choice.response===1;
+  });
+});
+
+ipcMain.handle("studio:blender-windows", event => studioFrame(event) ? require("./blender.cjs")() : []);
+
+ipcMain.handle("studio:inspect-window", async event => {
+  if (!studioFrame(event)) return null;
+  const owner = BrowserWindow.fromWebContents(event.sender);
+  if (!owner) return null;
+  const sources = await require("electron").desktopCapturer.getSources({
+    types: ["window"], thumbnailSize: { width: 0, height: 0 },
+  });
+  const choices = sources.filter(s => s.name && s.id !== owner.getMediaSourceId());
+  if (!choices.length) return null;
+  // Only the window chosen in the native menu crosses the bridge.
+  return new Promise(resolve => {
+    const menu = Menu.buildFromTemplate(choices.map(s => ({
+      label: s.name.replace(/&/g, "&&"), click: () => resolve({ id: s.id, name: s.name }),
+    })));
+    menu.popup({ window: owner, callback: () => setTimeout(() => resolve(null), 100) });
+  });
+});
+
+ipcMain.handle("studio:inspect-frame", async (event, rect) => {
+  if (!studioFrame(event)) return "";
+  const wc = event.sender;
+  const factor = wc.getZoomFactor();
+  const [x, y, width, height] = ["x", "y", "width", "height"].map(k => Math.round(rect[k] * factor));
+  if (![x, y, width, height].every(Number.isFinite) || width < 1 || height < 1) return "";
+  return (await wc.capturePage({ x, y, width, height })).toDataURL();
+});
+
 // --- turn-end notifications -------------------------------------------------
 // A run can take ten minutes and the whole point of the app is that you go and do something
 // else. In-app toasts (Toasts.tsx) only exist while you are looking at the window, which is
@@ -466,6 +514,29 @@ function clearFlashOnFocus() {
   win.on("focus", () => { try { win.flashFrame(false); } catch { /* ignore */ } });
 }
 
+async function confirmTrayRestart() {
+  const busy = await new Promise(resolve => {
+    const req = http.get(BACKEND_ORIGIN + "/api/system/version", res => {
+      let body = "";
+      res.on("data", chunk => { body += chunk; });
+      res.on("error", () => resolve(null));
+      res.on("end", () => {
+        try { resolve(JSON.parse(body).busy); } catch { resolve(null); }
+      });
+    });
+    req.setTimeout(4000, () => req.destroy());
+    req.on("error", () => resolve(null));
+  });
+  if (busy && !busy.stranded?.length && !busy.unkeepered?.length) return true;
+  const {response} = await dialog.showMessageBox({
+    type: "warning", title: "Restart backend",
+    message: busy ? "Restarting may interrupt unprotected chats." : "Studio could not check for active chats.",
+    detail: "Wait for active work to finish or restart now.",
+    buttons: ["Wait", "Restart now"], defaultId: 0, cancelId: 0
+  });
+  return response === 1;
+}
+
 function buildTrayMenu() {
   return Menu.buildFromTemplate([
     { label: "Open Asset Studio", click: showWindow },
@@ -474,6 +545,7 @@ function buildTrayMenu() {
     {
       label: "Allow access from my network (LAN)", type: "checkbox", checked: cfg.lan,
       click: async (item) => {
+        if (!await confirmTrayRestart()) { item.checked = cfg.lan; return; }
         cfg.lan = item.checked; saveCfg(cfg);
         await restartBackend();
         const ip = lanAddress();
@@ -495,7 +567,7 @@ function buildTrayMenu() {
       },
     },
     { type: "separator" },
-    { label: "Restart backend", click: () => restartBackend() },
+    { label: "Restart backend", click: async () => { if (await confirmTrayRestart()) await restartBackend(); } },
     { label: "Quit Asset Studio", click: () => { isQuitting = true; killBackend(); app.quit(); } },
   ]);
 }

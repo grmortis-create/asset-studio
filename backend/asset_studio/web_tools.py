@@ -172,19 +172,38 @@ def ensure_installed(block: bool = False, timeout: float = 1800.0) -> dict:
     return status()
 
 
+# ONE browser-backed fetch at a time, and below normal priority (2026-11-22).
+#
+# Every fetch is its own worker, and a stealth fetch starts its own Chromium: ~100% of a core and
+# ~500 MB each. An agent checking 35 ad pages fired them in parallel; three to five browsers ran
+# at once and the owner's mouse and Studio window lagged. Now the browser fetches queue (plain
+# http ones do not: they start no browser), and the worker - with the browser it starts, which
+# inherits the class - runs BELOW_NORMAL, so whatever the owner is doing is always served first.
+_BROWSER_SLOT = threading.Semaphore(1)
+_BELOW_NORMAL = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
+
+
 def _run(req: dict, timeout: float) -> dict:
     py = _py()
     if not py:
         return {"ok": False, "error": "the web tool is not installed yet — turn on cc_web_tools "
                                       "in Settings, or wait for the install to finish"}
+    browser = req.get("op") == "search" or req.get("mode") != "http"
+    t_wait = time.time()
+    if browser and not _BROWSER_SLOT.acquire(timeout=timeout):
+        return {"ok": False, "error": "timed out waiting for the web browser (another fetch is running)"}
     try:
+        left = max(5.0, timeout - (time.time() - t_wait))
         p = subprocess.run([py, str(_WORKER)], input=json.dumps(req), text=True,
-                           capture_output=True, timeout=timeout, creationflags=_NF,
+                           capture_output=True, timeout=left, creationflags=_NF | _BELOW_NORMAL,
                            encoding="utf-8", errors="replace", env=_env())
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "timed out after %ds" % int(timeout)}
     except Exception as e:
         return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
+    finally:
+        if browser:
+            _BROWSER_SLOT.release()
     out = (p.stdout or "").strip()
     if not out:
         return {"ok": False, "error": (p.stderr or "the web tool returned nothing").strip()[-300:]}

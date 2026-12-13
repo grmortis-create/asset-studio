@@ -120,6 +120,16 @@ export const api = {
   // system
   systemStats: () => req<SystemStats>("/api/system/stats"),
   systemInfo: () => req<any>("/api/system/info"),
+  vlStatus: (root: string) => req<any>(`/api/videoloop/status?root=${encodeURIComponent(root)}`),
+  vlDemo: (root: string) => req<any>("/api/videoloop/demo", { method: "POST", body: JSON.stringify({ root }) }),
+  vlInstall: (root: string) => req<any>("/api/videoloop/install", { method: "POST", body: JSON.stringify({ root }) }),
+  vlRun: (root: string, shots: string[] = []) => req<any>("/api/videoloop/run", { method: "POST", body: JSON.stringify({ root, shots }) }),
+  vlStop: (root: string) => req<any>("/api/videoloop/stop", { method: "POST", body: JSON.stringify({ root }) }),
+  vlApprove: (root: string, shot: string) => req<any>("/api/videoloop/approve", { method: "POST", body: JSON.stringify({ root, shot }) }),
+  vlSendBack: (root: string, shot: string, note: string) => req<any>("/api/videoloop/send-back", { method: "POST", body: JSON.stringify({ root, shot, note }) }),
+  vlNext: (root: string, shot: string) => req<any>("/api/videoloop/next", { method: "POST", body: JSON.stringify({ root, shot }) }),
+  vlFilms: () => req<{ films: { root: string; name: string; shots: number; passed: number }[] }>("/api/videoloop/films"),
+  vlSheetUrl: (path: string) => `/api/videoloop/sheet?path=${encodeURIComponent(path)}`,
   devServers: () => req<{ servers: import("../types").DevServer[]; at: number }>("/api/system/dev-servers"),
   stopDevServer: (pid: number) => req<{ ok: boolean; error?: string; ended?: number; freed_mb?: number; project?: string; port?: number }>(
     `/api/system/dev-servers/${pid}/stop`, { method: "POST" }),
@@ -153,7 +163,7 @@ export const api = {
   reloadProviders: () => req<any>("/api/providers/reload", { method: "POST" }),
   loadErrors: () => req<Record<string, string>>("/api/providers/errors"),
   comfyCatalog: () => req<{ generators: import("../types").Generator[]; comfyui: boolean }>("/api/providers/comfy-catalog"),
-  skillsList: (projectId = "") => req<{ skills: import("../types").Skill[] }>(`/api/skills${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`),
+  skillsList: (projectId = "", cwd = "") => req<{ skills: import("../types").Skill[] }>("/api/skills?" + new URLSearchParams({ project_id: projectId, cwd })),
   skillToggle: (id: string, enabled: boolean) => req<{ ok: boolean; id: string; enabled: boolean; state: string }>(`/api/skills/${encodeURIComponent(id)}`, { method: "POST", body: JSON.stringify({ enabled }) }),
   listCustom: () => req<any[]>("/api/providers/custom/list"),
   upsertCustom: (spec: any) =>
@@ -646,6 +656,7 @@ export const api = {
   // Codex: each call may wait for the Codex app-server to start (about a second, once)
   codexStatus: (fresh = false) =>
     req<import("../types").CodexStatus>(`/api/codex/status${fresh ? "?fresh=true" : ""}`, { timeoutMs: 60_000 }),
+  codexUsage: () => req<import("../types").UsageSummary>("/api/codex/usage", { timeoutMs: 45_000 }),
   codexRecheck: () =>
     req<import("../types").CodexStatus>("/api/codex/recheck", { method: "POST", timeoutMs: 60_000 }),
   codexLogin: (kind: "chatgpt" | "device" | "apikey", api_key = "") =>
@@ -670,6 +681,8 @@ export const api = {
     req<{ sending: boolean; pending?: number }>(`/api/mission/projects/${encodeURIComponent(projectId)}/sending`),
   liveStatus: () => req<{ statuses: Record<string, boolean>;
     agents?: Record<string, string>;
+    agent_feeds?: Record<string, {root:string;agent:string;count:number}>;
+    work?: Record<string, import("../types").LiveWork>;
     /** subagents in flight per project: writing right now PLUS dispatched and quiet */
     running_agents?: Record<string, number>;
     /** of those, the ones that have not written for 90s. A background agent sits quiet inside a

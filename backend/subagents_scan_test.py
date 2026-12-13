@@ -453,6 +453,25 @@ try:
         encoding="utf-8")
     check("a chatty agent is still capped at the record limit",
           len(sa._entries(light)) == sa._TAIL_RECORDS, len(sa._entries(light)))
+
+    # A file LARGER than the ceiling, with too few records in it to reach the record count. The
+    # last widening put the window at byte 0 and read `cap` bytes from there: the FIRST part of
+    # the file. A real 40 MB kapow agent's timeline froze 25 minutes behind while it kept working.
+    # The geometry that broke: the file (3.6 MB) is over the ceiling (3 MB) but under the next
+    # step (4 MB), as the real 40 MB file was over 24 MB and under 64 MB.
+    huge = TMP5 / "agent-huge.jsonl"
+    with huge.open("w", encoding="utf-8") as fh:
+        for i in range(6):
+            fh.write(json.dumps({"type": "assistant", "timestamp": "t%02d" % i, "message": {
+                "role": "assistant", "content": [{"type": "text", "text": "step %d" % i}]}}) + chr(10))
+            fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "content": [{"type": "image", "source": {"data": big}}]}]}}) + chr(10))
+    got = sa._tail_records(huge, 400, cap=3 * 1024 * 1024)
+    last = json.loads(sa._scrub(got[-1])) if got else {}
+    check("past the ceiling the window still ENDS at the end of the file",
+          last.get("type") == "user" and len(got) > 1 and "t05" in sa._scrub(got[-2]), [g[:60] for g in got[-2:]])
+    check("...and it is the newest part, not the oldest",
+          not any('"t00"' in g for g in got), len(got))
 finally:
     _sh.rmtree(TMP5, ignore_errors=True)
 

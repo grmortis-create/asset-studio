@@ -156,16 +156,18 @@ ok("the guard stands aside for a target that claimed the drag",
    /if \(e\.defaultPrevented\) return;/.test(ws));
 ok("...and tells the truth where nothing wants it", /dropEffect = "none"/.test(ws));
 
-// 3. THE PINNED STRIP. Every WorkspaceTree row calls preventDefault on dragover so one row can
-//    be dropped on another to reorder it. Claiming EVERY drag that way is what made a folder
-//    unusable over the pinned strip: the cursor said yes, and the row's drop handler - which
-//    only knows how to reorder - had no row to move and did nothing at all.
+// 3. Pinned and category containers handle internal moves. Native folders must
+//    bubble past the rows and containers to Explorer.
 const tree = readFileSync(join(process.cwd(), "src", "components", "WorkspaceTree.tsx"), "utf8");
-ok("a row claims a drag only while a row is being dragged",
-   /onDragOver=\{d\?\.path \?/.test(tree),
-   (tree.match(/onDragOver=\{[^\n]*/) || ["?"])[0]);
-ok("...and the same for its drop", /onDrop=\{d\?\.path \?/.test(tree),
-   (tree.match(/onDrop=\{[^\n]*/) || ["?"])[0]);
+const zones = readFileSync(join(process.cwd(), "src", "components", "ProjectGroups.tsx"), "utf8");
+ok("rows let the containing section decide which drops to claim",
+   !tree.includes("onDragOver=") && !tree.includes("onDrop="));
+ok("zones check the internal drag type before claiming the event",
+   /if \(!e\.dataTransfer\.types\.includes\(dragType\)\) return;\s*e\.preventDefault/.test(zones));
+ok("both preview and drop pass through that check",
+   zones.includes("onDragOver={e=>{const target=point(e)") && /onDrop=\{e=>\{\s*const target=point\(e\)/.test(zones));
+ok("pinned and category drops use the workspace drag type",
+   ws.includes('dragType={ROOT_DND}') && ws.includes('dragType:ROOT_DND'));
 
 // 4. ONE TARGET FOR THE WHOLE COLUMN, so the pinned strip, the header, the workspace button and
 //    the gaps between them all behave the same instead of being four separate discoveries.

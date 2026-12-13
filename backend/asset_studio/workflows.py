@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from . import mission
+from . import mission, workflow_sessions
 
 # Pin to Mission Control's window EXACTLY so a live agent shows/hides in the Workflows tab in lockstep
 # with the Control tab — same signal, so they must agree (this was 90s here vs 180s in Control before).
@@ -73,16 +73,18 @@ def _project_name(pid: str, pdir: Path) -> str:
     return name
 
 
+def _project_dirs():
+    for prefix, root in workflow_sessions.roots(_projects_root()):
+        for pdir in root.glob("*"):
+            if pdir.is_dir():
+                yield prefix + pdir.name, pdir
+
+
 def _iter_runs():
     """Yield (project_id, project_dir, run_id, journal|None, agent_dir|None) for every workflow run
     — discovered from the consolidated journal AND/OR the live per-agent directory, so a run that
     only has per-agent files (i.e. it's still running) is included."""
-    root = _projects_root()
-    if not root.exists():
-        return
-    for pdir in root.iterdir():
-        if not pdir.is_dir():
-            continue
+    for pid, pdir in _project_dirs():
         runs: dict[str, dict] = {}
         try:
             for jp in pdir.glob("*/workflows/wf_*.json"):           # finished-run journal
@@ -93,7 +95,7 @@ def _iter_runs():
         except OSError:
             continue
         for rid, p in runs.items():
-            yield pdir.name, pdir, rid, p.get("journal"), p.get("agent_dir")
+            yield pid, pdir, rid, p.get("journal"), p.get("agent_dir")
 
 
 def _run_agent_dir(pdir: Path, run_id: str) -> Optional[Path]:
@@ -130,7 +132,7 @@ def _scripts_name(pdir: Path, run_id: str, session: str = "") -> str:
     globs = [(pdir, f"*/workflows/scripts/*{safe}*.js")]
     sess = "".join(c for c in session if c.isalnum() or c in "-_")
     if sess:
-        globs.append((_projects_root(), f"*/{sess}/workflows/scripts/*{safe}*.js"))
+        globs.append((pdir.parent, f"*/{sess}/workflows/scripts/*{safe}*.js"))
     for base, pat in globs:
         try:
             for sp in base.glob(pat):
@@ -473,6 +475,10 @@ def _agents_from_dir(ad: Path, now: float, since: float = 0.0,
                     phases.append(phase_title)
                 phase_index = phases.index(phase_title) + 1
         label = label[:140] or _agent_label(af)
+        activity = {}
+        if running:
+            from . import subagents
+            activity = subagents._last_activity(af)
         # real figures from the transcript — the journal that normally carries them does not
         # exist until the run finishes, which is why a live run used to show 0 tokens per agent
         tokens, tools, prompt, model, tool_counts, files, first_ts, last_ts = _agent_usage(af)
@@ -485,7 +491,9 @@ def _agents_from_dir(ad: Path, now: float, since: float = 0.0,
             "durationMs": int(last_ts - first_ts) if (first_ts and last_ts > first_ts) else 0,
             "startedMs": int(first_ts) if first_ts else 0,
             "toolCounts": tool_counts, "files": files,
-            "lastTool": "", "lastToolSummary": "", "promptPreview": prompt or label,
+            "lastTool": activity.get("tool", "") if activity.get("phase") == "tool" else "",
+            "lastToolSummary": activity.get("detail", "") if activity.get("phase") == "tool" else "",
+            "promptPreview": prompt or label,
             "resultPreview": "",
             "startedAt": None, "queuedAt": None, "lastProgressAt": int(mt * 1000), "attempt": 1,
         })
@@ -509,6 +517,21 @@ def _overlay_real_tokens(agents: list[dict], agent_dir: Optional[Path]) -> Optio
             found = True
         total += int(a.get("tokens") or 0)
     return total if found else None
+
+
+def _model_work(out, agents, pdir, full):
+    evidence = [out["task"], out["name"]]
+    for agent in agents:
+        text = " ".join(str(agent.get(k) or "") for k in
+                        ("label", "promptPreview", "lastTool", "lastToolSummary", "resultPreview", "files"))
+        agent["modeling"] = bool(workflow_sessions._MODEL.search(text))
+        if agent["modeling"]:
+            evidence.append(text)
+    out["modeling"] = len(evidence) > 2 or bool(workflow_sessions._MODEL.search(" ".join(evidence)))
+    if full and out["modeling"]:
+        cwd = (mission._index_one(pdir) or {}).get("path") or ""
+        end = time.time() if out["live"] else out["updatedMs"] / 1000
+        out["outputs"] = workflow_sessions._outputs(cwd, "\n".join(evidence), out["startMs"] / 1000, end)
 
 
 def _summarize(pid: str, pdir: Path, jp: Path, agent_dir: Optional[Path], full: bool = False) -> Optional[dict]:
@@ -559,6 +582,7 @@ def _summarize(pid: str, pdir: Path, jp: Path, agent_dir: Optional[Path], full: 
         "updatedMs": int(mtime * 1000),
         "errorMsg": (d.get("error") or "")[:300] if d.get("error") else "",
     }
+    _model_work(out, agents, pdir, full)
     if full:
         res = d.get("result")
         out["phases"] = phases
@@ -625,11 +649,11 @@ def _summarize_dir(pid: str, pdir: Path, run_id: str, ad: Path, full: bool = Fal
         "errorMsg": "",
     }
     _rollup(out, agents, newest)
+    _model_work(out, agents, pdir, full)
     if full:
         out["phases"] = phases
         out["agents"] = agents
         out["logs"] = []
-        out["defaultModel"] = ""
         out["scriptName"] = ""
         out["taskFull"] = ""
         out["summary"] = ""
@@ -732,18 +756,17 @@ def _loose_summary(pid: str, pdir: Path, sid: str, subdir: Path,
         "updatedMs": int(newest * 1000),
         "errorMsg": "",
     }
+    agents = _agents_from_dir(subdir, now, since=(first or newest) - 1, until=newest + 1)
+    _rollup(out, agents, newest)
+    _model_work(out, agents, pdir, full)
     if full:
-        agents = _agents_from_dir(subdir, now, since=(first or newest) - 1,
-                                  until=newest + 1)
         out["agents"] = agents
         out["phases"] = _phases({}, agents)
         out["phaseCount"] = len(out["phases"])
         out["agentCount"] = len(agents)
         out["done"] = sum(1 for a in agents if a["state"] == "done")
         out["running"] = sum(1 for a in agents if a["state"] == "running")
-        _rollup(out, agents, newest)
         out["logs"] = []
-        out["defaultModel"] = ""
         out["scriptName"] = ""
         out["taskFull"] = ""
         out["summary"] = ""
@@ -756,13 +779,8 @@ def _loose_runs(now: float, full: bool = False):
     Workflows tab shows 'agents working right now' the same as the Control tab (which rglobs these
     very transcripts). Only live batches surface: a loose fan-out has no wf_ journal to persist a
     finished run, and dropping it when idle keeps this in lockstep with Mission Control."""
-    root = _projects_root()
-    if not root.exists():
-        return
     found = []
-    for pdir in root.iterdir():
-        if not pdir.is_dir():
-            continue
+    for pid, pdir in _project_dirs():
         try:
             subdirs = [s for s in pdir.glob("*/subagents") if s.is_dir()]
         except OSError:
@@ -772,10 +790,10 @@ def _loose_runs(now: float, full: bool = False):
                 if (now - last) > LOOSE_KEEP_WINDOW:
                     continue          # too old to be worth listing
                 running = sum(1 for f in files if (now - f.stat().st_mtime) < LIVE_WINDOW)
-                found.append((last, first, pdir, subdir, len(files), running))
+                found.append((last, first, pid, pdir, subdir, len(files), running))
     found.sort(key=lambda x: -x[0])
-    for last, first, pdir, subdir, total, running in found[:LOOSE_MAX_RUNS]:
-        yield _loose_summary(pdir.name, pdir, subdir.parent.name, subdir,
+    for last, first, pid, pdir, subdir, total, running in found[:LOOSE_MAX_RUNS]:
+        yield _loose_summary(pid, pdir, subdir.parent.name, subdir,
                              total, running, last, now, full, first=first)
 
 
@@ -812,14 +830,16 @@ def list_workflows(limit: int = 80) -> dict:
     # synthetic run so "agents working right now" appears here too, in lockstep with Mission Control.
     for s in _loose_runs(time.time(), full=False):
         items.append(s)
+    items.extend(workflow_sessions.summaries())
     items.sort(key=lambda x: (not x["live"], -(x.get("updatedMs") or 0)))
     return {"workflows": items[:limit], "live": sum(1 for x in items if x["live"]), "total": len(items)}
 
 
 def get_workflow(project_id: str, run_id: str) -> Optional[dict]:
-    root = _projects_root()
-    pdir = root / project_id
-    if not pdir.exists():
+    if run_id.startswith("chat-"):
+        return workflow_sessions.lookup(project_id, run_id)
+    root, pdir, _ = mission.project_dir(project_id)
+    if not pdir.exists() or pdir.resolve().parent != root.resolve():
         return None
     if run_id.startswith(LOOSE_PREFIX):       # synthetic loose Task-subagent run
         sid = "".join(c for c in _split_loose_id(run_id) if c.isalnum() or c in "-_")
@@ -861,9 +881,10 @@ _TOOL_VERB = {"Edit": "Edited", "MultiEdit": "Edited", "Write": "Wrote", "Read":
 def agent_tail(project_id: str, run_id: str, agent_id: str, kb: int = 80) -> dict:
     """A compact, human-readable timeline of what one workflow agent actually did
     (thinking snippets, tool calls, and its text) — for the click-to-expand agent view."""
-    root = _projects_root()
-    pdir = root / project_id
-    if not pdir.exists():
+    if run_id.startswith("chat-"):
+        return workflow_sessions.lookup(project_id, run_id, agent_id) or {"events": []}
+    root, pdir, _ = mission.project_dir(project_id)
+    if not pdir.exists() or pdir.resolve().parent != root.resolve():
         return {"events": [], "error": "project not found"}
     if run_id.startswith(LOOSE_PREFIX):       # loose Task-subagent → transcript sits under subagents/
         # strip the @<timestamp> batch suffix first: filtering it out character-by-character
@@ -896,7 +917,9 @@ def agent_tail(project_id: str, run_id: str, agent_id: str, kb: int = 80) -> dic
     # the UI. It is the first line of the transcript, read separately from the tail below.
     tokens, tools, prompt, _model, tool_counts, files, _f, _l = _agent_usage(af)
     try:
-        raw = af.read_bytes()[-kb * 1024:].decode("utf-8", "ignore")
+        with af.open("rb") as f:
+            f.seek(max(0, af.stat().st_size - kb * 1024))
+            raw = f.read().decode("utf-8", "ignore")
     except OSError as e:
         return {"events": [], "prompt": prompt, "error": str(e)}
     events: list[dict] = []

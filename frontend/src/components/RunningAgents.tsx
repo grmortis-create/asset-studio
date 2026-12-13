@@ -73,8 +73,7 @@ export function RunningAgents({ busy, onOpen, onClose, nameOf }: {
 
         {!total && !err && (
           <div className="px-3 py-4 text-muted">
-            Nothing is delegated right now. When a turn uses the Task tool, every agent it starts
-            shows up here — with what it inherited, what it has spent, and what it has touched.
+            No active subagents or co-run tasks. They appear here grouped by workspace and parent agent.
           </div>
         )}
 

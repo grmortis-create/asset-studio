@@ -1,5 +1,6 @@
 import { useMemo } from "react";
-import { Check, CornerDownRight, GitBranch } from "lucide-react";
+import { AgentMark } from "./ExplorerAgents";
+import { Bot, Check, CornerDownRight, GitBranch } from "lucide-react";
 import type { WorkspaceRoot } from "../types";
 import { cls } from "./ui";
 
@@ -45,6 +46,9 @@ export function buildTree(all: WorkspaceRoot[], shown?: WorkspaceRoot[]): TreeRo
 }
 
 export interface WorkspaceTreeProps {
+  category?: (r:WorkspaceRoot)=>string|undefined;
+  chats?: (r:WorkspaceRoot)=>React.ReactNode;
+  toggleChats?: (r:WorkspaceRoot)=>void;
   rows: TreeRow[];
   activePath?: string;
   /** which repositories are showing their children, keyed by git dir */
@@ -67,7 +71,6 @@ export interface WorkspaceTreeProps {
   drag?: {
     path: string | null;
     onStart: (r: WorkspaceRoot, e: React.DragEvent) => void;
-    onDropRow: (fromPath: string, toPath: string) => void;
     onEnd: () => void;
   };
   compact?: boolean;
@@ -79,8 +82,9 @@ export function WorkspaceTree(p: WorkspaceTreeProps) {
       {p.rows.map(({ r, kids }) => {
         const openKids = kids.length > 0 && !!p.open[r.repo || r.path];
         return (
-          <div key={r.path}>
+          <div key={r.path} data-project-path={r.path}>
             <Row p={p} x={r} kids={kids} openKids={openKids} child={false} />
+            {p.chats?.(r)}
             {/* One continuous guide line for the whole group, not a segment per row. Drawn on
                 the container because `space-y` between rows breaks a per-row border into
                 dashes — which reads as a dotted style choice rather than as a tree. The 14px
@@ -88,7 +92,7 @@ export function WorkspaceTree(p: WorkspaceTreeProps) {
             {openKids && (
               <div className="ml-[14px] border-l border-line/70">
                 {kids.map((kid) => (
-                  <Row key={kid.path} p={p} x={kid} kids={[]} openKids={false} child />
+                  <div key={kid.path}><Row p={p} x={kid} kids={[]} openKids={false} child />{p.chats?.(kid)}</div>
                 ))}
               </div>
             )}
@@ -105,31 +109,29 @@ function Row({ p, x, kids, openKids, child }: {
   const st = p.statusOf(x.id);
   const n = p.fanoutOf(x.id);
   const q = p.quietOf ? p.quietOf(x.id) : 0;
-  const colour = p.colourOf ? p.colourOf(x.id) : "";
+  const category = p.category?.(x);
+  const colour = (st === "working" ? p.colourOf?.(x.id) : category) || "";
+  const working = st === "working" && colour;
   const d = p.drag;
   return (
     <div role="button" tabIndex={0}
       onClick={() => p.onSelect(x)}
-      onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); p.onSelect(x); } }}
+      onKeyDown={(e) => { if (e.target !== e.currentTarget) return; if (e.key === "Enter" || e.key === " ") { e.preventDefault(); p.onSelect(x); } }}
       title={`${x.path}${x.branch ? `\non branch ${x.branch}` : ""}${d ? "\ndrag into a pane to open it there" : ""}`}
       draggable={!!d && !child}
       onDragStart={d && !child ? (e) => d.onStart(x, e) : undefined}
-      /* A ROW being dragged is this row's business; anything else is not. Claiming every drag
-         here is what made a folder from Windows unusable over the pinned strip: dragover said
-         yes, the cursor said yes, and the drop handler - which only knows how to reorder - had
-         no row to move and did nothing at all. Left unclaimed, the drag passes through to the
-         panel or the explorer column behind, which knows what a folder means. */
-      onDragOver={d?.path ? (e) => e.preventDefault() : undefined}
-      onDrop={d?.path ? (e) => { e.preventDefault(); if (d.path !== x.path) d.onDropRow(d.path!, x.path); d.onEnd(); } : undefined}
       onDragEnd={d ? () => d.onEnd() : undefined}
       onContextMenu={p.onContext ? (e) => { e.preventDefault(); e.stopPropagation(); p.onContext!(x, e.clientX, e.clientY); } : undefined}
-      style={WS_MARK[st] ? { boxShadow: `inset 3px 0 0 ${st === "working" && colour ? colour : WS_MARK[st]}` } : undefined}
+      style={WS_MARK[st] ? {
+        boxShadow: `inset 3px 0 0 ${working || WS_MARK[st]}`,
+        backgroundColor: working ? `color-mix(in srgb, ${working} ${p.activePath === x.path ? 19 : 9}%, transparent)` : undefined,
+      } : undefined}
       className={cls("group w-full flex items-center gap-1.5 rounded text-xs text-left cursor-pointer",
         child ? "pl-2 pr-2 py-1" : "px-2 py-1",
         p.activePath === x.path ? "bg-brand/15 text-text" : "text-muted hover:bg-panel2 hover:text-text",
         st === "sleeping" && p.activePath !== x.path && "opacity-50",
         d?.path === x.path && "opacity-50")}>
-      {child ? (
+      {child && st !== "working" ? (
         x.kind === "worktree"
           ? <GitBranch size={12} className="text-brand shrink-0" />
           : <CornerDownRight size={12} className="text-accent shrink-0" />
@@ -144,6 +146,10 @@ function Row({ p, x, kids, openKids, child }: {
       ) : <StateIcon st={st} colour={colour} who={p.agentOf ? p.agentOf(x.id) : ""} />}
 
       <span className="truncate flex-1 min-w-0">{x.name}</span>
+      {category && st !== "idle" && st !== "sleeping" &&
+        <span className="rounded-full shrink-0 w-1.5 h-1.5" style={{background:working || category}}/>}
+      {p.toggleChats && <button title="Toggle agent chats" className="opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-brand"
+        onClick={e=>{e.stopPropagation();p.toggleChats?.(x);}}><Bot size={13}/></button>}
 
       {/* a worktree's whole point is which branch it is on; a scoped folder's is which folder */}
       {child && x.kind === "worktree" && x.branch && (
@@ -164,6 +170,7 @@ function Row({ p, x, kids, openKids, child }: {
           agent from a fan-out of nine, and those are the difference between a minute and an hour. */}
       {n > 0 && (
         <span className="shrink-0 text-[10px] font-mono tabular-nums px-1 rounded bg-brand/15 text-brand"
+          style={working ? {color:working,backgroundColor:`color-mix(in srgb, ${working} 15%, transparent)`} : undefined}
           title={q ? `${n} subagent${n > 1 ? "s" : ""} here: ${n - q} writing, ${q} quiet inside a long step`
                    : `${n} subagent${n > 1 ? "s" : ""} running here`}>{n}</span>
       )}
@@ -172,7 +179,7 @@ function Row({ p, x, kids, openKids, child }: {
       {st === "asks" || st === "asks_old"
         ? <span className={cls("shrink-0 text-[10px]", st === "asks" ? "text-warn" : "text-muted/60")}>asks</span>
         : p.timeOf && p.timeOf(x.id) ? (
-          <span className={cls("shrink-0 text-[10px] font-mono tabular-nums",
+          <span style={working ? {color:working} : undefined} className={cls("shrink-0 text-[10px] font-mono tabular-nums",
             st === "working" ? "text-brand" : st === "done" ? "text-ok/80" : "text-muted/60")}>{p.timeOf(x.id)}</span>
         ) : null}
     </div>
@@ -181,17 +188,15 @@ function Row({ p, x, kids, openKids, child }: {
 
 /** The shape at the left of a project row: what it is doing, in place of the folder
  *  (2026-11-22, the owner's pick from mockup D). One shape per state, so it reads without colour
- *  too: a pulsing dot works, a diamond asks, a tick is done, a ring is idle, a faint ring sleeps. */
+ *  too: an agent icon works, a diamond asks, a tick is done, a ring is idle, a faint ring sleeps. */
 function StateIcon({ st, colour, who }: { st: WsState; colour: string; who: string }) {
   const box = "shrink-0 flex items-center justify-center w-[13px] h-[13px]";
   if (st === "working") {
     const c = colour || "rgb(var(--c-brand))";
     return (
-      <span className={box} title={`${who || "claude"} is working here`}>
-        <span className="relative flex h-[9px] w-[9px]">
-          <span className="absolute inline-flex h-full w-full rounded-full opacity-60 animate-ping" style={{ background: c }} />
-          <span className="relative inline-flex h-[9px] w-[9px] rounded-full" style={{ background: c }} />
-        </span>
+      <span className="relative shrink-0 flex items-center" title={`${who || "claude"} is working here`}>
+        <AgentMark id={who || "claude"} color={c} size={17}/>
+        <span className="absolute -bottom-0.5 -right-0.5 rounded-full w-1.5 h-1.5 animate-pulse" style={{background:c}}/>
       </span>
     );
   }
@@ -203,8 +208,8 @@ function StateIcon({ st, colour, who }: { st: WsState; colour: string; who: stri
   if (st === "done")
     return <span className={box} title="Finished while you looked at another project"><Check size={13} strokeWidth={2.6} className="text-ok" /></span>;
   if (st === "sleeping")
-    return <span className={box} title="Nothing for 7 days or more"><span className="h-[8px] w-[8px] rounded-full border-[1.5px] border-muted/40" /></span>;
-  return <span className={box} title="idle"><span className="h-[9px] w-[9px] rounded-full border-2 border-muted/60" /></span>;
+    return <span className={box} title="Nothing for 7 days or more"><span style={{borderColor:colour || undefined}} className="h-[8px] w-[8px] rounded-full border-[1.5px] border-muted/40" /></span>;
+  return <span className={box} title="idle"><span style={{borderColor:colour || undefined}} className="h-[9px] w-[9px] rounded-full border-2 border-muted/60" /></span>;
 }
 
 /** Convenience for the caller that only has the flat list. */

@@ -238,8 +238,11 @@ class JobQueue:
     def _finish(self, job: Job, status: JobStatus, error: str = "") -> None:
         job.status = status
         job.finished_at = time.time()
+        job.eta_seconds = None
+        job.eta_updated_at = None
         if status == JobStatus.succeeded:
             job.progress = 1.0
+            job.progress_known = True
             job.step = "done"
         if error:
             job.error = error

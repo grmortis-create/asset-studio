@@ -38,7 +38,7 @@ def _git(path: str, args: list[str], timeout: float = _TIMEOUT) -> tuple[bool, s
     try:
         # UTF-8 explicitly: git writes commit messages and paths in UTF-8, and `text=True` alone
         # decodes with the Windows code page — "Sugar Shot — candy" came out "Sugar Shot â€" candy".
-        r = subprocess.run(["git", "-C", path, *args], capture_output=True, text=True,
+        r = subprocess.run(["git", "-C", path, *args], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=timeout, env=env)
     except FileNotFoundError:
         return False, "git is not installed, or not on PATH"
@@ -292,14 +292,14 @@ def branch_list(path: str, limit: int = 120) -> dict:
             taken[line[18:].strip()] = cur_path
     ok_t, top = _git(path, ["rev-parse", "--show-toplevel"])
     here = os.path.normcase(os.path.normpath(top)) if ok_t else ""
-    local, remote, tracked = [], [], set()
+    local, remote, tracked = [], [], {}
     for line in out.splitlines():
         f = (line.split("\x1f") + [""] * 10)[:10]
         ref, short, up, track, when, ts, subj, sha, head, who = f
         if ref.startswith("refs/heads/"):
             a, b, gone = _track(track)
             if up:
-                tracked.add(up)
+                tracked.setdefault(up, []).append(short)
             where = taken.get(short, "")
             other = where and os.path.normcase(os.path.normpath(where)) != here
             local.append({"name": short, "upstream": up, "ahead": a, "behind": b, "gone": gone,
@@ -310,7 +310,14 @@ def branch_list(path: str, limit: int = 120) -> dict:
             remote.append({"name": short, "when": when, "ts": int(ts or 0), "subject": subj,
                            "sha": sha, "author": who})
     local = local[:limit]
-    remote = [r for r in remote if r["name"] not in tracked][:limit]
+    # EVERY remote branch, each saying which local branches follow it (2026-11-22). Hiding the
+    # followed ones hid exactly the branches people switch to: in kappow, origin/demo and
+    # origin/codex/beta were followed by local branches with other names (demo-perf, beta-work,
+    # both open in agent worktrees), so "demo" and "beta" appeared nowhere in the list.
+    for r in remote:
+        r["tracked_by"] = tracked.get(r["name"], [])
+        r["local"] = r["name"].split("/", 1)[1] if "/" in r["name"] else r["name"]
+    remote = remote[:limit]
     return {"ok": True, "local": local, "remote": remote, "fetched_at": _fetched_at(path)}
 
 
@@ -368,7 +375,13 @@ def switch(path: str, branch: str) -> dict:
         ok_r, _ = _git(path, ["show-ref", "--verify", "--quiet", f"refs/remotes/{name}"])
         if not ok_r:
             return {"ok": False, "error": f"There is no branch '{name}'."}
-        ok, out = _git(path, ["switch", "--track", name])
+        # origin/demo -> a local "demo" that follows it; if "demo" exists already, use that one.
+        short = name.split("/", 1)[1] if "/" in name else name
+        ok_s, _ = _git(path, ["show-ref", "--verify", "--quiet", f"refs/heads/{short}"])
+        if ok_s:
+            ok, out = _git(path, ["switch", short])
+        else:
+            ok, out = _git(path, ["switch", "--track", name])
     if not ok:
         return {"ok": False, "error": out}
     _, now = _git(path, ["branch", "--show-current"])
@@ -496,7 +509,7 @@ def gh_account() -> dict:
                 "error": "The GitHub CLI (gh) is not installed."}
     try:
         r = subprocess.run(["gh", "api", "user", "--jq", ".login"],
-                           capture_output=True, text=True, timeout=_TIMEOUT,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), capture_output=True, text=True, timeout=_TIMEOUT,
                            env={**os.environ, "GH_PROMPT_DISABLED": "1"})
     except Exception as e:                                  # noqa: BLE001
         return {"ok": False, "installed": True, "error": str(e)}
@@ -529,7 +542,7 @@ def gh_create_repo(path: str, name: str, private: bool = True, push_now: bool = 
     if push_now:
         args.append("--push")
     try:
-        r = subprocess.run(args, capture_output=True, text=True, timeout=_NET_TIMEOUT,
+        r = subprocess.run(args, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), capture_output=True, text=True, timeout=_NET_TIMEOUT,
                            env={**os.environ, "GH_PROMPT_DISABLED": "1"})
     except Exception as e:                                  # noqa: BLE001
         return {"ok": False, "error": str(e)}

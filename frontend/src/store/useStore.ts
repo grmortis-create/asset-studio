@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { Asset, Job, SystemStats, WSEvent } from "../types";
+import type { Asset, Job, LiveWork, SystemStats, WSEvent } from "../types";
 import {
   applySkin, applyTheme, getStoredProjectCli, getStoredSkin, getStoredTheme,
   SkinId, storeProjectCli, ThemeId,
@@ -15,6 +15,7 @@ export type TabId =
   | "plans"
   | "image"
   | "studio2d"
+  | "videostudio"
   | "studio3d"
   | "texture"
   | "rig"
@@ -23,6 +24,7 @@ export type TabId =
   | "jobs"
   | "compare"
   | "servers"
+  | "videoloop"
   | "settings";
 
 export interface Toast {
@@ -151,6 +153,7 @@ interface AppState {
   // live Claude-session state pushed over WS per project (SessionFeed renders from this
   // the instant it arrives; `at` lets consumers detect a stale/broken push and fall back)
   ccLive: Record<string, { state: any; at: number }>;
+  liveWork: { work: Record<string, LiveWork>; requestedAt: number; receivedAt: number };
 
   toasts: Toast[];
   toast: (message: string, kind?: Toast["kind"]) => void;
@@ -164,8 +167,8 @@ interface AppState {
   // The rule: the first composer of that project to see a NEW nonce takes it, tracked in a
   // module variable rather than in the store, because clearing a store field from inside an
   // effect does not stop a sibling's effect that is already queued for the same commit.
-  composerInsert: { projectId: string; text: string; nonce: number } | null;
-  insertIntoComposer: (projectId: string, text: string) => void;
+  composerInsert: { projectId: string; text: string; image?: string; nonce: number } | null;
+  insertIntoComposer: (projectId: string, text: string, image?: string) => void;
 
   // A comment written on one line of a diff, waiting to be sent. Kept in the store rather than
   // in the diff component, because the diff is inside a feed that re-renders and unmounts as it
@@ -197,8 +200,8 @@ const assetBurst = { n: 0, type: "", name: "", timer: 0 };
 let noteSeq = 1;
 
 const TAB_SLUGS: TabId[] = [
-  "dashboard", "mission", "workspace", "workflows", "chat", "plans", "image", "studio2d", "studio3d", "texture", "rig",
-  "pipeline", "catalog", "jobs", "compare", "servers", "settings",
+  "dashboard", "mission", "workspace", "workflows", "chat", "plans", "image", "studio2d", "videostudio", "studio3d", "texture", "rig",
+  "pipeline", "catalog", "jobs", "compare", "servers", "videoloop", "settings",
 ];
 // Last known plugin state, so a reload paints the right tabs immediately instead of
 // showing a disabled tab until the fetch lands.
@@ -364,6 +367,7 @@ export const useStore = create<AppState>((set, get) => ({
   recentAssets: [],
   agentRuns: {},
   ccLive: {},
+  liveWork: { work: {}, requestedAt: 0, receivedAt: 0 },
 
   toasts: [],
   toast: (message, kind = "info") => {
@@ -374,8 +378,8 @@ export const useStore = create<AppState>((set, get) => ({
   dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
 
   composerInsert: null,
-  insertIntoComposer: (projectId, text) =>
-    set((s) => ({ composerInsert: { projectId, text, nonce: (s.composerInsert?.nonce || 0) + 1 } })),
+  insertIntoComposer: (projectId, text, image) =>
+    set((s) => ({ composerInsert: { projectId, text, image, nonce: (s.composerInsert?.nonce || 0) + 1 } })),
 
   diffNotes: [],
   addDiffNote: (n) => set((s) => ({ diffNotes: [...s.diffNotes, { ...n, id: noteSeq++ }] })),
@@ -393,6 +397,14 @@ export const useStore = create<AppState>((set, get) => ({
   handleEvent: (ev) => {
     const s = get();
     switch (ev.type) {
+      case "hello": {
+        if (!Array.isArray(ev.data?.jobs)) break;
+        const jobs = Object.fromEntries(Object.entries(s.jobs).filter(([, job]) =>
+          job.status !== "running" && job.status !== "queued"));
+        for (const job of ev.data.jobs as Job[]) jobs[job.id] = job;
+        set({ jobs });
+        break;
+      }
       case "stats":
         if (ev.data) set({ stats: ev.data as SystemStats });
         break;
@@ -406,8 +418,10 @@ export const useStore = create<AppState>((set, get) => ({
           id: ev.job_id,
           status: (ev.status as any) ?? ev.job?.status ?? prev?.status ?? "running",
           progress: ev.progress ?? ev.job?.progress ?? prev?.progress ?? 0,
+          progress_known: ev.progress_known ?? ev.job?.progress_known ?? prev?.progress_known,
           step: ev.step ?? ev.job?.step ?? prev?.step ?? "",
-          eta_seconds: ev.eta_seconds ?? ev.job?.eta_seconds ?? prev?.eta_seconds ?? null,
+          eta_seconds: ev.eta_seconds !== undefined ? ev.eta_seconds : ev.job?.eta_seconds ?? null,
+          eta_updated_at: ev.eta_updated_at ?? ev.job?.eta_updated_at ?? Date.now() / 1000,
         };
         set({ jobs: { ...s.jobs, [ev.job_id]: merged } });
         break;

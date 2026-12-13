@@ -489,11 +489,18 @@ def _summary_and_todos(entries: list[dict], project_id: str = "",
 # ---------------------------------------------------------------------------
 # git
 # ---------------------------------------------------------------------------
+# git.exe and the cmd.exe that runs it are CONSOLE programs. Started without a hidden console they
+# flash a 1-second black window on the user's screen — and this runs THREE of them per repo per
+# overview refresh, every 30 s, on a machine with dozens of projects. Seen by the owner
+# 2026-12-13: "something cmd appears for like 1 sec and disappears randomly".
+_NF = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
 def _git(path: str, args: list[str], timeout: float = 4.0) -> str:
     try:
         r = subprocess.run(
             ["git", "-C", path, *args],
-            capture_output=True, text=True, timeout=timeout,
+            capture_output=True, text=True, timeout=timeout, creationflags=_NF,
         )
         return r.stdout.strip() if r.returncode == 0 else ""
     except Exception:
@@ -664,6 +671,14 @@ def _index_one(pdir: Path) -> Optional[dict]:
     return row
 
 
+def _throwaway(d: Path) -> bool:
+    """A transcript folder of a one-shot tool run, not a project anyone opened: a Video Loop critic
+    runs `claude -p` in <film>/.loop/review-<critic>-<ms>, which the CLI saved as
+    `...--loop-review-...`. 77 of them filled the workspace list (2026-11-25). The critics no
+    longer save a transcript; this keeps any old or stray one out of the list as well."""
+    return "--loop-review-" in d.name.lower()
+
+
 def project_index(fresh: bool = False) -> list[dict]:
     """Every Claude project folder as ``{id, path, name, last_activity, sessions}``, newest first.
 
@@ -676,7 +691,7 @@ def project_index(fresh: bool = False) -> list[dict]:
         root = claude_projects_dir()
         rows: list[dict] = []
         try:
-            pdirs = [d for d in root.iterdir() if d.is_dir()]
+            pdirs = [d for d in root.iterdir() if d.is_dir() and not _throwaway(d)]
         except OSError:
             pdirs = []
         for d in pdirs:
@@ -930,7 +945,7 @@ def _overview_build() -> dict:
         _CACHE.update(ts=time.time(), data=data)
         return data
 
-    pdirs = [d for d in root.iterdir() if d.is_dir()]
+    pdirs = [d for d in root.iterdir() if d.is_dir() and not _throwaway(d)]
     with ThreadPoolExecutor(max_workers=min(16, len(pdirs) or 1)) as ex:
         scanned = [p for p in ex.map(_scan_one_project, pdirs) if p]
 
@@ -2055,7 +2070,7 @@ def project_todos(project_id: str) -> dict:
     The feed renders a phase event as it happens, but it scrolls away, so "3/9" in the header had
     nothing behind it. This is the standing list."""
     if project_id.startswith("codex--"):
-        from . import codex_app
+        from .agent_runtime import codex_app
         return codex_app.todos(project_id)
     root, pdir, _ = project_dir(project_id)
     empty = {"todos": [], "done": 0, "total": 0, "source": "", "ts": "", "earlier": 0}
@@ -2073,7 +2088,7 @@ def project_todos(project_id: str) -> dict:
 
 def project_context(project_id: str) -> dict:
     if project_id.startswith("codex--"):
-        from . import codex_app
+        from .agent_runtime import codex_app
         return codex_app.context(project_id)
     root, pdir, _ = project_dir(project_id)
     try:
@@ -2237,7 +2252,7 @@ def list_sessions(project_id: str) -> list[dict]:
     """All conversations (transcripts) for a project, newest first — so the user can
     clear to a fresh one and reopen previous ones. The active (newest) is flagged."""
     if project_id.startswith("codex--"):
-        from . import codex_app
+        from .agent_runtime import codex_app
         return codex_app.sessions(project_id)
     root, pdir, _ = project_dir(project_id)
     try:
@@ -2772,7 +2787,7 @@ def project_feed(project_id: str, limit: int = 150, session: str = "", kinds: st
     results — plus live status (working now / active subagents) and any non-claude
     agent's stdout. ``session`` selects a specific conversation; default = newest."""
     if project_id.startswith("codex--"):
-        from . import codex_app
+        from .agent_runtime import codex_app
         return codex_app.feed(project_id, limit, session, kinds)
     root, pdir, _ = project_dir(project_id)
     try:
@@ -2781,6 +2796,12 @@ def project_feed(project_id: str, limit: int = 150, session: str = "", kinds: st
             return dict(_EMPTY_FEED)
     except Exception:
         return dict(_EMPTY_FEED)
+    from . import cc_session
+    cli = cc_session.cli_runs.get(project_id)
+    if cli and not session and cc_session.last_agent(project_id) != "claude":
+        return {**_EMPTY_FEED, "working": cli["proc"].poll() is None,
+                "agent": cc_session.last_agent(project_id), "agent_log": cc_session.log_tail(project_id),
+                "companions": cc_session.companion_state(project_id, "cli-" + str(cli["proc"].pid))}
     if not pdir.exists():
         return dict(_EMPTY_FEED)
     jsonls = list(pdir.glob("*.jsonl"))
@@ -2931,7 +2952,7 @@ def project_feed(project_id: str, limit: int = 150, session: str = "", kinds: st
         from . import cc_session
         last_ag = cc_session.last_agent(project_id)
         agent_log = cc_session.log_tail(project_id) if (last_ag and last_ag != "claude") else ""
-        companions = cc_session.companion_state(project_id)
+        companions = cc_session.companion_state(project_id, newest.stem)
     except Exception:
         last_ag, agent_log, companions = "", "", {}
     # A /btw written but not yet consumed by the hook. Surfacing it makes the note visible the
@@ -2984,7 +3005,9 @@ def open_in_editor(path: str, target: str = "vscode") -> dict:
             if os.name == "nt":
                 os.startfile(str(p))  # type: ignore[attr-defined]
             return {"ok": True, "opened": "folder", "note": "VS Code 'code' CLI not found; opened folder instead"}
-        subprocess.Popen([code, str(p)], shell=(os.name == "nt"))
+        # code is a .cmd shim, which is a console program: opened without this, VS Code's
+        # launcher flashes a black cmd window before the editor appears.
+        subprocess.Popen([code, str(p)], shell=(os.name == "nt"), creationflags=_NF)
         return {"ok": True, "opened": "vscode"}
     except Exception as e:
         return {"ok": False, "error": str(e)}

@@ -7,6 +7,7 @@ import { connectWS } from "./api/ws";
 import { initSkin, initTheme } from "./theme";
 import { mirrorUiPrefs, seedUiPrefs } from "./uiPrefs";
 import { installNativeImageDrag } from "./nativeDrag";
+import { installIdleMotion } from "./idleMotion";
 
 initTheme();
 initSkin();
@@ -16,6 +17,7 @@ connectWS();
 seedUiPrefs();
 mirrorUiPrefs();
 installNativeImageDrag();
+installIdleMotion();
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>

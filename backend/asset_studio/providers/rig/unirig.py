@@ -23,6 +23,8 @@ from pathlib import Path
 from ...models import AssetType, ProviderKind, ProviderParam, StageType
 from ..base import JobContext, Provider
 
+_NF = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # hide the console window
+
 
 class UniRigProvider(Provider):
     """Auto-rig a mesh with a local UniRig install (CLI handoff)."""
@@ -76,7 +78,7 @@ class UniRigProvider(Provider):
         ctx.log(f"Running UniRig: {' '.join(cmd)}")
         ctx.progress(0.2, "auto-rigging with UniRig")
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, creationflags=_NF)
         except FileNotFoundError as exc:
             raise RuntimeError(
                 f"Could not launch UniRig at '{path}'. Check tools.unirig_path."

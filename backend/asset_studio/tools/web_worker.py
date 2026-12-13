@@ -87,8 +87,12 @@ def _try_stealth(url: str, timeout: int, solve: bool = True) -> dict:
     from scrapling.fetchers import StealthySession
     # solve_cloudflare is what turns a 403 interstitial into the real page. It costs seconds,
     # which is why it is only reached after the cheap tier has been tried.
+    # disable_resources=True (2026-11-23): images, video, fonts and stylesheets are not loaded.
+    # The text is all this returns, and loading them cost 5-8 cores and up to 40 MB/s of disk
+    # writes for each page (an ad page is mostly video) - the owner's PC lagged while an agent
+    # read 35 such pages. Measured on the same page before and after; see the commit.
     with StealthySession(headless=True, solve_cloudflare=solve,
-                         disable_resources=False) as s:
+                         disable_resources=True) as s:
         p = s.fetch(url)
         text = _clean(p)
         return {"tier": "stealth", "status": int(p.status), "text": text, "title": _title(p),
@@ -193,7 +197,7 @@ def search(query: str, n: int = 8, timeout: int = 30) -> dict:
 
 def _try_stealth_page(url: str, timeout: int):
     from scrapling.fetchers import StealthySession
-    with StealthySession(headless=True, solve_cloudflare=True) as s:
+    with StealthySession(headless=True, solve_cloudflare=True, disable_resources=True) as s:
         return s.fetch(url)
 
 

@@ -4,6 +4,10 @@
 const { contextBridge, webUtils, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("studioBridge", {
+  inspectWindow: () => ipcRenderer.invoke("studio:inspect-window"),
+  inspectFrame: rect => ipcRenderer.invoke("studio:inspect-frame", rect),
+  connectors: (action,value) => ipcRenderer.invoke("studio:connectors",action,value),
+  blenderWindows: () => ipcRenderer.invoke("studio:blender-windows"),
   getPathForFile: (file) => {
     try {
       return webUtils.getPathForFile(file) || "";

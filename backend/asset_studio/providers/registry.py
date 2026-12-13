@@ -22,7 +22,7 @@ from typing import Optional
 from .base import Provider
 
 # sub-packages scanned for provider modules (one per pipeline stage)
-_STAGE_DIRS = ("image", "process", "threed", "texture", "rig", "optimize", "qa")
+_STAGE_DIRS = ("image", "video", "process", "threed", "texture", "rig", "optimize", "qa")
 
 # (module path relative to this package, class name)
 _SPECS: list[tuple[str, str]] = [
@@ -33,6 +33,8 @@ _SPECS: list[tuple[str, str]] = [
     ("image.local_diffusers", "DiffusersImageProvider"),
     ("image.nanobanana", "NanoBananaProvider"),
     ("image.openai_image", "OpenAIImageProvider"),
+    # --- video ------------------------------------------------------------
+    ("video.local_video", "LocalVideoProvider"),
     # --- 2D processing ----------------------------------------------------
     ("process.rembg_provider", "RembgProvider"),
     ("process.sam2_cutout", "Sam2CutoutProvider"),

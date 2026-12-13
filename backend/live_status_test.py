@@ -38,11 +38,11 @@ class _Proc:
         return None
 
 
-class _Live:
+class _Live(cc._Live):
     """Enough of a live session for live_status(), with the stream idle or busy on demand."""
     def __init__(self, project_id, streaming):
+        super().__init__(project_id, _Proc(), None, (), None)
         self.alive = True
-        self.proc = _Proc()
         self.turn_active = streaming
         self.last_write = 1 if streaming else 0
         self.last_result = 0 if streaming else 1
@@ -71,6 +71,7 @@ try:
 
     st = cc.live_status()
 
+    check("Workflows receives both active projects", set(st["work"]) == {QUIET, LOUD}, st["work"])
     print("A quiet parent whose subagents are running")
     check("its stream really is idle", cc.is_sending(QUIET) is False)
     check("but the workspace reads as working", st["statuses"].get(QUIET) is True,

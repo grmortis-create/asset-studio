@@ -92,17 +92,22 @@ def _tail_records(path: Path, want: int, cap: int = _TAIL_CAP) -> list[str]:
         return []
     step = 64 * 1024
     while True:
-        start = max(0, size - step)
+        # The window always ENDS at the end of the file. It used to start at byte 0 once the step
+        # passed the file size and then read only `cap` bytes - the first 24 MB of a 40 MB
+        # screenshot-heavy agent - so the timeline froze at the moment the file crossed 24 MB
+        # while the agent kept working. The newest records are the ones this exists to return.
+        win = min(step, cap)
+        start = max(0, size - win)
         try:
             with path.open("rb") as fh:
                 fh.seek(start)
                 if start:
                     fh.readline()          # drop the partial record the seek landed inside
-                blob = fh.read(min(step + (1 << 20), cap))
+                blob = fh.read(win + (1 << 20))   # + what was appended since the stat
         except OSError:
             return []
         lines = [ln for ln in blob.decode("utf-8", "ignore").splitlines() if ln.strip()]
-        if len(lines) >= want or start == 0 or step >= cap:
+        if len(lines) >= want or start == 0 or win >= cap:
             return lines[-want:]
         step *= 4
 
@@ -793,7 +798,7 @@ def detail(project_id: str, agent_id: str, limit: int = 400) -> dict:
     renderer that drifts away from it.
     """
     if project_id.startswith("codex--"):
-        from . import codex_app
+        from .agent_runtime import codex_app
         return codex_app.subagent_detail(project_id, agent_id, limit)
     f = _file_for(project_id, agent_id)
     if not f:
@@ -869,7 +874,7 @@ _list_cache: dict = {}
 def list_for(project_id: str, session: str = "", with_files: bool = False) -> dict:
     """Every subagent this project has run, newest first, with its bill and its footprint."""
     if project_id.startswith("codex--"):
-        from . import codex_app
+        from .agent_runtime import codex_app
         return codex_app.subagents(project_id)
     key = (project_id, session, with_files)
     hit = _list_cache.get(key)

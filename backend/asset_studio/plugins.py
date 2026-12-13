@@ -67,6 +67,9 @@ PLUGINS: list[dict[str, Any]] = [
      "desc": "The generation queue: what is running, what failed, what it cost."},
     {"id": "servers", "kind": "tab", "group": "System", "label": "Servers",
      "desc": "Start and stop local model servers (ComfyUI, TRELLIS, Hunyuan3D)."},
+    {"id": "videoloop", "kind": "tab", "group": "System", "label": "Video Loop", "default": False,
+     "desc": "Every shot through build -> fresh critics -> fix until it passes; nothing reaches you before. "
+             "Off = the tab and its whole API are gone, and a running loop is stopped with its critics."},
 
     # ── Chat helpers (prompt overlays sent with every message) ───────────────
     {"id": "cc_streaming", "kind": "service", "group": "Chat helpers", "setting": "cc_streaming",

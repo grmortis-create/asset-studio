@@ -249,6 +249,27 @@ try:
     sk.invalidate()
     plain = {x["id"]: x for x in sk.list_skills()}["a-plain-later-skill"]
     check("a plain newcomer still defaults OFF", plain["enabled"] is False, plain["enabled"])
+
+    import json
+    from unittest.mock import patch
+    from asset_studio import config
+    with patch.object(config, "DATA_DIR", TMP / "data"):
+        project = TMP / "workspace"
+        local = project / ".claude" / "skills" / "local-test" / "SKILL.md"
+        local.parent.mkdir(parents=True)
+        local.write_text("---\nname: local-test\n---\n", encoding="utf-8")
+        sk.set_skill("local-test", True)
+        note = sk.agent_note(str(project))
+        catalog = next((TMP / "data" / "skill-index").glob("*.json"))
+        rows = json.loads(catalog.read_text(encoding="utf-8"))
+        check("shared index includes enabled project skill", any(Path(r["path"]) == local for r in rows), rows)
+        check("agent can find each instruction file", str(catalog) in note and all(Path(r["path"]).is_file() for r in rows), note)
+        check("disabled skills omitted from catalog", "a-plain-later-skill" not in str(rows), rows)
+        check("project skill stays within the project", "local-test" not in sk.agent_note(str(TMP / "other")), note)
+        sk.set_skill("local-test", False)
+        changed = sk.agent_note(str(project))
+        check("switch updates the next prompt and catalog", changed != note and "local-test" not in changed
+              and "local-test" not in catalog.read_text(encoding="utf-8"), changed)
 finally:
     if _was is None:
         os.environ.pop("CLAUDE_CONFIG_DIR", None)

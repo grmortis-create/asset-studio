@@ -79,14 +79,58 @@ def search(root: str = Query(...), q: str = Query("", alias="q"), limit: int = 4
     return _guard(workspace.search, root, q, limit)
 
 
+_THUMB_EXT = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
+
+
+def _thumb(rp: Path, w: int) -> Path | None:
+    """A small JPEG of a raster image, made once and kept by path + size + mtime + width.
+
+    The chat shows every picture as a 176 px preview, but /raw sent the whole file: a 1920x1080
+    agent screenshot is 1.8 MB, and a chat with twenty of them made the browser fetch and decode
+    36 MB before the previews appeared. The preview is now ~30 KB. None = serve the original."""
+    if rp.suffix.lower() not in _THUMB_EXT:
+        return None
+    try:
+        import hashlib
+        from ..config import DATA_DIR
+        st = rp.stat()
+        if st.st_size < 96 * 1024:
+            return None                      # already small: the original is the cheapest answer
+        key = hashlib.sha1(f"{rp}|{st.st_size}|{st.st_mtime_ns}|{w}".encode("utf-8", "ignore")).hexdigest()[:24]
+        out = DATA_DIR / "cache" / "thumbs" / f"{key}.jpg"
+        if out.exists():
+            return out
+        from PIL import Image
+        with Image.open(rp) as im:
+            im.seek(0)
+            im.thumbnail((w, w * 4))
+            if im.mode not in ("RGB", "L"):
+                bg = Image.new("RGB", im.size, (24, 24, 27))
+                rgba = im.convert("RGBA")
+                bg.paste(rgba, mask=rgba.split()[-1])
+                im = bg
+            out.parent.mkdir(parents=True, exist_ok=True)
+            tmp = out.with_suffix(".tmp")
+            im.save(tmp, "JPEG", quality=82, optimize=True)
+            os.replace(tmp, out)
+        return out
+    except Exception:
+        return None
+
+
 @router.get("/raw")
-def raw(path: str = Query(...), root: str = Query("")):
+def raw(path: str = Query(...), root: str = Query(""), w: int = Query(0)):
     # View-only byte serving (inline chat thumbnails). Uses the same resolver as reveal/open so a
     # bare filename, or a render that lives outside every project, still displays — matching what
     # the chat links already do. `run` stays strictly project-scoped via _locate().
     # `root` is the workspace the link came from: a bare name like "final.png" resolves inside its
     # OWN project instead of the first open project that happens to contain that name.
     rp = _guard(workspace._locate_for_view, path, root)
+    # `w` = a preview at most this wide (the chat's inline thumbnails). Absent = the file itself.
+    if w > 0:
+        small = _thumb(Path(rp), max(64, min(int(w), 2048)))
+        if small is not None:
+            return FileResponse(small, media_type="image/jpeg", headers={"Cache-Control": "no-cache"})
     mt = mimetypes.guess_type(rp.name)[0] or "application/octet-stream"
     # The URL is the path as WRITTEN, so two different files can share one. Without an explicit
     # policy the browser applies heuristic freshness and can keep showing the first image it

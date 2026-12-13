@@ -26,6 +26,8 @@ from ..base import JobContext, Provider
 _BPY_SCRIPT = r'''
 import sys, bpy
 
+_NF = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # hide the console window
+
 argv = sys.argv[sys.argv.index("--") + 1:]
 in_path, out_path, fmt, method = argv[0], argv[1], argv[2], argv[3]
 ext = in_path.lower().rsplit(".", 1)[-1]
@@ -205,7 +207,7 @@ class BlenderRigProvider(Provider):
         ctx.progress(0.2, f"rigging with Blender ({method})")
         try:
             proc = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=600,
+                cmd, capture_output=True, text=True, timeout=600, creationflags=_NF,
             )
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError("Blender rig timed out after 600s.") from exc

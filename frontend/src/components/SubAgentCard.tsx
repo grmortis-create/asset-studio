@@ -140,6 +140,33 @@ export function SubAgentCard({ agent, cli, onOpen, compact }: {
             {glance}
           </div>
         )}
+        {/* WHAT IT IS DOING NOW, on the closed card. The card used to say only that it was running,
+            so a background agent working for forty minutes showed a spinner and a cost and
+            nothing else. Same source and wording as the bottom-bar pill. Its thinking has no
+            text to show: the CLI writes an empty thinking block for this model, so "thinking"
+            is said, not quoted. */}
+        {(a.running || a.open) && a.activity && (a.activity.phase === "generating" || a.activity.tool) && (
+          <button type="button" onClick={() => onOpen && a.agent_id && onOpen(a.agent_id)}
+            title={onOpen ? "Open this agent in its own pane and watch every step live" : undefined}
+            className={cls("w-full flex items-baseline gap-1.5 pl-8 pr-2.5 pb-1.5 -mt-0.5 text-[11px] font-mono min-w-0 text-left",
+              onOpen ? "hover:bg-brand/[0.05] cursor-pointer" : "cursor-default")}>
+            {a.activity.phase === "generating" ? (
+              <>
+                <span className="text-brand shrink-0 animate-pulse">thinking</span>
+                <span className="truncate text-muted/60">
+                  {a.activity.tool ? `after ${a.activity.tool}` : ""}
+                  {!!a.idle_s && a.idle_s > 20 ? ` · ${fmtMs(a.idle_s * 1000)}` : ""}
+                </span>
+              </>
+            ) : (
+              <>
+                <Terminal size={10} className="text-brand shrink-0 self-center" />
+                <span className="text-brand shrink-0">{a.activity.tool}</span>
+                <span className="truncate text-muted/80">{a.activity.detail}</span>
+              </>
+            )}
+          </button>
+        )}
 
         {/* ---- everything else ---- */}
         {open && (

@@ -134,6 +134,35 @@ def _user_message(content: Any) -> list[dict]:
     return msgs
 
 
+def _reasoning_effort(body: dict, opts: dict) -> str:
+    """The `reasoning_effort` to send upstream, or "" to leave the model's own default.
+
+    Anthropic carries effort as `thinking` — ``{"type": "enabled", "budget_tokens": N}`` — which
+    the CLI sets from its ``--effort`` flag. OpenAI-shaped endpoints know nothing of it: River's
+    DeepSeek-V4.1-Flash takes ``none``/``low``/``high``/``max`` instead. The budget is mapped to
+    the nearest tier, and the provider's own setting (opts) wins when the user pinned one, since
+    it is the only place a third-party model's effort names can be named at all.
+    """
+    tiers = ("none", "low", "high", "max")
+    weight = {"none": 0, "low": 1, "high": 2, "max": 3}
+    by_budget = ""
+    thinking = body.get("thinking")
+    if isinstance(thinking, dict) and thinking.get("type") == "enabled":
+        try:
+            b = int(thinking.get("budget_tokens") or 0)
+        except (TypeError, ValueError):
+            b = 0
+        # 4k/16k/48k are the boundaries between the four tiers, chosen so a raised effort never
+        # arrives as a weaker one: the CLI's `high` (16k+) must not read as `low`.
+        by_budget = "none" if b <= 0 else "low" if b < 16384 else "high" if b < 49152 else "max"
+    pinned = str(opts.get("reasoning_effort") or "").strip().lower()
+    if pinned not in tiers:
+        pinned = ""
+    if pinned and by_budget:
+        return max((pinned, by_budget), key=lambda t: weight[t])
+    return pinned or by_budget
+
+
 def _assistant_message(content: Any) -> list[dict]:
     if isinstance(content, str):
         return [{"role": "assistant", "content": content}] if content else []
@@ -165,7 +194,7 @@ def _assistant_message(content: Any) -> list[dict]:
     return [msg]
 
 
-def to_openai(body: dict, model: str) -> dict:
+def to_openai(body: dict, model: str, opts: Optional[dict] = None) -> dict:
     msgs: list[dict] = []
     system = body.get("system")
     sys_text = _text_of(system) if system is not None else ""
@@ -179,7 +208,11 @@ def to_openai(body: dict, model: str) -> dict:
         else:
             msgs.extend(_user_message(m.get("content")))
 
+    opts = opts or {}
     out: dict[str, Any] = {"model": model, "messages": msgs, "stream": bool(body.get("stream"))}
+    # The provider's own output budget wins when it names one (a long-context model like River's
+    # DeepSeek can write ~393k tokens); otherwise the CLI's max_tokens, floored for reasoning.
+    budget = 0
     if body.get("max_tokens"):
         # A reasoning model spends this budget on thinking BEFORE it writes anything, and it
         # thinks harder as a conversation grows. Measured on a real 241-message chat: at
@@ -188,12 +221,19 @@ def to_openai(body: dict, model: str) -> dict:
         # 1024 and above always produced content, and one attempt used 3,086 tokens of reasoning
         # on its own. This is a CAP, not a target — a model still stops when it is done, so
         # raising the floor cannot make replies longer, only stop them being cut off mid-thought.
-        out["max_tokens"] = max(int(body["max_tokens"]), _REASONING_FLOOR)
+        budget = max(int(body["max_tokens"]), _REASONING_FLOOR)
+    if int(opts.get("max_output_tokens") or 0) > budget:
+        budget = int(opts["max_output_tokens"])
+    if budget:
+        out["max_tokens"] = budget
     for src, dst in (("temperature", "temperature"), ("top_p", "top_p")):
         if body.get(src) is not None:
             out[dst] = body[src]
     if body.get("stop_sequences"):
         out["stop"] = body["stop_sequences"]
+    effort = _reasoning_effort(body, opts)
+    if effort:
+        out["reasoning_effort"] = effort
     tools = body.get("tools") or []
     fns = []
     for t in tools:

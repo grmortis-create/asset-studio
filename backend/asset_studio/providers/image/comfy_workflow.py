@@ -15,7 +15,7 @@ from ...util import slugify
 from ..base import JobContext, Provider
 from ..comfy_common import (
     CATALOG_BY_ID, catalog_for, collect_outputs, comfy_available, comfy_base,
-    fetch, inject, load_preset_workflow, new_client_id, submit, upload_image, wait,
+    fetch, inject, load_preset_workflow, run_workflow, upload_image,
     WORKFLOWS_DIR,
 )
 
@@ -109,7 +109,7 @@ class ComfyWorkflowImageProvider(Provider):
             "%steps%": int(ctx.param("steps", 25)), "%cfg%": float(ctx.param("cfg", 6.5)),
             "%sampler%": str(ctx.param("sampler", "dpmpp_2m")), "%seed%": seed,
         }
-        ctx.progress(0.05, "preparing workflow")
+        ctx.progress(0.05, "preparing workflow", known=False)
         with httpx.Client(timeout=120.0) as http:
             img = ctx.first_image()
             if img:
@@ -118,13 +118,12 @@ class ComfyWorkflowImageProvider(Provider):
                 except Exception as e:
                     ctx.log(f"image upload failed: {e}")
             g = inject(graph, mapping)
-            ctx.progress(0.15, "submitting to ComfyUI")
-            pid = submit(http, base, g, new_client_id())
-            entry = wait(http, base, pid, ctx, timeout=600)
+            ctx.progress(0.15, "submitting to ComfyUI", known=False)
+            entry = run_workflow(http, base, g, ctx, timeout=600)
             imgs, _files = collect_outputs(entry)
             if not imgs:
                 raise RuntimeError("Workflow produced no image — make sure it ends in a SaveImage node.")
-            ctx.progress(0.95, "downloading")
+            ctx.progress(0.95, "downloading", known=False)
             data = fetch(http, base, imgs[-1])
         out = ctx.out_path(f"{slugify(prompt) or 'image'}.png")
         out.write_bytes(data)
