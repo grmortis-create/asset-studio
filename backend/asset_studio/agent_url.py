@@ -42,7 +42,7 @@ def urls_in(text: str) -> list:
 
 
 def port_of(url: str) -> int:
-    m = re.match(r"https?://[^/:]+(?::(\d+))?", url)
+    m = re.match(r"https?://(?:\[::1\]|[^/:]+)(?::(\d+))?", url, re.I)
     if m and m.group(1):
         return int(m.group(1))
     return 443 if url.lower().startswith("https") else 80
@@ -60,6 +60,9 @@ def alive(port: int, timeout: float = 0.35) -> bool:
 
 def _texts(entry: dict) -> list:
     """The text an assistant message wrote. Tool calls and tool results are not "given"."""
+    if entry.get("t") == "item":
+        item = entry.get("item") or {}
+        return [item.get("text", "")] if item.get("type") == "agentMessage" else []
     if entry.get("type") != "assistant":
         return []
     msg = entry.get("message") or {}
@@ -104,7 +107,7 @@ def _tail_entries(path: Path) -> list:
         return []
     out = []
     for line in raw.splitlines():
-        if '"assistant"' not in line or "http" not in line:
+        if "http" not in line or ('"assistant"' not in line and '"agentMessage"' not in line):
             continue
         try:
             out.append(json.loads(line))
@@ -113,11 +116,16 @@ def _tail_entries(path: Path) -> list:
     return out
 
 
-def last_url(project_id: str) -> dict:
+def last_url(project_id: str, ports=None) -> dict:
     """{url, port, at} or {} — see the module note."""
     if not project_id:
         return {}
     from . import mission
+    check = alive if ports is None else ports.__contains__
+    if project_id.startswith("codex--"):
+        from . import codex_app
+        tid = codex_app._active_thread(codex_app.bare(project_id))
+        return pick(_tail_entries(codex_app._log_path(tid)), check, {_studio_port()}) if tid else {}
     try:
         _root, pdir, _bare = mission.project_dir(project_id)
     except Exception:
@@ -128,4 +136,4 @@ def last_url(project_id: str) -> dict:
     t = mission.active_transcript(project_id, jsonls)
     if not t:
         return {}
-    return pick(_tail_entries(t), alive, {_studio_port()})
+    return pick(_tail_entries(t), check, {_studio_port()})

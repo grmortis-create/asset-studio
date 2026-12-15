@@ -116,7 +116,15 @@ export const fileUrl = (path: string) => `/api/file?path=${encodeURIComponent(pa
 export const assetFileUrl = (id: string) => `/api/assets/${id}/file`;
 export const assetPreviewUrl = (id: string) => `/api/assets/${id}/preview`;
 
+export type GameAsset = {galleryId?:string;sources?:Record<string,string>;file:string;path:string;kind:string;version:string;modified:number;status:string};
+type SharedMemory = {enabled:boolean; globalEnabled:boolean; notes:Record<string,string>; source:string; preview:string};
 export const api = {
+  gameAssets:(path:string)=>req<{manual:boolean;partial:boolean;indexing?:boolean;assets:GameAsset[]}>("/api/workspace/game-assets?path="+encodeURIComponent(path)),
+  reviewAsset:(body:{provider?:string;path:string;manual?:boolean;file?:string;version?:string;decision?:string})=>
+    req<{ok:boolean}>("/api/workspace/game-assets",{method:"PUT",body:JSON.stringify(body)}),
+  projectMemory:(path:string)=>req<SharedMemory>("/api/workspace/memory?path="+encodeURIComponent(path)),
+  updateMemory:(body:{path:string;notes?:Record<string,string>;enabled?:boolean;clear?:boolean})=>
+    req<SharedMemory>("/api/workspace/memory",{method:"PUT",body:JSON.stringify(body)}),
   // system
   systemStats: () => req<SystemStats>("/api/system/stats"),
   systemInfo: () => req<any>("/api/system/info"),
@@ -222,8 +230,8 @@ export const api = {
   wsPreviewUrl: (path: string) =>
     req<{ url: string }>(`/api/workspace/preview-url?path=${encodeURIComponent(path)}`),
   // every page in a project that could BE the app, best first — the localhost menu
-  wsEntries: (path: string) =>
-    req<{ entries: EntryInfo[] }>(`/api/workspace/entries?path=${encodeURIComponent(path)}`),
+  wsEntries: (path: string, projectId = "", liveOnly = false) =>
+    req<{ entries: EntryInfo[] }>(`/api/workspace/entries?path=${encodeURIComponent(path)}&project_id=${encodeURIComponent(projectId)}&live_only=${liveOnly}`),
   wsOpenUrl: (url: string) =>
     req<{ ok: boolean; url: string; browser: string; error?: string }>("/api/workspace/open-url",
       { method: "POST", body: JSON.stringify({ url }) }),
@@ -414,13 +422,13 @@ export const api = {
   // voice input (local Whisper) — status/enable are JSON; transcribe is multipart (raw fetch).
   voiceStatus: () =>
     req<{ installed: boolean; installing: boolean; install_error: string; ready: boolean; loading: boolean; device: string; model: string; worker_error: string; task: string;
-      engine?: string; groq_model?: string; groq_key?: boolean; language?: string }>("/api/voice/status"),
+      preview?: boolean; loaded_model?: string; engine?: string; openai_model?:string; openai_key?:boolean; groq_model?: string; groq_key?: boolean; language?: string }>("/api/voice/status"),
   voiceEnable: () => req<any>("/api/voice/enable", { method: "POST" }),
-  voiceTranscribe: async (blob: Blob, task: string) => {
+  voiceTranscribe: async (blob: Blob, task: string, preview = false) => {
     const fd = new FormData();
     fd.append("audio", blob, "audio.webm");
     fd.append("task", task);
-    const res = await fetch("/api/voice/transcribe", { method: "POST", body: fd });
+    const res = await fetch(preview ? "/api/voice/preview" : "/api/voice/transcribe", { method: "POST", body: fd });
     return res.json() as Promise<{ text?: string; language?: string; error?: string }>;
   },
   keys: () => req<{ backend: string; keys: KeyInfo[] }>("/api/keys"),
@@ -474,6 +482,7 @@ export const api = {
                   phases: { content: string; status: string; detail?: string }[] }[] }>(
       `/api/mission/projects/${encodeURIComponent(projectId)}/phase-history`),
 
+  generatedImages: () => req<{id:string; name:string; project:string; time:number}[]>("/api/workspace/generated"),
   wsRoots: () => req<import("../types").WorkspaceRoot[]>("/api/workspace/roots"),
 
   // ---- source control ----------------------------------------------------------------------
@@ -639,6 +648,7 @@ export const api = {
     ),
   missionSessions: (projectId: string) =>
     req<{ id: string; sessions: import("../types").Session[] }>(`/api/mission/projects/${encodeURIComponent(projectId)}/sessions`),
+  riverUsage: () => req<{session:number;weekly:number}>("/api/mission/usage/river"),
   missionUsage: () => req<import("../types").UsageSummary>("/api/mission/usage"),
   missionContext: (projectId: string) =>
     req<import("../types").ContextInfo>(`/api/mission/projects/${encodeURIComponent(projectId)}/context`, { timeoutMs: 12_000 }),
@@ -659,6 +669,10 @@ export const api = {
   codexUsage: () => req<import("../types").UsageSummary>("/api/codex/usage", { timeoutMs: 45_000 }),
   codexRecheck: () =>
     req<import("../types").CodexStatus>("/api/codex/recheck", { method: "POST", timeoutMs: 60_000 }),
+  codexAccounts: (account?:string) =>
+    req<{ok:boolean; accounts?:{id:string;name:string;workspace:string;active:boolean}[];busy?:boolean;error?:string}>(
+      account?"/api/codex/accounts/switch":"/api/codex/accounts",
+      {timeoutMs:65000,...(account?{method:"POST",body:JSON.stringify({account})}:{})}),
   codexLogin: (kind: "chatgpt" | "device" | "apikey", api_key = "") =>
     req<{ ok: boolean; error?: string; opened?: boolean; login?: import("../types").CodexStatus["login"];
       account?: { signed_in: boolean; auth: string; email: string; plan: string } }>(

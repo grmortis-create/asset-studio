@@ -1,0 +1,24 @@
+# Scouting
+
+Start with in-app TikTok and Instagram keyword searches and related creators. Use TikTok Creative Center for seed topics and region signals. Treat ads and organic posts as separate samples. Pick creators for niche fit, repeatable format and recent performance across multiple posts. Track original creators separately from commentary channels and count a reposted moment only once when making the production shortlist.
+
+```powershell
+python scripts/scout.py https://www.tiktok.com/@creator --per-profile 12 --output candidates.csv
+python scripts/scout.py --input provider-export.csv --output candidates.csv
+```
+
+Pass a mix of public post/profile URLs, or import CSV rows with `url,creator,platform,title,published,views,likes,comments,shares`. Use ISO dates. Collect platform, URL and public counts only. The helper uses the installed yt-dlp for public metadata with a bounded feed sample; it does not download media. It can import manual or authorized social-listening exports, including rows with unavailable metrics. For live collection failures use in-app search and paste observed data, or use an authorized provider that explicitly supports the accounts and fields needed. TikTok Display API is for authorized accounts. Its Research API is unavailable for commercial creators. Private Instagram metrics or inaccessible public counts stay blank.
+
+Rank within a platform. View velocity is average reported views per day since publication, with a one-day floor. Breakout multiple compares it against median observed velocity for that creator in the supplied sample of at least five eligible posts. Treat low and uneven coverage as provisional. Post engagement is a separate column because availability changes between platforms. For production score visual clarity, originality of the commentary angle, source suitability and ability to obtain footage alongside popularity. Each proposed channel should show its median velocity, strongest candidate and sample size. Rank five per platform only when five have comparable observations, and never describe the result as a platform-wide leaderboard.
+
+Sources: [TikTok Creative Center](https://ads.tiktok.com/business/creativecenter/), [Display API](https://developers.tiktok.com/docs/en/display-api-get-started/), [Research API eligibility](https://developers.tiktok.com/docs/en/research-api-faq/), [YouTube monetization and reused content](https://support.google.com/youtube/answer/1311392).
+
+For optional platform dashboards, Exolyt offers TikTok account monitoring and CSV export on eligible plans. Modash creator lists can help find relevant Instagram accounts and compare average Reel plays. Confirm post-level permalink and count coverage before relying on any provider export. No paid service is required for manual intake. Separate old or pinned highlights from recent candidates and use comparable observation windows before treating one creator as more current than another. [Exolyt account monitoring](https://exolyt.com/features/account-overview) and [Modash creator lists](https://help.modash.io/en/articles/10476262-creating-and-organizing-creator-lists).
+
+## From scout to episode
+
+Use the local **Shorts Scout** app on port 8794. Find clips accepts public profile or post URLs, reports per-source counts, and tags the batch by niche. Import CSV for Instagram rows when direct extraction fails. Filter to a narrow subject, inspect the real source, label its fit, and save the correct timestamp or observation. The Top 10 switch is a view of the current filters. For episode generation use the Group top 10 action. It drafts up to two sets of five from unused Fits clips with the same niche and subtopic, and the final order is editorial. The planner also supports manually assembling, ordering and exporting each draft.
+
+Use a 45-day recent slice, with an archive shelf for repeatable older ideas. The local ranking isolates those age bands and requires at least five other posts from the same platform, creator and age band for a comparison. The velocity is lifetime average as of the observation. A real growth-rate claim needs a second dated snapshot. Separate sponsors, syndicated reposts, stunts that cannot be reproduced safely, and viral outliers unrelated to the theme. Do not select overlapping edits or cross-posted versions of the same moment as separate entries.
+
+For each niche test, keep a record of source coverage, a high-performing clip and a normal clip per sampled creator. Decide whether the successful mechanic was surprise, failure/recovery, useful contrast, or another repeatable device. Use the same search terms on both platforms and collect a fresh small-creator batch before concluding there is a gap. Track requested permissions, approved rights, and unavailable sources independently of the observed metrics.

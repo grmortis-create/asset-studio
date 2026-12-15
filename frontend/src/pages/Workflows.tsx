@@ -1,3 +1,4 @@
+import { GameDashboard } from "../components/GameDashboard";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Activity,
@@ -29,7 +30,7 @@ import {
 import BlenderWatch from "../components/BlenderWatch";
 import ModelViewer from "../components/ModelViewer";
 import { api } from "../api/client";
-import { cls } from "../components/ui";
+import { cls, useSetting } from "../components/ui";
 import type { WorkflowAgent, WorkflowAgentEvent, WorkflowDetail, WorkflowPhase, WorkflowRun } from "../types";
 
 // ───────── formatting helpers ─────────
@@ -149,6 +150,8 @@ function useTick(on: boolean) {
 
 // ───────── main ─────────
 export default function Workflows() {
+  const gameEnabled = useSetting("game_dashboard",true);
+  const [game,setGame] = useState(false);
   const [runs, setRuns] = useState<WorkflowRun[]>([]);
   const [liveCount, setLiveCount] = useState(0);
   const [total, setTotal] = useState(0);
@@ -211,12 +214,12 @@ export default function Workflows() {
 
   useEffect(() => {
     const current = filtered.find(r => sel?.pid === r.project_id && sel.rid === r.runId);
-    if (current && (pinned.current || agent || current.live || !filtered[0]?.live)) return;
+    if (current && (game || pinned.current || agent || current.live || !filtered[0]?.live)) return;
     if (agent) setAgent(null);
     const first = filtered[0];
     pinned.current = false;
     setSel(first ? { pid: first.project_id, rid: first.runId } : null);
-  }, [filtered, sel, agent]);
+  }, [filtered, sel, agent, game]);
 
   const selected = detail?.runId === sel?.rid && detail?.project_id === sel?.pid ? detail : null;
   const opened = selected?.agents.find(a => a.agentId === agent?.agentId);
@@ -241,15 +244,18 @@ export default function Workflows() {
           </div>
           <div className="mt-3 grid grid-cols-2 gap-1 rounded-lg bg-bg border border-line p-1">
             {[false, true].map(mode => (
-              <button key={String(mode)} aria-pressed={focus === mode} onClick={() => {
-                setFocus(mode); setAgent(null); pinned.current = false;
+              <button key={String(mode)} aria-pressed={!game && focus === mode} onClick={() => {
+                setGame(false); setFocus(mode); setAgent(null); pinned.current = false;
                 localStorage.setItem("workflow-3d", mode ? "1" : "0");
               }} className={cls("rounded-md text-xs py-1.5 flex items-center justify-center gap-1.5",
-                focus === mode ? "bg-brand/15 text-brand font-medium" : "text-muted hover:text-text")}>
+                !game && focus === mode ? "bg-brand/15 text-brand font-medium" : "text-muted hover:text-text")}>
                 {mode ? <Box size={14} /> : <Layers size={14} />}{mode ? "3D models" : "All work"}
               </button>
             ))}
           </div>
+          {gameEnabled && <button className={cls("mt-1.5 w-full rounded-lg border py-2 text-xs flex items-center justify-center gap-2",game?"border-brand/50 bg-brand/10 text-brand":"border-line hover:bg-panel2")}
+            onClick={()=>{setFocus(false);setGame(true);setAgent(null);pinned.current=true;setOnlyLive(false);setQ("")}}>
+            <Layers size={14}/> Game dashboard</button>}
           {failed && <p className="text-xs text-warn mt-2">Could not refresh runs. Retrying...</p>}
           <div className="mt-2 flex items-center gap-1.5">
             <div className="relative flex-1">
@@ -282,7 +288,7 @@ export default function Workflows() {
         {focus && <BlenderWatch />}
         <div className="flex-1 min-h-0 relative">
         {detailFailed && <p className="absolute top-2 right-3 z-10 rounded bg-panel p-2 text-xs text-warn">Could not refresh this run. Retrying...</p>}
-        {!selected ? (
+        {game && gameEnabled ? <GameDashboard selected={selected} runs={runs} open={r=>{setSel({pid:r.project_id,rid:r.runId});pinned.current=true}} onAgent={setAgent}/> : !selected ? (
           <div className="h-full flex flex-col items-center justify-center text-muted gap-3 text-center px-6">
             {focus ? <Box size={40} /> : <Network size={40} />}
             <p className="text-sm">{sel ? "Loading workflow..." : focus ? "Blender activity, model exports and renders will appear here." : "Workflow runs will appear here."}</p>

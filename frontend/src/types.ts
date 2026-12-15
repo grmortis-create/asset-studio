@@ -670,6 +670,7 @@ export interface AgentInfo {
 /** Codex in the chat box (GET /api/codex/status): installed, which version, signed in and how,
  *  a sign-in in progress with the page or code it needs, an install or update running. */
 export interface CodexStatus {
+  pending_version?: string;
   installed: boolean;
   path: string;
   exe: string;
@@ -763,7 +764,7 @@ export interface EntryInfo {
   built: boolean;        // lives in dist/ build/ — runnable statically, but a snapshot
   stale: boolean;        // ...and its source has changed since it was built
   source_mtime: number;
-  dev: { url?: string; script?: string };   // a live dev server for this project, if any
+  dev: { url?: string; script?: string; instance?:string; static?:boolean };   // a live dev server for this project, if any
 }
 
 // --- plans written in plan mode --------------------------------------------

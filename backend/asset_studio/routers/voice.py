@@ -31,3 +31,12 @@ def voice_transcribe(audio: UploadFile = File(...), task: str = Form("")):
     if not data:
         return {"error": "empty audio"}
     return voice.transcribe(data, filename=audio.filename or "audio.webm", task=task)
+
+
+@router.post("/preview")
+def voice_preview(audio: UploadFile = File(...), task: str = Form("")):
+    """Short provisional clips always stay on the local worker."""
+    data = audio.file.read(2_000_001)
+    if not data or len(data) > 2_000_000 or not voice.is_installed():
+        return {"error": "Local preview unavailable"}
+    return voice.transcribe(data, filename="preview.webm", task=task, preview=True)

@@ -25,7 +25,7 @@ _METHODS = {
     "codex": (_codex, frozenset("""
         send cancel known_cwd is_sending live_rows live_state command_state
         feed sessions context todos subagents subagent_detail live_children
-        status recheck login login_cancel logout models account_usage install sandbox_setup
+        status recheck login login_cancel logout models account_usage account_sessions install sandbox_setup
     """.split())),
     "team": (_team, frozenset("register note state launch delegate running_counts cards detail".split())),
 }
@@ -152,7 +152,7 @@ def _dispatch(module, method, args, kwargs):
     impl, allowed = _METHODS[module]
     if method not in allowed:
         raise ValueError("Unknown agent operation")
-    if method in ("send", "launch", "delegate", "note", "status", "recheck"):
+    if method in ("send", "launch", "delegate", "note", "status", "recheck", "install"):
         settings.reload()
     return getattr(impl, method)(*args, **kwargs)
 

@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { ArrowUpCircle, Loader2, Terminal, X } from "lucide-react";
+import { useStore } from "../store/useStore";
 import { api } from "../api/client";
+import { useCodex, refreshCodex } from "./CodexPanel";
+import { AgentMark } from "./ExplorerAgents";
 import { cls } from "./ui";
 
 // The status pill for the `claude` binary the Studio actually runs.
@@ -16,7 +19,11 @@ import { cls } from "./ui";
 
 type Info = Awaited<ReturnType<typeof api.claudeVersion>>;
 
-export function CliPill({ compact }: { compact?: boolean }) {
+export function CliPill({compact,engine,agent}:{compact?:boolean;engine:string;agent:string}){
+  return engine==="codex"?<CodexCli compact={compact}/>:<ClaudeCli compact={compact} agent={agent}/>;
+}
+
+function ClaudeCli({ compact,agent }: { compact?: boolean;agent:string }) {
   const [open, setOpen] = useState(false);
   const [d, setD] = useState<Info | null>(null);
   const [busy, setBusy] = useState(false);
@@ -40,6 +47,9 @@ export function CliPill({ compact }: { compact?: boolean }) {
     return () => window.clearInterval(iv);
   }, [load]);
 
+  const always = useStore(s => s.alwaysShowCli);
+  useEffect(() => { if (!always && !d?.update_available) setOpen(false); }, [always,d?.update_available]);
+  if (!always && !d?.update_available) return null;
   // Nothing known and nothing to say — stay out of the bar rather than showing a blank chip.
   if (!d?.version && !err && !open) return null;
 
@@ -66,7 +76,7 @@ export function CliPill({ compact }: { compact?: boolean }) {
           compact ? "px-1.5 py-0.5 text-[11px]" : "px-2 py-0.5",
           upd ? "bg-warn/10 text-warn border-warn/40 hover:border-warn/70"
               : open ? "bg-panel2 text-text border-line" : "text-muted border-transparent hover:border-line")}>
-        {upd ? <ArrowUpCircle size={13} /> : <Terminal size={13} />}
+        <AgentMark id={agent} size={13}/>{upd && <ArrowUpCircle size={13} />}
         {compact ? (d?.version || "cli") : `cli ${d?.version || "?"}`}
       </button>
 
@@ -76,7 +86,7 @@ export function CliPill({ compact }: { compact?: boolean }) {
           <div className="absolute bottom-full right-0 mb-2 z-[81] card p-0 w-[27rem] max-h-[70vh] overflow-auto shadow-card text-xs">
             <div className="flex items-center gap-2 px-3 py-2 border-b border-line">
               <Terminal size={14} className="text-brand" />
-              <span className="font-medium text-text">Claude Code CLI</span>
+              <span className="font-medium text-text">Claude Code CLI{agent==="claude"?"":" ? "+(agent==="river"?"River AI":agent)+" runtime"}</span>
               <button className="ml-auto p-0.5 rounded text-muted hover:text-text"
                 onClick={() => setOpen(false)}><X size={14} /></button>
             </div>
@@ -139,4 +149,46 @@ function Row({ k, v }: { k: string; v: string }) {
       <span className="text-text font-mono">{v}</span>
     </div>
   );
+}
+function CodexCli({compact}:{compact?:boolean}){
+  const {status:s,error}=useCodex(true);
+  const [open,setOpen]=useState(false);
+  const [busy,setBusy]=useState(false);
+  const [failure,setFailure]=useState("");
+  const always = useStore(state => state.alwaysShowCli);
+  useEffect(() => { if (!always && !s?.outdated) setOpen(false); }, [always,s?.outdated]);
+  if (!always && !s?.outdated) return null;
+  const updating=busy||s?.install?.running;
+  async function update(){
+    setBusy(true);setFailure("");
+    try{
+      const result=await api.codexInstall(!!s?.installed);
+      if(!result.ok)setFailure(result.error||"Could not start the installer.");
+      await refreshCodex(true);
+    }catch(e){setFailure(String(e));}
+    finally{setBusy(false);}
+  }
+  return <span className="relative">
+    <button title={"Codex CLI "+(s?.version||"")+(s?.outdated?" · Update to "+s.latest:"")} onClick={()=>setOpen(!open)}
+      className={cls("flex items-center gap-1.5 rounded-full border py-0.5 hover:bg-panel2",compact?"px-1.5 text-[11px]":"px-2",s?.outdated?"bg-warn/10 text-warn border-warn/40":"border-transparent")}>
+      <AgentMark id="codex" size={13}/>
+      {updating?<Loader2 size={13} className="animate-spin"/>:s?.outdated&&<ArrowUpCircle size={13}/>}
+      {s?.version||"Codex"}
+    </button>
+    {open&&<>
+      <div className="fixed inset-0 z-[80]" onClick={()=>setOpen(false)}/>
+      <div className="absolute bottom-full right-0 mb-2 z-[81] card p-3 w-72 shadow-card text-xs space-y-2 font-sans">
+        <div className="flex items-center gap-2 text-text"><AgentMark id="codex"/>OpenAI Codex CLI
+          <button className="ml-auto" onClick={()=>setOpen(false)}><X size={14}/></button></div>
+        <Row k="Installed" v={s?.version||"—"}/><Row k="Latest" v={s?.latest||"—"}/>
+        {s?.pending_version&&<p className="text-ok">{s.pending_version} installed. Active chats will finish before switching.</p>}
+        {s&&!s.pending_version&&(!s.installed||s.outdated)&&(s.npm||!s.installed?
+          <button className="btn btn-primary w-full justify-center" disabled={updating} onClick={update}>
+            {updating?"Updating…":s.installed?"Update to "+s.latest:"Install Codex"}</button>:
+          <p>Update through your Codex installation source.</p>)}
+        {s?.installed&&s.latest&&!s.outdated&&<p className="text-ok">Up to date</p>}
+        <div className="text-warn break-words">{failure||error||s?.install?.error}</div>
+      </div>
+    </>}
+  </span>;
 }

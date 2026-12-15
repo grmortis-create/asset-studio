@@ -27,6 +27,20 @@ def recheck():
     return codex_app.recheck()
 
 
+class SwitchBody(BaseModel):
+    account: str
+
+
+@router.get("/accounts")
+def accounts():
+    return codex_app.account_sessions()
+
+
+@router.post("/accounts/switch")
+def switch_account(body: SwitchBody):
+    return codex_app.account_sessions(body.account)
+
+
 class LoginBody(BaseModel):
     kind: str = "chatgpt"          # "chatgpt" (browser) | "device" (a code) | "apikey"
     api_key: str = ""

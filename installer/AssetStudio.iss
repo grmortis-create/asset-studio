@@ -96,6 +96,7 @@ Type: filesandordirs; Name: "{app}\graphify-out"
 function SetupFlags(): String;
 begin
   Result := ' -Yes -SkipUiBuild';
+  if ExpandConstant('{param:COREONLY|0}') = '1' then Result := Result + ' -CoreOnly';
   if not WizardIsTaskSelected('claude') then Result := Result + ' -NoClaude';
   if WizardIsTaskSelected('node') then Result := Result + ' -InstallNode';
   if not WizardIsTaskSelected('codex') then Result := Result + ' -NoCodex';

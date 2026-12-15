@@ -131,3 +131,18 @@ def summary(project_id: str = "", limit: int = 400) -> dict:
         "recent": [{**r, "model_short": _short(str(r.get("model", "")))} for r in rows[:25]],
         "turns": len(rows),
     }
+
+
+def river_usage() -> dict:
+    """Recorded Studio output only. These rolling totals are not billing data."""
+    now = time.time()
+    session = weekly = 0
+    for row in _rows(limit=_MAX_LINES):
+        if not str(row.get("project", "")).startswith("river--"):
+            continue
+        age = now - row["ts"]
+        if 0 <= age < 7 * 86400:
+            weekly += row["tokens"]
+            if age < 5 * 3600:
+                session += row["tokens"]
+    return {"session": session, "weekly": weekly}

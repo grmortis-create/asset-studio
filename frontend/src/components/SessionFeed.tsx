@@ -3,7 +3,7 @@ import { createContext, Fragment, memo, useContext, useEffect, useLayoutEffect, 
 import { createPortal } from "react-dom";
 import { AlertTriangle, Bot, Brain, Check, ChevronDown, ChevronRight, ChevronUp, Clock, Copy, CornerDownRight, FileText, MessageSquarePlus, Network as NetworkIcon, FolderOpen, Globe, HelpCircle, Image as ImageIcon, ListChecks, Loader2, Pencil, Play, RotateCcw, Search, Terminal, Wrench, X } from "lucide-react";
 import { api } from "../api/client";
-import { useStore } from "../store/useStore";
+import { useStore, type EditReview } from "../store/useStore";
 import { SubAgentCard } from "./SubAgentCard";
 import { resultView } from "./feedDetail";
 import { markSeen } from "./attention";
@@ -16,7 +16,7 @@ import "prismjs/components/prism-bash";
 import "prismjs/components/prism-json";
 import "prismjs/components/prism-yaml";
 import type { FeedDiffLine, FeedEvent, FeedTodo } from "../types";
-import { ABS_FILE_RE, FILE_EXTS, FOLDER_ONE, HOME_DIR, NAME_ONE, pathsSeen } from "./feedLinks";
+import { localHtmlPath, ABS_FILE_RE, FILE_EXTS, FOLDER_ONE, HOME_DIR, NAME_ONE, pathsSeen } from "./feedLinks";
 
 // prismjs was already a dependency but never wired up — fenced code blocks rendered as plain
 // monospace. Aliases map the fence tag people actually type onto Prism's grammar names.
@@ -407,7 +407,8 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
         // Superseded: a newer window owns the feed now, and this answer describes the old one.
         if (mine !== loadGen.current) return;
         if (key !== convKey.current || rewinding.current) return;
-        const lines = r.lines || [];
+        const lines = (r.lines || []).map(e => e.kind==="user" && e.text?.match(/\[Asset Studio (shared project context|manual asset review)\]/)
+          ? {...e, text:e.text.split(/\[Asset Studio (?:shared project context|manual asset review)\]/)[0].trimEnd()} : e);
         setEvents(lines);
         setReportedPlan((r as { plan?: FeedTodo[] }).plan);
         if (lines.length) {         // remembered so that coming back to this chat paints at once
@@ -496,7 +497,16 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
       run = [];
     };
     for (let i = 0; i < events.length; i++) {
-      const e = events[i];
+      let e = events[i];
+      if (e.kind === "text") {
+        const plan = parseStudioPlan(e.text || "");
+        if (plan && !plan.rest) continue;
+        if (plan) e = { ...e, text: plan.rest };
+      }
+      if (e.tool==="TodoWrite" && e.todos?.length) {
+        if (!e.subtitle) continue;
+        e = { ...e, kind:"text", text:e.subtitle, todos:undefined };
+      }
       if (cli && !e.imagePath && isFoldableTool(e)) { if (!run.length) at = i; run.push(e); continue; }
       flush();
       out.push({ e, i });
@@ -726,6 +736,7 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
   // stable object — a fresh literal each render would re-render every FileLink in the feed
   const feedCtx = useMemo(() => ({ id, path: rootPath, notes: notesProjectId }), [id, rootPath, notesProjectId]);
   const feedPaths = useMemo(() => pathsSeen(events), [events]);
+  const streamingPlan = showLive ? parseStudioPlan(liveText) : null;
 
   if (!id)
     return <div className="flex-1 flex items-center justify-center text-muted/60 text-sm">No Claude Code session for this folder yet.</div>;
@@ -733,7 +744,7 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
   return (
     <FeedProject.Provider value={feedCtx}>
     <FeedPaths.Provider value={feedPaths}>
-    {!fresh && <ChatPlan key={id + "|" + session} events={events} plan={reportedPlan} />}
+    {!fresh && <ChatPlan key={id + "|" + session} events={events} plan={streamingPlan?.steps ?? reportedPlan} running={working || liveWorking} />}
     <div
       ref={ref}
       // Wheel fires ONLY for real user input (never our auto-scroll), so an upward wheel
@@ -1204,7 +1215,8 @@ function FileLink({ path: written, label, framedImage }: { path: string; label?:
   const isImage = ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "avif", "tiff", "tif"].includes(ext);
   // A video, a sound, an archive, a .blend: nothing the code editor can show. Clicked, it opens in
   // its own program, the way a double-click in Explorer does.
-  const osOpen = isFolder || isImage || OS_OPEN.has(ext);
+  const isHtml = ext === "html" || ext === "htm";
+  const osOpen = isHtml || isFolder || isImage || OS_OPEN.has(ext);
 
   // relative paths (".studio-uploads/x.png") → absolute, resolved against this feed's project root
   // The path AS WRITTEN, plus the project it was written in. Joining it onto the root here was
@@ -1297,6 +1309,7 @@ function FileLink({ path: written, label, framedImage }: { path: string; label?:
                 <Play size={13} /> {runLabel(ext)}
               </button>
             )}
+            {isHtml && <button className={item} onClick={openIt}><FileText size={13} /> Open in editor</button>}
             {isFolder
               ? <button className={cls(item, "text-ok font-medium")} onClick={openImageIt}><FolderOpen size={13} /> Open the folder</button>
               : isImage
@@ -1345,6 +1358,7 @@ function fileLinkNodes(text: string, prefix: string): React.ReactNode[] {
 }
 
 function Linkify({ text }: { text: string }) {
+  if (/file:\/\/\/|\]\([^\n]*?\.html?\b/i.test(text)) return <>{parseInline(text)}</>;
   const parts = (text || "").split(URL_RE);
   return (
     <>
@@ -1360,7 +1374,7 @@ function Linkify({ text }: { text: string }) {
 }
 
 function parseInline(text: string): React.ReactNode[] {
-  const re = /(`[^`]+`)|(\[[^\]\n]+\]\((?:https?:\/\/|mailto:)[^\s)]+\))|(\*\*[^*]+?\*\*)|(https?:\/\/[^\s<>")]+)|(\*[^*\n]+?\*|_[^_\n]+?_)|(!?\[[^\]\n]*\]\((?!https?:|data:|\/\/)(?:[^()\n]|\([^()\n]*\))+\.(?:png|jpe?g|gif|webp|bmp|avif|svg)\))/gi;
+  const re = /(`[^`]+`)|(\[[^\]\n]+\]\((?:https?:\/\/|mailto:)[^\s)]+\))|(\*\*[^*]+?\*\*)|(https?:\/\/[^\s<>")]+)|(\*[^*\n]+?\*|_[^_\n]+?_)|(!?\[[^\]\n]*\]\((?!https?:|data:|\/\/)(?:[^()\n]|\([^()\n]*\))+\.(?:png|jpe?g|gif|webp|bmp|avif|svg)\))|(\[[^\]\n]+\]\((?:<[^<>\n]+\.html?>|(?:[^()\n]|\([^()\n]*\))+?\.html?)\))|(<file:\/\/\/[a-z]:\/[^<>\n]+\.html?>|file:\/\/\/[a-z]:\/[^\s<>"`]+?\.html?\b)/gi;
   const nodes: React.ReactNode[] = [];
   let last = 0;
   let m: RegExpExecArray | null;
@@ -1368,7 +1382,13 @@ function parseInline(text: string): React.ReactNode[] {
   while ((m = re.exec(text)) !== null) {
     if (m.index > last) nodes.push(...fileLinkNodes(text.slice(last, m.index), `p${k++}`));
     const tok = m[0];
-    if (m[1]) {
+    if (m[7] || m[8]) {
+      const cut = tok.indexOf("](");
+      const path = localHtmlPath(m[7] ? tok.slice(cut + 2, -1) : tok);
+      if (path) nodes.push(<FileLink key={k++} path={path} label={m[7] ? tok.slice(1, cut) : undefined} />);
+      else nodes.push(tok);
+    }
+    else if (m[1]) {
       const inner = tok.slice(1, -1);
       // a backticked "watch live" command (e.g. `/workflows`) becomes a real clickable chip that
       // jumps to the running work below — since in the Studio you can't type it like in a terminal.
@@ -1377,6 +1397,8 @@ function parseInline(text: string): React.ReactNode[] {
       else if (/^https?:\/\/\S+$/.test(inner.trim()))
         // `http://localhost:5233/?rage=aura` was drawn as plain code: the address you were told to open
         nodes.push(<code key={k++} className="px-1 py-0.5 rounded bg-panel2 font-mono text-[0.92em]"><UrlAnchor url={inner.trim()} /></code>);
+      else if (localHtmlPath(inner))
+        nodes.push(<FileLink key={k++} path={localHtmlPath(inner)!} />);
       else if (FILE_ONE.test(inner.trim()) || FOLDER_ONE.test(inner.trim()))
         // a backticked file path (`.studio-uploads/x.png`) opens right in the editor; a backticked
         // FOLDER (`C:\out\renders`, `Downloads/KAPOW-3d`) opens in Explorer
@@ -1762,8 +1784,93 @@ const CLI_CORNER = "⎿";   // U+23BF
 const CLI_STAR = "✻";     // U+273B
 
 /** A tool call: `⏺ Edit(src/App.tsx)`, with its diff / todos / command under a ⎿. */
+function ChangeCounts({ added, removed }: { added?: number; removed?: number }) {
+  if (!added && !removed) return null;
+  return <span className="inline-flex shrink-0 gap-1.5 font-mono font-medium tabular-nums">
+    {!!added && <span className="text-ok">+{added}</span>}
+    {!!removed && <span className="text-danger">−{removed}</span>}
+  </span>;
+}
+
+function EditedFile({ e }: { e: FeedEvent }) {
+  const [open, setOpen] = useState(false);
+  const { id, notes } = useContext(FeedProject);
+  const diff = e.diff!;
+  const path = e.subtitle!;
+  const action = e.title === "Delete" ? "Deleted" : e.title === "Write" ? "Wrote" : "Edited";
+  const canExpand = !!diff.hunks?.length;
+  const review = () => useStore.getState().openFileInWorkspace(path, notes || id, {
+    diff, deleted: e.title === "Delete", failed: e.ok === false,
+  });
+  return <div className="my-1 min-w-0 rounded-lg border border-line bg-panel text-xs">
+    <div className="flex items-center px-3 gap-2">
+      <FileText size={14} className="shrink-0 text-muted" />
+      <button type="button" className="flex items-center gap-2 py-2 min-w-0 flex-1 text-left enabled:hover:text-brand"
+        title={path} disabled={!canExpand} aria-label={`Review changes in ${path}`}
+        onClick={review}>
+        <span className="truncate">{action} {path.split(/[\\/]/).pop()}</span>
+        <ChangeCounts {...diff} />
+      </button>
+      {canExpand && <button type="button" className="p-2 -mr-2 text-muted hover:text-brand"
+        title="Toggle inline diff" aria-expanded={open} onClick={() => setOpen(v => !v)}>
+        <ChevronRight size={14} className={cls("motion-safe:transition-transform", open && "rotate-90")} />
+      </button>}
+    </div>
+    {(open || !canExpand) && <div className="border-t border-line p-2 min-w-0 break-all">
+      {canExpand ? <button className="text-brand hover:underline" onClick={review}>{path}</button> : <FileLink path={path} />}
+      <FeedDiff e={e} />
+    </div>}
+  </div>;
+}
+
+export function ReviewChanges({ review, onOpen }: {
+  review: EditReview & { file: string; project: string };
+  onOpen: () => void;
+}) {
+  const { diff, file, project, failed, deleted } = review;
+  const box = useRef<HTMLDivElement>(null);
+  const [index, setIndex] = useState(0);
+  const starts = useMemo(() => {
+    const changed = (h?: FeedDiffLine) => h?.t === "add" || h?.t === "del";
+    return diff.hunks.flatMap((h, i, rows) => changed(h) && !changed(rows[i - 1]) ? [i] : []);
+  }, [diff]);
+  useLayoutEffect(() => { setIndex(0); }, [review]);
+  useLayoutEffect(() => {
+    const pane = box.current;
+    if (!pane) return;
+    const row = pane.querySelector<HTMLElement>(`[data-diff-row="${starts[index]}"]`);
+    pane.scrollTop = row ? row.offsetTop - 48 : 0;
+    row?.classList.add("ring-1", "ring-inset", "ring-brand/60");
+    return () => row?.classList.remove("ring-1", "ring-inset", "ring-brand/60");
+  }, [review, starts, index]);
+  const count = diff.added + diff.removed;
+  const partial = diff.hunks.filter(h => h.t === "add" || h.t === "del").length < count ||
+    diff.hunks.some(h => h.s?.length === 260);
+  return <section aria-label="Review changes" className="flex flex-col h-full min-w-0 bg-panel text-xs">
+    <div className="flex flex-wrap gap-2 items-center px-3 py-2 border-b border-line">
+      <span className="truncate flex-1 min-w-[6rem]" title={file}>{file}</span>
+      <ChangeCounts {...diff} />
+      {starts.length > 1 && <div className="flex items-center gap-1">
+        <button title="Previous change" className="p-1 hover:text-brand" onClick={() => setIndex((index + starts.length - 1) % starts.length)}><ChevronUp size={15} /></button>
+        <span className="tabular-nums text-muted">{index + 1}/{starts.length}</span>
+        <button title="Next change" className="p-1 hover:text-brand" onClick={() => setIndex((index + 1) % starts.length)}><ChevronDown size={15} /></button>
+      </div>}
+      {!deleted && <button className="btn !py-1 !px-2 !text-xs" onClick={onOpen}>Open file</button>}
+    </div>
+    <div className="px-3 pt-2 text-muted flex gap-3 flex-wrap">
+      <span className="font-mono">Old ⟶ New</span>
+      <span>{failed ? "Unapplied edit" : "Recorded edit"} · Read only</span>
+      {partial && <span className="text-warn">Partial preview</span>}
+    </div>
+    <div ref={box} className="relative min-h-0 overflow-auto p-2 leading-5">
+      <DiffView review hunks={diff.hunks} total={count} file={file} projectId={project} />
+    </div>
+  </section>;
+}
+
 function CliTool({ e }: { e: FeedEvent }) {
   const [showCmd, setShowCmd] = useState(false);
+  if (e.diff && e.subtitle && !e.command && !e.imagePath && !e.todos?.length) return <EditedFile e={e} />;
   if (e.imagePath && e.tool !== "ImageGen") return <FileLink path={e.imagePath} />;
   if (e.tool === "ImageGen") return <ImageGenerationCard failed={e.ok === false} path={e.imagePath} />;
   const sub = (e.subtitle || "").trim();
@@ -2106,6 +2213,7 @@ function TurnBar({ e }: { e: FeedEvent }) {
                    text-[11px] font-mono text-muted/70 hover:text-muted transition-colors">
         <Clock size={11} className="shrink-0 text-muted/50" />
         <span className="truncate text-left flex-1">{bits.join(" · ")}</span>
+        <ChangeCounts added={t.added} removed={t.removed} />
         {t.compacting && <span className="shrink-0 text-warn/70">compacted</span>}
         <ChevronRight size={12} className={cls("shrink-0 transition-transform", open && "rotate-90")} />
       </button>
@@ -2227,6 +2335,7 @@ function ToolEvent({ e }: { e: FeedEvent }) {
   // what is happening; the shell line underneath is the part you only want when you are
   // checking or copying it, and a run of them turns the feed into a wall of quoting and pipes.
   const [showCmd, setShowCmd] = useState(false);
+  if (e.diff && e.subtitle && !e.command && !e.imagePath && !e.todos?.length) return <EditedFile e={e} />;
   if (e.imagePath && e.tool !== "ImageGen") return <FileLink path={e.imagePath} />;
   if (e.tool === "ImageGen") return <ImageGenerationCard failed={e.ok === false} path={e.imagePath} />;
   // NOTHING DESCRIBES IT, SO THE COMMAND DOES. Codex sends no plain-English line with a command,
@@ -2376,7 +2485,8 @@ function splitChange(a: string, b: string): [string, string, string] | null {
 // `new_string` — so its numbers count from the start of the edit. A checkpoint diff compares
 // whole files, so its numbers are real. `lineIsFile` is what tells the two apart, and only the
 // second kind ever puts a number in front of the agent.
-export function DiffView({ hunks, total, file = "", projectId = "", lineIsFile = false }: {
+export function DiffView({ hunks, total, file = "", projectId = "", lineIsFile = false, review = false }: {
+  review?: boolean;
   hunks: FeedDiffLine[];
   total: number;
   file?: string;
@@ -2388,9 +2498,9 @@ export function DiffView({ hunks, total, file = "", projectId = "", lineIsFile =
   const canNote = useSetting("diff_notes", true) && !!projectId && !!file;
   const addNote = useStore((s) => s.addDiffNote);
   const notes = useStore((s) => s.diffNotes);
-  const shown = open ? hunks : hunks.slice(0, DIFF_PREVIEW);
+  const shown = open || review ? hunks : hunks.slice(0, DIFF_PREVIEW);
   const moreLoaded = hunks.length - shown.length;          // sent but hidden in preview
-  const truncated = Math.max(0, total - hunks.length);     // beyond what the backend sent
+  const truncated = Math.max(0, total - hunks.filter(h => h.t === "add" || h.t === "del").length);
   return (
     <div className="mt-1 rounded border border-line overflow-hidden font-mono">
       {shown.map((h, i) => {
@@ -2404,10 +2514,12 @@ export function DiffView({ hunks, total, file = "", projectId = "", lineIsFile =
         const seg = paired ? splitChange(h.s || "", partner!.s || "") : null;
         const mine = canNote ? notes.filter((n) => n.projectId === projectId && n.file === file && n.code === (h.s || "")) : [];
         return (
-          <div key={i}>
+          <div key={i} data-diff-row={review ? i : undefined}>
             <div className={cls("group flex px-1 whitespace-pre-wrap break-words",
               h.t === "add" ? "bg-ok/10 text-ok" : h.t === "del" ? "bg-danger/10 text-danger" : "text-muted/70")}>
-              <span className="select-none opacity-40 w-9 shrink-0 text-right pr-1.5 tabular-nums">{num ?? ""}</span>
+              {review ? <span className="select-none opacity-60 shrink-0 text-right pr-2 tabular-nums grid grid-cols-2 gap-2">
+                <span className="min-w-[5ch]">{h.n}</span><span className="min-w-[5ch]">{h.m}</span>
+              </span> : <span className="select-none opacity-40 w-9 shrink-0 text-right pr-1.5 tabular-nums">{num ?? ""}</span>}
               <span className="select-none opacity-60 w-3 shrink-0">{h.t === "add" ? "+" : h.t === "del" ? "−" : " "}</span>
               <span className="flex-1 min-w-0">
                 {seg
@@ -2439,7 +2551,7 @@ export function DiffView({ hunks, total, file = "", projectId = "", lineIsFile =
           </div>
         );
       })}
-      {!open && (moreLoaded > 0 || truncated > 0) && (
+      {!review && !open && (moreLoaded > 0 || truncated > 0) && (
         <button className="w-full text-left px-2 py-0.5 text-[0.82em] text-muted hover:text-text bg-panel2 border-t border-line"
           onClick={(e) => { e.stopPropagation(); setOpen(true); }}>
           … show {moreLoaded + truncated} more {moreLoaded + truncated === 1 ? "line" : "lines"}
@@ -2449,7 +2561,7 @@ export function DiffView({ hunks, total, file = "", projectId = "", lineIsFile =
         <button className="w-full text-left px-2 py-0.5 text-[0.82em] text-muted hover:text-text bg-panel2 border-t border-line"
           onClick={(e) => { e.stopPropagation(); setOpen(false); }}>collapse</button>
       )}
-      {open && truncated > 0 && <div className="px-2 py-0.5 text-muted/60 bg-panel2">… {truncated} more lines (truncated)</div>}
+      {(open || review) && truncated > 0 && <div className="px-2 py-0.5 text-muted bg-panel2">… {truncated} changed lines omitted from the recorded preview</div>}
     </div>
   );
 }
@@ -2495,54 +2607,104 @@ function splitStable(text: string): [string, string] {
   return [text.slice(0, cut), text.slice(cut)];
 }
 
+function parseStudioPlan(text: string) {
+  if (!/^\s*Studio plan:?[ \t]*\r?\n/i.test(text)) return null;
+  const lines = text.trimStart().split(/\r?\n/);
+  const steps: FeedTodo[] = [];
+  let i = 1;
+  for (; i < lines.length; i++) {
+    if (!lines[i].trim()) continue;
+    const row = lines[i].trim().match(/^[-*]\s+\[([xX -])\]\s+(.+)$/);
+    if (!row) break;
+    steps.push({ content: row[2], status: row[1] === "-" ? "in_progress" : row[1] === " " ? "pending" : "completed" });
+  }
+  return steps.length ? { steps, rest: lines.slice(i).join("\n") } : null;
+}
+
 function StreamingMarkdown({ text }: { text: string }) {
+  const plan = parseStudioPlan(text);
+  if (plan) return plan.rest ? <Markdown text={plan.rest} /> : null;
   const [head, tail] = splitStable(text);
   const dirs = dirsIn(text);
   return <MessageDirs.Provider value={dirs}>{head && <Markdown text={head} />}<Markdown text={tail} /></MessageDirs.Provider>;
 }
 
-function ChatPlan({ events, plan }: { events: FeedEvent[]; plan?: FeedTodo[] }) {
-  const [open, setOpen] = useState(false);
+function ChatPlan({ events, plan, running }: { events: FeedEvent[]; plan?: FeedTodo[]; running: boolean }) {
   const event = useMemo(() => {
     for (let i = events.length - 1; i >= 0; i--) {
       const row = events[i];
-      if (row.todos?.length) return row;
+      if (row.kind === "text") {
+        const parsed = parseStudioPlan(row.text || "");
+        if (parsed) return parsed.steps;
+      }
+      if (row.todos?.length) return row.todos;
       if (row.kind === "user" && !row.btw) break;
     }
   }, [events]);
-  const steps = plan ?? event?.todos;
-  if (!steps?.length) return null;
+  const steps = plan?.length ? plan : event;
+  return steps?.length ? <PlanCard steps={steps} running={running} /> : null;
+}
+
+function PlanCard({ steps, running }: { steps: FeedTodo[]; running: boolean }) {
+  const [expanded, setExpanded] = useState<boolean>();
   const done = steps.filter(t => t.status === "completed").length;
-  const current = steps.find(t => t.status === "in_progress") ?? steps.find(t => t.status !== "completed");
-  return <section className="shrink-0 min-w-0 border-b border-line bg-panel text-xs">
-    <button type="button" aria-expanded={open} onClick={() => setOpen(v => !v)}
-      className="flex items-center gap-2 w-full px-3 py-2 hover:bg-panel2 text-left">
-      <ListChecks size={15} className={current ? "text-brand" : "text-ok"} />
-      <span className="font-medium shrink-0">Plan</span>
-      <span className="text-muted tabular-nums">{done}/{steps.length}</span>
-      <span className="truncate flex-1 text-muted">{current?.content ?? "Complete"}</span>
-      {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-    </button>
-    {open && <div className="max-h-[22vh] overflow-y-auto px-4 pb-2 break-words"><TodoView todos={steps} /></div>}
-    <div role="progressbar" aria-label="Completed steps" aria-valuenow={done} aria-valuemax={steps.length}
-      className="h-0.5 bg-panel2"><div className={cls("h-full transition-all", current ? "bg-brand" : "bg-ok")}
-        style={{width: (100 * done / steps.length) + "%"}} /></div>
+  const active = steps.findIndex(t => t.status === "in_progress");
+  const current = steps[active] ?? steps.find(t => t.status !== "completed");
+  const open = expanded ?? (running && !!current);
+  const list = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const box = list.current;
+    const row = box?.querySelector<HTMLElement>('[aria-current="step"]');
+    if (!box || !row) return;
+    if (row.offsetTop < box.scrollTop || row.offsetTop + row.offsetHeight > box.scrollTop + box.clientHeight)
+      box.scrollTop = row.offsetTop - (box.clientHeight - row.offsetHeight) / 2;
+  }, [open, active]);
+
+  return <section className="shrink-0 min-w-0 mx-2 my-1.5 overflow-hidden rounded-lg border border-line bg-panel text-xs">
+    <div className="relative">
+      <button type="button" aria-expanded={open} onClick={() => setExpanded(!open)}
+        className="flex items-center gap-2 w-full pl-2.5 pr-3 py-2.5 hover:bg-panel2 text-left">
+        <ChevronRight size={14} className={cls("shrink-0 text-muted motion-safe:transition-transform", open && "rotate-90")} />
+        <span className="font-semibold truncate">Implementation plan</span>
+        <span className="text-muted tabular-nums shrink-0">{done}/{steps.length}</span>
+        {!open && <PlanMark status={current?.status ?? "completed"} live={running} />}
+        <span className="truncate flex-1 text-muted">{!open && (current?.content ?? "Complete")}</span>
+        <span className="w-[20%] max-w-28 shrink-0" />
+      </button>
+      <div role="progressbar" aria-label="Completed steps" aria-valuenow={done} aria-valuemax={steps.length}
+        className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 w-[19%] max-w-28 h-1.5 overflow-hidden rounded-full bg-muted/20">
+        <div className="h-full rounded-full bg-ok motion-safe:transition-[width] duration-300"
+          style={{width: (100 * done / steps.length) + "%"}} />
+      </div>
+    </div>
+    {open && <div ref={list} className="relative max-h-[22vh] overflow-y-auto border-t border-line px-3 py-1.5">
+      <TodoView todos={steps} live={running} />
+    </div>}
   </section>;
 }
 
-function TodoView({ todos }: { todos: FeedTodo[] }) {
-  const ic = (s: string) => (s === "completed" ? "✓" : s === "in_progress" ? "◐" : "○");
-  const col = (s: string) => (s === "completed" ? "text-ok" : s === "in_progress" ? "text-brand" : "text-muted");
-  return (
-    <div className="mt-1 space-y-0.5">
-      {todos.map((t, i) => (
-        <div key={i} className={cls("flex gap-1.5", col(t.status))}>
-          <span className="select-none shrink-0">{ic(t.status)}</span>
-          <span className={cls(t.status === "completed" && "line-through opacity-70")}>{t.content}</span>
-        </div>
-      ))}
-    </div>
-  );
+function PlanMark({ status, live }: { status: string; live: boolean }) {
+  if (status === "completed") return <span role="img" aria-label="Completed"
+    className="grid place-items-center shrink-0 w-4 h-4 rounded-full bg-ok text-panel">
+    <Check size={11} strokeWidth={3.5} />
+  </span>;
+  const active = status === "in_progress";
+  return <span role="img" aria-label={active ? "In progress" : "Pending"}
+    className={cls("shrink-0 w-4 h-4 rounded-full", active
+      ? "border-2 border-brand/25 border-t-brand border-r-brand" : "border border-muted/50",
+      active && live && "motion-safe:animate-spin")} />;
+}
+
+function TodoView({ todos, live = false }: { todos: FeedTodo[]; live?: boolean }) {
+  return <ol className="space-y-0.5">
+    {todos.map((t, i) => (
+      <li key={i} aria-current={t.status === "in_progress" ? "step" : undefined}
+        className={cls("flex items-start gap-2.5 py-1 leading-4", t.status === "pending" && "text-muted")}>
+        <PlanMark status={t.status} live={live} />
+        <span className="min-w-0 [overflow-wrap:anywhere]">{t.content}</span>
+      </li>
+    ))}
+  </ol>;
 }
 
 function PeerReply({ peer, fallback, onOpen }: { peer: TeamReply; fallback: string; onOpen?:(id:string)=>void }) {

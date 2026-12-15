@@ -205,6 +205,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # toggle on from the chat box (🎓) or Settings.
     "cc_autolearn": False,
     # inject the persistent auto-memory (MEMORY.md) on sends; OFF = tell Claude not to read/use/update it.
+    "game_dashboard": True,
+    "shared_project_memory": True,
     "cc_memory": True,
     # Fast mode: Claude Opus with faster output (it does NOT drop to a smaller model). Applies to
     # the Opus models only — Fable/Sonnet/Haiku ignore it. Headless sessions must opt in, so the
@@ -230,6 +232,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # endpoint does not accept it at all — and voice_task defaults to "translate", so turbo would
     # break the one thing this is used for.
     "voice_groq_model": "whisper-large-v3",
+    "voice_openai_model": "gpt-4o-transcribe",
     # active output style — a system-prompt overlay that changes HOW Claude writes, never what it may
     # do. Claude Code's own ~/.claude/output-styles/<id>.md format, so a style set here is the same one
     # `/output-style` uses in a terminal. "" = off (Claude's default voice). Bundled: "asd-ste100".

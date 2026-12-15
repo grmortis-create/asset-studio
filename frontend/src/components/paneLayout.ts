@@ -227,3 +227,17 @@ export function fitAgentPanes(layout: Layout, extra: number): Layout {
     col:i%3,row:Math.floor(i/3),colSpan:1,rowSpan:1
   })),layout.panes);
 }
+
+
+/** Reflow only the views that survived a close. No empty slots or lost subagents. */
+export function remainingLayout(panes: Pane[]): { layout: Layout; shape: PresetId } {
+  const count = panes.length;
+  const shape: PresetId = count === 1 ? "single" : count === 2 ? "twoCols"
+    : count === 3 ? "mainSide" : count === 4 ? "quad" : "six";
+  if (count <= 4) return { layout: preset(shape).build(panes), shape };
+  const rows = Math.ceil(count / 3);
+  const layout = fill(even(3), even(rows), panes.map((_, i) => ({
+    row: Math.floor(i / 3), col: i % 3, rowSpan: 1, colSpan: i === count - 1 ? 3 - i % 3 : 1,
+  })), panes);
+  return { layout, shape };
+}

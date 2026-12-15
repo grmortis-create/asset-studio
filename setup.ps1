@@ -13,9 +13,10 @@
 # A folder called runtime\ beside this script (the installer .exe puts it there) supplies the
 # first two by itself: runtime\python\python.exe and runtime\wheelhouse.
 param([switch]$Yes, [string]$PythonExe = "", [string]$Wheelhouse = "", [switch]$SkipUiBuild,
-      [switch]$InstallNode, [switch]$NoClaude, [switch]$NoCodex)
+      [switch]$InstallNode, [switch]$NoClaude, [switch]$NoCodex, [switch]$CoreOnly)
 
 $ErrorActionPreference = "Stop"
+if ($CoreOnly) { $NoClaude = $true; $NoCodex = $true; $InstallNode = $false }
 $root = $PSScriptRoot
 $backend = Join-Path $root "backend"
 $frontend = Join-Path $root "frontend"
@@ -314,7 +315,13 @@ print("MISSING_ROUTES " + ", ".join(missing) if missing else "IMPORT_OK %d route
         Good "UI built."
     }
 
-    # 6) bundled Claude skills -> the Claude folder's skills (disabled by default; enable in the
+    $seedProviders = Join-Path $root "runtime\seed-providers.json"
+    $providerFile = Join-Path $root "data\chat_providers.json"
+    if ((Test-Path $seedProviders) -and -not (Test-Path $providerFile)) {
+        Copy-Item -LiteralPath $seedProviders -Destination $providerFile
+    }
+
+    # 6) bundled Claude skills -> the Claude folder's skills (manage from the
     #    Skills tab). Claude Code's folder is CLAUDE_CONFIG_DIR when that is set, else ~\.claude.
     $bundled = Join-Path $root "skills"
     if (Test-Path $bundled) {
@@ -326,8 +333,14 @@ print("MISSING_ROUTES " + ", ".join(missing) if missing else "IMPORT_OK %d route
             $d = Join-Path $skillsDest $s.Name
             if (-not (Test-Path $d)) { Copy-Item $s.FullName $d -Recurse; $added++ }
         }
-        Good ("Bundled skills: " + $added + " new installed in " + $skillsDest + " (disabled by default).")
+        Good ("Bundled skills: " + $added + " new installed in " + $skillsDest + ".")
     }
+    if ($CoreOnly) {
+        Good "Core setup complete."
+        try { Stop-Transcript | Out-Null } catch {}
+        exit 0
+    }
+
 
     # Every backend installer below prints one line: READY, or FAILED with the reason.
     function Run-Backend($code) {

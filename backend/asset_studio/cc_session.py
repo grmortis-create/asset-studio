@@ -11,7 +11,7 @@ typing in the integrated terminal would do); nothing leaves the machine.
 """
 from __future__ import annotations
 
-from . import skills as studio_skills, connectors
+from . import skills as studio_skills, connectors, project_memory, game_review
 from .agent_runtime import team
 
 import itertools
@@ -4342,8 +4342,18 @@ def send(
 ) -> dict:
     # Launch peers only after a primary accepted the message. Keep the primary's
     # provider prefix and conversation id, even when the worker uses another CLI.
+    started = time.time()
     result = _send_primary(project_id, message, model, permission_mode, fork, images, effort,
                            agent, new_session, session, path, thinking)
+    if (result.get("ok") and not result.get("approval") and not result.get("compacting")
+            and not message.lstrip().startswith("/") and result.get("cwd")):
+        try:
+            prefix = "codex--" if agent == "codex" else (alt_agent(agent) or ("",))[0]
+            key = prefix + project_id.removeprefix(prefix)
+            project_memory.accepted(result["cwd"], agent, key, result.get("session_id") or "", started)
+        except Exception:
+            # Never retry an already delivered turn because of a local memory error.
+            pass
     if (not companions or not result.get("ok") or result.get("approval") or result.get("compacting")
             or _is_compact_cmd(message) or not (message.strip() or images)):
         return result
@@ -4459,6 +4469,9 @@ def _send_primary(
         except Exception:
             pass
 
+    provider = alt[0].removesuffix("--") if alt else agent
+    message += game_review.agent_note(cwd, message)
+    message += project_memory.prepare(cwd, provider, message, new_session or fork)
     # Claude: stream the message into a persistent session so several can be fired
     # back-to-back without a respawn (VS Code-style). Other CLIs run one-shot.
     if agent == "claude" and settings.get("cc_streaming", True):
@@ -4566,9 +4579,14 @@ def _send_codex(project_id: str, message: str, model: str, permission_mode: str,
             graphify_index.refresh(cwd)
         except Exception:
             pass
-    return codex_app.send(project_id, message, cwd, model=model, effort=effort, mode=permission_mode,
+    message += game_review.agent_note(cwd, message)
+    message += project_memory.prepare(cwd, "codex", message, new_session)
+    result = codex_app.send(project_id, message, cwd, model=model, effort=effort, mode=permission_mode,
                           images=images, new_session=new_session, session=session,
                           fast=bool(settings.get("codex_fast")))
+    if result.get("ok"):
+        result.setdefault("cwd", cwd)
+    return result
 
 
 def cancel(project_id: str) -> dict:

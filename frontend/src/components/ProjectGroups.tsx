@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { ChevronDown, ChevronRight, Eye, EyeOff, FolderPlus, MoreHorizontal, Plus, Trash2, X } from "lucide-react";
+import { ChevronDown, ChevronRight, Eye, EyeOff, GripVertical, FolderPlus, MoreHorizontal, Plus, Trash2, X } from "lucide-react";
 import type { AgentInfo, Session, WorkspaceRoot } from "../types";
-import { agentColor, AgentMark, useVisibleAgents } from "./ExplorerAgents";
+import { agentColor, AgentMark, agentLabel, orderedAgents, useVisibleAgents } from "./ExplorerAgents";
 import { api } from "../api/client";
 import { cls, timeAgo } from "./ui";
 
 type Group = { id: string; name: string; color: string; paths: string[]; closed?: boolean };
 const norm = (p: string) => p.replace(/\\/g, "/").toLowerCase();
+const categoryDrag = "application/x-studio-category";
 const palette = ["#699dff","#40c897","#f2ac55","#be94ff","#f2799e","#59cadd"];
 function useSaved<T>(key: string, initial: T) {
   const [value,set] = useState<T>(() => { try { return JSON.parse(localStorage.getItem(key) || "null") ?? initial; } catch { return initial; } });
@@ -71,6 +72,20 @@ export function useProjectGroups(roots: WorkspaceRoot[]) {
   const [open,setOpen] = useSaved("ws-categories-open",true);
   const [names,setNames] = useSaved("ws-categories-names",true);
   const [expanded,setExpanded] = useSaved<string[]>("ws-agent-rows",[]);
+  const [moving,setMoving] = useState("");
+  const [insert,setInsert] = useState<{id:string;after:boolean}>();
+  function endMove(){setMoving("");setInsert(undefined);}
+  function reorder(source:string,target:string,after:boolean){
+    setGroups(prev=>{
+      const item=prev.find(g=>g.id===source);
+      if(!item||source===target)return prev;
+      const rest=prev.filter(g=>g!==item);
+      const index=rest.findIndex(g=>g.id===target);
+      if(index<0)return prev;
+      rest.splice(index+Number(after),0,item);
+      return rest;
+    });
+  }
   const [edit,setEdit] = useState<Group>();
   const [target,setTarget] = useState<WorkspaceRoot>();
   const [search,setSearch] = useState("");
@@ -90,8 +105,12 @@ export function useProjectGroups(roots: WorkspaceRoot[]) {
   }
   function save() {
     if (!edit?.name.trim()) return;
-    const updated = {...edit,name:edit.name.trim(),closed:false};
-    setGroups(prev => [...prev.filter(g => g.id !== edit.id).map(g => ({...g,paths:g.paths.filter(p => !updated.paths.includes(p))})),updated]);
+    const updated = {...edit,name:edit.name.trim()};
+    setGroups(prev => {
+      const next = prev.map(g => g.id===updated.id ? updated :
+        {...g,paths:g.paths.filter(p => !updated.paths.includes(p))});
+      return next.includes(updated) ? next : [...next,updated];
+    });
     setEdit(undefined); setOpen(true);
   }
   const visibilityButton = !!groups.length && (
@@ -115,15 +134,50 @@ export function useProjectGroups(roots: WorkspaceRoot[]) {
       {(flat || open) && groups.map(g => {
         const rows=roots.filter(r=>g.paths.includes(norm(r.path)));
         if(flat && !rows.length)return null;
-        return <ProjectDropZone key={g.id} name={g.name} color={g.color} dragType={dragType}
+        const afterMidpoint=(e:React.DragEvent<HTMLDivElement>)=>{
+          const rect=e.currentTarget.getBoundingClientRect();
+          return e.clientY>=rect.top+rect.height/2;
+        };
+        return <div key={g.id} data-category-id={g.id} className={cls("relative",moving===g.id && "opacity-40")}
+          onDragOver={e=>{
+            if(!moving||!e.dataTransfer.types.includes(categoryDrag))return;
+            e.preventDefault();e.stopPropagation();e.dataTransfer.dropEffect="move";
+            const after=afterMidpoint(e);
+            if(moving===g.id)setInsert(undefined);
+            else if(insert?.id!==g.id||insert.after!==after)setInsert({id:g.id,after});
+          }}
+          onDragLeave={e=>{if(insert?.id===g.id&&!e.currentTarget.contains(e.relatedTarget as Node|null))setInsert(undefined);}}
+          onDrop={e=>{
+            if(!moving||e.dataTransfer.getData(categoryDrag)!==moving)return;
+            e.preventDefault();e.stopPropagation();
+            reorder(moving,g.id,afterMidpoint(e));endMove();
+          }}>
+          {insert?.id===g.id && <div className={cls("absolute pointer-events-none z-20 left-1 right-1 h-0.5 rounded-full bg-brand",insert.after?"bottom-0":"top-0")}>
+            <span className="absolute -left-0.5 -top-0.5 w-1.5 h-1.5 rounded-full bg-brand"/>
+          </div>}
+          <ProjectDropZone name={g.name} color={g.color} dragType={dragType}
           className={flat ? "pl-1" : "pl-1 py-0.5"}
           onMove={(path,anchor,after)=>{
             if(groupOf(path)?.id!==g.id)assign(path,g.id);
             onMove(path,anchor,after);
           }}>
           {!flat && <div className="flex items-center rounded-md px-1.5 hover:bg-panel2 group">
-            <button title={g.name + " · Drop a project here"} className="flex-1 min-w-0 flex gap-1.5 items-center text-xs py-1"
+            <button draggable title={"Drag to reorder "+g.name+" or use Alt + Up/Down"}
+              className="flex-1 min-w-0 flex gap-1 items-center text-xs py-1 cursor-grab active:cursor-grabbing"
+              onDragStart={e=>{
+                e.stopPropagation();e.dataTransfer.effectAllowed="move";
+                e.dataTransfer.setData(categoryDrag,g.id);setMoving(g.id);
+              }}
+              onDragEnd={endMove}
+              onKeyDown={e=>{
+                if(!e.altKey||!["ArrowUp","ArrowDown"].includes(e.key))return;
+                e.preventDefault();e.stopPropagation();
+                const down=e.key==="ArrowDown";
+                const neighbor=groups[groups.indexOf(g)+(down?1:-1)];
+                if(neighbor)reorder(g.id,neighbor.id,down);
+              }}
               onClick={()=>setGroups(prev=>prev.map(x=>x.id===g.id?{...x,closed:!g.closed}:x))}>
+              <GripVertical size={12} className="shrink-0 text-muted/40 group-hover:text-muted"/>
               {g.closed?<ChevronRight size={11}/>:<ChevronDown size={11}/>}
               <span className="h-2 w-2 rounded-sm shrink-0" style={{background:g.color}}/>
               <span className="truncate">{g.name}</span>
@@ -132,7 +186,7 @@ export function useProjectGroups(roots: WorkspaceRoot[]) {
             <button title="Edit category and projects" className="text-muted hover:text-text" onClick={()=>{setSearch("");setEdit(g);}}><MoreHorizontal size={15}/></button>
           </div>}
           {(flat || !g.closed) && <div className={flat ? "" : "ml-2"}>{render(rows)}</div>}
-        </ProjectDropZone>;
+        </ProjectDropZone></div>;
       })}
     </>;
   }
@@ -182,14 +236,13 @@ export function useProjectGroups(roots: WorkspaceRoot[]) {
 }
 
 export const CHAT_DND = "application/x-studio-agent-chat";
-export function ProjectChats({root,onPick,busy,selected,agents,manage,onDragChat,onOpenAll}: {
+export function ProjectChats({root,onPick,busy,selected,agents,manage,onDragChat}: {
   root:WorkspaceRoot; busy?:string; selected?:string; agents:AgentInfo[]; manage:()=>void;
   onPick:(agent:string,session?:Session)=>void;
   onDragChat:(e:React.DragEvent,agents:AgentInfo[],session?:Session)=>void;
-  onOpenAll:(agents:AgentInfo[])=>void;
 }) {
   const {ids}=useVisibleAgents(root);
-  const visible=agents.filter(a=>a.streams && ids.includes(a.id));
+  const visible=orderedAgents(agents).filter(a=>a.streams && ids.includes(a.id));
   const [sessions,setSessions]=useState<Record<string,Session[]>>({});
   const [open,setOpen]=useState("");
   const [error,setError]=useState(false);
@@ -209,13 +262,13 @@ export function ProjectChats({root,onPick,busy,selected,agents,manage,onDragChat
       const current = selected === a.id;
       const color = agentColor(a.id,a.color);
       return <div key={a.id}>
-        <div draggable title={"Drag "+a.name+" into a pane"} onDragStart={e=>onDragChat(e,[a])}
+        <div draggable title={"Drag "+a.name+" into a pane. Shift-drag for all visible agents."} onDragStart={e=>onDragChat(e,e.shiftKey ? visible : [a])}
           className={cls("flex items-center gap-1 px-1 py-1 rounded transition-colors cursor-grab active:cursor-grabbing",
           current ? "text-text font-medium" : "text-muted hover:bg-panel2 hover:text-text")}
           style={current ? {backgroundColor:`color-mix(in srgb, ${color} 17%, transparent)`,boxShadow:`inset 2px 0 ${color}`} : undefined}>
           <button title="Show conversations" onClick={()=>setOpen(open===a.id?"":a.id)}>{open===a.id?<ChevronDown size={12}/>:<ChevronRight size={12}/>}</button>
           <button aria-current={current ? "true" : undefined} className="flex gap-1 items-center flex-1 truncate" onClick={()=>onPick(a.id)}>
-            <AgentMark id={a.id} color={a.color} size={15}/><span className="truncate">{a.name}</span>
+            <AgentMark id={a.id} color={a.color} size={15}/><span className="truncate">{agentLabel(a)}</span>
           </button>
           {busy===a.id && <span className="animate-pulse rounded-full w-1.5 h-1.5" style={{background:color}}/>}
         </div>
@@ -229,11 +282,6 @@ export function ProjectChats({root,onPick,busy,selected,agents,manage,onDragChat
         </div>}
       </div>;
     })}
-    {visible.length>1 && <button draggable onDragStart={e=>onDragChat(e,visible)}
-      onClick={()=>onOpenAll(visible)} title="Open all visible agents in separate panes. Drag to choose the first pane."
-      className="flex items-center gap-1.5 px-1.5 py-1 text-muted hover:text-brand rounded hover:bg-panel2 w-full cursor-grab active:cursor-grabbing">
-      <Plus size={12}/>Open all in panes <span className="ml-auto opacity-70">{visible.length}</span>
-    </button>}
     {error && <span className="text-warn">Could not load chats</span>}
   </div>;
 }

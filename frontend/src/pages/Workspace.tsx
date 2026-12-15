@@ -1,3 +1,5 @@
+import { Gamepad2 as ReviewIcon } from "lucide-react";
+import { Gallery, useGallery } from "../components/Gallery";
 import { useSkillFilters } from "../components/SkillFilters";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -45,8 +47,8 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
-import { useStore } from "../store/useStore";
-import { AgentMark, agentColor, ExplorerAgents } from "../components/ExplorerAgents";
+import { useStore, type EditReview } from "../store/useStore";
+import { AgentMark, agentColor, ExplorerAgents, workspaceAgentsFor } from "../components/ExplorerAgents";
 import type { AgentInfo, Checkpoint, CheckpointChange, EntryInfo, FileResult, Session, Skill, TreeEntry, WorkspaceRoot } from "../types";
 import { cls, pollWhileVisible, timeAgo, useSetting } from "../components/ui";
 import { folderAgent, sendSettings } from "../components/sendPrefs";
@@ -68,6 +70,7 @@ const CodeEditor = lazy(() => import("../components/CodeEditor").then((m) => ({ 
 const lastTree = new Map<string, TreeEntry[]>();
 const LAST_TREE_KEEP = 8;
 const ModelViewer = lazy(() => import("../components/ModelViewer"));
+const GameReview = lazy(()=>import("../components/GameReview"));
 const AgentTerminal = lazy(() => import("../components/AgentTerminal"));
 
 /** A quiet placeholder while one of those arrives — a spinner here would read as "something is
@@ -83,7 +86,7 @@ import type { WsState } from "../components/WorkspaceTree";
 import { GitMarksContext, markLook, markOf, useGitMarks, useMarks } from "../components/gitMarks";
 import { RunningAgents } from "../components/RunningAgents";
 import { PANE_DND, PaneGrid, PresetButton, useLayout } from "../components/PaneGrid";
-import { fitAgentPanes, preset, type Pane, type PresetId } from "../components/paneLayout";
+import { fitAgentPanes, remainingLayout, preset, type Pane, type PresetId } from "../components/paneLayout";
 import { carriesFiles, openedMessage, planOpen, type Dropped } from "../components/dropFolder";
 
 /** What a tab sets while it is being dragged, so a pane can tell a file tab from a pane. */
@@ -96,7 +99,7 @@ const ENTER = String.fromCharCode(13);
 
 type SessMode = { type: "live" } | { type: "session"; id: string } | { type: "new" };
 
-import { DiffView, SessionFeed } from "../components/SessionFeed";
+import { DiffView, ReviewChanges, SessionFeed } from "../components/SessionFeed";
 import { LivePick } from "../components/LivePick";
 import { UsageLimitsBar } from "../components/UsageBar";
 import { ContextMeter } from "../components/ContextMeter";
@@ -107,7 +110,9 @@ import { SpeedMeter } from "../components/SpeedMeter";
 
 
 
-interface OpenTab { path: string; name: string; kind: FileResult["kind"] | "prompts" | "checkpoints" | "skills" | "todos" | "inspect"; text: string; dirty: boolean; mtime: number; diskChanged?: boolean; previewable?: boolean; convert?: boolean; }
+const GALLERY_TAB = "__generated_gallery__";
+const REVIEW_TAB = "__edit_review__";
+interface OpenTab { path: string; name: string; kind: FileResult["kind"] | "prompts" | "checkpoints" | "skills" | "todos" | "inspect" | "review" | "gallery"; review?: EditReview & { file: string; project: string; full: string }; text: string; dirty: boolean; mtime: number; diskChanged?: boolean; previewable?: boolean; convert?: boolean; }
 
 /** The next shape up. Used when a file needs somewhere to go and every pane on screen is an
  *  agent: grow the room rather than close somebody's conversation to make space. */
@@ -248,11 +253,6 @@ export default function Workspace() {
   // open files keep their own choice), and a nonce to force the iframe to re-fetch after a save.
   const [previewOn, setPreviewOn] = useState<Record<string, boolean>>({});
   const [previewNonce, setPreviewNonce] = useState(0);
-  // the http URL the workspace is being served on, once the browser button has been used
-  // Keyed by project id, not one value for the window: two projects on screen have two
-  // addresses, two page lists and two dev servers, and sharing one showed the first
-  // project's address under the second project's agent.
-  const [servedUrls, setServedUrls] = useState<Record<string, string>>({});
   const [activePath, setActivePath] = useState<string | null>(null);
   const [showExplorer, setShowExplorer] = useState(() => localStorage.getItem("ws-explorer") !== "0");
   const toggleExplorer = () => setShowExplorer((v) => { const n = !v; try { localStorage.setItem("ws-explorer", n ? "1" : "0"); } catch { /* ignore */ } return n; });
@@ -311,6 +311,15 @@ export default function Workspace() {
   // The Inspect button is hidden rather than left to fail: the endpoint behind it refuses when
   // the switch is off, and a button whose only answer is a refusal is worse than no button.
   const phasesOn = useSetting("cc_phases", false);
+  const reviewEnabled = useSetting("game_dashboard",true);
+  const [reviewRoot, setReviewRoot] = useState<WorkspaceRoot|null>(null);
+  const [reviewWide,setReviewWide] = useState(false);
+  const [reviewWidth,setReviewWidth] = useState(()=>Number(localStorage.getItem("game-review-width"))||Math.round(window.innerWidth*.46));
+  function resizeReview(width:number){
+    const value=Math.round(Math.max(340,Math.min(window.innerWidth-380,width)));
+    setReviewWidth(value);
+    localStorage.setItem("game-review-width",String(value));
+  }
   const gameOn = useSetting("cc_new_game", false);
   const pickOn = useSetting("live_pick", true);
   // The bottom bar is global and the subagents are not, so tell it which project is in front.
@@ -327,6 +336,15 @@ export default function Workspace() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [feedId, phasesOn]);
   const togglePin = (r: WorkspaceRoot) => setPinned((ps) => { const k = wsNorm(r.path); const next = ps.includes(k) ? ps.filter((x) => x !== k) : [...ps, k]; try { localStorage.setItem("ws-pinned", JSON.stringify(next)); } catch { /* ignore */ } return next; });
+  const [rightFiles,setRightFiles]=useState(()=>localStorage.getItem("ws-files-dock")==="right");
+  const [movingFiles,setMovingFiles]=useState(false);
+  const [dockMenu,setDockMenu]=useState<{x:number;y:number}|null>(null);
+  function dockFiles(right:boolean) {
+    localStorage.setItem("ws-files-dock",right?"right":"left");
+    setRightFiles(right); setMovingFiles(false); setDockMenu(null);
+    if(!right && !showExplorer) toggleExplorer();
+    if(!showTree) toggleTree();
+  }
   const [showTree, setShowTree] = useState(() => localStorage.getItem("ws-showtree") !== "0");
   const [projectHeight, setProjectHeight] = useState<number | null>(() => {
     const saved = Number(localStorage.getItem("ws-project-height"));
@@ -665,8 +683,28 @@ export default function Workspace() {
     const isAbs = /^([A-Za-z]:\/|\/)/.test(p);
     if (!isAbs && !activeRoot) return;
     const full = isAbs ? p : `${activeRoot!.path.replace(/\\/g, "/")}/${p.replace(/^\.\//, "")}`;
+    if (fileTarget.review) {
+      if (!editorIds.length && layout.panes.length >= 6) {
+        toast("Free a pane to review changes.", "warn");
+        return;
+      }
+      const review = { ...fileTarget.review, file: fileTarget.path, full, project: fileTarget.projectId || activeRoot?.id || "" };
+      setMaxPane(null);
+      const pane = editorIds.find(id => tabsIn(id).some(t => t.path === REVIEW_TAB))
+        || editorIds.find(id => !tabsIn(id).length) || editorIds[0];
+      if (pane) {
+        setTabPane(m => ({ ...m, [REVIEW_TAB]: pane }));
+        setPaneFocus(m => ({ ...m, [pane]: REVIEW_TAB }));
+      }
+      setActivePath(REVIEW_TAB);
+      setTabs(ts => [...ts.filter(t => t.path !== REVIEW_TAB), {
+        kind: "review", path: REVIEW_TAB, name: "Changes · " + p.split("/").pop(), review,
+        text: "", dirty: false, mtime: 0,
+      }]);
+      return;
+    }
+    // open the exact path when it exists; otherwise find the file BY NAME in the project
     (async () => {
-      // open the exact path when it exists; otherwise find the file BY NAME in the project
       // (chat paths are often written relative to a subfolder, shortened, or slightly off)
       let target = (await api.wsStat(full).catch(() => null)) ? full : "";
       const base = p.split("/").pop() || p;
@@ -743,10 +781,10 @@ export default function Workspace() {
       });
   }, []);
   useEffect(() => {
-    localStorage.setItem("ws-tabs", JSON.stringify(tabs.map((t) => t.path)));
+    localStorage.setItem("ws-tabs", JSON.stringify(tabs.filter(t => !t.review && t.kind!=="gallery").map(t => t.path)));
     // which pane each one was in, or a refresh piles every open file back into the first pane
     localStorage.setItem("ws-tab-panes", JSON.stringify(tabPane));
-    if (activePath) localStorage.setItem("ws-active", activePath); else localStorage.removeItem("ws-active");
+    if (activePath && activePath !== REVIEW_TAB) localStorage.setItem("ws-active", activePath); else localStorage.removeItem("ws-active");
   }, [tabs, activePath, tabPane]);
 
   async function openFile(entry: TreeEntry) {
@@ -781,10 +819,12 @@ export default function Workspace() {
    *  in, so opening the next file puts you straight back into it. */
   const lastShape = useRef<PresetId | null>(null);
   function shrinkToAgents() {
-    const want = FIT[Math.min(Math.max(1, chatPanes.length), 6) - 1];
-    if (want === presetId) return;
+    const rest = layout.panes.filter(p=>p.kind!=="editor");
+    if (!rest.length || rest.length===layout.panes.length) return;
     lastShape.current = presetId;
-    pick(want);
+    const next = remainingLayout(rest);
+    setLayout(next.layout, next.shape);
+    setMaxPane(null);
   }
   /** Close every file in ONE pane. Emptying the whole window from a button in a corner of it was
    *  never what "Close all" meant once there is more than one corner. */
@@ -1022,6 +1062,7 @@ export default function Workspace() {
   // when it moves, refresh the file tree AND reload affected open editors right away —
   // so new/edited files appear instantly instead of waiting on the slow per-file poll.
   const fsVer = useRef(-1);
+  const [webRevision,setWebRevision]=useState(0);
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
   useEffect(() => {
@@ -1037,6 +1078,8 @@ export default function Workspace() {
         fsVer.current = r.version;
         if (!primed || r.paths.length === 0) return;   // first poll only sets the baseline
         setReloadKey((k) => k + 1);                     // refresh the file tree (root + expanded)
+        if(r.paths.some(path=>/\.(?:html?|css|m?js|wasm|svg|png|jpe?g|webp|glb|gltf)$/i.test(path)))
+          setWebRevision(v=>v+1);
         const changed = new Set(r.paths.map(norm));
         for (const t of tabsRef.current) {              // instantly resync any open editors that changed
           if (t.kind !== "text" || !changed.has(norm(t.path))) continue;
@@ -1076,7 +1119,33 @@ export default function Workspace() {
     setTabs((ts) => ts.some((t) => t.path === CKPT_TAB) ? ts
       : [...ts, { path: CKPT_TAB, name: "Checkpoints", kind: "checkpoints", text: "", dirty: false, mtime: 0 }]);
   }
-  function openInspect() {
+  const [inspectPane,setInspectPane]=useState("");
+  const gallery = useGallery();
+  const [galleryScope,setGalleryScope] = useState({path:"",key:0});
+  function openGallery(path="") {
+    setMaxPane(null);
+    const target=editorIds.find(id=>tabsIn(id).some(t=>t.path===GALLERY_TAB))
+      || editorIds.find(id=>!tabsIn(id).length) || editorIds[0];
+    if(target){
+      setTabPane(m=>({...m,[GALLERY_TAB]:target}));
+      setPaneFocus(m=>({...m,[target]:GALLERY_TAB}));
+    }
+    setGalleryScope(old=>({path,key:old.key+1}));
+    setActivePath(GALLERY_TAB);
+    setTabs(ts=>ts.some(t=>t.path===GALLERY_TAB)?ts:[...ts,{path:GALLERY_TAB,name:"Gallery",kind:"gallery",text:"",dirty:false,mtime:0}]);
+  }
+  function openInspect(root=activeRoot,pane=focusPane || "") {
+    if(!root){toast("Open a workspace first.","warn");return;}
+    if(!editorIds.length && layout.panes.length>=6){toast("Free a pane to open Inspect.","warn");return;}
+    setInspectPane(pane);
+    setActiveRoot(root);
+    setMaxPane(null);
+    const target=editorIds.find(id=>tabsIn(id).some(t=>t.path===INSPECT_TAB))
+      || editorIds.find(id=>!tabsIn(id).length) || editorIds[0];
+    if(target){
+      setTabPane(m=>({...m,[INSPECT_TAB]:target}));
+      setPaneFocus(m=>({...m,[target]:INSPECT_TAB}));
+    }
     setActivePath(INSPECT_TAB);
     setTabs((ts) => ts.some((t) => t.path === INSPECT_TAB) ? ts
       : [...ts, { path: INSPECT_TAB, name: "Inspect", kind: "inspect", text: "", dirty: false, mtime: 0 }]);
@@ -1088,15 +1157,11 @@ export default function Workspace() {
   }
   // "see it for real": serve over http (never file://, which breaks ES modules) and open Chrome.
   // Targets the open HTML file when there is one, else the whole workspace folder.
-  async function openInBrowser(root: WorkspaceRoot | null) {
-    const tab = tabs.find((t) => t.path === activePath);
-    const target = tab?.previewable ? tab.path : (root?.path || "");
+  async function openInBrowser(root: WorkspaceRoot | null, feed = root?.id || "") {
+    const target = root?.path || "";
     if (!target) { toast("Open a workspace first.", "warn"); return; }
     try {
-      // With no HTML tab in front, the address the agent last gave in this chat wins while its
-      // server answers (agent_url.py). An open HTML tab is an explicit choice and keeps its say.
-      const r = await api.wsOpenBrowser(target, tab?.previewable ? "" : (root?.id || ""));
-      if (root) setServedUrls((m) => ({ ...m, [root.id]: r.url }));
+      const r = await api.wsOpenBrowser(target, feed);
       // say WHICH page opened — the folder's entry is detected, so this is how you notice
       // if a project with several games picked a different one than you expected
       const how = r.from_agent ? "the address the agent gave" : r.live ? "live dev server" : r.entry || "";
@@ -1122,12 +1187,11 @@ export default function Workspace() {
   // in a clipped box would be sliced off at the height of an h-8 bar.
   const [entryMenu, setEntryMenu] = useState<{ left: number; top: number; pane: string } | null>(null);
   const [devBusyFor, setDevBusyFor] = useState<Record<string, boolean>>({});
-  // A served URL belongs to ONE project, so it is stored against one — nothing to clear on a
-  // switch, and nothing that can leak from one pane into the next.
   useEffect(() => {
     const root = entryMenu ? rootOfId(entryMenu.pane) : null;
     if (!root?.path) return;
-    api.wsEntries(root.path)
+    const pane = layout.panes.find(p=>p.id===entryMenu?.pane);
+    api.wsEntries(root.path,pane ? feedOf(root,paneProvider(pane,root.id)) : root.id)
       .then((r) => setEntriesFor((m) => ({ ...m, [root.id]: r.entries })))
       .catch(() => setEntriesFor((m) => ({ ...m, [root.id]: [] })));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1137,7 +1201,6 @@ export default function Workspace() {
     setEntryMenu(null);
     try {
       const r = e.dev?.url ? await api.wsOpenUrl(e.dev.url) : await api.wsOpenBrowser(e.path);
-      if (root) setServedUrls((m) => ({ ...m, [root.id]: r.url }));
       toast(`Opened ${e.dev?.url ? "live dev server" : e.rel} — ${r.url}`, "ok");
     } catch (err: any) { toast(err?.message || "could not open it", "danger"); }
   }
@@ -1151,7 +1214,6 @@ export default function Workspace() {
       const r = await api.wsStartDev(e.project);
       if (r.ok && r.url) {
         const o = await api.wsOpenUrl(r.url).catch(() => null);
-        setServedUrls((m) => ({ ...m, [rid]: o?.url || r.url || "" }));
         toast(`Dev server up — ${r.url}`, "ok");
       } else {
         toast(r.error || "the dev server did not start", "danger");
@@ -1296,8 +1358,11 @@ export default function Workspace() {
   // A pane is either an agent or a set of files. A file remembers a pane id, and a pane id that
   // is no longer on the grid simply does not match, so the file shows up in the first pane that
   // is — no cleanup pass, and nothing can end up in a pane that is not on screen.
-  const editorIds = layout.panes.filter((p) => p.kind !== "chat").map((p) => p.id);
+  const editorIds = layout.panes.filter((p) => p.kind === "editor").map((p) => p.id);
   const chatPanes = layout.panes.filter((p) => p.kind === "chat");
+  const usageAgent = selectedProvider(activeRoot?.id || "").replace(/^term:/,"");
+  const usageEngine = usageAgent === "codex" ? "codex" :
+    ["claude","river","kimi","qwen","deepseek"].includes(usageAgent) || customAgents.includes(usageAgent) ? "claude" : "";
   const chromeCli = cliAll || (chatPanes.length <= 1 && cliLook);
 
   // Which project an agent pane holds.
@@ -1413,7 +1478,10 @@ ${text.trim()}`;
   /** Send a newly opened file to the pane you were last working in. */
   function landIn(path: string) {
     const target = focusPane && editorIds.includes(focusPane) ? focusPane : editorIds[0];
-    if (target) setTabPane((m) => ({ ...m, [path]: target }));
+    if (target) {
+      setTabPane((m) => ({ ...m, [path]: target }));
+      setPaneFocus(m=>({...m,[target]:path}));
+    }
   }
   function focusTab(paneId: string, path: string) {
     setPaneFocus((m) => ({ ...m, [paneId]: path }));
@@ -1439,6 +1507,10 @@ ${text.trim()}`;
   // had back across the round trip.
   useEffect(() => {
     if (!fileOpen || editorIds.length) return;
+    if (layout.panes.length >= 5) {
+      setLayout(fitAgentPanes(layout,1),"six");
+      return;
+    }
     const back = lastShape.current;
     lastShape.current = null;
     pick(back && paneCount(back) > paneCount(presetId) ? back : GROW[presetId]);
@@ -1459,6 +1531,8 @@ ${text.trim()}`;
           title={isMax ? "Back to the layout" : "Fill the window with this pane"}>
           {isMax ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
         </button>
+        {pane.kind!=="agent" && (pane.kind==="editor" || chatPanes.length>1) &&
+          <button title="Close pane" className="p-1 text-muted hover:text-danger hover:bg-danger/10 rounded" onClick={()=>closeAgentPane(pane.id)}><X size={13}/></button>}
       </span>
     );
   }
@@ -1596,7 +1670,6 @@ ${text.trim()}`;
     };
     const mode = sessOf(pane.id);
     const git = root ? gitInfo[wsNorm(root.path)] : undefined;
-    const served = servedUrls[rid] || "";
     const pages = entriesFor[rid] || [];
     const focused = focusPane === pane.id && chatPanes.length > 1;
     const cli = cliOf(rid);
@@ -1657,16 +1730,20 @@ ${text.trim()}`;
             {rid && <span data-opt="1" className="min-w-0 flex"><WorkingPulse projectId={feed} capsule={!cli} className="ml-0.5" /></span>}
           </div>
           <div className="flex items-center shrink-0 pl-1 gap-1.5">
+            {root && reviewEnabled && <button title="Game review" aria-label="Game review" className={cls("p-1 rounded hover:bg-panel2",reviewRoot?.path===root.path?"text-brand":"text-muted")}
+              onClick={()=>{setReviewWide(false);setReviewRoot(reviewRoot?.path===root.path?null:root)}}><ReviewIcon size={16}/></button>}
+            {root && gallery.count(root.path)>0 && <button title="Generated images in this project" onClick={()=>openGallery(root.path)}
+              className="flex items-center gap-1 text-[10px] text-muted hover:text-brand"><ImageIcon size={14}/>{gallery.count(root.path)}</button>}
             {/* The localhost and branch chips live on the RIGHT, beside the context ring
                 (2026-11-22, the owner’s layout): the left group is the one that is squeezed
                 and clipped, and these two are buttons you reach for, not labels to read. */}
             {root && (
               <div data-opt="2" className="relative shrink-0 flex items-center">
                 <button className="pl-1.5 pr-1 h-5 rounded-l border border-r-0 border-line bg-panel2/60 text-[10px] font-mono text-muted hover:text-brand hover:border-brand/50 flex items-center gap-1"
-                  title={`Open this project's app in Chrome. The address the agent last gave wins while it answers; else a running dev server; else the newest built page.${served ? `\nLast: ${served}` : ""}`}
-                  onClick={() => openInBrowser(root)}>
+                  title={pickOn?"Open live browser in Inspect beside this chat":"Open app in Chrome"}
+                  onClick={() => pickOn ? openInspect(root,pane.id) : openInBrowser(root,feed)}>
                   {devBusyFor[rid] ? <Loader2 size={11} className="animate-spin" /> : <Globe size={11} />}
-                  <AgentUrlLabel projectId={rid} served={served} />
+                  <AgentUrlLabel projectId={feed} rootPath={root.path} />
                 </button>
                 <button className="px-1 h-5 rounded-r border border-line bg-panel2/60 text-muted hover:text-brand hover:border-brand/50"
                   title="Other pages in this project"
@@ -1687,6 +1764,8 @@ ${text.trim()}`;
                       <div className="px-2 py-1 text-[10px] uppercase tracking-wide text-muted">
                         Pages in {root.name}
                       </div>
+                      <button className="w-full text-left px-2 py-1.5 rounded hover:bg-panel2 text-xs text-brand"
+                        onClick={()=>{setEntryMenu(null);openInBrowser(root,feed);}}>Open in external browser</button>
                       {!pages.length && <div className="px-2 py-2 text-xs text-muted">No page found in this project.</div>}
                       {pages.map((e, i) => (
                         <button key={e.path} onClick={() => openEntry(root, e)}
@@ -1806,26 +1885,21 @@ ${text.trim()}`;
     );
   }
 
-  /** Close ONE subagent pane. The agent itself keeps running; only the view goes.
-   *
-   *  When nothing else needs the room — no open file, no other subagent pane — the shape shrinks
-   *  back to fit the conversations, the way closing the last file does. The smaller shape is built
-   *  from the panes that REMAIN, because `fill()` keeps panes in reading order: building it from
-   *  the old list would drop whichever pane came last, which could be the chat right of it.
-   *  Otherwise the pane becomes an empty file pane, as before, and the shape stays. */
+  /** Close the view without stopping a running agent. Keep dirty tabs in a surviving editor. */
   function closeAgentPane(paneId: string) {
-    const rest = layout.panes.filter((p) => p.id !== paneId);
-    if (tabs.length || rest.some((p) => p.kind === "agent")) {
-      setLayout({ ...layout, panes: layout.panes.map((p) =>
-        p.id === paneId ? { ...p, kind: "editor" as const, agent:undefined, ref: undefined } : p) });
-      return;
+    const rest = layout.panes.filter(p=>p.id!==paneId);
+    if (!rest.some(p=>p.kind==="chat")) return;
+    if (!rest.some(p=>p.kind==="editor") && tabs.length) {
+      if (tabs.some(t=>t.dirty)) {
+        toast("Save your changes before closing the last editor pane.", "warn");
+        return;
+      }
+      setTabs([]); setActivePath(null); setTabPane({});
     }
-    const chats = rest.filter((p) => p.kind === "chat");
-    if(chats.length>6){setLayout({...layout,panes:layout.panes.map(p=>p.id===paneId?{...p,kind:"editor" as const,ref:undefined,ownerFeed:undefined}:p)});return;}
-    const want = FIT[Math.min(Math.max(1, chats.length), 6) - 1];
-    setLayout(preset(want).build(chats), want);
-    const first = chats[0];
-    if (first) setFocusPane(first.id);
+    const next = remainingLayout(rest);
+    setLayout(next.layout, next.shape);
+    setMaxPane(null);
+    setFocusPane(rest.find(p=>p.kind==="chat")!.id);
   }
 
   /** One subagent, live. */
@@ -1871,7 +1945,7 @@ ${text.trim()}`;
                     ? "bg-bg text-text border-l-brand"
                     : "bg-panel text-muted hover:text-text border-l-brand/25")}
                 onClick={() => focusTab(pane.id, t.path)}>
-                {t.kind === "image" ? <ImageIcon size={12} /> : t.kind === "model" ? <Box size={12} /> : t.kind === "todos" ? <ListChecks size={12} /> : t.kind === "prompts" ? <History size={12} /> : t.kind === "checkpoints" ? <RotateCcw size={12} /> : t.kind === "inspect" ? <Crosshair size={12} /> : t.kind === "skills" ? <Wand2 size={12} /> : <FileIcon size={12} />}
+                {t.kind === "image" || t.kind==="gallery" ? <ImageIcon size={12} /> : t.kind === "model" ? <Box size={12} /> : t.kind === "todos" ? <ListChecks size={12} /> : t.kind === "prompts" ? <History size={12} /> : t.kind === "checkpoints" ? <RotateCcw size={12} /> : t.kind === "inspect" ? <Crosshair size={12} /> : t.kind === "skills" ? <Wand2 size={12} /> : <FileIcon size={12} />}
                 {t.name}{t.dirty && <span className="text-warn">●</span>}
                 {t.diskChanged && <span className="text-accent" title="changed on disk">↻</span>}
                 <button className="opacity-0 group-hover:opacity-100 hover:text-danger" onClick={(e) => { e.stopPropagation(); closeTab(t.path); }}><X size={12} /></button>
@@ -1943,14 +2017,30 @@ ${text.trim()}`;
     /* preview wins over every kind — a too-large HTML has no editor to fall back to, and
        serving it over http never needed to read the file in the first place */
     if (tab.previewable && previewOn[tab.path]) return <HtmlPreview path={tab.path} nonce={previewNonce} />;
+    if (tab.kind==="gallery") return <Gallery key={galleryScope.key} initial={galleryScope.path} gallery={gallery} groupOf={groups.groupOf}/>;
+    if (tab.review) {
+      const review = tab.review;
+      return <ReviewChanges review={review} onOpen={() => {
+        const norm = (v: string) => v.replace(/\\/g, "/").toLowerCase();
+        const existing = tabs.find(t => norm(t.path) === norm(review.full));
+        if (existing) focusTab(homeOf(existing.path), existing.path);
+        else openFile({ path: review.full, name: review.full.split("/").pop()!, is_dir: false, size: 0 });
+      }} />;
+    }
     if (tab.kind === "prompts") return activeRoot ? <PromptHistory root={activeRoot} /> : null;
     if (tab.kind === "checkpoints") return activeRoot ? <CheckpointsPanel root={activeRoot} /> : null;
     if (tab.kind === "skills") return activeRoot ? <SkillsPanel key={activeRoot.path} root={activeRoot} /> : null;
     // `activeRoot.id`, NOT `feedId`: the composer is given `root.id`, and the feed id can carry
     // an agent prefix ("kimi--…"). The insert is matched on the composer's own key, so a
     // mismatch here would put the text nowhere and look like a button that does nothing.
-    if (tab.kind === "inspect") return activeRoot
-      ? <LivePick key={activeRoot.path} projectId={activeRoot.id} rootPath={activeRoot.path} rootName={activeRoot.name} /> : null;
+    if (tab.kind === "inspect" && activeRoot) {
+      const current=chatPanes.find(p=>p.id===focusPane && rootOf(p)?.id===activeRoot.id);
+      const origin=chatPanes.find(p=>p.id===inspectPane && rootOf(p)?.id===activeRoot.id);
+      const pane=current || origin;
+      const feed=pane?feedOf(activeRoot,paneProvider(pane,activeRoot.id)):feedId;
+      return <LivePick key={activeRoot.path} webRevision={webRevision} feedId={feed}
+        projectId={activeRoot.id} rootPath={activeRoot.path} rootName={activeRoot.name} />;
+    }
     if (tab.kind === "todos") return <TodosPanel projectId={feedId} />;
     if (tab.kind === "model") {
       return (
@@ -1998,7 +2088,6 @@ ${text.trim()}`;
         e.dataTransfer.effectAllowed="move";
         setChatDrag({root:r,agents,session});
       }}
-      onOpenAll={agents=>openGroup(r,agents)}
       manage={()=>setShortcutRoot(r)} busy={busyMap[r.id] ? busyAgent[r.id] : undefined} onPick={(agent,session)=>{
       const match = chatPanes.find(p=>rootOf(p)?.id===r.id && paneProvider(p,r.id)===agent);
       const pane = match || selectedChat(r.id) || chatPanes.find(p=>p.id===focusPane) || chatPanes[0];
@@ -2036,6 +2125,51 @@ ${text.trim()}`;
                   onEnd: () => { setPinDrag(null); setRootDrag(null); setDropHint(""); },
                 }} />
   );
+
+  const treePanel = <>
+          <button draggable onDragStart={e=>{e.dataTransfer.setData("application/x-studio-files","files");setMovingFiles(true)}}
+            onDragEnd={()=>setMovingFiles(false)}
+            onContextMenu={e=>{e.preventDefault();e.stopPropagation();setDockMenu({x:e.clientX,y:e.clientY})}}
+            onClick={toggleTree} title="Show / hide the file tree"
+            className="px-2 py-1 flex items-center gap-1 cursor-grab text-[10px] uppercase tracking-wide text-muted/70 hover:text-text shrink-0">
+            {showTree ? <ChevronDown size={11} /> : <ChevronRight size={11} />} Files <GripVertical className="ml-auto" size={11}/>
+          </button>
+          {showTree && (
+          <div className={cls("flex-1 min-h-0 overflow-auto px-1 pb-2 relative", wsDrag && "ring-2 ring-inset ring-brand/60 bg-brand/5")}
+            onContextMenu={(e) => { if (e.target === e.currentTarget && activeRoot) { e.preventDefault(); openRootMenu(activeRoot, e.clientX, e.clientY); } }}
+            onDragOver={(e) => {
+              if (e.dataTransfer.types.includes(ROOT_DND)) return;   // that one is for a pane
+              e.preventDefault();
+              // STOPPED HERE. The column behind would otherwise light up as well and, on the
+              // drop, open the folder as a workspace at the same time as this imported it -
+              // one gesture doing both of the two things it is allowed to mean.
+              e.stopPropagation();
+              e.dataTransfer.dropEffect = activeRoot ? "copy" : "link";
+              if (!wsDrag) setWsDrag(true);
+            }}
+            onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setWsDrag(false); }}
+            /* WITH A PROJECT OPEN a dropped folder is imported into it. WITH NONE there is
+               nothing to import into, and this used to be wired to `undefined` - so the one
+               moment a person most wants to open a folder was the one moment the drop did
+               nothing at all. Same gesture, and the only outcome that makes sense here. */
+            onDrop={(e) => {
+              e.preventDefault(); e.stopPropagation(); setWsDrag(false);
+              if (activeRoot) importDrop(activeRoot.path, e.dataTransfer);
+              else openDroppedFolders(e.dataTransfer);
+            }}>
+            {wsDrag && (
+              <div className="pointer-events-none absolute inset-x-0 bottom-1 text-center text-[10px] text-brand font-medium z-10">
+                {activeRoot ? `drop to import into ${activeRoot.name}` : "drop a folder to open it as a workspace"}
+              </div>
+            )}
+            <GitMarksContext.Provider value={gitMarks}>
+            {rootEntries.map((e) => <TreeNode key={e.path} entry={e} depth={0} onOpen={openFile} activePath={activePath}
+              onContext={(entry, x, y) => setMenu({ entry, x, y })} onDropImport={importDrop} nonce={reloadKey} />)}
+            </GitMarksContext.Provider>
+            {rootEntries.length === 0 && <div className="text-xs text-muted px-2 py-3">empty</div>}
+          </div>
+          )}
+  </>;
 
   return (
     // data-skin here, not on <html>: the console palette and face cascade down this pane only.
@@ -2154,6 +2288,7 @@ ${text.trim()}`;
           }] : []),
           ...(isRoot ? (() => {
             const root = gitRoots.find((r) => wsNorm(r.path) === wsNorm(e.path));
+            const visible = root ? workspaceAgentsFor(root, workspaceAgents) : [];
             return [
               ...(root?.is_repo ? [{
                 label: "New worktree…", icon: GitBranch, on: () => root && setWtFor(root),
@@ -2191,6 +2326,7 @@ ${text.trim()}`;
                   if (!groups.isExpanded(root) && !groups.groupOf(root.path) && !pinned.includes(wsNorm(root.path))) { setWsQuery(root.name); setWsPanel(true); }
                   groups.toggle(root);
                 }},
+                ...(visible.length > 1 ? [{ label: "Open all in panes", icon: AppWindow, on: () => openGroup(root,visible) }] : []),
                 { label: "Add or remove agents", icon: Bot, on: () => setShortcutRoot(root) },
                 { label: "Move to category...", icon: FolderPlus, on: () => groups.setTarget(root) },
                 ...(groupOf(root.path) ? [
@@ -2231,8 +2367,8 @@ ${text.trim()}`;
       {/* "Who needs you" used to be a line here. It moved to the bottom bar, beside the CPU:
           a strip that is on screen with nothing to report stops being read, and the bar already
           lets the user choose which readings deserve a permanent place. */}
-      <UsageLimitsBar cli={chromeCli} provider={selectedProvider(activeRoot?.id || "") === "codex" ? "codex" : "claude"} />
-      <div className="flex-1 flex min-h-0">
+      <UsageLimitsBar provider={usageAgent} folder={activeRoot?.id || ""} engine={usageEngine} />
+      <div className="relative flex-1 flex min-h-0">
         {/* activity bar */}
         <div className="w-11 shrink-0 bg-panel border-r border-line flex flex-col items-center py-2 gap-1 select-none relative">
           <button className={cls("p-2 rounded", showExplorer ? "text-brand bg-panel2" : "text-muted hover:text-text")} title="Toggle the file explorer" onClick={toggleExplorer}><FolderTree size={20} /></button>
@@ -2253,7 +2389,7 @@ ${text.trim()}`;
               element, the CSS that applies, a crop of it. The live link's own switch decides
               whether the page can be opened at all; this only asks for a frame. */}
           {pickOn && (
-            <button className="p-2 rounded text-muted hover:text-text" title="Inspect — test an app, watch a window or mark up a screenshot for chat" onClick={openInspect}><Crosshair size={20} /></button>
+            <button className="p-2 rounded text-muted hover:text-text" title="Inspect — test an app, watch a window or mark up a screenshot for chat" onClick={()=>openInspect()}><Crosshair size={20} /></button>
           )}
           <button className="p-2 rounded text-muted hover:text-text" title="Skills — manage workspace skills (game-dev, UI/UX…)" onClick={openSkills}><Wand2 size={20} /></button>
           {/* Agents. The bottom bar has carried this count for a while, and the bottom bar is
@@ -2272,8 +2408,9 @@ ${text.trim()}`;
             )}
           </button>
           <ConnectorButton />
-          <button className="p-2 rounded text-muted hover:text-text" title="New project (created & opened here)" onClick={newProject}><FolderPlus size={20} /></button>
           {gameOn && <NewGameButton variant="rail" current={activeRoot} onCreated={selectRoot} />}
+          <button className="p-2 rounded text-muted hover:text-brand" title="Image gallery · All projects" onClick={()=>openGallery()}><ImageIcon size={19}/></button>
+          <button className="p-2 rounded text-muted hover:text-text" title="New project (created & opened here)" onClick={newProject}><FolderPlus size={20} /></button>
 
           {agentsPanel && (
             <RunningAgents busy={agentBusy} onClose={() => setAgentsPanel(false)}
@@ -2408,8 +2545,8 @@ ${text.trim()}`;
             </button>
           </div>
           <div ref={splitBox} className="flex flex-col flex-1 min-h-0">
-          <div ref={projectsBox} className={cls("explorer-projects min-h-0 overflow-y-auto overflow-x-hidden", !showTree && "flex-1")}
-            style={showTree ? projectHeight === null ? {maxHeight:"55%"} :
+          <div ref={projectsBox} className={cls("explorer-projects min-h-0 overflow-y-auto overflow-x-hidden", (!showTree || rightFiles) && "flex-1")}
+            style={showTree && !rightFiles ? projectHeight === null ? {maxHeight:"55%"} :
               {height:"clamp(28px, " + projectHeight + "%, 100% - 60px)"} : undefined}>
             {groups.sections(rs=>projectList(rs.map(r=>({r,kids:[]}))), {dragType:ROOT_DND,onMove:finishProjectDrop})}
           <ProjectDropZone name="Pinned" color="#699dff" dragType={ROOT_DND}
@@ -2432,7 +2569,7 @@ ${text.trim()}`;
           )}
           </ProjectDropZone>
           </div>
-          {showTree && <div role="separator" aria-orientation="horizontal" aria-label="Resize Explorer and Files"
+          {showTree && !rightFiles && <div role="separator" aria-orientation="horizontal" aria-label="Resize Explorer and Files"
             tabIndex={0} title="Drag to resize Explorer and Files. Double-click to reset."
             className="group flex items-center justify-center h-2 shrink-0 touch-none cursor-row-resize select-none focus-visible:bg-brand/20"
             onDoubleClick={()=>resizeProjects(null)}
@@ -2454,45 +2591,7 @@ ${text.trim()}`;
             }}>
             <span className="h-px w-full bg-line group-hover:bg-brand group-active:bg-brand" />
           </div>}
-          <button onClick={toggleTree} title="Show / hide the file tree"
-            className="px-2 py-1 flex items-center gap-1 text-[10px] uppercase tracking-wide text-muted/70 hover:text-text shrink-0">
-            {showTree ? <ChevronDown size={11} /> : <ChevronRight size={11} />} Files
-          </button>
-          {showTree && (
-          <div className={cls("flex-1 min-h-0 overflow-auto px-1 pb-2 relative", wsDrag && "ring-2 ring-inset ring-brand/60 bg-brand/5")}
-            onContextMenu={(e) => { if (e.target === e.currentTarget && activeRoot) { e.preventDefault(); openRootMenu(activeRoot, e.clientX, e.clientY); } }}
-            onDragOver={(e) => {
-              if (e.dataTransfer.types.includes(ROOT_DND)) return;   // that one is for a pane
-              e.preventDefault();
-              // STOPPED HERE. The column behind would otherwise light up as well and, on the
-              // drop, open the folder as a workspace at the same time as this imported it -
-              // one gesture doing both of the two things it is allowed to mean.
-              e.stopPropagation();
-              e.dataTransfer.dropEffect = activeRoot ? "copy" : "link";
-              if (!wsDrag) setWsDrag(true);
-            }}
-            onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setWsDrag(false); }}
-            /* WITH A PROJECT OPEN a dropped folder is imported into it. WITH NONE there is
-               nothing to import into, and this used to be wired to `undefined` - so the one
-               moment a person most wants to open a folder was the one moment the drop did
-               nothing at all. Same gesture, and the only outcome that makes sense here. */
-            onDrop={(e) => {
-              e.preventDefault(); e.stopPropagation(); setWsDrag(false);
-              if (activeRoot) importDrop(activeRoot.path, e.dataTransfer);
-              else openDroppedFolders(e.dataTransfer);
-            }}>
-            {wsDrag && (
-              <div className="pointer-events-none absolute inset-x-0 bottom-1 text-center text-[10px] text-brand font-medium z-10">
-                {activeRoot ? `drop to import into ${activeRoot.name}` : "drop a folder to open it as a workspace"}
-              </div>
-            )}
-            <GitMarksContext.Provider value={gitMarks}>
-            {rootEntries.map((e) => <TreeNode key={e.path} entry={e} depth={0} onOpen={openFile} activePath={activePath}
-              onContext={(entry, x, y) => setMenu({ entry, x, y })} onDropImport={importDrop} nonce={reloadKey} />)}
-            </GitMarksContext.Provider>
-            {rootEntries.length === 0 && <div className="text-xs text-muted px-2 py-3">empty</div>}
-          </div>
-          )}
+          {!rightFiles && treePanel}
           </div>
         </div>
         )}
@@ -2507,6 +2606,48 @@ ${text.trim()}`;
             : pane.kind === "agent"
             ? agentPane(pane, isMax, toggleMax)
             : filePane(pane, isMax, toggleMax)} />
+        {rightFiles && <aside className="w-60 shrink-0 border-l border-line bg-panel flex flex-col min-h-0">{treePanel}</aside>}
+        {reviewEnabled && reviewRoot && <aside aria-label="Game review panel"
+          className={reviewWide?"absolute inset-0 z-40 bg-panel":"relative shrink-0 bg-panel max-[850px]:absolute max-[850px]:inset-0 max-[850px]:z-40"}
+          style={reviewWide?{}:{width:"min("+reviewWidth+"px, max(340px, 100% - "+(showExplorer?620:360)+"px))"}}
+          >
+          {!reviewWide && <div role="separator" aria-orientation="vertical" aria-label="Resize game review" tabIndex={0}
+            className="absolute inset-y-0 -left-1 z-20 w-2 cursor-col-resize touch-none group max-[850px]:hidden"
+            onDoubleClick={()=>resizeReview(innerWidth*.46)}
+            onKeyDown={e=>{if(["ArrowLeft","ArrowRight"].includes(e.key))resizeReview(reviewWidth+(e.key==="ArrowLeft"?32:-32))}}
+            onPointerDown={e=>{e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId)}}
+            onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))resizeReview(e.currentTarget.parentElement!.getBoundingClientRect().right-e.clientX)}}>
+            <div className="m-auto h-full w-px bg-line group-hover:bg-brand group-active:bg-brand"/>
+            <span className="absolute left-[2px] top-1/2 w-1 h-9 rounded bg-brand"/>
+          </div>}
+          <Suspense fallback={<div className="p-4 text-muted">Loading review…</div>}>
+            <GameReview key={reviewRoot.path} root={reviewRoot} roots={roots} changeRoot={setReviewRoot} wide={reviewWide} expand={()=>setReviewWide(v=>!v)} close={()=>setReviewRoot(null)}
+              providers={workspaceAgents.filter(a=>a.streams||a.custom||["claude","codex"].includes(a.id))}
+              onDraft={(text,agent)=>{
+                const r=reviewRoot;
+                const target=agent||selectedProvider(r.id);
+                const match=chatPanes.find(p=>rootOf(p)?.id===r.id && paneProvider(p,r.id)===target);
+                const pane=match||selectedChat(r.id)||chatPanes[0];
+                if(!pane)return;
+                if(!match || target!==selectedProvider(r.id) && !match.agent)placeChat(pane.id,r,target);
+                else {setFocusPane(pane.id);setActiveRoot(r);if(maxPane)setMaxPane(pane.id)}
+                setReviewWide(false);
+                if(innerWidth<=850)setReviewRoot(null);
+                useStore.getState().insertIntoComposer(r.id,text);
+              }}/>
+          </Suspense>
+        </aside>}
+        {movingFiles && <div className="fixed inset-0 z-[100] flex">
+          {[false,true].map(right=><div key={String(right)} className="flex-1 flex items-center justify-center bg-panel/50 hover:bg-brand/20 hover:ring-2 hover:ring-inset hover:ring-brand"
+            onDragOver={e=>{e.preventDefault();e.dataTransfer.dropEffect="move"}} onDrop={e=>{e.preventDefault();dockFiles(right)}}>
+            <span className="card p-3 pointer-events-none">Dock Files {right?"right":"left"}</span>
+          </div>)}
+        </div>}
+        {dockMenu && <div className="fixed inset-0 z-[100]" onClick={()=>setDockMenu(null)} onContextMenu={e=>{e.preventDefault();setDockMenu(null)}}>
+          <button autoFocus onKeyDown={e=>{if(e.key==="Escape")setDockMenu(null)}} className="fixed card px-3 py-2 text-xs hover:text-brand"
+            style={{left:Math.min(dockMenu.x,window.innerWidth-180),top:Math.min(dockMenu.y,window.innerHeight-48)}}
+            onClick={()=>dockFiles(!rightFiles)}>Move Files to the {rightFiles?"left":"right"}</button>
+        </div>}
       </div>
     </div>
   );

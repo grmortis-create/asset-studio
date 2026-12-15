@@ -45,64 +45,67 @@ def script_for(project: Path) -> Optional[str]:
     return None
 
 
-def _listening() -> dict[int, int]:
-    """{pid: port} for every locally-listening socket we can attribute to a process."""
-    out: dict[int, int] = {}
-    try:
-        import psutil
-        for c in psutil.net_connections(kind="inet"):
-            if c.status == "LISTEN" and c.pid and c.laddr:
-                port = c.laddr.port
-                # keep the LOWEST port per pid: Vite's extra sockets (HMR, preview) sit above it
-                if c.pid not in out or port < out[c.pid]:
-                    out[c.pid] = port
-    except Exception:
-        pass
-    return out
-
-
 _TITLE_RE = re.compile(rb"<title[^>]*>(.*?)</title>", re.I | re.S)
-_probe_cache: dict[str, tuple[float, str]] = {}
-_PROBE_TTL = 20.0
+_probe_cache: dict[tuple, tuple[float, tuple]] = {}
 
 
-def _title_of(url: str) -> str:
-    """What the server at `url` calls its front page, or "".
+def _probe(host: str, port: int, owner: tuple):
+    """Probe only a workspace-owned loopback socket. Never follow redirects or use a proxy."""
+    import http.client
+    import ssl
+    key = (host, port, owner)
+    now = time.monotonic()
+    cached = _probe_cache.get(key)
+    if cached and cached[0] > now:
+        return cached[1]
+    result = None
+    for scheme in ("http", "https"):
+        conn = (http.client.HTTPConnection(host, port, timeout=1.2) if scheme == "http" else
+                http.client.HTTPSConnection(host, port, timeout=1.2, context=ssl.create_default_context()))
+        try:
+            conn.request("GET", "/", headers={"Accept": "text/html", "Connection": "close"})
+            response = conn.getresponse()
+            mime = response.getheader("Content-Type", "").lower()
+            html = "html" in mime
+            body = response.read1(8192) if html and response.status == 200 else b""
+            match = _TITLE_RE.search(body)
+            title = " ".join(match[1].decode("utf-8", "replace").split())[:70] if match else ""
+            rank = (3 if title.lower().startswith("directory listing") else
+                    0 if html and response.status < 400 else 1 if response.status < 400 else 2)
+            result = (scheme, title, rank)
+            break
+        except (OSError, http.client.HTTPException):
+            pass
+        finally:
+            conn.close()
+    if len(_probe_cache) > 256:
+        _probe_cache.clear()
+    _probe_cache[key] = (now + (6 if result else 1), result)
+    return result
 
-    Three servers can all be rooted in the same project and serve completely different things —
-    one the built game, one a directory listing of the repo, one a probe harness. The port alone
-    cannot tell them apart, and the working directory is identical for all three. The page title
-    is what actually distinguishes them, so it is worth one short request."""
-    now = time.time()
-    hit = _probe_cache.get(url)
-    if hit and hit[0] > now:
-        return hit[1]
-    title = ""
-    try:
-        import urllib.request
-        with urllib.request.urlopen(url, timeout=0.7) as r:
-            body = r.read(4096)
-        m = _TITLE_RE.search(body)
-        if m:
-            title = " ".join(m.group(1).decode("utf-8", "replace").split())[:70]
-    except Exception:
-        pass
-    _probe_cache[url] = (now + _PROBE_TTL, title)
-    return title
+
+def _serving_root(cwd: str, args: list[str]) -> Path:
+    """An explicit document directory can differ from the shell that launched Python."""
+    folder = Path(cwd)
+    if "http.server" in args:
+        for i, arg in enumerate(args):
+            if arg in ("--directory", "-d") and i+1 < len(args):
+                return (folder / args[i+1]).resolve()
+            if arg.startswith("--directory="):
+                return (folder / arg.split("=", 1)[1]).resolve()
+    for arg in args[1:]:
+        if arg.startswith("-"):
+            continue
+        if arg.endswith((".js", ".cjs", ".mjs", ".py")) and Path(arg).is_absolute():
+            script = Path(arg)
+            if "node_modules" not in script.parts and script.is_file():
+                return script.resolve().parent
+        break
+    return folder.resolve()
 
 
 def running_servers(project: Path) -> list[dict]:
-    """Every local server held by a process running inside this project, lowest port first.
-
-    NOT filtered by process name, and that is the fix. The old check required "node" in the
-    process name, so a game served by `python -m http.server` was invisible — a project with
-    three live servers on 8080, 8090 and 8097 showed none of them, and the menu fell back to
-    listing .html files to serve through the Studio's own port instead. What makes a port this
-    project's server is the WORKING DIRECTORY of the process holding it. The language that
-    started it is not evidence of anything.
-
-    The Studio's own port is excluded: it is the thing showing you this menu, not your game.
-    """
+    """Verified HTTP listeners for this workspace, with browser pages ranked ahead of APIs."""
     out: list[dict] = []
     # The home folder is registered as a workspace on this machine, and EVERY project sits
     # inside it — so a plain "is the cwd under the root" test handed it every server running
@@ -115,13 +118,13 @@ def running_servers(project: Path) -> list[dict]:
             return out
     except Exception:
         pass
-    root = str(project.resolve()).lower()
+    root = project.resolve()
     try:
         import psutil
     except Exception:
         return out
     try:
-        mine = int(settings.get("port", 8777) or 8777)
+        mine = int(os.environ.get("ASSET_STUDIO_PORT") or settings.get("port", 8777) or 8777)
     except Exception:
         mine = 8777
     seen: set[int] = set()
@@ -147,23 +150,32 @@ def running_servers(project: Path) -> list[dict]:
             continue
         try:
             proc = psutil.Process(c.pid)
-            cwd = (proc.cwd() or "").lower()
+            cwd = proc.cwd()
+            if not cwd:
+                continue
+            try:
+                args = proc.cmdline()
+            except psutil.Error:
+                args = []
+            folder = _serving_root(cwd, args)
+            if not folder.is_relative_to(root):
+                continue
             name = proc.name() or ""
+            started = proc.create_time()
         except Exception:
             continue
-        if not (cwd == root or cwd.startswith(root + os.sep)):
+        address = "::1" if host in ("::1", "::") else "127.0.0.1"
+        probe = _probe(address, port, (c.pid, started))
+        if not probe:
             continue
+        scheme, title, rank = probe
         seen.add(port)
-        url = f"http://127.0.0.1:{port}/"
-        out.append({"url": url, "port": port, "proc": name, "title": _title_of(url)})
-    # A directory listing is a working server that is not an app. Rank it last, so "the game"
-    # wins over "the folder the game is in" even when the folder got the lower port. This is the
-    # difference between showing the servers and picking the right one.
-    def _rank(d: dict):
-        t = (d.get("title") or "").lower()
-        return (1 if (not t or t.startswith("directory listing")) else 0, d["port"])
-
-    out.sort(key=_rank)
+        browser_host = "[::1]" if address == "::1" else address
+        url = f"{scheme}://{browser_host}:{port}/"
+        out.append({"url": url, "port": port, "proc": name, "title": title,
+                    "static": "http.server" in args or any("http-server/bin" in x.replace("\\", "/") for x in args),
+                    "started": started, "rank": rank, "instance": f"{c.pid}-{started}"})
+    out.sort(key=lambda d: (d["rank"], -d["started"], d["port"]))
     return out
 
 
@@ -172,11 +184,6 @@ def running_url(project: Path) -> str:
 
     Covers one the Studio started AND one the user started in their own terminal.
     """
-    key = str(project.resolve()).lower()
-    with _lock:
-        rec = _running.get(key)
-        if rec and rec["proc"].poll() is None and rec.get("url"):
-            return str(rec["url"])
     servers = running_servers(project)
     return servers[0]["url"] if servers else ""
 
@@ -184,7 +191,7 @@ def running_url(project: Path) -> str:
 def describe(project: Path) -> dict:
     """What is live now and what could be started — for the localhost menu."""
     servers = running_servers(project)
-    url = running_url(project)
+    url = servers[0]["url"] if servers else ""
     script = script_for(project) or ""
     if not (url or script or servers):
         return {}
@@ -234,13 +241,20 @@ def start(project: Path, timeout: float = 60.0) -> dict:
     threading.Thread(target=pump, daemon=True).start()
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if "url" in found:
-            with _lock:
-                _running[key] = {"proc": proc, "url": found["url"], "started": time.time(), "log": log}
-            return {"ok": True, "url": found["url"], "script": script, "log": log[-12:]}
         if proc.poll() is not None:
             return {"ok": False, "error": f"`npm run {script}` exited immediately",
                     "script": script, "log": log[-25:]}
+        if "url" in found:
+            from urllib.parse import urlsplit
+            port = urlsplit(found["url"]).port
+            matches = [row for row in running_servers(project) if row["port"] == port]
+            if not matches:
+                time.sleep(0.35)
+                continue
+            found["url"] = matches[0]["url"].rstrip("/") + urlsplit(found["url"]).path
+            with _lock:
+                _running[key] = {"proc": proc, "url": found["url"], "started": time.time(), "log": log}
+            return {"ok": True, "url": found["url"], "script": script, "log": log[-12:]}
         time.sleep(0.25)
     # still alive but silent — leave it running, the port may appear shortly
     with _lock:

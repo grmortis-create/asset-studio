@@ -1033,7 +1033,7 @@ def _build_age(entry: Path, root: Path) -> tuple[bool, float]:
         return False, newest
 
 
-def _live_entries(root: Path) -> list[dict]:
+def _live_entries(root: Path, project_id: str = "") -> list[dict]:
     """The servers actually running for this project, as menu entries.
 
     Shaped exactly like a file entry so the menu renders them with no special case: `rel` is what
@@ -1044,6 +1044,19 @@ def _live_entries(root: Path) -> list[dict]:
         servers = dev_server.running_servers(root)
     except Exception:
         return []
+    if project_id and servers:
+        from . import agent_url
+        from urllib.parse import urlsplit
+        hit = agent_url.last_url(project_id, {r["port"] for r in servers})
+        for srv in servers:
+            if srv["port"] == hit.get("port"):
+                # Keep the agent's route but use only the verified listener's origin.
+                route = urlsplit(hit["url"])
+                origin = urlsplit(srv["url"])
+                srv["url"] = origin._replace(path=route.path or "/", query=route.query, fragment=route.fragment).geturl()
+                servers.remove(srv)
+                servers.insert(0,srv)
+                break
     now = time.time()
     out: list[dict] = []
     for srv in servers:
@@ -1060,12 +1073,12 @@ def _live_entries(root: Path) -> list[dict]:
             "source_mtime": 0.0,
             "live": True,
             "dev": {"url": srv["url"], "script": "", "proc": srv.get("proc", ""),
-                    "title": srv.get("title", "")},
+                    "title": srv.get("title", ""), "instance": srv.get("instance", ""), "static": srv.get("static", False)},
         })
     return out
 
 
-def find_entries(folder, limit: int = 10) -> list[dict]:
+def find_entries(folder, limit: int = 10, project_id: str = "") -> list[dict]:
     """Every page in this project that could BE the app, best first.
 
     One project often holds several (rot-rush, rot-haul, a viewer, an old prototype), so the
@@ -1091,7 +1104,7 @@ def find_entries(folder, limit: int = 10) -> list[dict]:
             except OSError:
                 continue
     # NB: `live` is already used further down for a different thing, hence the name.
-    live_rows = _live_entries(root)
+    live_rows = _live_entries(root, project_id)
     if not cands:
         return live_rows
     cands.sort(key=lambda c: (c[0], c[1]), reverse=True)
@@ -1103,7 +1116,7 @@ def find_entries(folder, limit: int = 10) -> list[dict]:
         built = any(par.name.lower() in _BUILD_DIRS for par in p.parents if par != root.parent)
         stale, newest_src = (_build_age(p, root) if built else (False, 0.0))
         pkey = str(project).lower()
-        dev = dev_server.describe(project) if pkey not in seen_projects else {}
+        dev = {"script": dev_server.script_for(project)} if pkey not in seen_projects else {}
         # A running server is its OWN row now, at the top. Leaving the url on the file entry too
         # made build/index.html claim to be the live dev server as well — the same address
         # offered twice, once truthfully and once not. Keep only what this row can still do:

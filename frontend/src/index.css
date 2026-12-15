@@ -365,6 +365,48 @@ html[data-skin="cli"],
  * nowhere to wrap to, and was simply squeezed as before. Naming the container also stops the
  * query resolving against some nearer unnamed one if this markup is ever nested. */
 .composer-box { container-type: inline-size; container-name: composer; }
+.composer-classic > button {
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+}
+.composer-classic > .composer-send { width: 40px; }
+.composer-classic > .composer-pickers { flex-direction: row; gap: 6px; }
+.composer-classic > .composer-pickers > button { height: 34px; width: 34px; }
+@container composer (width > 560px) {
+  .composer-classic > button { margin-bottom: 11px; }
+  .composer-classic > .composer-pickers { height: 56px; flex-direction: column; gap: 3px; }
+  .composer-classic > .composer-pickers > button { flex: 1; width: 36px; }
+}
+.composer-toolbar {
+  @apply flex-wrap rounded-xl border border-line bg-panel2 px-2 pb-1 pt-0 gap-y-1 transition-colors;
+}
+.composer-toolbar:focus-within { @apply border-brand/70; }
+.composer-toolbar > .composer-field { order: -1; flex-basis: 100%; }
+.composer-toolbar .composer-field textarea {
+  @apply border-0 bg-transparent px-1 pt-3 pb-1 leading-5;
+}
+.composer-toolbar > .composer-pickers { flex-direction: row; gap: 6px; margin-right: auto; }
+.composer-toolbar > .composer-pickers > button {
+  @apply h-7 gap-1.5 bg-panel hover:bg-line;
+}
+.composer-toolbar > .composer-pickers > button:last-child { width: auto; padding: 0 9px; }
+.composer-toolbar > button { @apply h-7 justify-center py-0 text-xs; }
+.composer-toolbar > button:not(.composer-send) {
+  @apply w-8 border-transparent bg-transparent text-muted hover:bg-line hover:text-text;
+}
+.composer-toolbar > button:not(.composer-send) svg { width: 17px; height: 17px; }
+.composer-toolbar > .composer-send {
+  @apply gap-1 rounded-md;
+  min-width: 64px;
+  padding-inline: 8px !important;
+  margin-left: 0;
+}
+.composer-toolbar > .composer-send svg { width: 13px; height: 13px; }
+@container composer (max-width: 360px) {
+  .composer-toolbar .composer-effort, .composer-toolbar > .composer-send span { display: none; }
+  .composer-toolbar > .composer-send { min-width: 36px; padding-inline: 8px !important; }
+}
 @container composer (max-width: 560px) {
   .composer-row { flex-wrap: wrap; row-gap: 0.375rem; }
   /* `order` moves it above the buttons without changing the DOM, so focus and tab order — which
@@ -432,3 +474,23 @@ html.studio-away *::before,
 html.studio-away *::after {
   animation-play-state: paused !important;
 }
+
+.agent-config {
+  width: min(374px, calc(100% - 16px));
+  max-height: min(74vh, 680px);
+  overscroll-behavior: contain;
+}
+.agent-config h4 {
+  @apply mt-2 mb-1 border-t border-line pt-2.5 font-semibold text-muted;
+}
+.agent-config > button, .agent-config .config-line {
+  width: 100%;
+  @apply flex items-center gap-2 min-h-[34px] py-1 px-1 border-0 bg-transparent rounded-md;
+}
+.agent-config button.config-line:hover, .agent-config > button:hover { @apply bg-panel2; }
+.agent-config > button > span:first-of-type { @apply flex flex-wrap items-baseline gap-x-2; }
+.agent-config > label { @apply py-1; }
+.agent-config > div[class~="rounded-md"] { @apply mt-1 border-0 bg-panel2; }
+.agent-config .config-line { flex-wrap: wrap; }
+.agent-config .config-line > svg { @apply text-muted; }
+.agent-config select { @apply text-xs; }

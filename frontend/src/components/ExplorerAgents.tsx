@@ -39,6 +39,20 @@ function read(key:string) {
   }
   return null;
 }
+export function orderedAgents(agents: AgentInfo[]) {
+  const priority: Record<string,number> = {claude:0, codex:1, deepseek:2, river:3};
+  return [...agents].sort((a,b)=>(priority[a.id] ?? 4)-(priority[b.id] ?? 4));
+}
+
+export function agentLabel(a: AgentInfo) {
+  return a.id === "river" && a.name === "River AI" ? "DeepSeek" : a.name;
+}
+
+export function workspaceAgentsFor(root:WorkspaceRoot, agents:AgentInfo[]) {
+  const ids:string[] = JSON.parse(read(defaults+":"+root.id) ?? read(defaults) ?? initial);
+  return orderedAgents(agents).filter(a=>a.streams && ids.includes(a.id));
+}
+
 export function useVisibleAgents(root?:WorkspaceRoot) {
   const key = root ? defaults+":"+root.id : defaults;
   const global = useSyncExternalStore(subscribe,()=>read(defaults) ?? initial);
@@ -68,8 +82,8 @@ export function ExplorerAgents({agents,root,onClose,onSave}:{
         <button autoFocus title="Close" onClick={onClose}><X size={15}/></button>
       </div>
       <p className="text-muted mb-3">{root ? "Choose chat shortcuts for this workspace only." : "Choose the shortcuts shown under workspaces that use defaults."} Hiding a shortcut keeps its chats.</p>
-      {agents.filter(a=>a.streams).map(a=><label key={a.id} className="flex items-center gap-2 px-2 py-2 rounded cursor-pointer hover:bg-panel2">
-        <AgentMark id={a.id} color={a.color}/><span className="flex-1 truncate">{a.name}</span>
+      {orderedAgents(agents).filter(a=>a.streams).map(a=><label key={a.id} className="flex items-center gap-2 px-2 py-2 rounded cursor-pointer hover:bg-panel2">
+        <AgentMark id={a.id} color={a.color}/><span className="flex-1 truncate" title={a.name}>{agentLabel(a)}</span>
         <input type="checkbox" className="accent-brand" checked={selected.includes(a.id)}
           onChange={e=>setSelected(e.target.checked?[...selected,a.id]:selected.filter(id=>id!==a.id))}/>
       </label>)}

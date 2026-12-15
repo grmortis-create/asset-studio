@@ -1,3 +1,4 @@
+import { codexEffortLabel } from "./CodexPanel";
 import { useEffect, useState } from "react";
 import { Cpu, Sparkles } from "lucide-react";
 import { api } from "../api/client";
@@ -62,7 +63,7 @@ export function ModelBadge({ model: modelProp, projectId, folderId, className, c
   const header = modelProp === undefined;
   const name = (header ? chosen || ran : ran || chosen) || fallbackName;
   const eff = readEffort(folder, agentSel, selModel);
-  const effLabel = EFFORT_LABEL[eff] || "";
+  const effLabel = agentSel === "codex" && eff && eff !== "default" ? codexEffortLabel(eff) : EFFORT_LABEL[eff] || "";
   const other = header ? ran : chosen;
   const otherNote = other && other !== name
     ? (header ? `\nThe last answer came from ${other}.` : `\nThe chat box is set to ${other}; the next message uses it.`)

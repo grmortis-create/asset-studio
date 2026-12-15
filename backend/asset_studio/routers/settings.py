@@ -119,6 +119,9 @@ def _side_effects(patch: dict[str, Any]) -> None:
 
 @router.put("/settings")
 def update_settings(body: SettingsPatch):
+    if "shared_project_memory" in body.patch:
+        import time
+        body.patch["shared_memory_since"] = time.time()
     result = settings.update(body.patch)
     _side_effects(body.patch)
     return result

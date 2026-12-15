@@ -315,15 +315,9 @@ class OpenBrowserBody(BaseModel):
 def open_browser(body: OpenBrowserBody):
     """Serve the file/folder over http and open it in Chrome (or the default browser)."""
     if body.project_id:
-        from .. import agent_url
-        hit = agent_url.last_url(body.project_id)
-        if hit.get("url"):
-            try:
-                r = workspace.open_browser_url(hit["url"])
-            except Exception:                       # noqa: BLE001 — fall back to the old way
-                r = {"ok": False}
-            if r.get("ok"):
-                return {**r, "live": True, "from_agent": True, "entry": "the address the agent gave"}
+        live = _guard(workspace._live_entries, _guard(workspace._check_browse, body.path), body.project_id)
+        if live:
+            return {**_guard(workspace.open_browser_url, live[0]["path"]), "live": True, "entry": live[0]["rel"]}
     return _guard(workspace.open_in_browser, body.path)
 
 
@@ -345,10 +339,13 @@ def open_url(body: UrlBody):
 
 
 @router.get("/entries")
-def entries(path: str = Query(...)):
+def entries(path: str = Query(...), project_id: str = "", live_only: bool = False):
     """Every page in this project that could be the app, best first — for the localhost menu.
     One project often holds several games; this is how you pick a different one."""
-    return {"entries": _guard(workspace.find_entries, path)}
+    root = _guard(workspace._check_browse, path)
+    if live_only:
+        return {"entries": _guard(workspace._live_entries, root, project_id)}
+    return {"entries": _guard(workspace.find_entries, root, project_id=project_id)}
 
 
 class DevBody(BaseModel):
@@ -469,3 +466,58 @@ def new_game_defaults(beside: str = Query("")):
     """What the New game dialog starts from: folder, engine, install, and whether npm is here."""
     from .. import game_scaffold
     return _guard(game_scaffold.defaults, beside)
+
+@router.get("/generated")
+def generated_gallery():
+    from ..image_gallery import gallery
+    return gallery()
+
+
+@router.get("/generated/{uid}")
+def generated_image(uid: str, thumbnail: bool = False):
+    from ..image_gallery import image_path
+    path = _guard(image_path, uid)
+    if thumbnail:
+        path = _thumb(path, 480) or path
+    return FileResponse(path)
+
+
+class MemoryPatch(BaseModel):
+    path: str
+    enabled: bool | None = None
+    notes: dict[str, str] | None = None
+    clear: bool = False
+
+
+@router.get("/memory")
+def memory_view(path: str):
+    from .. import project_memory
+    return _guard(project_memory.view, _guard(workspace._check_browse, path))
+
+
+@router.put("/memory")
+def memory_update(body: MemoryPatch):
+    from .. import project_memory
+    return _guard(project_memory.edit, _guard(workspace._check_browse, body.path),
+                  body.enabled, body.notes, body.clear)
+
+class AssetDecision(BaseModel):
+    path: str
+    manual: bool | None = None
+    file: str | None = None
+    version: str | None = None
+    decision: str | None = None
+    provider: str | None = None
+
+
+@router.get("/game-assets")
+def game_assets(path: str):
+    from .. import game_review
+    return _guard(game_review.inventory, _guard(workspace._check_browse, path), True)
+
+
+@router.put("/game-assets")
+def review_asset(body: AssetDecision):
+    from .. import game_review
+    return _guard(game_review.decide, _guard(workspace._check_browse, body.path),
+                  body.manual, body.file, body.version, body.decision, body.provider)

@@ -8,7 +8,7 @@
 //
 // Run: npm run test:feedlinks
 
-import { ABS_FILE_RE, FOLDER_ONE, HOME_DIR, NAME_ONE, pathsSeen } from "../src/components/feedLinks";
+import { localHtmlPath, ABS_FILE_RE, FOLDER_ONE, HOME_DIR, NAME_ONE, pathsSeen } from "../src/components/feedLinks";
 import type { FeedEvent } from "../src/types";
 
 let pass = 0;
@@ -86,5 +86,10 @@ ok("Git Bash becomes a drive", seen.dirs.some((d) => d.startsWith("C:/Users/Admi
   ok("no control characters in the frontend source", bad.length === 0, bad.join(", "));
 }
 
+ok("Seren file link", localHtmlPath("<file:///C:/Users/Administrator/Downloads/Seren%20Rig/Seren-Viewer.html>") === "C:/Users/Administrator/Downloads/Seren Rig/Seren-Viewer.html");
+ok("HTML with spaces and parentheses", localHtmlPath("C:\\My Files\\test (2).HTM") === "C:/My Files/test (2).HTM");
+ok("relative HTML", localHtmlPath("reports/a.html") === "reports/a.html");
+for (const path of ["file://other/share/a.html", "file:///C:/test.exe", "//other/report.html", "javascript:a.html", "https://example.com/a.html", "x%00.html"])
+  ok("reject " + path, localHtmlPath(path) === null);
 console.log(`${pass} checks passed${fails.length ? `, ${fails.length} FAILED:\n  ` + fails.join("\n  ") : ""}`);
 if (fails.length) process.exit(1);

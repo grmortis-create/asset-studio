@@ -32,10 +32,11 @@ function reading(task: Work | undefined, now: number): string {
   return "Running";
 }
 
-export function JobProgress({ className, cli, showIdle }: {
+export function JobProgress({ className, cli, showIdle, bottom }: {
   className?: string;
   cli?: boolean;
   showIdle?: boolean;
+  bottom?: boolean;
 }) {
   const jobs = useStore((s) => s.jobs);
   const liveWork = useStore((s) => s.liveWork);
@@ -113,7 +114,7 @@ export function JobProgress({ className, cli, showIdle }: {
         <span className={meterClass} title={description}>{content}</span>
       )}
       {multiple && expanded && (
-        <ul className="absolute right-0 top-full z-50 mt-1 max-h-60 w-72 max-w-[90vw] overflow-auto rounded-md border border-line bg-panel p-1.5 shadow-card">
+        <ul className={cls("absolute right-0 z-50 max-h-60 w-72 max-w-[90vw] overflow-auto rounded-md border border-line bg-panel p-1.5 shadow-card", bottom ? "bottom-full mb-1" : "top-full mt-1")}>
           {work.map((item) => (
             <li key={item.id} className="flex items-center justify-between gap-2 px-1.5 py-1" title={item.detail}>
               <span className="min-w-0 truncate text-text">

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Camera, Crosshair, ExternalLink, Loader2, Monitor, Play, Radio, RefreshCw, Send, X } from "lucide-react";
 import { api, liveStreamWsUrl } from "../api/client";
 import { useStore } from "../store/useStore";
-import { cls } from "./ui";
+import { cls, pollWhileVisible } from "./ui";
 import { StreamImg } from "./engine/GameFrame";
 import type { EntryInfo } from "../types";
 
@@ -38,14 +38,15 @@ function draw(canvas: HTMLCanvasElement, img: HTMLImageElement, mark?: Mark) {
 function localUrl(raw: string) {
   const u = new URL(raw);
   if (!["http:", "https:"].includes(u.protocol) || !["localhost", "127.0.0.1", "[::1]"].includes(u.hostname)
-      || u.origin === location.origin) throw new Error("Choose a local app on a different port from Studio.");
+      || u.port === location.port || u.username || u.password) throw new Error("Choose a local app on a different port from Studio.");
   return u.href;
 }
 
-export function LivePick({ projectId, rootPath, rootName }: {
-  projectId: string; rootPath: string; rootName?: string;
+export function LivePick({ projectId, rootPath, rootName, feedId=projectId, webRevision=0 }: {
+  projectId: string; rootPath: string; rootName?: string; feedId?: string; webRevision?:number;
 }) {
   const [mode, setMode] = useState<Mode>("Test");
+  const [follow,setFollow]=useState(true);
   const [entries, setEntries] = useState<EntryInfo[]>([]);
   const [entry, setEntry] = useState<EntryInfo>();
   const [url, setUrl] = useState("");
@@ -73,18 +74,20 @@ export function LivePick({ projectId, rootPath, rootName }: {
     setMode(next); setErr(""); setBusy(""); setShot(undefined); setMark(undefined);
     setReady(false); setSource(undefined); setAgentUrl(""); setTick(n => n + 1);
   }
-  async function openTest(chosen?: EntryInfo, start = false, manual = "") {
+  async function openTest(chosen?: EntryInfo, start = false, manual = "", auto = false) {
     reset("Test");
+    setFollow(auto || start || (!chosen && !manual));
     setUrl("");
+    setEntry(undefined);
     const id = seq.current;
     setBusy(start ? "Starting server..." : "Finding pages...");
     try {
       if (!chosen && !manual && !start) {
-        const r = await api.wsEntries(rootPath);
+        const r = await api.wsEntries(rootPath,feedId);
         if (id !== seq.current) return;
         setEntries(r.entries);
         const saved = localStorage.getItem("inspect-entry:" + rootPath);
-        chosen = r.entries.find(e => e.path === saved) || r.entries[0];
+        chosen = r.entries.find(e=>e.dev?.url) || r.entries.find(e => e.path === saved) || r.entries[0];
       }
       let next = manual || chosen?.dev?.url || "";
       if (start) {
@@ -96,7 +99,7 @@ export function LivePick({ projectId, rootPath, rootName }: {
       }
       if (id !== seq.current) return;
       const checked = next ? localUrl(next) : "";
-      if (chosen) localStorage.setItem("inspect-entry:" + rootPath, chosen.path);
+      if (chosen && !chosen.dev?.url && !start) localStorage.setItem("inspect-entry:" + rootPath, chosen.path);
       setEntry(start && chosen ? { ...chosen, dev: { url: checked } } : chosen); setUrl(checked); setAddress(checked);
     } catch (e: any) { if (id === seq.current) { setUrl(""); setErr(e.message); } }
     finally { if (id === seq.current) setBusy(""); }
@@ -107,21 +110,42 @@ export function LivePick({ projectId, rootPath, rootName }: {
     return () => { ++seq.current; };
   }, [rootPath]);
 
-  // A dev server owns hot reload. A plain HTML entry needs a reload on save.
-  useEffect(() => {
-    if (mode !== "Test" || !entry || entry.dev.url || !url || shot) return;
-    let last = entry.mtime;
-    let alive = true;
-    const timer = window.setInterval(async () => {
-      if (document.hidden) return;
-      const st = await api.wsStat(entry.path).catch(() => null);
-      if (alive && st && last !== st.mtime) {
-        last = st.mtime;
-        setTick(n => n + 1);
+  // Keep the frame mounted through ordinary polls so navigation, inputs and HMR survive.
+  useEffect(()=>{
+    if(mode!=="Test"||shot||busy)return;
+    let live=true;
+    let misses=0;
+    const stop=pollWhileVisible(async()=>{
+      const generation=seq.current;
+      const result=await api.wsEntries(rootPath,feedId,true).catch(()=>null);
+      if(!live||!result||generation!==seq.current)return;
+      const servers=result.entries.filter(e=>!!e.dev?.url);
+      setEntries(old=>[...servers,...old.filter(e=>!e.dev?.url)]);
+      if(!follow)return;
+      const next=servers[0];
+      if(next){
+        misses=0;
+        if(next.dev.url!==url || next.dev.instance!==entry?.dev.instance)
+          void openTest(next,false,"",true);
+      }else if(entry?.dev.url && ++misses>=2){
+        setEntry(undefined);setReady(false);setUrl("");setAddress("");
+        setErr("Server stopped. Watching this workspace for a restart.");
       }
-    }, 1700);
-    return () => { alive = false; clearInterval(timer); };
-  }, [mode, entry, url, shot]);
+    },3500,{immediate:false});
+    return ()=>{live=false;stop();};
+  },[rootPath,feedId,follow,mode,shot,busy,url,entry]);
+
+  // Static pages and simple file servers need a refresh for changed scripts and assets.
+  // Leave the frame alone when the dev server handles hot module replacement.
+  const lastRevision=useRef(webRevision);
+  useEffect(()=>{
+    if(mode!=="Test"||shot||busy||!url||webRevision===lastRevision.current)return;
+    lastRevision.current=webRevision;
+    if(entry && (!entry.dev.url || entry.dev.static)){
+      setReady(false);
+      setTick(n=>n+1);
+    }
+  },[mode,shot,busy,url,entry,webRevision]);
 
   async function agentView() {
     reset("Agent");
@@ -241,23 +265,25 @@ export function LivePick({ projectId, rootPath, rootName }: {
           <button className={button} disabled={!!busy} onClick={() => {setShot(undefined); setErr("");}}><X size={14} /> Back to live</button>
         </> : <>
           <button className={cls(button, mode === "Test" && "bg-brand/15 text-brand")}
-            onClick={() => openTest(entry, false, url)}><Play size={13} /> Test</button>
+            onClick={() => openTest(entry, false, url,follow)}><Play size={13} /> Test</button>
           <button className={cls(button, mode === "Agent" && "bg-brand/15 text-brand")} onClick={agentView}><Radio size={13} /> Agent</button>
           {bridge?.inspectWindow && <button className={cls(button, mode === "Window" && "bg-brand/15 text-brand")}
             onClick={chooseWindow}><Monitor size={13} /> Window</button>}
           <span className="flex-1" />
-          {mode === "Window" && <button className={button} onClick={() => openTest(entry, false, url)}>Stop</button>}
+          {mode === "Window" && <button className={button} onClick={() => openTest(entry, false, url,follow)}>Stop</button>}
           {mode === "Test" && url && <button className={button} title="Open in browser" onClick={() => api.wsOpenUrl(url).catch(e => setErr(e.message))}><ExternalLink size={14} /></button>}
-          {mode !== "Window" && <button className={button} title="Reload view" onClick={() => mode === "Test" ? openTest(entry, false, url) : agentView()}><RefreshCw size={14} /></button>}
+          {mode !== "Window" && <button className={button} title="Reload view" onClick={() => mode === "Test" ? openTest(entry, false, url,follow) : agentView()}><RefreshCw size={14} /></button>}
           <button className={cls(button, "text-brand bg-brand/10")} disabled={!!busy || !ready} onClick={freeze}><Camera size={14} /> Mark up</button>
         </>}
       </div>
       {!shot && mode === "Test" && (
         <form className="flex items-center gap-1 p-1.5 border-b border-line text-xs" onSubmit={e => { e.preventDefault(); openTest(undefined, false, address); }}>
+          <button type="button" className={cls(button,follow&&"text-ok bg-ok/10")} aria-pressed={follow}
+            title="Follow this workspace's live server automatically" onClick={()=>follow?setFollow(false):openTest()}>Auto</button>
           <select aria-label="Workspace pages" className="input !py-1 max-w-[36%] min-w-0" value={entry?.path || ""}
             onChange={e => openTest(entries.find(row => row.path === e.target.value))}>
             <option value="">Find pages</option>
-            {entries.map(row => <option key={row.path} value={row.path}>{row.rel}</option>)}
+            {entries.map(row => <option key={row.path} value={row.path}>{row.dev?.url?new URL(row.dev.url).port+" / ":""}{row.rel}</option>)}
           </select>
           <input aria-label="Local preview URL" value={address} onChange={e => setAddress(e.target.value)}
             className="input !py-1 flex-1 min-w-0" placeholder="http://localhost:5173" />
@@ -279,7 +305,7 @@ export function LivePick({ projectId, rootPath, rootName }: {
           {mode === "Window" && source && <video ref={video} className="h-full w-full object-contain" muted playsInline onPlaying={() => setReady(true)} />}
           {!busy && !ready && <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
             <div className="text-center max-w-sm p-4 text-xs text-muted leading-relaxed">
-              {mode === "Test" && !url ? "Pick a page, enter a local address, or choose Window for a running desktop app." :
+              {mode === "Test" && !url ? "Watching for a local server. Choose a page, enter a local address, or use Window for desktop apps." :
                 mode === "Window" && !source ? "Choose a window to resume." : "Waiting for the live view..."}
             </div>
           </div>}

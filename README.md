@@ -1,5 +1,12 @@
 # Asset Studio
 
+[Download the Windows x64 installer](https://github.com/grmortis-create/asset-studio/releases/latest) · [Support Asset Studio on PayPal](https://www.paypal.biz/ownerftw)
+
+### Voice input for streaming
+
+In **Settings → General → Voice input**, choose **OpenAI API**, select a transcription model or enter a supported model ID, and save your own key. API usage is billed separately. Select **Set up live preview** once to download local Whisper. Right-click the microphone and enable **Live local preview**. Drafts stay on your PC. When you stop recording, Studio sends the full clip to your selected cloud provider. Turn off **Translate to English** to use your chosen transcription model. OpenAI translation uses Whisper instead.
+
+
 **A local-first desktop studio for running coding agents on your own machine — and for making the
 game assets they need.**
 

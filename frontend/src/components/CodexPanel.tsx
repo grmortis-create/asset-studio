@@ -16,7 +16,7 @@ import { cls } from "./ui";
 
 /** The Studio's access modes for Codex: [value, label, what it does]. */
 export const CODEX_ACCESS: [string, string, string][] = [
-  ["full", "Full access", "No sandbox and no questions: Codex runs commands and edits files itself. Works on every PC."],
+  ["full", "Full access", ""],
   ["ask", "Ask me first", "Sandboxed. A command or an edit outside the sandbox waits for Allow or Deny in the chat."],
   ["read-only", "Read only", "Codex asks before it runs or changes anything."],
 ];
@@ -30,7 +30,7 @@ export function codexModeOf(m: string): string {
 }
 
 const EFFORT_NAMES: Record<string, string> = {
-  none: "None", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "X-High", max: "Max", ultra: "Ultra", persistent: "Persistent",
+  none: "None", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "XHigh", max: "Max", ultra: "Ultra", persistent: "Persistent",
 };
 export const codexEffortLabel = (e: string) => EFFORT_NAMES[e] || e;
 
@@ -93,7 +93,7 @@ async function loop() {
   if (users <= 0) return;
   const s = st.status;
   // quick while something is in motion (a sign-in in the browser, an install); slow once settled
-  const hot = !!(s?.login?.pending || s?.install?.running || (s?.installed && !s?.ready));
+  const hot = !!(s?.login?.pending || s?.install?.running || s?.pending_version || (s?.installed && !s?.ready));
   timer = window.setTimeout(loop, document.hidden ? 20_000 : hot ? 2_500 : 60_000);
 }
 
@@ -286,14 +286,15 @@ export function CodexAccountCard() {
             <button className="inline-flex items-center gap-1 rounded-md border border-line bg-panel2 px-2 py-1 hover:bg-line" disabled={!!busy}
               onClick={() => act("logout", async () => { await api.codexLogout(); toast("Codex signed out", "info"); })}>
               <LogOut size={11} /> Sign out</button>)}
-          {s.install?.running ? <span className="inline-flex items-center gap-1 text-muted"><Loader2 size={11} className="animate-spin" /> updating…</span>
+          {s.pending_version ? <span className="text-ok">{s.pending_version} installed. Switches when Codex is idle.</span> : s.install?.running ? <span className="inline-flex items-center gap-1 text-muted"><Loader2 size={11} className="animate-spin" /> updating…</span>
             : s.outdated && s.npm ? (
               <button className="inline-flex items-center gap-1 rounded-md border border-line bg-panel2 px-2 py-1 hover:bg-line" disabled={!!busy}
-                title="npm install -g @openai/codex@latest. The newest models need the newest Codex."
+                title="Install the latest Codex CLI. Active turns finish on their current version."
                 onClick={() => act("update", async () => { const r = await api.codexInstall(true); if (!r.ok) toast(r.error || "update failed", "danger"); })}>
                 <Download size={11} /> Update to {s.latest}</button>) : null}
         </div>
       ) : null}
+      {s?.install?.ok === false && <div className="text-xs text-danger">{s.install.error}</div>}
       {codex.error && <div className="text-xs text-danger">Could not ask the backend about Codex: {codex.error}</div>}
       <p className="text-[11px] text-muted leading-snug">
         Pick OpenAI Codex in a chat box's agent menu. It keeps its own conversation for each folder and streams it into
@@ -305,12 +306,32 @@ export function CodexAccountCard() {
 }
 
 // ---- the settings block (inside the chat box's settings menu) ----------------------------------
+export function CodexEffort({models,def,model,effort,onEffort}:{
+  models:CodexModel[]; def:string; model:string; effort:string; onEffort:(value:string)=>void;
+}) {
+  const m = models.find(x=>x.id === (model === "default" ? def : model));
+  const rows = codexEffortRows(models,def,model,effort);
+  const extended = ["persistent","ultra"];
+  const description = m?.efforts.find(e=>e.id === (effort === "default" ? m.default_effort : effort))?.description;
+  const option = ([id,label]:[string,string]) => <option key={id} value={id}>{label}</option>;
+  return <div>
+    <label className="label !mb-0.5">Effort</label>
+    <select aria-label="Reasoning effort" className="input !py-1 text-xs" value={effort} onChange={e=>onEffort(e.target.value)}>
+      {rows.filter(([id])=>!extended.includes(id)).map(option)}
+      {rows.some(([id])=>extended.includes(id)) && <optgroup label="Extended">
+        {extended.map(id=>rows.find(([key])=>key===id)).map(row=>row && option(row))}
+      </optgroup>}
+    </select>
+    {description && <p className="text-[10px] text-muted/70 leading-snug mt-1">{description}</p>}
+  </div>;
+}
+
 export function CodexSettings({
-  status, models, def, model, effort, mode, fast, onEffort, onMode, onFast, rootPath,
+  status, models, def, model, mode, fast, onMode, onFast, rootPath, hideFast,
 }: {
   status: CodexStatus | null; models: CodexModel[]; def: string;
-  model: string; effort: string; mode: string; fast: boolean;
-  onEffort: (v: string) => void; onMode: (v: string) => void; onFast: (v: boolean) => void;
+  model: string; mode: string; fast: boolean; hideFast?: boolean;
+  onMode: (v: string) => void; onFast: (v: boolean) => void;
   rootPath?: string;
 }) {
   const toast = useStore((s) => s.toast);
@@ -327,15 +348,10 @@ export function CodexSettings({
   const who = codexWho(status);
   return (
     <>
-      <div><label className="label !mb-0.5 flex items-center gap-1">Effort <span className="text-muted/60 font-normal normal-case">· reasoning</span></label>
-        <select className="input !py-1 text-xs" value={effort} onChange={(e) => onEffort(e.target.value)}>
-          {codexEffortRows(models, def, model, effort).map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>
-        {m && effort !== "default" && m.efforts.find((e) => e.id === effort)?.description && (
-          <p className="text-[10px] text-muted/70 leading-snug mt-0.5">{m.efforts.find((e) => e.id === effort)!.description}</p>)}</div>
       <div><label className="label !mb-0.5">Access</label>
         <select className="input !py-1 text-xs" value={access} onChange={(e) => onMode(e.target.value)}>
           {CODEX_ACCESS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>
-        {accessRow && <p className="text-[10px] text-muted/70 leading-snug mt-0.5">{accessRow[2]}</p>}
+        {access !== "full" && accessRow && <p className="text-[10px] text-muted/70 leading-snug mt-0.5">{accessRow[2]}</p>}
         {access !== "full" && status?.sandbox === "notConfigured" && (
           <div className="mt-1 text-[10px] text-warn/90 leading-snug">
             Codex's Windows sandbox is not set up, so Codex asks before each command.{" "}
@@ -345,12 +361,12 @@ export function CodexSettings({
                 toast(r.ok ? "Codex is setting up its sandbox (no admin needed)" : (r.error || "setup failed"), r.ok ? "ok" : "danger");
               })}>Set it up (no admin)</button>
           </div>)}</div>
-      {m?.fast && (
+      {!hideFast && m?.fast && (
         <button className="w-full flex items-center gap-2 rounded-md border border-line bg-panel2/40 px-2 py-1.5 hover:bg-panel2"
           title={m.fast_note || "The priority tier: faster answers, more usage"} onClick={() => onFast(!fast)}>
           <Zap size={14} className={cls("shrink-0", fast ? "text-brand" : "text-muted/60")} />
           <span className="text-left min-w-0">
-            <span className={cls("block text-xs font-medium", !fast && "text-muted")}>Fast</span>
+            <span className={cls("block text-xs font-medium", !fast && "text-muted")}>Fast mode</span>
             <span className="block text-[10px] text-muted/70 leading-tight truncate">{m.fast_note || "faster answers, more usage"}</span>
           </span>
           <span className={cls("ml-auto flex items-center h-5 w-9 rounded-full transition-colors px-0.5 shrink-0", fast ? "bg-brand-600 justify-end" : "bg-line justify-start")}>
@@ -369,19 +385,15 @@ export function CodexSettings({
         {status?.installed && (
           <div className="flex items-center gap-1.5 text-[10px] text-muted">
             <span className="truncate">Codex {status.version || "?"}{status.outdated ? ` · ${status.latest} is out` : status.latest ? " · up to date" : ""}</span>
-            {status.install?.running ? <span className="ml-auto inline-flex items-center gap-1"><Loader2 size={10} className="animate-spin" /> updating…</span>
+            {status.pending_version ? <span className="text-ok shrink-0">{status.pending_version} ready when idle</span> : status.install?.running ? <span className="ml-auto inline-flex items-center gap-1"><Loader2 size={10} className="animate-spin" /> updating…</span>
               : status.outdated && status.npm ? (
                 <button className="ml-auto underline hover:text-text shrink-0" disabled={!!busy}
-                  title="npm install -g @openai/codex@latest. The newest models need the newest Codex."
+                  title="Install the latest Codex CLI. Active turns finish on their current version."
                   onClick={() => act("update", async () => { const r = await api.codexInstall(true); if (!r.ok) toast(r.error || "update failed", "danger"); })}>
                   Update</button>) : null}
           </div>)}
         {status?.install?.ok === false && status.install.error && <div className="text-[10px] text-danger">{status.install.error}</div>}
       </div>
-      <p className="text-[10px] text-muted/70 leading-snug">
-        Codex keeps its own conversation for this folder and streams it here: its commands, edits,
-        plans, subagents and pictures. Attached images go to Codex as images.
-      </p>
     </>
   );
 }

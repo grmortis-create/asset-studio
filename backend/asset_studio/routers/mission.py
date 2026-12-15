@@ -56,6 +56,12 @@ def project_sessions(project_id: str):
     return {"id": project_id, "sessions": mission.list_sessions(project_id)}
 
 
+@router.get("/usage/river")
+def river_usage():
+    from .. import speed
+    return speed.river_usage()
+
+
 @router.get("/usage")
 def usage_summary(force: bool = False):
     """Session/Daily/Weekly token usage computed from local transcripts."""

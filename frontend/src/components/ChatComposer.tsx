@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { MemoryPanel } from "./MemoryPanel";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AtSign,
   Bot,
@@ -26,8 +27,8 @@ import {
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
 import { notesToPrompt } from "./diffNotes";
-import { FEED_DETAILS, detailSummary } from "./feedDetail";
-import { AgentMark, ExplorerAgents } from "./ExplorerAgents";
+import { FEED_DETAILS } from "./feedDetail";
+import { AgentMark, ExplorerAgents, orderedAgents, agentLabel } from "./ExplorerAgents";
 import type { AgentInfo, ScheduledJob, SearchEntry, SlashCommand, WorkspaceRoot } from "../types";
 import { cls, pollWhileVisible } from "./ui";
 import { agentKey, folderAgent, modeFallback, pinnedAgent, readEffort, readPref, writeEffort, writePref } from "./sendPrefs";
@@ -210,6 +211,7 @@ export function ChatComposer({
   const [ostyle, setOstyle] = useState(() => localStorage.getItem("cc-output-style") || "");
   const [ostyles, setOstyles] = useState<Awaited<ReturnType<typeof api.outputStyles>>["styles"]>([]);
   // voice input mode: "translate" = any speech → English (incl. Greek); "transcribe" = keep spoken language
+  const [voicePreview,setVoicePreview]=useState("");
   const [voiceTask, setVoiceTask] = useState(() => localStorage.getItem("cc-voice-task") || "translate");
   useEffect(() => {
     if (paneAgent) return;
@@ -230,6 +232,7 @@ export function ChatComposer({
     if (onPaneAgent) onPaneAgent(id);
     else { setAgentId(id); rememberAgent(projectId,id); }
   };
+  const [sharedOpen,setSharedOpen]=useState(false);
   const [explorerAgents,setExplorerAgents] = useState(false);
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   // Codex: installed? signed in? its models. Polled only while Codex is the agent or a co-agent.
@@ -404,10 +407,11 @@ export function ChatComposer({
   }, [agentId, projectId]);
 
   // auto-grow the textarea with its content, up to a user-adjustable cap (drag the grip)
-  const minH = compact ? 34 : 56;
+  const toolbar = useStore(s => s.composerLayout) === "toolbar" && !compact;
+  const minH = compact ? 34 : toolbar ? 42 : 56;
   const [maxH, setMaxH] = useState(() =>
     Number(localStorage.getItem(compact ? "cc-maxh-card" : "cc-maxh-panel")) || (compact ? 150 : 220));
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = ta.current;
     if (!el) return;
     // Measuring needs the box short for a moment, and reading scrollHeight lays the whole page out
@@ -418,13 +422,27 @@ export function ChatComposer({
     // its own min-height), not to "auto": an auto height in a flex row stretches to the held wrapper
     // and would read back the old height, so the box could never shrink.
     const wrap = el.parentElement;
-    const held = wrap ? wrap.style.minHeight : "";
-    if (wrap) wrap.style.minHeight = `${wrap.offsetHeight}px`;
-    el.style.height = "0px";
-    el.style.height = `${Math.max(minH, Math.min(el.scrollHeight, maxH))}px`;
-    el.style.overflowY = el.scrollHeight > maxH ? "auto" : "hidden";
-    if (wrap) wrap.style.minHeight = held;
-  }, [msg, maxH, minH]);
+    if (!wrap) return;
+    let width = wrap.clientWidth;
+    const fit = () => {
+      const held = wrap.style.minHeight;
+      wrap.style.minHeight = `${wrap.offsetHeight}px`;
+      el.style.overflowY = "hidden";
+      el.style.height = "0px";
+      const needed = el.scrollHeight + el.offsetHeight - el.clientHeight;
+      el.style.height = `${Math.max(minH, Math.min(needed, maxH))}px`;
+      el.style.overflowY = needed > maxH ? "auto" : "hidden";
+      wrap.style.minHeight = held;
+    };
+    fit();
+    const observer = new ResizeObserver(() => {
+      if (width === wrap.clientWidth) return;
+      width = wrap.clientWidth;
+      fit();
+    });
+    observer.observe(wrap);
+    return () => observer.disconnect();
+  }, [msg, maxH, minH, cli, !!voicePreview]);
   function startComposerResize(e: React.PointerEvent) {
     e.preventDefault();
     const startY = e.clientY, start = maxH, cap = Math.round(window.innerHeight * 0.7);
@@ -829,9 +847,7 @@ export function ChatComposer({
     const v = !webTools;
     setWebTools(v); localStorage.setItem("cc-web-tools", v ? "1" : "0");
     api.updateSettings({ cc_web_tools: v }).catch(() => {});
-    toast(v ? "Web tools ON — I can read pages that block robots, and search without an API key (takes effect next message)"
-            : "Web tools OFF — back to the model's own WebFetch, which a protected site refuses",
-          v ? "ok" : "info");
+    toast(v ? "Studio web tools enabled for the next message" : "Studio web tools off", v ? "ok" : "info");
   }
   function toggleCodexFast(v: boolean) {
     setCodexFast(v);
@@ -950,6 +966,9 @@ export function ChatComposer({
   // To stop with text in the box, clear the box: the button turns back into Stop.
   const draft = !!msg.trim() || images.length > 0 || files.length > 0;
   const stopMode = (sending || liveSession) && !draft;
+  const effortLabel = agentId === "codex"
+    ? codexEffortRows(codex.models, codex.def, model, effort).find(([v]) => v === effort)?.[1]
+    : agentId === "claude" || isAltEngine(agent) ? effortOptions.find(([v]) => v === effort)?.[1] : "";
 
   return (
     <div className={cls("composer-box relative shrink-0", compact ? "" : "border-t border-line bg-panel/70 p-2")}
@@ -1020,9 +1039,14 @@ export function ChatComposer({
         //
         // It also grows upward and had already outgrown a 900px-tall window: the Model select was
         // clipped behind the nav with no way to reach it. Cap it and scroll.
-        <div className="absolute bottom-12 left-2 z-40 card p-2 w-60 space-y-2 text-xs shadow-card max-h-[70vh] overflow-y-auto">
-          <div><label className="label !mb-0.5">Model</label>
-            <select className="input !py-1 text-xs" value={model} onChange={(e) => pickModel(e.target.value)}>
+        <div role="dialog" aria-label="Agent settings" className="agent-config absolute bottom-12 left-2 z-40 rounded-xl border border-line bg-panel p-3 text-xs shadow-card overflow-y-auto">
+          <div className="flex items-center gap-2 pb-3">
+            <AgentMark id={agentId} color={agent?.color}/>
+            <strong className="text-sm">{agent?.name || agentId}</strong>
+            <button title="Close settings" className="ml-auto text-muted hover:text-text" onClick={()=>setCfg(false)}><X size={16}/></button>
+          </div>
+          <div>
+            <select aria-label="Model" className="input !py-2 !text-xs font-medium" value={model} onChange={(e) => pickModel(e.target.value)}>
               {modelsFor(agentId).map(([v, l]) => {
                 const b = blockedModel(v);
                 return <option key={v} value={v} title={b?.reason}>{l}{b ? " — no access yet" : ""}</option>;
@@ -1032,63 +1056,19 @@ export function ChatComposer({
                 {blockedModel(model)!.reason} The Studio found that out from the last turn and will
                 try again by itself once a day.
               </p>)}</div>
-          {/* Look — per project, because a workspace is where you read the conversation. It paints
-              this pane only: the nav, the status bar and every other project stay as they are.
-              When the whole studio is already in the console look there is nothing to switch on,
-              so say that instead of showing a control that cannot do anything. */}
-          {cliLook !== undefined && (studioCli ? (
-            <div className="w-full flex items-center gap-2 rounded-md border border-line bg-panel2/40 px-2 py-1.5">
-              <SquareTerminal size={14} className="shrink-0 text-brand" />
-              <span className="text-left">
-                <span className="block text-xs font-medium">CLI look</span>
-                <span className="block text-[10px] text-muted/70 leading-tight">on for the whole studio · Settings &rarr; Look</span>
-              </span>
+          {(agentId === "codex" || agentId === "claude" || isAltEngine(agent)) && <div className="py-2">
+            <div className="font-semibold mb-1.5">Reasoning effort</div>
+            <div role="group" aria-label="Reasoning effort" className="flex flex-wrap rounded-md border border-line overflow-hidden bg-panel2">
+              {(agentId === "codex" ? codexEffortRows(codex.models,codex.def,model,effort) : effortOptions).map(([v,label]) =>
+                <button key={v} title={label} aria-pressed={effort===v} onClick={()=>pickEffort(v)}
+                  className={cls("grow px-1 py-1.5 text-[11px]",effort===v?"bg-brand-600 text-white":"hover:bg-line")}>{label.split(" (")[0]}</button>)}
             </div>
-          ) : (
-            <button className="w-full flex items-center gap-2 rounded-md border border-line bg-panel2/40 px-2 py-1.5 hover:bg-panel2"
-              title="Draw this workspace the way Claude Code draws it in a console — same chat, same project, same keys. Safe in the middle of a turn."
-              onClick={() => setProjectCli(projectId, !projectCli)}>
-              <SquareTerminal size={14} className={cls("shrink-0", projectCli ? "text-brand" : "text-muted/60")} />
-              <span className="text-left min-w-0">
-                <span className={cls("block text-xs font-medium", !projectCli && "text-muted")}>CLI look</span>
-                <span className="block text-[10px] text-muted/70 leading-tight truncate">console look for {rootName || "this project"}</span>
-              </span>
-              <span className={cls("ml-auto flex items-center h-5 w-9 rounded-full transition-colors px-0.5 shrink-0", projectCli ? "bg-brand-600 justify-end" : "bg-line justify-start")}>
-                <span className="h-4 w-4 rounded-full bg-white shadow" />
-              </span>
-            </button>
-          ))}
-          {/* HOW MUCH OF A COMMAND'S OUTPUT THIS CHAT SHOWS. Here because this is where the wall
-              of output is when it annoys you — Settings is for when you go looking on purpose.
-              One store field, so the two controls cannot disagree. */}
-          <div className="w-full rounded-md border border-line bg-panel2/40 px-2 py-1.5">
-            <div className="flex items-center gap-2">
-              <Terminal size={14} className="shrink-0 text-muted/60" />
-              <span className="text-xs font-medium">Command output</span>
-            </div>
-            <div className="mt-1.5 flex rounded-md border border-line overflow-hidden">
-              {FEED_DETAILS.map((d) => (
-                <button key={d.id} type="button" onClick={() => setFeedDetail(d.id)}
-                  title={d.hint}
-                  className={cls("flex-1 px-2 py-1 text-[11px] transition-colors",
-                    feedDetail === d.id ? "bg-brand-600 text-white" : "text-muted hover:bg-panel2")}>
-                  {d.label}
-                </button>
-              ))}
-            </div>
-            <p className="text-[10px] text-muted/70 leading-tight mt-1">{detailSummary(feedDetail)}</p>
-          </div>
-          {/* set-once preferences, moved out of the input row so it stops feeling crowded */}
-          <div className="flex items-center justify-between gap-2">
-            <label className="label !mb-0">Voice language</label>
-            <button className="chip !text-[10px]"
-              title={voiceTask === "translate"
-                ? "Speech is auto-translated to English (any language, incl. Greek). Click to keep the spoken language."
-                : "Speech is written in the language set in Settings > Voice input (English by default). Click to auto-translate it to English."}
-              onClick={() => { const v = voiceTask === "translate" ? "transcribe" : "translate"; setVoiceTask(v); localStorage.setItem("cc-voice-task", v); }}>
-              {voiceTask === "translate" ? "→ English" : "as spoken"}
-            </button>
-          </div>
+          </div>}
+          {agentId==="codex" && codex.models.find(m=>m.id===(model==="default"?codex.def:model))?.fast &&
+            <button className="config-line" onClick={()=>toggleCodexFast(!codexFast)} title="Priority processing uses more quota">
+              <Zap size={14}/> Fast mode <span className="text-muted text-[11px]">Higher usage</span>
+              <span className={cls("ml-auto flex items-center h-5 w-9 rounded-full px-0.5",codexFast?"bg-brand-600 justify-end":"bg-line")}><span className="h-4 w-4 rounded-full bg-white"/></span>
+            </button>}
           {agentId === "claude" && (
             <label className="flex items-center gap-1.5 cursor-pointer text-muted"
               title={alStatus
@@ -1098,9 +1078,6 @@ export function ChatComposer({
             </label>
           )}
           {(agentId === "claude" || isAltEngine(agent)) && <>
-            <div><label className="label !mb-0.5 flex items-center gap-1">Effort <span className="text-muted/60 font-normal normal-case">· thinking depth</span></label>
-              <select className="input !py-1 text-xs" value={effort} onChange={(e) => pickEffort(e.target.value)}>
-                {effortOptions.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
             {/* extended-thinking toggle — maps to Claude Code's `ultrathink` (max thinking budget per message) */}
             <button className="w-full flex items-center gap-2 rounded-md border border-line bg-panel2/40 px-2 py-1.5 hover:bg-panel2"
               onClick={() => { const v = !thinking; setThinking(v); localStorage.setItem("cc-thinking", v ? "1" : "0"); }}>
@@ -1144,6 +1121,9 @@ export function ChatComposer({
                 <span className="h-4 w-4 rounded-full bg-white shadow" />
               </span>
             </button>
+          </>}
+          {(agentId === "claude" || agentId === "codex" || isAltEngine(agent)) && <>
+            <h4>Tools</h4>
             {/* graphify — prefer the code knowledge-graph over broad grep (cheaper context) */}
             <button className="w-full flex items-center gap-2 rounded-md border border-line bg-panel2/40 px-2 py-1.5 hover:bg-panel2" onClick={toggleGraphify}>
               <Network size={14} className={cls("shrink-0", graphify ? "text-brand" : "text-muted/60")} />
@@ -1154,7 +1134,7 @@ export function ChatComposer({
                   : graphify && gpyStatus?.installing ? "text-warn/90" : "text-muted/70")}>
                   {graphify && gpyStatus?.installing ? "installing graphify…"
                     : graphify && gpyStatus?.error ? `install failed — ${gpyStatus.error.slice(0, 42)}`
-                    : graphify && gpyStatus?.available ? "ready · code knowledge-graph"
+                    : graphify && gpyStatus?.available ? "Code navigation"
                     : "search via the code knowledge-graph"}
                 </span>
               </span>
@@ -1165,7 +1145,7 @@ export function ChatComposer({
             {/* RTK — compresses test / build / git-push output before the agent reads it. Never a
                 read, a search, a diff or a status: those stay exact (backend rtk_tool.py). */}
             <button className="w-full flex items-center gap-2 rounded-md border border-line bg-panel2/40 px-2 py-1.5 hover:bg-panel2" onClick={toggleRtk}
-              title="RTK shortens the output of test runs, builds, type checks, linters, installs and git add/commit/push/pull. Failures stay in full. File reads, searches, diffs and git status are never touched.">
+              title={agentId === "codex" ? "Ask Codex to use RTK for verbose tests and builds. It can still request raw output." : "RTK shortens the output of test runs, builds, type checks, linters, installs and git add/commit/push/pull. Failures stay in full. File reads, searches, diffs and git status are never touched."}>
               <Scissors size={14} className={cls("shrink-0", rtk ? "text-brand" : "text-muted/60")} />
               <span className="text-left">
                 <span className={cls("block text-xs font-medium", !rtk && "text-muted")}>RTK</span>
@@ -1174,6 +1154,7 @@ export function ChatComposer({
                   : rtk && rtkStatus?.installing ? "text-warn/90" : "text-muted/70")}>
                   {rtk && rtkStatus?.installing ? "installing RTK…"
                     : rtk && rtkStatus?.error ? `install failed — ${rtkStatus.error.slice(0, 42)}`
+                    : rtk && rtkStatus?.installed && agentId === "codex" ? "Compact output"
                     : rtk && rtkStatus?.installed && (rtkStatus.saved?.tokens_saved || 0) > 0
                       ? `saved ${(rtkStatus.saved.tokens_saved! / 1000).toFixed(1)}k tokens · ${rtkStatus.saved.commands} commands`
                     : rtk && rtkStatus?.installed ? "ready · shorter test & build output"
@@ -1193,7 +1174,7 @@ export function ChatComposer({
                   : webTools && webStatus?.installing ? "text-warn/90" : "text-muted/70")}>
                   {webTools && webStatus?.installing ? "installing the fetcher…"
                     : webTools && webStatus?.error ? `install failed — ${webStatus.error.slice(0, 42)}`
-                    : webTools && webStatus?.available ? "ready · reads blocked pages, keyless search"
+                    : webTools && webStatus?.available ? "Search & read"
                     : "read pages that block robots"}
                 </span>
               </span>
@@ -1201,6 +1182,28 @@ export function ChatComposer({
                 <span className="h-4 w-4 rounded-full bg-white shadow" />
               </span>
             </button>
+          </>}
+          <h4>Chat</h4>
+          {rootPath && <button className="config-line" onClick={()=>{setCfg(false);setSharedOpen(true)}}><Brain size={14}/> Shared memory & handoff</button>}
+          {cliLook !== undefined && <button className="config-line" disabled={studioCli}
+            title={studioCli ? "Enabled for all projects in Settings" : "Console style for this workspace"}
+            onClick={()=>setProjectCli(projectId,!projectCli)}>
+            <SquareTerminal size={14}/> CLI look
+            <span className={cls("ml-auto flex items-center h-5 w-9 rounded-full px-0.5",cli?"bg-brand-600 justify-end":"bg-line")}><span className="h-4 w-4 rounded-full bg-white"/></span>
+          </button>}
+          <div className="config-line"><Terminal size={14}/> Command output
+            <div className="ml-auto flex rounded-md overflow-hidden border border-line">
+              {FEED_DETAILS.map(d=><button key={d.id} title={d.hint} onClick={()=>setFeedDetail(d.id)}
+                className={cls("px-1.5 py-1 text-[11px]",feedDetail===d.id?"bg-brand-600 text-white":"hover:bg-line text-muted")}>{d.label}</button>)}
+            </div>
+          </div>
+          <label className="config-line"><Languages size={14}/> Voice language
+            <select className="ml-auto bg-panel2 border border-line rounded-md p-1" value={voiceTask}
+              onChange={e=>{setVoiceTask(e.target.value);localStorage.setItem("cc-voice-task",e.target.value)}}>
+              <option value="transcribe">As spoken</option><option value="translate">To English</option>
+            </select>
+          </label>
+          {(agentId === "claude" || isAltEngine(agent)) && <>
             {/* output style — swaps my writing voice for a controlled one (ASD-STE100 &c.) */}
             <div className="rounded-md border border-line bg-panel2/40 overflow-hidden">
               <button className="w-full flex items-center gap-2 px-2 py-1.5 hover:bg-panel2" onClick={toggleOutputStyle}
@@ -1241,8 +1244,8 @@ export function ChatComposer({
           </>}
           {agentId === "codex" && (
             <CodexSettings status={codex.status} models={codex.models} def={codex.def} model={model}
-              effort={effort} mode={mode} fast={codexFast} rootPath={rootPath}
-              onEffort={pickEffort} onFast={toggleCodexFast}
+              mode={mode} fast={codexFast} rootPath={rootPath} hideFast
+              onFast={toggleCodexFast}
               onMode={(v) => { writePref("mode", projectId, agentId, v); setMode(v); }} />
           )}
           {agentId !== "claude" && agentId !== "codex" && <p className="text-[10px] text-muted/70 leading-snug">{agent?.note}</p>}
@@ -1274,18 +1277,21 @@ export function ChatComposer({
       )}
 
       {explorerAgents && <ExplorerAgents agents={agents} onClose={()=>setExplorerAgents(false)}/>}
+      {sharedOpen && rootPath && <MemoryPanel key={rootPath} path={rootPath} agents={agents} current={agentId}
+        onClose={()=>setSharedOpen(false)} switchTo={id=>{setSharedOpen(false);changeAgent(id)}}/>}
       {/* agent picker menu */}
       {agentMenu && (
         <div className="absolute bottom-12 left-2 z-40 card p-1.5 w-80 max-h-[72vh] overflow-y-auto space-y-0.5 text-xs shadow-card">
           <div className="px-1.5 py-1 text-[10px] text-muted">
             <button type="button" className="float-right text-brand hover:underline" onClick={()=>{setAgentMenu(false);setExplorerAgents(true);}}>Explorer agents</button>
             Send this chat with…</div>
-          {agents.map((a) => (
+          {rootPath && <button className="px-1.5 py-1 text-brand flex items-center gap-2" onClick={()=>{setAgentMenu(false);setSharedOpen(true)}}><Brain size={14}/> Project memory & handoff</button>}
+          {orderedAgents(agents).map((a) => (
             <div key={a.id} className={cls("rounded px-1.5 py-1.5", a.id === agentId && "bg-panel2")}>
               <div className="flex items-center gap-2">
                 <AgentMark id={a.id} color={a.color} size={14}/>
                 <button className="font-medium hover:text-brand disabled:opacity-50" disabled={!a.available}
-                  onClick={() => { setLS("cc-agent", a.id, setAgentId); setAgentMenu(false); }}>{a.name}</button>
+                  onClick={() => { setLS("cc-agent", a.id, setAgentId); setAgentMenu(false); }} title={a.name}>{agentLabel(a)}</button>
                 <div className="ml-auto flex items-center gap-1.5 shrink-0">
                   {a.id !== agentId && (
                     <label className="flex items-center gap-1 text-[10px] text-muted cursor-pointer"
@@ -1493,8 +1499,8 @@ export function ChatComposer({
           }}>Restore</button>
         <button className="text-muted hover:underline" onClick={() => forgetDelivery(d.id)}>Dismiss</button>
       </div>)}
-      <div className="composer-row flex items-end gap-1.5">
-        <div className="flex flex-col gap-[3px] shrink-0 self-end">
+      <div className={cls("composer-row flex items-end gap-1.5", !compact && (toolbar ? "composer-toolbar" : "composer-classic"))}>
+        <div className="composer-pickers flex flex-col gap-[3px] shrink-0 self-end">
         {/* agent picker button */}
         <button className={cls(btnSmall, "relative")} title={`Agent: ${agent?.name || agentId}${companions.filter((c) => c !== agentId).length ? ` + ${companions.filter((c) => c !== agentId).join(", ")} (co-run)` : ""}`} onClick={() => { setAgentMenu((v) => !v); setCfg(false); }}>
           <AgentMark id={agentId} color={agent?.color}/>
@@ -1507,6 +1513,9 @@ export function ChatComposer({
           title={`${model}${(agentId === "claude" || isAltEngine(agent)) ? ` · ${effort} · ${mode}` : ""}${autolearn ? " · auto-learn on" : ""}`}
           onClick={() => { setCfg((v) => !v); setAgentMenu(false); }}>
           <SlidersHorizontal size={14} />
+          {toolbar && effortLabel && <span className="composer-effort inline-flex gap-1 items-center text-xs">
+            {effortLabel.split(" (")[0]} <ChevronDown size={12} />
+          </span>}
           {/* auto-learn moved into this popover; its live "working" pulse rides the settings
               button so the signal survives without costing a permanent slot in the row */}
           {autolearn && (alStatus?.llm?.installing || alStatus?.distilling || alStatus?.scanning) && (
@@ -1516,23 +1525,31 @@ export function ChatComposer({
         </div>
         {/* the CLI draws a "> " inside the prompt box; the wrapper only positions that glyph —
             the textarea keeps its own auto-grow height, so nothing about typing changes */}
-        <div className="composer-field relative flex-1 min-w-0 flex">
+        <div className="composer-field relative flex-1 min-w-0 flex flex-col">
         {cli && (
           <span className="absolute left-3 top-2 text-brand select-none pointer-events-none leading-[1.45]">&gt;</span>
         )}
-        <textarea ref={ta}
+        <textarea ref={ta} rows={1}
           className={cls("input w-full resize-none", cli ? "!pl-7 cli-prompt-box" : "font-sans", compact ? "text-xs !py-2" : "text-sm")}
-          style={{ minHeight: minH, maxHeight: maxH }}
+          style={{ minHeight: minH, maxHeight: maxH, ...(voicePreview && !msg ? {position:"absolute",inset:0,height:"100%",opacity:0} : {}) }}
           // the full hint wraps to three lines in a Mission-Control card and eats the chat area,
           // so the compact variant gets a short one (the long form stays in the Workspace panel)
-          placeholder={sending
-            ? (compact ? "working… Enter queues another" : "working… type & Enter to send another (it'll be picked up next)")
+          placeholder={voicePreview ? "" : sending
+            ? "Working… Press Enter to queue a message"
+            : toolbar ? `Message ${agentId === "codex" ? "Codex" : agent?.name || agentId}…`
             : (compact ? `Message ${rootName || "this session"}…` : menuHint(agentId, agent?.name, rootName, isAltEngine(agent) || agentId === "codex"))}
           value={msg} onPaste={onPaste} onChange={onChange} onKeyDown={onKeyDown}
           onFocus={() => { setCfg(false); setAgentMenu(false); setSchedOpen(false); }} />
+        {voicePreview && <div role="status" aria-label="Live dictation"
+          className={cls("flex items-start gap-2 text-sm text-muted leading-5 py-2",toolbar?"px-1":"px-3 bg-panel2 rounded-lg",cli && "!pl-7")}
+          style={{minHeight:msg ? undefined : minH}}>
+          <span className="shrink-0 h-2 w-2 mt-1.5 rounded-full bg-brand motion-safe:animate-pulse"/>
+          <span className="min-w-0 break-words max-h-24 overflow-auto" ref={el=>{if(el)el.scrollTop=el.scrollHeight}}>{voicePreview}</span>
+        </div>}
         </div>
         {/* voice input — click to record, click again to stop & transcribe (local Whisper; Greek→English) */}
-        <VoiceButton className={btn} task={voiceTask}
+        <VoiceButton className={btn} task={voiceTask} onPreview={setVoicePreview}
+          onTask={v=>{setVoiceTask(v);localStorage.setItem("cc-voice-task",v)}}
           onText={(t) => { setMsg((m) => (m && !/\s$/.test(m) ? m + " " : m) + t); setTimeout(() => ta.current?.focus(), 0); }} />
         {/* (the →EN / raw voice-language toggle moved into the settings popover — it is a
             preference you set once, not a per-message action worth a permanent slot) */}
@@ -1548,10 +1565,10 @@ export function ChatComposer({
           <button className={cls(sendBtn, "composer-send !bg-danger hover:!bg-danger/85 !border-danger text-white")}
             onClick={stop}
             title={sending ? "Stop the current turn (type something and this becomes Send again)"
-                           : "Stop the session running in this workspace"}><Square size={15} className="fill-current" /></button>
+                           : "Stop the session running in this workspace"}><Square size={15} className="fill-current" />{toolbar && <span>Stop</span>}</button>
         ) : (
           <button className={cls(sendBtn, "composer-send")} onClick={send} disabled={!draft}
-            title={!agentAvail ? `Install ${agent?.name} first` : sending ? "Send now (Claude picks it up after the current step)" : "Send"}><Send size={15} /></button>
+            title={!agentAvail ? `Install ${agent?.name} first` : sending ? "Send now (Claude picks it up after the current step)" : "Send"}><Send size={15} />{toolbar && <span>Send</span>}</button>
         )}
       </div>
 

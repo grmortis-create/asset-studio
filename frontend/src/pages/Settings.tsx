@@ -1153,6 +1153,8 @@ function GeneratorsCatalogSection() {
 // that actually bites, which is dictating while the GPU is busy generating assets — local Whisper
 // wants ~3GB of VRAM on an 8GB card and stutters exactly then.
 function VoiceEngineSection() {
+  const [paidModel,setPaidModel]=useState("gpt-4o-transcribe");
+  const [previewStatus,setPreviewStatus]=useState("");
   const [engine, setEngine] = useState("local");
   const [hasKey, setHasKey] = useState(false);
   const [keyInput, setKeyInput] = useState("");
@@ -1162,8 +1164,10 @@ function VoiceEngineSection() {
   const note = (m: string) => { setSaved(m); window.setTimeout(() => setSaved(""), 3000); };
   function refresh() {
     api.voiceStatus().then((s) => {
-      setEngine((s.engine || "local").toLowerCase());
-      setHasKey(!!s.groq_key);
+      setPaidModel(s.openai_model||"gpt-4o-transcribe");
+      setPreviewStatus(s.install_error||s.worker_error||(s.installing?"Installing…":s.loading?"Loading…":s.ready?"Ready":s.installed?"Installed":"Requires a one-time download"));
+      setEngine(s.engine==="openai"?"openai":s.engine === "groq" ? "groq" : s.model==="small" ? "small" : "local");
+      setHasKey(s.engine==="openai"?!!s.openai_key:!!s.groq_key);
       setTask(s.task || "translate");
       setLang(s.language ?? "en");
     }).catch(() => {});
@@ -1171,21 +1175,24 @@ function VoiceEngineSection() {
   useEffect(refresh, []);
   return (
     <Section title="Voice input"
-      desc="Speech to text for the chat box. Local runs on this PC; Groq runs in the cloud and costs the GPU nothing.">
+      desc="Live drafts use local Whisper. Cloud engines receive the full clip when recording stops.">
       <div className="max-w-xs">
         <label className="label">Engine</label>
         <select className="input" value={engine}
           onChange={(e) => {
             const v = e.target.value;
             setEngine(v);
-            api.updateSettings({ voice_engine: v }).then(() => {
-              note(v === "groq"
-                ? "Groq — dictation no longer touches your GPU."
-                : "Local — private and offline, uses ~3 GB of VRAM while it listens.");
+            setKeyInput("");setHasKey(false);
+            api.updateSettings(v==="groq"||v==="openai"?{voice_engine:v}:{voice_engine:"local",voice_model:v==="small"?"small":"large-v3"}).then(() => {
+              note(v==="openai"?"OpenAI API selected.":v === "groq"
+                ? "Groq selected."
+                : "Local Whisper — private and offline.");
               refresh();
             }).catch(() => {});
           }}>
+          <option value="small">Local — Whisper Small (fast, offline)</option>
           <option value="local">Local — faster-whisper large-v3 (private, offline)</option>
+          <option value="openai">OpenAI API · paid transcription</option>
             <option value="groq">Groq — whisper-large-v3 (free tier, no GPU cost)</option>
         </select>
       </div>
@@ -1212,6 +1219,22 @@ function VoiceEngineSection() {
           With <b className="text-text">→ English</b> the result is always English.
         </p>
       </div>
+      {engine==="openai"&&<div className="mt-3 max-w-md space-y-2">
+        <label className="label">OpenAI transcription model</label>
+        <input aria-label="OpenAI transcription model" className="input" list="paid-voice-models" value={paidModel} onChange={e=>setPaidModel(e.target.value)}/>
+        <datalist id="paid-voice-models">{["gpt-4o-transcribe","gpt-4o-mini-transcribe","whisper-1"].map(m=><option key={m} value={m}/>)}</datalist>
+        <p className="text-xs text-muted">Choose or enter a supported model ID. English translation uses whisper-1. API usage is billed separately.</p>
+        <label className="label">OpenAI voice API key {hasKey?"· saved":""}</label>
+        <input className="input" type="password" autoComplete="off" placeholder={hasKey?"Leave blank to keep saved key":"Enter your own API key"} value={keyInput} onChange={e=>setKeyInput(e.target.value)}/>
+        <button className="btn-primary" disabled={!/^(?!sk-)[a-zA-Z0-9._:-]{1,120}$/.test(paidModel.trim())||(!hasKey&&!keyInput.trim())} onClick={async()=>{
+          try{if(keyInput.trim())await api.setKey("voice:openai",keyInput.trim());setKeyInput("");await api.updateSettings({voice_openai_model:paidModel.trim()});note("Voice settings saved.");refresh()}
+          catch{note("Could not save voice settings.")}
+        }}>Save voice settings</button>
+      </div>}
+      {["openai","groq"].includes(engine)&&<div className="mt-3 text-xs flex items-center gap-2">
+        <button className="btn" onClick={()=>api.voiceEnable().then(()=>{note("Preparing local previews…");refresh()}).catch(()=>note("Preview setup failed."))}>Set up live preview</button>
+        <button onClick={refresh} title="Refresh preview status">{previewStatus} ↻</button>
+      </div>}
       {engine === "groq" && (
         <div className="mt-3 max-w-md">
           <label className="label">Groq API key {hasKey && <span className="text-ok">· saved</span>}</label>
@@ -1288,7 +1311,30 @@ function BlenderKilnSection() {
   );
 }
 
+function ProjectPreferences() {
+  const [values,set]=useState<Record<string,boolean>>({});
+  useEffect(()=>{api.settings().then(s=>set({shared_project_memory:s.shared_project_memory!==false,game_dashboard:s.game_dashboard!==false})).catch(()=>{})},[]);
+  const toggle=async(key:string,checked:boolean)=>{
+    try { await api.updateSettings({[key]:checked}); set(prev=>({...prev,[key]:checked})); }
+    catch {toast("Unable to save preference","danger")}
+  };
+  return <Section title="Project preferences">
+    <label className="flex items-center gap-2 text-sm" data-setting={settingSlug("Shared project memory")}>
+      <input type="checkbox" disabled={values.shared_project_memory===undefined} checked={!!values.shared_project_memory}
+        onChange={e=>toggle("shared_project_memory",e.target.checked)}/> Shared project memory
+    </label>
+    <p className="text-xs text-muted mt-1 max-w-xl">Share saved notes, recent plan steps, edited file names and check results when switching chat providers in one workspace. Adds up to 3,000 characters to a handoff. Turning this off stops future sharing. Existing chats keep their history.</p>
+    <label className="flex items-center gap-2 text-sm mt-4" data-setting={settingSlug("Game dashboard")}>
+      <input type="checkbox" disabled={values.game_dashboard===undefined} checked={!!values.game_dashboard}
+        onChange={e=>toggle("game_dashboard",e.target.checked)}/> Game dashboard in Workflows
+    </label>
+    <p className="text-xs text-muted mt-1 max-w-xl">Show live assignments and local asset review. No extra AI requests. Files are scanned only while the dashboard is open.</p>
+  </Section>;
+}
+
 function AppearanceSection() {
+  const layout = useStore(s => s.composerLayout);
+  const setLayout = useStore(s => s.setComposerLayout);
   const theme = useStore((s) => s.theme);
   const setTheme = useStore((s) => s.setTheme);
   const skin = useStore((s) => s.skin);
@@ -1311,6 +1357,22 @@ function AppearanceSection() {
         can switch itself on from the chat box's settings menu (the ⚙ next to the model). The
         switcher is also at the bottom of the list on the left.
       </p>
+      <div className="max-w-md mb-4" data-setting={settingSlug("Chat composer")}>
+        <div className="label">Chat composer</div>
+        <div className="flex rounded-md border border-line overflow-hidden" role="group" aria-label="Chat composer">
+          {(["toolbar", "classic"] as const).map(value => (
+            <button type="button" key={value} aria-pressed={layout === value} onClick={() => setLayout(value)}
+              className={cls("flex-1 px-3 py-1.5 text-xs transition-colors",
+                layout === value ? "bg-brand-600 text-white" : "text-muted hover:bg-panel2")}>
+              {value === "toolbar" ? "Toolbar" : "Classic"}
+            </button>
+          ))}
+        </div>
+        <p className="text-[11px] text-muted mt-1.5 leading-snug">
+          {layout === "toolbar" ? "Controls sit below the message inside the box." : "Compact controls sit beside the message in wide panes."}
+          {" "}The box grows as you type. Drag its top handle to adjust the maximum height.
+        </p>
+      </div>
       {/* THE SAME STORE FIELD AS THE COMPOSER'S MENU. A write is untouched by all three: an
           edit's diff is the work, a command's output is a note about the work. */}
       <div className="max-w-md mb-4" data-setting={settingSlug("Command output")}>
@@ -2037,6 +2099,9 @@ const FIND: Find[] = [
   { label: "Memory", pane: "planning", also: "remember recall facts", what: "The file-backed memory an agent writes to." },
 
   // The other panes, at pane level
+  { label: "Game dashboard", pane:"general", also:"asset review audio models", what:"Show game production tools in Workflows." },
+  { label: "Shared project memory", pane:"general", also:"handoff agent context", what:"Share project notes across providers." },
+  { label: "Chat composer", pane: "general", also: "message input box toolbar classic buttons layout", what: "Choose the workspace message layout." },
   { label: "Appearance", pane: "general", also: "theme dark light skin look colour", what: "Theme and the look of the Studio." },
   { label: "Voice", pane: "general", also: "speech dictation groq whisper microphone", what: "Which engine turns your speech into text." },
   { label: "Tools", pane: "general", also: "comfyui blender path gltf-transform trellis hunyuan unirig", what: "Where the outside programs live on this machine." },
@@ -2075,7 +2140,7 @@ function landOn(label: string) {
 const PANES: { id: string; label: string; icon: React.ReactNode; render: () => React.ReactNode }[] = [
   {
     id: "general", label: "General", icon: <SlidersHorizontal size={14} />,
-    render: () => (<><AppearanceSection /><VoiceEngineSection /><ToolsSection /></>),
+    render: () => (<><AppearanceSection /><ProjectPreferences /><VoiceEngineSection /><ToolsSection /></>),
   },
   {
     id: "models", label: "Models", icon: <Boxes size={14} />,

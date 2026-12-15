@@ -4,9 +4,11 @@ import {
   Settings2, Wifi, WifiOff, Zap,
 } from "lucide-react";
 import { api } from "../api/client";
-import { STATUS_DEFAULT, STATUS_ITEMS, activeJobs, useStore } from "../store/useStore";
+import { STATUS_DEFAULT, STATUS_ITEMS, useStore } from "../store/useStore";
 import { BrowserPill } from "./BrowserPill";
 import { EnginePill } from "./EnginePill";
+import { PlanControls, PlanStrip, usePlan } from "./UsageBar";
+import { JobProgress } from "./TopJobProgress";
 import { CliPill } from "./CliPill";
 import { SubAgentPill } from "./SubAgentPill";
 import { NeedsYouPill } from "./NeedsYouPill";
@@ -29,8 +31,9 @@ const SIZES = {
 } as const;
 
 export default function StatusBar() {
-  const { stats, wsConnected, jobs, setShowStatusBar, statusItems, statusSize } = useStore();
-  const running = activeJobs(jobs).length;
+  const { stats, wsConnected, setShowStatusBar, statusItems, statusSize } = useStore();
+  const {prefs,agent,engine,folder}=usePlan();
+  const bottom=prefs.place==="bottom" && !!folder;
   const [editing, setEditing] = useState(false);
   const z = SIZES[statusSize] || SIZES.normal;
 
@@ -106,14 +109,20 @@ export default function StatusBar() {
     <div className={cls("shrink-0 border-t border-line bg-panel flex items-center select-none font-mono text-muted",
       z.bar, z.pad, z.gap, z.text)}>
       {showEngine && <EnginePill compact={statusSize === "compact"} />}
+      <div className={cls("flex items-center min-w-0 overflow-x-auto whitespace-nowrap [&>*]:shrink-0 [scrollbar-width:none]",z.gap)}>
       {statusItems.filter((id) => id !== "browser" && id !== "cli" && id !== "jobs"
         && id !== "subagents" && id !== "engine" && id !== "needs").map(item)}
 
-      <span className="ml-auto flex items-center gap-2">
+      </div>
+      {bottom && <div className="ml-auto flex min-w-0 items-center gap-2" style={{flexShrink:0,maxWidth:"58vw"}}>
+        <PlanStrip bottom/>
+        <JobProgress bottom className="shrink-0"/>
+      </div>}
+      <span className={cls("flex items-center gap-2 shrink-0",!bottom && "ml-auto")}>
         {/* First of the right-hand group: a project waiting on an answer outranks every other
             reading here, and it draws nothing at all while they are all quiet. */}
         {showNeeds && <NeedsYouPill compact={statusSize === "compact"} />}
-        {showCli && <CliPill compact={statusSize === "compact"} />}
+        {showCli && engine && <CliPill key={engine} agent={agent} engine={engine} compact={statusSize === "compact"} />}
         {showAgents && <SubAgentPill compact={statusSize === "compact"} />}
         {showBrowser && <BrowserPill count={stats?.headless_browsers ?? 0}
           compact={statusSize === "compact"} />}
@@ -143,7 +152,7 @@ export function BarEditor({ onClose }: { onClose?: () => void }) {
   return (
     <>
       <div className="fixed inset-0 z-[80]" onClick={onClose} />
-      <div className="absolute bottom-full right-0 mb-2 z-[81] card p-2 w-64 shadow-card text-xs font-sans">
+      <div className="absolute bottom-full right-0 mb-2 z-[81] card p-2 w-64 max-h-[82vh] overflow-y-auto shadow-card text-xs font-sans">
         <BarEditorBody />
       </div>
     </>
@@ -152,7 +161,8 @@ export function BarEditor({ onClose }: { onClose?: () => void }) {
 
 /** Pick the items, order them, set the size. */
 export function BarEditorBody() {
-  const { statusItems, statusSize, setStatusItems, setStatusSize } = useStore();
+  const { statusItems, statusSize, setStatusItems, setStatusSize, alwaysShowCli, setAlwaysShowCli } = useStore();
+  const changePlan=usePlan(s=>s.change);
   const on = (id: string) => statusItems.includes(id);
 
   const toggle = (id: string) => setStatusItems(
@@ -187,7 +197,14 @@ export function BarEditorBody() {
             </button>
           ))}
         </div>
-        <div className="text-[10px] uppercase tracking-wide text-muted px-1 pb-1 border-t border-line pt-2">
+        <PlanControls/>
+        {on("cli") && <label className="flex items-center gap-2 px-1 pb-2 mb-2 border-b border-line cursor-pointer">
+          <input type="checkbox" checked={alwaysShowCli} onChange={e=>setAlwaysShowCli(e.target.checked)}/>
+          <span>Always show CLI version
+            <span className="block text-[10px] text-muted">Off shows available updates only</span>
+          </span>
+        </label>}
+        <div className="text-[10px] uppercase tracking-wide text-muted px-1 pb-1 pt-1">
           Items
         </div>
         <div className="max-h-64 overflow-auto">
@@ -213,7 +230,7 @@ export function BarEditorBody() {
             );
           })}
         </div>
-        <button onClick={() => { setStatusItems(STATUS_DEFAULT.slice()); setStatusSize("normal"); }}
+        <button onClick={() => { setStatusItems(STATUS_DEFAULT.slice()); setStatusSize("normal"); setAlwaysShowCli(false); changePlan({place:"top",style:"bars",pins:[],session:0,weekly:0}); }}
           className="mt-1.5 w-full py-1 rounded border border-line text-muted hover:text-text hover:bg-panel2 flex items-center justify-center gap-1.5">
           <RotateCcw size={11} /> Back to the default
         </button>

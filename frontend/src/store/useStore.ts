@@ -1,5 +1,6 @@
 import { create } from "zustand";
-import type { Asset, Job, LiveWork, SystemStats, WSEvent } from "../types";
+import type { Asset, FeedEvent, Job, LiveWork, SystemStats, WSEvent } from "../types";
+export type EditReview = { diff: NonNullable<FeedEvent["diff"]>; deleted: boolean; failed: boolean };
 import {
   applySkin, applyTheme, getStoredProjectCli, getStoredSkin, getStoredTheme,
   SkinId, storeProjectCli, ThemeId,
@@ -63,7 +64,7 @@ export const STATUS_ITEMS: { id: string; label: string }[] = [
   { id: "temp", label: "GPU temperature" },
   { id: "disk", label: "Disk" },
   { id: "needs", label: "Who needs you" },
-  { id: "cli", label: "Claude Code version" },
+  { id: "cli", label: "Active agent CLI" },
   { id: "engine", label: "Studio engine" },
   { id: "browser", label: "Headless browser" },
   { id: "subagents", label: "Subagents" },
@@ -88,8 +89,8 @@ interface AppState {
   // when set, the Workspace tab should select this project path on mount
   workspaceTarget: string | null;
   // a file clicked in a chat feed → the Workspace opens it in an editor tab on the right
-  fileTarget: { path: string; projectId?: string; nonce: number } | null;
-  openFileInWorkspace: (path: string, projectId?: string) => void;
+  fileTarget: { path: string; projectId?: string; nonce: number; review?: EditReview } | null;
+  openFileInWorkspace: (path: string, projectId?: string, review?: EditReview) => void;
   clearFileTarget: () => void;
   openInWorkspace: (path: string) => void;
   clearWorkspaceTarget: () => void;
@@ -115,6 +116,8 @@ interface AppState {
   // a row, this decides how many rows there are. One choice for the whole studio, because it is
   // about how you read rather than about which project you are in.
   feedDetail: FeedDetail;
+  composerLayout: "toolbar" | "classic";
+  setComposerLayout: (layout: "toolbar" | "classic") => void;
   setFeedDetail: (d: FeedDetail) => void;
 
   // Workspaces that have switched themselves to the console look, whatever `skin` says.
@@ -136,6 +139,8 @@ interface AppState {
   // order AND the on/off set: an item that is not in it is not drawn. One list rather than a
   // list plus a set of flags, because two of those can disagree and one cannot.
   statusItems: string[];
+  alwaysShowCli: boolean;
+  setAlwaysShowCli: (value:boolean) => void;
   statusSize: "compact" | "normal" | "large";
   /** The project the workspace is showing, so window-wide chrome can ask about it. */
   activeProject: string;
@@ -246,8 +251,8 @@ export const useStore = create<AppState>((set, get) => ({
   clearAgentTarget: () => set({ agentTarget: null }),
 
   fileTarget: null,
-  openFileInWorkspace: (path, projectId) => {
-    set((s) => ({ fileTarget: { path, projectId, nonce: (s.fileTarget?.nonce || 0) + 1 } }));
+  openFileInWorkspace: (path, projectId, review) => {
+    set((s) => ({ fileTarget: { path, projectId, review, nonce: (s.fileTarget?.nonce || 0) + 1 } }));
     get().setTab("workspace");
   },
   clearFileTarget: () => set({ fileTarget: null }),
@@ -284,6 +289,11 @@ export const useStore = create<AppState>((set, get) => ({
   },
 
   feedDetail: getStoredDetail(),
+  composerLayout: localStorage.getItem("ws-composer-layout") === "classic" ? "classic" : "toolbar",
+  setComposerLayout: (composerLayout) => {
+    set({ composerLayout });
+    try { localStorage.setItem("ws-composer-layout", composerLayout); } catch { /* session only */ }
+  },
   setFeedDetail: (d) => {
     storeDetail(d);
     set({ feedDetail: d });
@@ -321,6 +331,11 @@ export const useStore = create<AppState>((set, get) => ({
   activeProject: "",
   setActiveProject: (id) => set((s) => (s.activeProject === id ? s : { activeProject: id })),
 
+  alwaysShowCli: localStorage.getItem("status-cli-always") === "1",
+  setAlwaysShowCli: (value) => {
+    localStorage.setItem("status-cli-always", value ? "1" : "0");
+    set({alwaysShowCli:value});
+  },
   statusItems: (() => {
     try {
       const v = JSON.parse(localStorage.getItem("status-items") || "null");

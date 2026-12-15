@@ -38,7 +38,7 @@
 
 ## Installed on this PC (2026-12-08)
 
-- Location: `%USERPROFILE%\vids-mcp`, built with Node 24 and `npm run build`.
+- Location: `~/vids-mcp`, built with Node 24 and `npm run build`.
 - Connected to Claude Code as the user-scope MCP server **`vids`**; it answers on all 30 tools.
 - Chat and companion agents on EVERY engine (Claude, Kimi, Qwen, River, any provider added in
   Settings -> Models) get it: the Studio syncs the user-scope servers into each engine's own

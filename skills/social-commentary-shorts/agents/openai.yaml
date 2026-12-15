@@ -1,0 +1,4 @@
+interface:
+  display_name: "Social Commentary Shorts"
+  short_description: "Scout breakout clips and write original shorts"
+  default_prompt: "Use $social-commentary-shorts to study my niche, rank breakout clips, and draft original commentary."

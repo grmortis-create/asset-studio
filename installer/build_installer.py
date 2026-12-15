@@ -3,7 +3,7 @@
     python installer/build_installer.py [--version 2026.9.24] [--no-compile]
 
 What it stages (in data/installer-build/stage, then compiles with Inno Setup 6):
-  - the app, exactly as git would carry it (tracked + untracked-not-ignored files)
+  - the app, exactly as git would carry it (tracked files only)
   - frontend/dist (the built UI) and frontend/node_modules (Electron and every npm package)
   - runtime/python: a private CPython 3.12 (python-build-standalone), checksum-verified
   - runtime/wheelhouse: every Python package the backend, graphify and Scrapling need, as wheels
@@ -63,20 +63,22 @@ def sha256(p: Path) -> str:
 def robocopy(src: Path, dst: Path) -> None:
     """Mirror a big tree fast. robocopy's exit codes 0-7 all mean success."""
     r = subprocess.run(["robocopy", str(src), str(dst), "/MIR", "/NFL", "/NDL", "/NJH", "/NJS",
-                        "/NC", "/NS", "/NP", "/MT:16", "/R:1", "/W:1"], capture_output=True, text=True)
+                        "/NC", "/NS", "/NP", "/MT:16", "/R:1", "/W:1", "/XD", ".cache", ".vite", ".vite-temp", ".git", "__pycache__", "/XF", ".npmrc", ".env"], capture_output=True, text=True)
     if r.returncode >= 8:
         sys.exit("robocopy failed (%d) for %s: %s" % (r.returncode, src, r.stdout[-400:]))
 
 
 # ---------------------------------------------------------------------------------------------
 def stage_source() -> int:
-    files = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "-z"], cwd=ROOT,
+    files = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT,
                            capture_output=True, check=True).stdout.decode("utf-8").split("\0")
     n = 0
     for f in files:
         if not f or f.startswith(("data/", "runtime/", "bin/")):
             continue
         s = ROOT / f
+        if s.name.lower() in {".env", ".npmrc", ".pypirc", "credentials.json", "auth.json"} or s.suffix.lower() in {".pem",".key",".pfx",".sqlite"}:
+            sys.exit("Unexpected private file in release: "+f)
         if s.is_file():
             d = STAGE / f
             d.parent.mkdir(parents=True, exist_ok=True)
@@ -128,7 +130,7 @@ def ensure_wheels(pydir: Path) -> Path:
 
 # ---------------------------------------------------------------------------------------------
 # THIS PC's settings, minus what only means something on this PC.
-_DROP_KEYS = {"workspace_roots", "chrome_path", "services"}
+_DROP_KEYS = {"workspace_roots", "chrome_path", "services", "blender_mcp", "videoloop_films", "shared_memory_since", "codex_path", "new_game_parent"}
 _ABS = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/)")
 
 
@@ -144,7 +146,7 @@ def seed_settings() -> tuple[dict, list]:
             out = {}
             for k, v in obj.items():
                 p = (path + "." + k) if path else k
-                if not path and k in _DROP_KEYS:
+                if k.lower() in {"password","secret","api_key","apikey","access_token","refresh_token","cookie","credentials","env"} or (not path and k in _DROP_KEYS):
                     dropped.append(p)
                     continue
                 if isinstance(v, str) and _ABS.match(v.strip()):
@@ -168,6 +170,37 @@ def seed_settings() -> tuple[dict, list]:
 
 
 # ---------------------------------------------------------------------------------------------
+def check_seed(value):
+    """Fail closed without echoing potential secrets to the build log."""
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if k.lower() == "authorization" and v != "Bearer {key}":
+                sys.exit("Refusing to ship a literal authorization header")
+            if k.lower() in {"api_key","apikey","password","secret","token","access_token","cookie","credentials"} and v:
+                sys.exit("Private field in installer seed")
+            check_seed(v)
+    elif isinstance(value,list):
+        for v in value:
+            check_seed(v)
+    elif isinstance(value,str):
+        if re.search(r"(?i)(?:sk-|ghp_|github_pat_|gsk_|xox[baprs]-)[\w-]{12,}|[A-Z]:[\\/]Users[\\/]|https?://[^/\s]+@|[?&](?:key|token|secret)=",value):
+            sys.exit("Private value in installer seed")
+
+
+def stage_chat_providers():
+    path = ROOT / "data" / "chat_providers.json"
+    if not path.is_file():
+        return
+    fields = {"id","name","vendor","protocol","base_url","models","default_model","context_window",
+              "color","key_url","preset","force_stream","session_with","fallback_models",
+              "provider_routing","reasoning_effort","efforts","max_output_tokens"}
+    providers = [{k:v for k,v in spec.items() if k in fields}
+                 for spec in json.loads(path.read_text(encoding="utf-8"))
+                 if spec.get("base_url","").startswith("https://")]
+    check_seed(providers)
+    (STAGE / "runtime" / "seed-providers.json").write_text(json.dumps(providers,indent=2),encoding="utf-8")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--version", default=_dt.date.today().strftime("%Y.%-m.%-d") if os.name != "nt"
@@ -195,6 +228,8 @@ def main() -> None:
     robocopy(wh, STAGE / "runtime" / "wheelhouse")
 
     seed, dropped = seed_settings()
+    check_seed(seed)
+    stage_chat_providers()
     (STAGE / "runtime" / "seed-settings.json").write_text(json.dumps(seed, indent=2), encoding="utf-8")
     log("settings seed: %d keys; left out as this PC's own: %s" % (len(seed), ", ".join(dropped) or "none"))
     if "ui_prefs" not in seed:

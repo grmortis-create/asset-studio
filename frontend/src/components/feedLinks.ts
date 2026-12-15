@@ -41,3 +41,18 @@ export function pathsSeen(events: FeedEvent[]): { files: string[]; dirs: string[
   }
   return { files, dirs };
 }
+
+// Accept local HTML documents only. Never pass a URI authority or another scheme to the shell.
+export function localHtmlPath(raw: string): string | null {
+  let path = raw.trim().replace(/^<([^<>]+)>$/, "$1");
+  if (/^file:/i.test(path)) {
+    if (!/^file:\/\/\/[a-z]:\//i.test(path)) return null;
+    path = path.slice(8);
+  }
+  path = path.split(/[?#]/, 1)[0];
+  try { path = decodeURIComponent(path); } catch { return null; }
+  path = path.replace(/\\/g, "/");
+  if (!/\.html?$/i.test(path) || /^(?:\/|[a-z]:\/\/)/i.test(path)) return null;
+  if (/[:<>|?*"\x00-\x1f]/.test(path.replace(/^[a-z]:\//i, ""))) return null;
+  return path;
+}

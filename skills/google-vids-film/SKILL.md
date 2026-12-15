@@ -7,7 +7,6 @@ metadata:
   source: https://www.youtube.com/watch?v=LekpL-4Nh2c
   confidence: verified from the transcript and the Vids MCP README
   requires: vids MCP server (installed on this PC, see below)
-disable-model-invocation: true
 ---
 
 # Google Vids continuous film
@@ -29,8 +28,7 @@ or a film that "extends" a single AI clip.
 
 ## Before you promise anything: check the plan
 
-Vids MCP is installed on this PC at `%USERPROFILE%\vids-mcp`, built, and connected to
-Claude Code as the MCP server `vids` for every folder. It has 30 tools. `vids_status` must be
+Check whether Vids MCP is installed and connected as the MCP server `vids`. `vids_status` must be
 signed in to Google before any generation.
 
 1. If `vids_*` tools are not present, install Vids MCP with the README prompt (in

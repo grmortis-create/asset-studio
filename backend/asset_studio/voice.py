@@ -115,7 +115,7 @@ while True:
     try:
         segs, info = model.transcribe(req["audio"], task=req.get("task", "translate"),
                                       language=req.get("language") or None,
-                                      vad_filter=True, beam_size=5)
+                                      vad_filter=True, beam_size=1 if req.get("preview") else 5)
         text = "".join(s.text for s in segs).strip()
         out({"text": text, "language": getattr(info, "language", "") or ""})
     except Exception as e:
@@ -151,7 +151,9 @@ def status() -> dict:
         "ready": bool(_WORKER["ready"]),
         "loading": bool(_WORKER["loading"]),
         "device": _WORKER["device"],
-        "model": _WORKER["model"] or (settings.get("voice_model") or "large-v3"),
+        "model": settings.get("voice_model") or "large-v3",
+        "preview": True,
+        "loaded_model": _WORKER["model"],
         "worker_error": _WORKER["error"],
         "task": (settings.get("voice_task") or "translate"),
         "language": spoken_language(),
@@ -160,6 +162,8 @@ def status() -> dict:
         "engine": str(settings.get("voice_engine") or "local").lower(),
         "groq_model": str(settings.get("voice_groq_model") or "whisper-large-v3"),
         "groq_key": bool(groq_key()),
+        "openai_key": bool(openai_key()),
+        "openai_model": settings.get("voice_openai_model") or "gpt-4o-transcribe",
     }
 
 
@@ -215,17 +219,17 @@ def _do_install() -> None:
 
 
 # --- persistent Whisper worker ----------------------------------------------
-def ensure_worker(block: bool = False, timeout: float = 1800.0) -> None:
+def ensure_worker(block: bool = False, timeout: float = 1800.0, preview: bool = False) -> None:
     """Start (or restart) the persistent Whisper worker so the model is loaded and ready. Restarts
     it if the configured model changed. Returns immediately (load runs on a background thread)."""
     if not is_installed():
         ensure_installed()
         return
-    want = settings.get("voice_model") or "large-v3"
+    want = "small" if settings.get("voice_engine") in ("groq","openai") else settings.get("voice_model") or "large-v3"
     with _wlock:
         p = _WORKER["proc"]
         alive = p is not None and p.poll() is None
-        if alive and _WORKER["model"] == want and (_WORKER["ready"] or _WORKER["loading"]):
+        if _WORKER["loading"] or (alive and _WORKER["model"] == want and _WORKER["ready"]):
             pass   # already up (or coming up) with the right model
         else:
             if alive:
@@ -279,6 +283,42 @@ def _spawn_worker(model_name: str) -> None:
 
 GROQ_BASE = "https://api.groq.com/openai/v1/audio"
 GROQ_MAX_BYTES = 25 * 1024 * 1024      # free-tier upload ceiling; bigger needs the paid tier
+
+
+def openai_key() -> str:
+    from . import keychain
+    try:
+        return (keychain.get_key("voice:openai") or "").strip()
+    except Exception:
+        return ""
+
+
+def _openai_transcribe(audio: bytes, filename: str, task: str) -> dict:
+    key = openai_key()
+    if not key:
+        return {"error": "Save an OpenAI API key in Settings → General → Voice input."}
+    if len(audio) > GROQ_MAX_BYTES:
+        return {"error": "Recording too large. Record a shorter clip."}
+    translating = task == "translate"
+    model = "whisper-1" if translating else settings.get("voice_openai_model") or "gpt-4o-transcribe"
+    form = {"model": model, "response_format": "json"}
+    if not translating and spoken_language():
+        form["language"] = spoken_language()
+    endpoint = "translations" if translating else "transcriptions"
+    try:
+        import httpx
+        response = httpx.post("https://api.openai.com/v1/audio/" + endpoint,
+            headers={"Authorization": "Bearer " + key},
+            files={"file": (filename or "audio.webm", audio, "application/octet-stream")},
+            data=form, timeout=120)
+        if response.status_code != 200:
+            reason = {401:"Check the voice API key.",429:"Check API quota or try later.",
+                      400:"Check the transcription model and recording format."}
+            return {"error": "OpenAI (%s). %s" % (response.status_code, reason.get(response.status_code, "Transcription failed."))}
+        text = str(response.json().get("text") or "").strip()
+        return {"text":text,"language":"en" if translating else spoken_language()} if text else {"error":"No speech detected."}
+    except Exception:
+        return {"error":"OpenAI transcription unavailable. Check your connection."}
 
 
 def groq_key() -> str:
@@ -367,7 +407,7 @@ def _groq_transcribe(audio: bytes, filename: str, task: str) -> dict:
     return {"text": text, "language": d.get("language") or ("en" if translating else "")}
 
 
-def transcribe(audio: bytes, filename: str = "audio.webm", task: str = "") -> dict:
+def transcribe(audio: bytes, filename: str = "audio.webm", task: str = "", preview: bool = False) -> dict:
     """Blocking transcription (called from a threadpool endpoint). Ensures the worker is up, writes
     the audio to a temp file, sends one request, returns ``{'text','language'}`` or ``{'error'}``."""
     # Normalise the task BEFORE branching: the cloud engine picks its endpoint from it, and the
@@ -378,12 +418,14 @@ def transcribe(audio: bytes, filename: str = "audio.webm", task: str = "") -> di
     # Cloud engine short-circuit. Deliberately above the install and worker checks — Groq needs
     # neither faster-whisper installed nor a model resident, and gating it behind a local install
     # would make the cloud option depend on the very thing it exists to avoid.
-    if str(settings.get("voice_engine") or "local").lower() == "groq":
+    if not preview and settings.get("voice_engine") == "openai":
+        return _openai_transcribe(audio, filename, task)
+    if not preview and str(settings.get("voice_engine") or "local").lower() == "groq":
         return _groq_transcribe(audio, filename, task)
     if not is_installed():
         ensure_installed()
         return {"error": "Voice is still installing — try again in a moment."}
-    ensure_worker()
+    ensure_worker(preview=preview)
     end = time.time() + 8   # brief wait; on first use the model may still be downloading/loading
     while _WORKER["loading"] and time.time() < end:
         time.sleep(0.3)
@@ -403,7 +445,7 @@ def transcribe(audio: bytes, filename: str = "audio.webm", task: str = "") -> di
                 _WORKER["ready"] = False
                 return {"error": "Voice worker not running — try again."}
             _WORKER["last_use"] = time.time()
-            req = {"audio": tmp, "task": task}
+            req = {"audio": tmp, "task": task, "preview": preview}
             if task == "transcribe" and spoken_language():
                 req["language"] = spoken_language()
             p.stdin.write(json.dumps(req) + "\n")
