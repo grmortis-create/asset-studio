@@ -331,7 +331,16 @@ print("MISSING_ROUTES " + ", ".join(missing) if missing else "IMPORT_OK %d route
         $added = 0
         foreach ($s in Get-ChildItem $bundled -Directory) {
             $d = Join-Path $skillsDest $s.Name
-            if (-not (Test-Path $d)) { Copy-Item $s.FullName $d -Recurse; $added++ }
+            if (-not (Test-Path $d)) {
+                Copy-Item $s.FullName $d -Recurse
+                $added++
+                # Personal skill switches on an existing installation always win.
+                if ($s.Name -in @("google-vids-film","social-commentary-shorts","blender-kiln")) {
+                    $md = Join-Path $d "SKILL.md"
+                    $content = [IO.File]::ReadAllText($md) -replace '(?m)^disable-model-invocation: true\r?\n', ''
+                    [IO.File]::WriteAllText($md, $content, (New-Object System.Text.UTF8Encoding($false)))
+                }
+            }
         }
         Good ("Bundled skills: " + $added + " new installed in " + $skillsDest + ".")
     }

@@ -1,4 +1,5 @@
 ---
+disable-model-invocation: true
 name: social-commentary-shorts
 description: Scout and review TikTok and Instagram clips by niche, build ranked Shorts episodes, and write funny, informative commentary in a recognizable character voice. Use for niche selection, clip sourcing, scouting breakout posts, episode planning, covers, and retention reviews.
 ---

@@ -2,6 +2,8 @@
 
 [Download the Windows x64 installer](https://github.com/grmortis-create/asset-studio/releases/latest) · [Support Asset Studio on PayPal](https://www.paypal.biz/ownerftw)
 
+The Windows 10/11 x64 installer includes Python, backend wheels, Electron and a prebuilt UI. Optional agent CLIs, cloud services and local speech models need downloads or sign-in. For a core-only install without Start menu shortcuts or an uninstall entry, run the installer with `/PORTABLE=1` and choose a new writable folder. Keep the installation in that folder because Python environments contain absolute paths.
+
 ### Voice input for streaming
 
 In **Settings → General → Voice input**, choose **OpenAI API**, select a transcription model or enter a supported model ID, and save your own key. API usage is billed separately. Select **Set up live preview** once to download local Whisper. Right-click the microphone and enable **Live local preview**. Drafts stay on your PC. When you stop recording, Studio sends the full clip to your selected cloud provider. Turn off **Translate to English** to use your chosen transcription model. OpenAI translation uses Whisper instead.

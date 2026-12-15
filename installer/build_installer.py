@@ -125,7 +125,15 @@ def ensure_wheels(pydir: Path) -> Path:
                        capture_output=True, text=True)
     if r.returncode != 0:
         sys.exit("pip download failed:\n" + (r.stderr or r.stdout)[-2000:])
-    return wh
+    # Resolve into a clean folder from the download cache so upgrades do not
+    # ship every old numpy/playwright/etc. wheel from this machine.
+    selected = STAGE / "runtime" / "wheelhouse"
+    selected.mkdir(parents=True, exist_ok=True)
+    subprocess.run([str(pydir / "python.exe"), "-m", "pip", "download", "--quiet",
+                    "--no-index", "--find-links", str(wh), "--only-binary=:all:",
+                    "-d", str(selected), "-r", str(ROOT / "backend" / "requirements.txt"),
+                    *EXTRA_PACKAGES], check=True)
+    return selected
 
 
 # ---------------------------------------------------------------------------------------------
@@ -225,7 +233,7 @@ def main() -> None:
     wh = ensure_wheels(pydir)
     log("staging the private Python and %d wheels" % len(list(wh.glob("*.whl"))))
     robocopy(pydir, STAGE / "runtime" / "python")
-    robocopy(wh, STAGE / "runtime" / "wheelhouse")
+
 
     seed, dropped = seed_settings()
     check_seed(seed)

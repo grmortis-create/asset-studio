@@ -275,7 +275,7 @@ for _p in sorted((ROOT / "backend" / "asset_studio").rglob("*.py")):
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         try:
-            compile(_p.read_text(encoding="utf-8", errors="replace"), str(_p), "exec")
+            compile(_p.read_bytes(), str(_p), "exec")
         except (SyntaxWarning, DeprecationWarning, SyntaxError) as _e:
             _bad.append("%s: %s" % (_p.name, str(_e)[:100]))
 check("no backend file has an invalid escape (Python 3.12 warns, a stray \\t is a TAB)", not _bad, _bad)

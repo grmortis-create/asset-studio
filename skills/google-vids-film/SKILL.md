@@ -1,4 +1,5 @@
 ---
+disable-model-invocation: true
 name: google-vids-film
 description: Make a continuous AI film in Google Vids from one opening image, with Claude Code. Covers Vids MCP setup, the Extract-Extend-Stitch loop past the 10-second limit, three character-consistency techniques ("Remind" face lock, environment-first prompts, smart trims), and the auto-edit (Kokoro voice, Lyria music, captions).
 metadata:

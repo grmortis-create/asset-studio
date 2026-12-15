@@ -145,7 +145,7 @@ ok("stats() carries the error and whether anything was drawn",
 
 console.log("\nA PlayCanvas asset opens in the Edit tab");
 ok("the Studio's three is on every module list, PlayCanvas included",
-   /return withStudioThree\(urls\);\s*\n\s*\}, \[gen, projects, genDev\]\);/.test(engine)
+   /return withStudioThree\(urls\);\s*\n\s*\}, \[gen, genEngine, projects, genDev\]\);/.test(engine)
    && !/k === "playcanvas" \? urls : withStudioThree\(urls\)/.test(engine));
 ok("the bench carries the engine that built it", /engine: benchEngine/.test(engine) && /moduleUrls: benchUrls/.test(engine)
    && !/moduleUrls, engine: "three",/.test(engine));

@@ -33,6 +33,8 @@ DefaultDirName={localappdata}\Programs\Asset Studio
 DefaultGroupName=Asset Studio
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
+Uninstallable=not PortableInstall
+CreateUninstallRegKey=not PortableInstall
 OutputDir={#OutDir}
 OutputBaseFilename=AssetStudio-Setup-{#AppVersion}
 SetupIconFile={#StageDir}\frontend\electron\icon.ico
@@ -71,9 +73,9 @@ Type: filesandordirs; Name: "{app}\runtime"
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\Asset Studio"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\Asset Studio.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\frontend\electron\icon.ico"
-Name: "{autoprograms}\Asset Studio - Setup or repair"; Filename: "{app}\Setup.bat"; WorkingDir: "{app}"; IconFilename: "{app}\frontend\electron\icon.ico"
-Name: "{autodesktop}\Asset Studio"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\Asset Studio.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\frontend\electron\icon.ico"; Tasks: desktopicon
+Name: "{autoprograms}\Asset Studio"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\Asset Studio.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\frontend\electron\icon.ico"; Check: not PortableInstall
+Name: "{autoprograms}\Asset Studio - Setup or repair"; Filename: "{app}\Setup.bat"; WorkingDir: "{app}"; IconFilename: "{app}\frontend\electron\icon.ico"; Check: not PortableInstall
+Name: "{autodesktop}\Asset Studio"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\Asset Studio.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\frontend\electron\icon.ico"; Tasks: desktopicon; Check: not PortableInstall
 
 [Run]
 Filename: "{sys}\wscript.exe"; Parameters: """{app}\Asset Studio.vbs"""; Description: "Start Asset Studio"; Flags: postinstall nowait skipifsilent
@@ -93,10 +95,15 @@ Type: filesandordirs; Name: "{app}\data\logs"
 Type: filesandordirs; Name: "{app}\graphify-out"
 
 [Code]
+function PortableInstall(): Boolean;
+begin
+  Result := ExpandConstant('{param:PORTABLE|0}') = '1';
+end;
+
 function SetupFlags(): String;
 begin
   Result := ' -Yes -SkipUiBuild';
-  if ExpandConstant('{param:COREONLY|0}') = '1' then Result := Result + ' -CoreOnly';
+  if PortableInstall() or (ExpandConstant('{param:COREONLY|0}') = '1') then Result := Result + ' -CoreOnly';
   if not WizardIsTaskSelected('claude') then Result := Result + ' -NoClaude';
   if WizardIsTaskSelected('node') then Result := Result + ' -InstallNode';
   if not WizardIsTaskSelected('codex') then Result := Result + ' -NoCodex';
