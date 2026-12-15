@@ -58,3 +58,5 @@ pip/
 # a run's output, not the app: never committed, never staged into the installer.
 /backend/*.png
 /backend/run-real/
+# PowerShell creates a local cache in a clean-profile setup test.
+/Microsoft/Windows/PowerShell/ModuleAnalysisCache

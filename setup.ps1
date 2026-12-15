@@ -329,18 +329,21 @@ print("MISSING_ROUTES " + ", ".join(missing) if missing else "IMPORT_OK %d route
         else { $skillsDest = Join-Path $env:USERPROFILE ".claude\skills" }
         New-Item -ItemType Directory -Force -Path $skillsDest | Out-Null
         $added = 0
+        $newSkills = @()
         foreach ($s in Get-ChildItem $bundled -Directory) {
             $d = Join-Path $skillsDest $s.Name
             if (-not (Test-Path $d)) {
                 Copy-Item $s.FullName $d -Recurse
                 $added++
-                # Personal skill switches on an existing installation always win.
-                if ($s.Name -in @("google-vids-film","social-commentary-shorts","blender-kiln")) {
-                    $md = Join-Path $d "SKILL.md"
-                    $content = [IO.File]::ReadAllText($md) -replace '(?m)^disable-model-invocation: true\r?\n', ''
-                    [IO.File]::WriteAllText($md, $content, (New-Object System.Text.UTF8Encoding($false)))
-                }
+                $newSkills += $s.Name
             }
+        }
+        if ($newSkills.Count -gt 0) {
+            Push-Location $backend
+            try {
+                & $venvPy -m asset_studio.seed_skills @newSkills
+                if ($LASTEXITCODE -ne 0) { Warn "Check skill preferences in Studio." }
+            } finally { Pop-Location }
         }
         Good ("Bundled skills: " + $added + " new installed in " + $skillsDest + ".")
     }
