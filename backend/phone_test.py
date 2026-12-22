@@ -14,7 +14,7 @@ from unittest.mock import patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from asset_studio import cc_session, mission, phone, phone_away, voice_fast
+from asset_studio import agents, cc_session, codex_app, mission, phone, phone_away, phone_media, phone_push, voice_fast, workspace
 from asset_studio.routers import phone as phone_router
 from asset_studio.workspace import _claude_id
 
@@ -36,7 +36,7 @@ class Phone(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         d = Path(tmp.name)
-        self.sent = []
+        self.sent, self.work = [], {}
 
         def send(pid, text, model="default", mode="acceptEdits", **k):
             self.sent.append((pid, text, model, mode, k))
@@ -49,7 +49,14 @@ class Phone(unittest.TestCase):
                   patch.object(mission, "project_feed", lambda pid, limit: {"working": False, "lines": [
                       {"kind": "user", "text": "hi"}, {"kind": "thinking", "text": "secret"},
                       {"kind": "tool", "title": "Read", "result": "file body", "command": "cat .env"}]}),
-                  patch.object(cc_session, "live_status", lambda: {"work": {}}),
+                  patch.object(cc_session, "live_status", lambda: {"work": self.work}),
+                  patch.object(cc_session, "status", lambda: {"model_access": {"claude-old": {}}, "picker": [
+                      {"id": i, "name": n} for i, n in (("default", "Default"), ("claude-opus-5-6", "Opus 5.6"), ("claude-old", "Old"))]}),
+                  patch.object(codex_app, "models", lambda: {"models": [
+                      {"id": "gpt-a", "name": "GPT-A", "efforts": [{"id": "low"}], "is_default": True}]}),
+                  patch.object(agents, "list_agents", lambda: [
+                      {"id": i, "name": i.title(), "available": ok, "streams": s} for i, ok, s in
+                      (("claude", True, True), ("codex", True, True), ("kimi", False, True), ("gemini", True, False))]),
                   patch.object(cc_session, "send", send), patch.object(phone.time, "sleep", lambda s: None)):
             p.start()
             self.addCleanup(p.stop)
@@ -142,10 +149,12 @@ class Phone(unittest.TestCase):
         self.assertIn("Secure", r.headers["set-cookie"])
         self.assertEqual(phone.devices()[0]["ip"], "9.9.9.9")       # the last hop wrote it; the first is a claim
 
-    def test_the_door_leads_to_six_rooms_only(self):
+    def test_the_door_leads_to_these_rooms_only(self):
         api = sorted(r.path for r in phone.app.routes if r.path.startswith("/api"))
-        self.assertEqual(api, ["/api/chats", "/api/chats/{pid}", "/api/chats/{pid}/send",
-                               "/api/chats/{pid}/stop", "/api/pair", "/api/voice"])
+        self.assertEqual(api, ["/api/chats", "/api/chats/{pid}", "/api/chats/{pid}/changes", "/api/chats/{pid}/choices", "/api/chats/{pid}/picture",
+                               "/api/chats/{pid}/send", "/api/chats/{pid}/stop", "/api/media/{key}", "/api/pair",
+                               "/api/peer/leave", "/api/peer/pair", "/api/peer/picture/{name}", "/api/peer/picture/{name}", "/api/peer/sync",
+                               "/api/push", "/api/push", "/api/voice"])
         c, _ = self.paired()
         for path in ("/api/settings", "/api/phone", "/api/keys", "/phone.py", "/..%2fphone.py", "/docs"):
             self.assertEqual(c.get(path).status_code, 404, path)
@@ -159,6 +168,171 @@ class Phone(unittest.TestCase):
         self.assertEqual([x["kind"] for x in d["rows"]], ["user", "steps"])
         self.assertEqual(d["rows"][1]["steps"][0]["say"], "secret")   # its words between two steps, in full
         self.assertEqual(c.get("/api/chats/C--Windows").status_code, 404)
+
+    def test_the_last_used_is_on_top_and_every_agent_at_work_has_a_line(self):
+        other = r"C:\Games\Other"
+        oid = _claude_id(other)
+        over = {"projects": [{"path": h, "name": h[-4:], "exists": True, "awaiting_input": h == HOME} for h in (HOME, other)]}
+        spoke = {HOME: 10, other: 50}
+        with patch.object(mission, "overview", lambda: over), patch.object(
+                mission, "last_agent_for", lambda path: {"agent": "codex", "at": spoke[path], "working": []}):
+            rows = phone.chats()
+            self.assertEqual([r["id"] for r in rows], [oid, PID])            # a question does not jump the queue
+            self.assertEqual([(a["name"], a["icon"]) for a in rows[0]["agents"]], [("GPT", "codex")])
+            self.work = {PID.upper(): {"agent": "claude", "activity": "Edit", "elapsed": 90, "subagents": 2},
+                         "codex--" + PID: {"agent": "codex", "activity": "Draw", "elapsed": 9}}
+            rows = phone.chats()
+        self.assertEqual((rows[0]["id"], rows[0]["state"]), (PID, "working"))
+        self.assertEqual([(a["id"], a["doing"], a["helpers"]) for a in rows[0]["agents"]], [("codex", "Draw", 0), ("claude", "Edit", 2)])
+
+    def test_the_phone_chooses_agent_model_and_effort_from_the_list(self):
+        c, _ = self.paired()
+        phone.note_send(PID, "claude", "default", "plan", "high")
+        d = c.get(f"/api/chats/{PID}/choices").json()
+        self.assertEqual(([a["id"] for a in d["agents"]], [m["id"] for m in d["models"]]),
+                         (["claude", "codex"], ["default", "claude-opus-5-6"]))       # nothing it cannot use
+        self.assertEqual((d["model"], d["effort"]), ("default", "high"))
+        send = lambda **k: c.post(f"/api/chats/{PID}/send", json={"text": "go", **k}, headers=POST).status_code
+        self.assertEqual(send(model="claude-opus-5-6", effort="max", mode="bypassPermissions", permission_mode="x"), 200)
+        _, _, model, mode, k = self.sent[-1]
+        self.assertEqual((model, mode, k["effort"], k["agent"]), ("claude-opus-5-6", "plan", "max", "claude"))  # the mode is the PC's
+        self.assertEqual(send(agent="codex", model="gpt-a", effort="low"), 200)
+        self.assertEqual((self.sent[-1][0], self.sent[-1][4]["agent"]), (PID, "codex"))
+        n = len(self.sent)
+        for bad in ({"model": "--evil"}, {"model": "claude-old"}, {"effort": "ultra"}, {"agent": "codex", "effort": "max"}):
+            self.assertEqual(send(**bad), 400, bad)
+        self.assertEqual((send(agent="gemini"), send(agent="../x")), (404, 404))
+        self.assertEqual(len(self.sent), n)
+
+    def test_a_picture_goes_to_the_project_and_with_the_message(self):
+        c, _ = self.paired()
+        with tempfile.TemporaryDirectory() as home:
+            over = {"projects": [{"path": home, "name": "t", "exists": True}]}
+            pid = _claude_id(home)
+            with patch.object(mission, "overview", lambda: over), patch.object(workspace, "_check_create", Path):
+                up = lambda b: c.post(f"/api/chats/{pid}/picture", content=b, headers={**POST, "Content-Type": "image/jpeg"})
+                self.assertEqual(up(b"<script>").status_code, 415)
+                self.assertEqual(up(b"\xff\xd8\xff" + b"x" * phone.MAX_PICTURE).status_code, 413)
+                name = up(b"\xff\xd8\xff" + b"x" * phone.MAX_BODY).json()["name"]
+                send = lambda *n: c.post(f"/api/chats/{pid}/send", json={"pictures": n}, headers=POST).status_code
+                self.assertEqual(send(name), 200)
+                self.assertEqual([Path(f).name for f in self.sent[-1][4]["images"]], [name])
+                self.assertEqual((send("../../.env"), send("paste-1.jpg"), send()), (400, 400, 400))
+
+    def test_a_picture_in_a_message_is_not_a_path_in_its_words(self):
+        said = "Look\n\nAttached screenshot(s) — please Read these image files:\n  1. C:\\a b.png\n  2. C:\\c.png"
+        self.assertEqual(phone._user_text(said), ("Look", ["C:\\a b.png", "C:\\c.png"]))
+        self.assertEqual(phone._user_text("Look\n\n.studio-uploads/paste-1.jpg"), ("Look", [".studio-uploads/paste-1.jpg"]))
+        self.assertEqual(phone._user_text("Fix a.png please"), ("Fix a.png please", []))
+
+    # --- media
+    def test_media_names_in_a_text(self):
+        for text, names in (("See `C:\\a b\\x.png` and out/clip.mp4.", ["C:\\a b\\x.png", "out/clip.mp4"]),
+                            ("[the shot](renders/final 2.webp)", ["renders/final 2.webp"]), ("C:\\x\\y.PNG", ["C:\\x\\y.PNG"]),
+                            ("https://a.b/c.png and notes.txt and a.pngx", []), ("Σώθηκε: εικόνα.jpg", ["εικόνα.jpg"])):
+            self.assertEqual(list(phone_media._names(text)), names, text)
+        self.assertEqual(phone_media.refs(["\\\\server\\share\\a.png", "//server/a.png", "a.env"], "", 0), [])
+
+    def test_only_media_a_chat_names_can_be_fetched(self):
+        c, _ = self.paired()
+        with tempfile.TemporaryDirectory() as home:
+            Path(home, "clip.mp4").write_bytes(b"0123456789" * 500)
+            Path(home, "secret.txt").write_text("no")
+            with patch.object(mission, "project_feed", lambda pid, limit: {"lines": [
+                    {"kind": "text", "at": 7, "text": f"Done: `{home}\\clip.mp4` and `{home}\\secret.txt` and `{home}\\gone.png`"}]}):
+                got = c.get(f"/api/chats/{PID}").json()["rows"][0]["media"]
+            self.assertEqual([(m["name"], m["kind"]) for m in got], [("clip.mp4", "video"), ("gone.png", "image")])
+            r = c.get("/api/media/" + got[0]["id"], headers={"Range": "bytes=10-19", "Accept-Encoding": "gzip"})
+            self.assertEqual((r.status_code, r.content, r.headers["content-type"]), (206, b"0123456789", "video/mp4"))
+            self.assertNotIn("content-encoding", r.headers)
+            self.assertIn("private", r.headers["cache-control"])
+            self.assertEqual(c.get("/api/media/" + got[1]["id"]).status_code, 404)
+            self.assertEqual(c.get("/api/media/" + "0" * 24).status_code, 404)
+            self.assertEqual(self.web().get("/api/media/" + got[0]["id"]).status_code, 401)
+
+    # --- files, a new chat, a permission
+    def test_the_changed_files_of_the_last_task(self):
+        E = lambda path, ok=True: [{"kind": "tool", "title": "Edit", "subtitle": path, "diff": {
+            "added": 2, "removed": 1, "hunks": [{"t": "add", "s": "x"}] * 40}}, {"kind": "result", "text": "r", "ok": ok}]
+        lines = [{"kind": "user", "text": "one"}, *E("old.py"), {"kind": "user", "text": "two"}, *E("a.py"), *E("b.py"),
+                 {"kind": "user", "text": "psst", "btw": True}, *E("a.py"), *E("failed.py", False)]
+        c, _ = self.paired()
+        with patch.object(mission, "project_feed", lambda pid, limit: {"lines": lines}):
+            self.assertEqual(c.get(f"/api/chats/{PID}").json()["changed"], [2, 6, 3])
+            files = c.get(f"/api/chats/{PID}/changes").json()["files"]
+            every = c.get(f"/api/chats/{PID}/changes?everything=true").json()["files"]
+        self.assertEqual([(f["path"], f["add"], len(f["edits"]), len(f["edits"][0])) for f in files], [("a.py", 4, 2, 40), ("b.py", 2, 1, 40)])
+        self.assertEqual([f["path"] for f in every], ["a.py", "b.py", "old.py"])
+
+    def test_a_new_chat_does_not_stop_an_agent_at_work(self):
+        c, _ = self.paired()
+        send = lambda: c.post(f"/api/chats/{PID}/send", json={"text": "go", "new": True}, headers=POST).status_code
+        self.assertEqual((send(), self.sent[-1][4]["new_session"]), (200, True))
+        self.work = {PID: {"agent": "claude"}}
+        self.assertEqual((send(), len(self.sent)), (409, 1))
+
+    def test_allow_answers_only_the_request_it_was_shown_for(self):
+        c, _ = self.paired()
+        waits = [{"text": "Run: npm test"}]
+        say = lambda about: c.post(f"/api/chats/{PID}/send", json={"text": "Allow", "agent": "codex", "about": about}, headers=POST).status_code
+        with patch.object(codex_app, "_approval_events", lambda pid: waits):
+            self.assertEqual(say("Run: npm test"), 200)
+            waits[0] = {"text": "Run: rm -rf /"}
+            self.assertEqual(say("Run: npm test"), 409)
+            waits.clear()
+            self.assertEqual(say("Run: npm test"), 409)
+        self.assertEqual(len(self.sent), 1)
+
+    # --- notifications
+    def test_the_encryption_is_the_standards_own_example(self):
+        from cryptography.hazmat.primitives.asymmetric import ec
+        raw = phone_push._raw
+        once = ec.derive_private_key(int.from_bytes(raw("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw"), "big"), ec.SECP256R1())
+        out = phone_push.encrypt(b"When I grow up, I want to be a watermelon",
+                                 raw("BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4"),
+                                 raw("BTBZMqHH6r4Tts7J_aSIgg"), once, raw("DGv6ra1nlYgDCS1FRnbzlw"))
+        self.assertEqual(phone_push._b64(out), "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLoc"
+                         "InmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN")
+
+    def test_a_phone_subscribes_and_only_to_a_push_service(self):
+        c, _ = self.paired()
+        good = {"endpoint": "https://fcm.googleapis.com/fcm/send/x", "p256dh": phone_push._b64(b"\x04" + b"k" * 64), "auth": phone_push._b64(b"a" * 16)}
+        with patch.object(phone_push, "post", return_value=201) as out:
+            for bad in ("http://fcm.googleapis.com/x", "https://evil.example/x", "https://127.0.0.1/x", "https://fcm.googleapis.com.evil.example/x",
+                        "https://xfcm.googleapis.com/x", "https://fcm.googleapis.com:8443/x", "https://a@fcm.googleapis.com/x"):
+                self.assertEqual(c.post("/api/push", json={**good, "endpoint": bad}, headers=POST).status_code, 400, bad)
+            out.assert_not_called()
+            r = c.post("/api/push", json={**good, "test": True}, headers=POST).json()
+            self.assertEqual((r["on"], out.call_count), (True, 1))
+            did = phone.devices()[0]["id"]
+            self.assertEqual(phone_push.tell({"go": "/"}, PID), 1)
+            phone_push.looking(did, PID)                                       # the chat is on its screen
+            self.assertEqual(phone_push.tell({"go": "/"}, PID), 0)
+            out.return_value = 410                                             # the phone took its address back
+            phone_push.tell({"go": "/"}, "other")
+        self.assertFalse(phone.devices()[0]["notify"])
+
+    def test_finished_means_at_rest_for_two_looks_and_still_there(self):
+        t = phone_push.Turns()
+        work = lambda **w: {"work": {k: {"agent": k.split("--")[0], **v} for k, v in w.items()}, "statuses": {k: True for k in w}}
+        rest = {"work": {}, "statuses": {"codex--x": False, "claude--y": False}}
+        self.assertEqual(t.see(work(**{"codex--x": {}})), [])
+        self.assertEqual(t.see(rest), [])
+        self.assertEqual(t.see(work(**{"codex--x": {}})), [])                  # it went on by itself
+        self.assertEqual(t.see(rest) + t.see(rest), [("codex--x", "codex", "done")])
+        self.assertEqual(t.see(rest), [])
+        t.see(work(**{"codex--x": {}}))
+        self.assertEqual(t.see({"work": {}, "statuses": {}}) + t.see(rest) + t.see(rest), [])        # vanished
+        asks = work(**{"codex--x": {"activity": phone_push.WAITS}})
+        self.assertEqual(t.see(asks) + t.see(asks), [("codex--x", "codex", "asks")])                 # once
+        helped = {**rest, "agent_feeds": {"codex--x": {"count": 1}}}
+        self.assertEqual(t.see(helped) + t.see(helped) + t.see(helped), [])                          # its helpers still work
+
+    def test_a_note_names_the_chat_and_what_was_said(self):
+        with patch.object(mission, "project_feed", lambda pid, limit: {"lines": [{"kind": "text", "text": "All **done**.\nSee it."}]}):
+            n = phone_push.note_for("codex--" + PID.lower(), "codex", "done")
+        self.assertEqual(n, {"title": "Test game", "body": "GPT finished: All done. See it.", "go": f"/c/{PID}/codex"})
+        self.assertIsNone(phone_push.note_for("codex--nowhere", "codex", "done"))
 
     def test_an_open_chat_waits_for_news(self):
         c, _ = self.paired()

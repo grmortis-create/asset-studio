@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from .. import phone, phone_away
+from ..config import settings
 
 
 def _this_pc(request: Request) -> None:
@@ -36,6 +37,16 @@ def status():
 @router.post("")
 def switch(body: SwitchBody):
     phone.switch(body.on)
+    return phone.status()
+
+
+class AwakeBody(BaseModel):
+    mode: Literal["work", "always", "off"]
+
+
+@router.post("/awake")
+def awake(body: AwakeBody):
+    settings.update({"phone_awake": body.mode})
     return phone.status()
 
 

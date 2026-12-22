@@ -5,6 +5,7 @@ import { ConnectorsHost } from "./components/ConnectorsPanel";
 import { ImageViewHost } from "./components/ImageView";
 import { LeftSide } from "./components/leftSide";
 import StatusBar from "./components/StatusBar";
+import { useTeamWatch } from "./components/together";
 import Toasts from "./components/Toasts";
 import TopNav from "./components/TopNav";
 import { cls } from "./components/ui";
@@ -23,6 +24,7 @@ const PAGES: Record<string, React.LazyExoticComponent<React.FC>> = {
   workflows: lazy(() => import("./pages/Workflows")),
   chat: lazy(() => import("./pages/AskAI")),
   plans: lazy(() => import("./pages/Plans")),
+  team: lazy(() => import("./pages/Team")),
   image: lazy(() => import("./pages/ImageStudio")),
   studio2d: lazy(() => import("./pages/Studio2D")),
   videostudio: lazy(() => import("./pages/VideoStudio")),
@@ -85,6 +87,7 @@ function MainApp() {
   // Mounted here, not in Workspace: a turn usually finishes while you are looking at some
   // other tab, and Workspace is unmounted then.
   useTurnEndNotifier();
+  useTeamWatch();
   useEffect(() => {
     loadPlugins();
     const onPop = () => useStore.setState({ tab: tabFromPath() });
@@ -94,7 +97,7 @@ function MainApp() {
   const effTab = allowed ? tab : "workspace";      // must match the page actually rendered
   const fullWidth = effTab === "mission"; // canvas tab uses the whole window
   // these manage their own full-window layout
-  const fullBleed = effTab === "workspace" || effTab === "chat" || effTab === "workflows" || effTab === "plans";
+  const fullBleed = effTab === "workspace" || effTab === "chat" || effTab === "workflows" || effTab === "plans" || effTab === "team";
   // The Workspace draws its icon bar and Explorer in here, beside the top bar instead of under it,
   // so they reach from the top of the window down to the bottom bar. Empty, and so without width, on every other tab.
   const [left, setLeft] = useState<HTMLDivElement | null>(null);

@@ -64,9 +64,10 @@ const SHARE_RE = /^\/api\/(mission\/(live-status|agents)|engine\/state)$|\/conte
 const _shared = new Map<string, { at: number; p: Promise<unknown> }>();
 
 export interface PhoneStatus {
+  awake: "work" | "always" | "off";
   on: boolean; running: boolean; error: string; port: number; code_live: boolean;
   addresses: { ip: string; network: string; away: boolean; url: string }[];
-  devices: { id: string; name: string; paired: number; seen: number; ip: string }[];
+  devices: { id: string; name: string; paired: number; seen: number; ip: string; notify: boolean }[];
   away: { kind: "" | "cloudflare" | "tailscale"; url: string; link: string; error: string;
     step: "off" | "install" | "installing" | "signin" | "approve" | "starting" | "ready" | "error" };
 }
@@ -432,6 +433,7 @@ export const api = {
   phoneSwitch: (on: boolean) => req<PhoneStatus>("/api/phone", { method: "POST", body: JSON.stringify({ on }) }),
   phoneAway: (kind: "" | "cloudflare" | "tailscale", install = false) =>
     req<PhoneStatus>("/api/phone/away", { method: "POST", body: JSON.stringify({ kind, install }) }),
+  phoneAwake: (mode: PhoneStatus["awake"]) => req<PhoneStatus>("/api/phone/awake", { method: "POST", body: JSON.stringify({ mode }) }),
   phoneCode: () => req<{ code: string; seconds: number }>("/api/phone/code", { method: "POST" }),
   phoneForget: (id: string) => req<PhoneStatus>(`/api/phone/devices/${encodeURIComponent(id)}`, { method: "DELETE" }),
   voiceStatus: () =>

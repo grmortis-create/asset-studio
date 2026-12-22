@@ -2,8 +2,12 @@
 
 THE MAIN PORT HAS NO LOGIN, so it must never face the network: whoever reaches it runs agents on this
 PC. The phone therefore gets its own server on its own port, off until the user switches it on, and
-that server knows only what a phone needs: list the chats, read one, send to one, stop one. Nothing
-else of the Studio exists there, not even behind an error.
+that server knows only what a phone needs: list the chats, read one, send to one (words, a picture),
+choose its agent and model, stop it, see the media and the changed files it names (phone_media.py), and be
+told when it is done (phone_push.py). Nothing else of the Studio exists there, not even behind an error.
+
+THE SECOND KIND OF VISITOR is another person's Studio that shares a to-do list with this one (together.py).
+It knocks at /api/peer/ with a key of its own. A phone's key does not open that, and its key opens no chat.
 
 PAIRING. Settings -> Phone makes a code. It works once, for five minutes, and a few wrong guesses kill
 it. The phone trades it for a random key of its own, kept in an HttpOnly cookie; this PC keeps only the
@@ -20,6 +24,8 @@ address on a home network, so someone on the same Wi-Fi with the right tools cou
 
 WHICH SETTINGS A MESSAGE USES. The same as the last one sent in that folder from the PC (note_send): a
 send with another model or approval mode restarts the session with them, so a phone must not guess.
+The phone may choose the agent, the model and the effort, from the lists this PC offers. The approval
+mode is the PC's alone: a lost phone must not be able to take the brakes off.
 """
 from __future__ import annotations
 
@@ -41,6 +47,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from . import phone_media, phone_push, together
 from .config import DATA_DIR, settings
 
 WEB = Path(__file__).with_name("phone_web")
@@ -54,6 +61,7 @@ CODE_TRIES = 8                      # wrong guesses, from anybody, before the co
 ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"      # nothing that reads like something else
 MAX_BODY = 200_000
 MAX_SOUND = 6_000_000                # three minutes of speech from any phone
+MAX_PICTURE = 5_000_000              # the phone makes a photo smaller before it sends it
 LANGUAGES = ("el", "en")
 HOLD = 20.0                          # how long an open chat waits for something new
 
@@ -134,7 +142,8 @@ def device_for(key: str, ip: str = "") -> Optional[dict]:
 
 
 def devices() -> list[dict]:
-    return sorted(({"id": i, "name": d.get("name"), "paired": d.get("paired"), "seen": d.get("seen"), "ip": d.get("ip")}
+    return sorted(({"id": i, "name": d.get("name"), "paired": d.get("paired"), "seen": d.get("seen"), "ip": d.get("ip"),
+                    "notify": bool(d.get("push"))}
                    for i, d in _load(_DEVICES).items()), key=lambda d: -(d["seen"] or 0))
 
 
@@ -179,7 +188,7 @@ def send_settings(project_id: str, agent: str) -> dict:
 
 
 # --- what the phone sees ----------------------------------------------------------------
-_TAG = re.compile(r"<[^>\n]{1,80}>")
+_TAG = re.compile(r"<[^>\n]{1,80}>|\[Image: ")
 
 
 def _projects() -> dict[str, dict]:
@@ -192,33 +201,137 @@ def _projects() -> dict[str, dict]:
     return out
 
 
+# What the desktop calls them, and the artwork it draws (ExplorerAgents.tsx, CodexPanel.tsx).
+_LOOK = {"claude": ("Claude", "#d97757", "claude"), "codex": ("GPT", "#10b981", "codex"),
+         "deepseek": ("DeepSeek", "#4d8dff", "deepseek"), "river": ("DeepSeek", "#4d8dff", "deepseek")}
+_FIXED = {"kimi": [("default", "Kimi K3"), ("kimi-k2-turbo-preview", "Kimi K2 Turbo")],
+          "qwen": [("default", "Qwen3.8 Max"), ("qwen3-max", "Qwen3 Max"), ("qwen3-coder-plus", "Qwen3 Coder Plus"),
+                   ("qwen3-max-preview", "Qwen3 Max Preview")]}
+_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultracode")
+_EFFORT = {"default": "Default", "none": "Off", "xhigh": "X-High"}
+
+
+def _agents() -> dict[str, dict]:
+    """The agents that can hold a chat, by id."""
+    from . import agents
+    out = {}
+    first = ("claude", "codex", "river", "deepseek")                 # the desktop's order (busyAgents.ts)
+    for a in sorted(agents.list_agents(), key=lambda a: first.index(a["id"]) if a["id"] in first else 9):
+        if a.get("streams"):
+            name, color, icon = _LOOK.get(a["id"], (a["name"], a.get("color") or "#8b8b8b", "bot"))
+            if a["id"] == "river" and a["name"] != "River AI":       # the user gave it a name
+                name = a["name"]
+            out[a["id"]] = {"id": a["id"], "name": name, "color": color, "icon": icon,
+                            "ready": bool(a.get("available")), "efforts": a.get("efforts") or _EFFORTS}
+    return out
+
+
+def _face(agent: str, known: dict[str, dict]) -> dict:
+    a = known.get(agent) or {"name": agent.title(), "color": "#8b8b8b", "icon": "bot"}
+    return {"id": agent, "name": a["name"], "color": a["color"], "icon": a["icon"]}
+
+
+def _plain(text: str) -> str:
+    return re.sub(r"\*\*|`|^#+ ", "", text)
+
+
 def chats() -> list[dict]:
-    from . import cc_session
-    live = {k.lower(): v for k, v in (cc_session.live_status().get("work") or {}).items()}
+    """Every project, the last used first. One that works now is in use now. Each names its agents:
+    all that work, or else the one that spoke last."""
+    from . import cc_session, mission
+    known, now = _agents(), time.time()
+    live: dict[str, list] = {}
+    for key, w in (cc_session.live_status().get("work") or {}).items():
+        agent = str(w.get("agent") or "claude")
+        live.setdefault(key.removeprefix(agent + "--").lower(), []).append((agent, w))
     rows = []
     for pid, p in _projects().items():
-        work = live.get(pid.lower())
+        work = live.get(pid.lower()) or []
         last = str(p.get("last_summary") or "")
-        rows.append({"id": pid, "name": p.get("name") or pid, "at": p.get("last_activity") or 0,
-                     "state": "working" if work else "asks" if p.get("awaiting_input") else "idle",
-                     "doing": str((work or {}).get("activity") or "")[:90],
-                     "last": "" if _TAG.match(last) else last[:140]})
-    order = {"asks": 0, "working": 1, "idle": 2}
-    return sorted(rows, key=lambda r: (order[r["state"]], -r["at"]))[:80]
+        row = {"id": pid, "name": p.get("name") or pid, "at": p.get("last_activity") or 0,
+               "state": "working" if work else "asks" if p.get("awaiting_input") else "idle"}
+        if work:
+            row["at"] = now - min(float(w.get("elapsed") or 0) for _, w in work)
+            row["agents"] = [{**_face(a, known), "asks": w.get("activity") == phone_push.WAITS, "doing": _clip(w.get("activity") or "Working", 90),
+                              "elapsed": w.get("elapsed") or 0, "helpers": w.get("subagents") or 0}
+                             for a, w in sorted(work, key=lambda x: float(x[1].get("elapsed") or 0))]
+        else:
+            spoke = mission.last_agent_for(p["path"])
+            row["at"] = spoke.get("at") or row["at"]
+            row["agents"] = [{**_face(spoke.get("agent") or "claude", known),
+                              "doing": "" if _TAG.match(last) else _plain(last)[:140]}]
+        rows.append(row)
+    return sorted(rows, key=lambda r: (r["state"] != "working", -r["at"]))[:80]
 
 
-def _chat(pid: str) -> tuple[dict, str, str]:
-    """(project, agent, feed id) of a chat, or 404."""
+def _chat(pid: str, agent: str = "") -> tuple[dict, str, str]:
+    """(project, agent, feed id) of a chat, or 404. Without an agent: the one at work, or the last one."""
     from . import mission
     p = _projects().get(pid)
-    if not p:
+    if not p or (agent and agent not in _agents()):
         raise HTTPException(404, "This chat does not exist.")
-    agent = mission.last_agent_for(p["path"])
-    agent = (agent.get("working") or [agent.get("agent")])[0] or "claude"
+    if not agent:
+        spoke = mission.last_agent_for(p["path"])
+        agent = (spoke.get("working") or [spoke.get("agent")])[0] or "claude"
     return p, agent, pid if agent == "claude" else f"{agent}--{pid}"
 
 
-_KEEP = {"user": ("text", "at", "btw"), "text": ("text", "at"), "question": ("text", "options", "at")}
+def _models(agent: str) -> list[dict]:
+    """What the desktop's chat box offers for this agent: `{id, name, efforts}`."""
+    from . import cc_session, chat_providers, codex_app
+    efforts = list((_agents().get(agent) or {}).get("efforts") or _EFFORTS)
+    if agent == "codex":
+        rows = [{"id": m["id"], "name": m["name"], "efforts": [e["id"] for e in m.get("efforts") or []],
+                 "first": m.get("is_default")} for m in codex_app.models().get("models") or []]
+        top = next((m for m in rows if m.pop("first")), None)
+        for m in rows:
+            m.pop("first", None)
+        return [{"id": "default", "name": f"Default ({top['name']})" if top else "Default",
+                 "efforts": top["efforts"] if top else []}, *rows]
+    if agent == "claude":
+        st = cc_session.status()
+        no = st.get("model_access") or {}
+        rows = [(m["id"], m["name"]) for m in st.get("picker") or []] or \
+            [(m, "Default" if m == "default" else m) for m in cc_session.MODELS]
+        rows = [r for r in rows if r[0] not in no]
+    elif agent in _FIXED:
+        rows = _FIXED[agent]
+    else:
+        p = chat_providers.get(agent) or {}
+        short = lambda m: str(m).split("/")[-1]
+        rows = [("default", f"Default ({short(p['default_model'])})" if p.get("default_model") else "Default"),
+                *((m, short(m)) for m in p.get("models") or [])]
+    return [{"id": i, "name": n, "efforts": efforts} for i, n in rows]
+
+
+def choices(pid: str, agent: str = "") -> dict:
+    """What the phone can choose for this chat, and what its next message uses if it chooses nothing."""
+    p, agent, _ = _chat(pid, agent)
+    now, models = send_settings(pid, agent), _models(agent)
+    if now["model"] not in [m["id"] for m in models]:         # chosen on the PC and no longer in the list
+        models.append({"id": now["model"], "name": now["model"], "efforts": models[0]["efforts"]})
+    ran = str(p.get("model") or "") if agent == "claude" else ""      # what "Default" was, last time
+    return {"agent": agent, "agents": [_face(a, _agents()) for a, d in _agents().items() if d["ready"] or a == agent],
+            "models": models, "model": now["model"], "effort": now["effort"],
+            "ran": next((m["name"] for m in models if m["id"] == ran), ""),
+            "names": {e: _EFFORT.get(e, e.capitalize()) for m in models for e in ["default", *m["efforts"]]}}
+
+
+# The pictures of a message are paths on the PC in its text; the phone shows the pictures.
+_PICS = re.compile(r"\s*Attached screenshot\(s\) — please Read these image files:\n((?:\s*\d+\. .+(?:\n|$))+)")
+_PIC_LINE = re.compile(r"(?:^|\n)[^\n]*\.studio-uploads/[^\n]+\.(?:png|jpe?g|webp|gif)(?=\n|$)", re.I)
+
+
+def _user_text(text: str) -> tuple[str, list[str]]:
+    """(the words, the paths of the pictures sent with them)."""
+    m = _PICS.search(text)
+    if m:
+        return (text[:m.start()] + text[m.end():]).strip(), [
+            re.sub(r"^\s*\d+\. ", "", ln).strip() for ln in m[1].strip().split("\n")]
+    return _PIC_LINE.sub("", text).strip(), [x.group().strip() for x in _PIC_LINE.finditer(text)]
+
+
+_KEEP = {"user": ("text", "at", "btw"), "text": ("text", "at"), "question": ("text", "options", "at", "tool")}
 _BAD = re.compile(r"error|exception|denied|not found|failed|cannot|no such", re.I)
 
 
@@ -227,7 +340,7 @@ def _clip(text, n: int) -> str:
     return text if len(text) <= n else text[:n] + "…"
 
 
-def _step(e: dict) -> dict:
+def _step(e: dict, root: str = "", whole: bool = False) -> dict:
     """One line of a step box, small enough for a phone, with the start of what a tap opens."""
     if e["kind"] == "agent":
         a = e.get("agent") or {}
@@ -238,10 +351,15 @@ def _step(e: dict) -> dict:
     row = {"title": e.get("title") or e.get("tool") or "", "at": e.get("at"),
            "what": _clip(e.get("subtitle") or str(e.get("command") or "").split("\n")[0], 160),
            "cmd": _clip(e.get("command"), 500)}
+    seen = e.get("imagePath") or (row["what"] if row["title"] in ("Read", "View image") else "")
+    if seen:
+        media = phone_media.refs([seen], root, e.get("at") or 0)
+        if media:
+            row["media"] = media
     diff = e.get("diff") or {}
     if diff:
         row.update(add=diff.get("added") or 0, rem=diff.get("removed") or 0,
-                   diff=[{"t": h.get("t"), "s": str(h.get("s") or "")[:160]} for h in (diff.get("hunks") or [])[:24]])
+                   diff=[{"t": h.get("t"), "s": str(h.get("s") or "")[:160]} for h in (diff.get("hunks") or [])[:None if whole else 24]])
     if e.get("ok") is False:
         row["ok"] = False
     return row
@@ -258,7 +376,7 @@ def _answer(step: dict, r: dict) -> None:
             f"{len(lines)} line" + ("s" if len(lines) > 1 else "")
 
 
-def compact(lines: list[dict]) -> list[dict]:
+def compact(lines: list[dict], root: str = "", whole: bool = False) -> list[dict]:
     """The Studio's compact chat: everything between two answers is one box of steps.
 
     Which output belongs to which step follows steps.ts: a run of N outputs answers the LAST N tools
@@ -288,7 +406,19 @@ def compact(lines: list[dict]) -> list[dict]:
         if kind in _KEEP:
             calls.clear()
             box = None
-            rows.append({"kind": kind, **{k: e[k] for k in _KEEP[kind] if e.get(k) not in (None, "")}})
+            row = {"kind": kind, **{k: e[k] for k in _KEEP[kind] if e.get(k) not in (None, "")}}
+            if kind == "user":
+                row["text"], pics = _user_text(str(row.get("text") or ""))
+                media = phone_media.refs(pics, root, 0)
+            elif kind == "text":
+                media = phone_media.find(str(row.get("text") or ""), root, row.get("at") or 0)
+                if len(media) == 1 and re.fullmatch(r"\S+", row["text"].strip()):
+                    row["text"] = ""                  # a generated picture arrives as nothing but its path
+            else:
+                media = []
+            if media:
+                row["media"] = media
+            rows.append(row)
         elif kind in ("tool", "agent", "thinking"):
             if box is None:
                 box = {"kind": "steps", "steps": [], "thought": 0, "from": e.get("at") or 0, "to": 0}
@@ -299,26 +429,65 @@ def compact(lines: list[dict]) -> list[dict]:
                 if str(e.get("text") or "").strip():
                     box["steps"].append({"say": _clip(e["text"], 4000), "at": e.get("at")})
                 continue
-            box["steps"].append(_step(e))
+            box["steps"].append(_step(e, root, whole))
             if kind == "tool":
                 calls.append(box["steps"][-1])
     settle()
     return [r for r in rows if r["kind"] != "steps" or r["steps"] or r["thought"]]
 
 
-def feed(pid: str, limit: int) -> dict:
+def changes(rows: list[dict]) -> list[dict]:
+    """The files these rows edited, each once, in the order of their last edit."""
+    files: dict[str, dict] = {}
+    for r in rows:
+        for s in r.get("steps") or []:
+            if s.get("diff") is None or s.get("ok") is False:
+                continue
+            path = str(s.get("what") or "").replace("\\", "/")
+            f = files.pop(path, None) or {"path": path, "add": 0, "rem": 0, "new": s["title"] == "Write", "edits": []}
+            f["add"] += s["add"]
+            f["rem"] += s["rem"]
+            f["edits"].append(s["diff"])
+            files[path] = f
+    return list(files.values())[::-1]
+
+
+def _since_you(rows: list[dict]) -> list[dict]:
+    """The rows after your last message: one task. A note while it works (/btw) does not start another."""
+    asked = [i for i, r in enumerate(rows) if r["kind"] == "user" and not r.get("btw")]
+    return rows[asked[-1] + 1:] if asked else rows
+
+
+def review(pid: str, agent: str = "", everything: bool = False) -> dict:
+    from . import mission
+    p, agent, fid = _chat(pid, agent)
+    rows = compact(mission.project_feed(fid, 1000).get("lines") or [], p["path"], whole=True)
+    files, room = changes(rows if everything else _since_you(rows)), 6000
+    for f in files:
+        kept = []
+        for d in f["edits"]:                         # a phone is not the place for ten thousand lines
+            if room > 0:
+                kept.append(d)
+            room -= len(d)
+        f["cut"], f["edits"] = len(f["edits"]) - len(kept), kept
+    return {"files": files}
+
+
+def feed(pid: str, limit: int, agent: str = "") -> dict:
     from . import cc_session, mission
-    p, agent, fid = _chat(pid)
+    p, agent, fid = _chat(pid, agent)
     limit = max(20, min(limit, 1000))
     d = mission.project_feed(fid, limit)
-    rows = compact(d.get("lines") or [])
+    rows = compact(d.get("lines") or [], p["path"])
+    done = changes(_since_you(rows))
     live = {}
     if agent == "codex":
-        work = (cc_session.live_status().get("work") or {}).get(pid) or {}
+        work = next((w for k, w in (cc_session.live_status().get("work") or {}).items() if k.lower() == fid.lower()), {})
         live = {"activity": work.get("activity"), "elapsed": work.get("elapsed")}
     elif d.get("working"):
         live = cc_session.live_state(fid)
-    return {"name": p.get("name"), "agent": agent, "working": bool(d.get("working")), "rows": rows,
+    return {"name": p.get("name"), "agent": agent, "face": _face(agent, _agents()), "working": bool(d.get("working")), "rows": rows,
+            "changed": [len(done), sum(f["add"] for f in done), sum(f["rem"] for f in done)] if done else None,
             # Fewer rows than asked is not yet the beginning: the reader also stops at a file size.
             "more": len(d.get("lines") or []) >= limit * 0.4 and limit < 1000,
             "doing": str(live.get("activity") or "")[:120], "elapsed": live.get("elapsed") or 0,
@@ -328,7 +497,7 @@ def feed(pid: str, limit: int) -> dict:
 # --- the server the phone talks to ----------------------------------------------------------
 _HEADERS = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
-                               "connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; "
+                               "media-src 'self'; worker-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; "
                                "frame-ancestors 'none'",
     "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store",
 }
@@ -366,7 +535,15 @@ def _host_ok(host: str) -> bool:
 
 
 app = FastAPI(title="Studio phone", docs_url=None, redoc_url=None, openapi_url=None)
-app.add_middleware(GZipMiddleware, minimum_size=800)      # a phone reads this over mobile data
+
+
+class _Zip(GZipMiddleware):
+    """Text only: a video is small already, and a phone asks for it in parts, which zip would break."""
+    async def __call__(self, scope, receive, send) -> None:
+        await (self.app if "/media/" in scope.get("path", "") else super().__call__)(scope, receive, send)
+
+
+app.add_middleware(_Zip, minimum_size=800)      # a phone reads this over mobile data
 
 
 @app.middleware("http")
@@ -377,11 +554,18 @@ async def _guard(request: Request, call_next):
         no = (403, "Not allowed.")
     elif request.method not in ("GET", "HEAD"):
         size = request.headers.get("content-length", "")
-        if not size.isdigit() or int(size) > (MAX_SOUND if request.url.path == "/api/voice" else MAX_BODY):
+        path = request.url.path
+        most = MAX_SOUND if path == "/api/voice" else MAX_PICTURE if path.endswith("/picture") or path.startswith("/api/peer/picture/") \
+            else 2 * together.BATCH if path == "/api/peer/sync" else MAX_BODY
+        if not size.isdigit() or int(size) > most:
             no = (413, "Too long.")
         elif request.headers.get("x-studio-phone") != "1":     # a header no foreign page can add
             no = (403, "Not allowed.")
-    if no is None and request.url.path.startswith("/api/") and request.url.path != "/api/pair":
+    if no is None and request.url.path.startswith("/api/peer/"):
+        if request.url.path != "/api/peer/pair":
+            request.state.link = together.link_for(request.headers.get("x-studio-peer", ""))
+            no = None if request.state.link else (401, "Not connected.")
+    elif no is None and request.url.path.startswith("/api/") and request.url.path != "/api/pair":
         # Off the loop: it reads a file.
         import anyio
         who = await anyio.to_thread.run_sync(device_for, request.cookies.get(COOKIE, ""), ip)
@@ -390,7 +574,8 @@ async def _guard(request: Request, call_next):
         request.state.device = who
     res = JSONResponse({"error": no[1]}, no[0]) if no else await call_next(request)
     for k, v in _HEADERS.items():
-        res.headers[k] = v
+        if k != "Cache-Control" or "/media/" not in request.url.path or res.status_code >= 400:
+            res.headers[k] = v
     return res
 
 
@@ -400,7 +585,13 @@ class PairBody(BaseModel):
 
 
 class TextBody(BaseModel):
-    text: str = Field(max_length=60_000)
+    text: str = Field("", max_length=60_000)
+    agent: str = Field("", max_length=60)
+    model: str = Field("", max_length=200)           # empty = what the PC last used
+    effort: str = Field("", max_length=40)
+    pictures: list[str] = Field(default_factory=list, max_length=8)
+    new: bool = False                                # start a new conversation in this folder
+    about: str = Field("", max_length=20_000)        # this message answers that permission request
 
 
 @app.post("/api/pair")
@@ -417,7 +608,7 @@ def _pair(body: PairBody, request: Request):
 
 @app.get("/api/chats")
 def _chats():
-    return {"pc": socket.gethostname(), "chats": chats()}
+    return {"pc": socket.gethostname(), "now": time.time(), "chats": chats()}
 
 
 def _mark(x) -> str:
@@ -425,43 +616,126 @@ def _mark(x) -> str:
 
 
 @app.get("/api/chats/{pid}")
-async def _feed(pid: str, request: Request, limit: int = 200, have: str = "", seen: str = ""):
+async def _feed(pid: str, request: Request, limit: int = 200, have: str = "", seen: str = "", agent: str = ""):
     """The chat, live. The phone names what it shows (`seen`) and the answer waits until that is out of
     date, so a new step is on the phone one trip after it happens instead of at the next question.
     `have` names the rows it holds: they are sent only when they changed."""
     import anyio
     end = time.monotonic() + HOLD
     while True:
-        d = await anyio.to_thread.run_sync(feed, pid, limit)
+        d = await anyio.to_thread.run_sync(feed, pid, limit, agent)
         d["v"] = _mark(d["rows"])
         d["seen"] = _mark([d["v"], d["working"], d["doing"], d["typing"], d["name"], d["agent"]])
+        phone_push.looking(request.state.device["id"], pid if d["agent"] == "claude" else f"{d['agent']}--{pid}")
         if d["seen"] != seen or time.monotonic() > end or await request.is_disconnected():
             break
         await asyncio.sleep(0.3 if d["working"] else 1.0)
     if have == d["v"]:
         del d["rows"]
+    d["now"] = time.time()
     return d
+
+
+@app.get("/api/chats/{pid}/choices")
+def _choices(pid: str, agent: str = ""):
+    return choices(pid, agent)
+
+
+_PICTURE = re.compile(r"paste-\d+\.jpg")
+
+
+@app.post("/api/chats/{pid}/picture")
+async def _picture(pid: str, request: Request):
+    """One photo, where the desktop puts a pasted picture. The phone gets its name back, not its path."""
+    import anyio
+    from . import workspace
+    p, _, _ = await anyio.to_thread.run_sync(_chat, pid)
+    data = await request.body()
+    if data[:3] != b"\xff\xd8\xff":
+        raise HTTPException(415, "This is not a picture the PC can use.")
+    r = await anyio.to_thread.run_sync(workspace.save_upload, p["path"], data, ".jpg")
+    return {"name": Path(r["path"]).name}
 
 
 @app.post("/api/chats/{pid}/send")
 def _send(pid: str, body: TextBody):
     from . import cc_session
     text = body.text.strip()
-    if not text:
+    if not text and not body.pictures:
         raise HTTPException(400, "Write a message first.")
-    p, agent, _ = _chat(pid)
-    s = send_settings(pid, agent)
-    r = cc_session.send(pid, text, s["model"], s["mode"], effort=s["effort"], agent=agent, path=p["path"])
-    return {"ok": True} if r.get("ok") else JSONResponse(
+    p, agent, fid = _chat(pid, body.agent)
+    if body.about:
+        # "Allow" answers the oldest request that waits, and that may not be the one on the phone any more.
+        from . import codex_app
+        waits = codex_app._approval_events(codex_app.bare(fid)) if agent == "codex" else []
+        if not waits or waits[0]["text"] != body.about:
+            raise HTTPException(409, "This request does not wait any more.")
+    if body.new and fid.lower() in {k.lower() for k in cc_session.live_status().get("work") or {}}:
+        raise HTTPException(409, "An agent works in this workspace. Stop it first, or wait until it is done.")
+    s = dict(send_settings(pid, agent))
+    if body.model or body.effort:
+        can = {m["id"]: m["efforts"] for m in choices(pid, agent)["models"]}
+        model, effort = body.model or s["model"], body.effort or s["effort"]
+        if model not in can or (body.effort and effort not in ("default", s["effort"], *can[model])):
+            raise HTTPException(400, "This model is not in the list any more. Choose another one.")
+        s.update(model=model, effort=effort)
+    folder = Path(p["path"]) / ".studio-uploads"
+    pictures = [folder / n for n in body.pictures if _PICTURE.fullmatch(n)]
+    if len(pictures) != len(body.pictures) or not all(f.is_file() for f in pictures):
+        raise HTTPException(400, "A picture is not on the PC. Add it again.")
+    r = cc_session.send(pid, text, s["model"], s["mode"], effort=s["effort"], agent=agent, path=p["path"],
+                        images=[str(f) for f in pictures] or None, new_session=body.new)
+    return {"ok": True, "at": time.time()} if r.get("ok") else JSONResponse(
         {"error": str(r.get("error") or "The message was not sent.")[:400]}, 409)
 
 
 @app.post("/api/chats/{pid}/stop")
-def _stop(pid: str):
+def _stop(pid: str, agent: str = ""):
     from .routers.mission import cancel_send
-    _, agent, fid = _chat(pid)
+    _, agent, fid = _chat(pid, agent)
+    phone_push.hush(fid)
     cancel_send(pid if agent == "codex" else fid, "codex" if agent == "codex" else "")
     return {"ok": True}
+
+
+@app.get("/api/chats/{pid}/changes")
+def _changes(pid: str, agent: str = "", everything: bool = False):
+    return review(pid, agent, everything)
+
+
+@app.get("/api/media/{key}")
+def _media(key: str, w: int = 0):
+    try:
+        path, kind = phone_media.file(key, w)
+    except (OSError, ValueError):
+        raise HTTPException(404, "This file is not on the PC any more.")
+    return FileResponse(path, media_type=kind, headers={"Cache-Control": "private, max-age=3600"})
+
+
+class PushBody(BaseModel):
+    endpoint: str = Field("", max_length=1200)       # empty = stop
+    p256dh: str = Field("", max_length=200)
+    auth: str = Field("", max_length=60)
+    quiet: bool = False
+    test: bool = False
+
+
+@app.get("/api/push")
+def _push_state(request: Request):
+    return phone_push.state(request.state.device["id"])
+
+
+@app.post("/api/push")
+def _push(body: PushBody, request: Request):
+    me = request.state.device["id"]
+    sub = body.model_dump(include={"endpoint", "p256dh", "auth"}) if body.endpoint else None
+    if sub and phone_push.problem(sub):
+        raise HTTPException(400, phone_push.problem(sub))
+    phone_push.subscribe(me, sub, body.quiet)
+    if sub and body.test and not phone_push.tell({"title": "Asset Studio", "body": "Notifications work.", "go": "/"}, only=me):
+        phone_push.subscribe(me, None)
+        raise HTTPException(502, "The push service did not take the message. Try again.")
+    return phone_push.state(me)
 
 
 @app.post("/api/voice")
@@ -485,8 +759,64 @@ async def _voice(request: Request, lang: str = "en"):
     return {"text": r["text"]}
 
 
+# --- another person's Studio ---------------------------------------------------------------------
+class SyncBody(BaseModel):
+    things: list = Field(default_factory=list, max_length=together.MAX_THINGS)
+    since: int = Field(0, ge=0)
+    hold: bool = False
+    name: str = Field("", max_length=80)
+
+
+@app.post("/api/peer/pair")
+def _peer_pair(body: PairBody):
+    r = together.let_in(body.code, body.name)
+    if not r:
+        time.sleep(0.7)
+        raise HTTPException(403, "This code is wrong or too old.")
+    return r
+
+
+@app.post("/api/peer/sync")
+async def _peer_sync(body: SyncBody, request: Request):
+    import anyio
+    lid, end = request.state.link, time.monotonic() + together.HOLD
+    if body.things or body.name:
+        await anyio.to_thread.run_sync(together.receive, lid, body.things, body.name)
+    while True:
+        try:
+            d = await anyio.to_thread.run_sync(together.news, lid, body.since)
+        except together.Refused:                             # removed here while the other side waited
+            raise HTTPException(401, "Not connected.")
+        if not body.hold or d["things"] or d["want"] or time.monotonic() > end or await request.is_disconnected():
+            return d
+        await asyncio.sleep(0.4)
+
+
+@app.put("/api/peer/picture/{name}")
+async def _peer_put(name: str, request: Request):
+    import anyio
+    if not await anyio.to_thread.run_sync(together.take_picture, request.state.link, name, await request.body()):
+        raise HTTPException(409, "Not wanted.")
+    return {"ok": True}
+
+
+@app.get("/api/peer/picture/{name}")
+def _peer_get(name: str, request: Request):
+    try:
+        return FileResponse(together.give_picture(request.state.link, name))
+    except FileNotFoundError:
+        raise HTTPException(404)
+
+
+@app.post("/api/peer/leave")
+def _peer_leave(request: Request):
+    together.end(request.state.link)
+    return {"ok": True}
+
+
 _FILES = {"": "index.html", "phone.js": "phone.js", "phone.css": "phone.css", "icon.png": "icon.png",
-          "manifest.webmanifest": "manifest.webmanifest"}
+          "manifest.webmanifest": "manifest.webmanifest",
+          **{f: f for f in ("claude.svg", "codex.svg", "deepseek.svg", "bot.svg", "sw.js")}}
 
 
 @app.get("/{name}")
@@ -494,7 +824,8 @@ _FILES = {"": "index.html", "phone.js": "phone.js", "phone.css": "phone.css", "i
 def _page(name: str = ""):
     if name not in _FILES:
         raise HTTPException(404)
-    return FileResponse(WEB / _FILES[name])
+    kind = {"svg": "image/svg+xml", "js": "text/javascript"}.get(name.rpartition(".")[2])      # never from the registry
+    return FileResponse(WEB / _FILES[name], media_type=kind)
 
 
 # --- on and off -------------------------------------------------------------------------------
@@ -536,6 +867,7 @@ def running() -> bool:
 
 
 def start() -> None:
+    phone_push.start()
     with _lock:
         if _server["thread"] and _server["thread"].is_alive():
             return
@@ -578,6 +910,7 @@ def _serve() -> None:
 
 def stop() -> None:
     drop_code()
+    phone_push.stop()
     srv, t = _server["srv"], _server["thread"]
     if srv:
         srv.should_exit = True
@@ -602,6 +935,6 @@ def switch(on: bool) -> None:
 def status() -> dict:
     from . import phone_away
     on = bool(settings.get("phone_access"))
-    return {"on": on, "running": running(), "error": _server["error"], "port": port(),
+    return {"on": on, "awake": settings.get("phone_awake") or "work", "running": running(), "error": _server["error"], "port": port(),
             "addresses": addresses() if on else [], "devices": devices(), "away": phone_away.status(),
             "code_live": bool(_code["value"] and time.time() < _code["until"])}

@@ -2149,6 +2149,8 @@ const FIND: Find[] = [
   { label: "Appearance", pane: "general", also: "theme dark light skin look colour", what: "Theme and the look of the Studio." },
   { label: "Phone access", pane: "phone", also: "mobile app iphone android pair code qr connect remote wifi tailscale device phone_access",
     what: "Read and answer your chats from your phone. Make a code here and enter it on the phone." },
+  { label: "Keep the PC awake", pane: "phone", also: "sleep standby power phone_awake",
+    what: "The PC does not sleep while an agent works, so the phone can reach it." },
   { label: "Use it anywhere", pane: "phone", also: "phone outside away remote internet cloudflare tunnel tailscale funnel domain microphone https phone_away",
     what: "A fixed address, so the phone works on any network and its microphone works too." },
   { label: "Voice", pane: "general", also: "speech dictation groq whisper microphone", what: "Which engine turns your speech into text." },

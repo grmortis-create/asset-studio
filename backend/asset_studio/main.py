@@ -30,6 +30,7 @@ from .routers import autolearn as autolearn_router
 from .routers import chat as chat_router
 from .routers import chat_models as models_router
 from .routers import phone as phone_router
+from .routers import together as together_router
 from .routers import plans as plans_router
 from .routers import review as review_router
 from .routers import services as services_router
@@ -73,7 +74,7 @@ for r in (system.router, providers.router, jobs.router, catalog.router,
           review_router.router, worktrees_router.router, git_router.router,
           web_router.router, live_router.router, live_stream_router.router, engine_router.router,
           tools_router.router, mcp_router.router, codex_router.router,
-          video_loop_router.router, phone_router.router, ws.router):
+          video_loop_router.router, phone_router.router, together_router.router, ws.router):
     app.include_router(r)
 
 
@@ -362,6 +363,12 @@ async def _startup():
     except Exception:
         pass
     # The phone's own small server, only when the user switched it on. It binds in its own thread.
+    if not SECONDARY:
+        try:
+            from . import together
+            together.start()
+        except Exception:
+            pass
     if settings.get("phone_access"):
         try:
             from . import phone
@@ -423,7 +430,8 @@ async def _shutdown():
     except Exception:
         pass
     try:
-        from . import phone
+        from . import phone, together
+        together.stop()
         phone.stop()
         from . import phone_away
         phone_away.pause()

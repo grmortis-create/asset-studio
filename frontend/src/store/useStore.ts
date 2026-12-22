@@ -14,6 +14,7 @@ export type TabId =
   | "workflows"
   | "chat"
   | "plans"
+  | "team"
   | "image"
   | "studio2d"
   | "videostudio"
@@ -209,7 +210,7 @@ const assetBurst = { n: 0, type: "", name: "", timer: 0 };
 let noteSeq = 1;
 
 const TAB_SLUGS: TabId[] = [
-  "dashboard", "mission", "workspace", "workflows", "chat", "plans", "image", "studio2d", "videostudio", "studio3d", "texture", "rig",
+  "dashboard", "mission", "workspace", "workflows", "team", "chat", "plans", "image", "studio2d", "videostudio", "studio3d", "texture", "rig",
   "pipeline", "catalog", "jobs", "compare", "servers", "videoloop", "settings",
 ];
 // Last known plugin state, so a reload paints the right tabs immediately instead of

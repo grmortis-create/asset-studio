@@ -12,9 +12,17 @@ In **Settings → General → Voice input**, choose **OpenAI API**, select a tra
 
 In **Settings → Phone**, switch **Phone access** on. For any network, set up **Use it anywhere** once: **Cloudflare** is the fastest, **Tailscale** is the other choice. You sign in once with **your own** free account, and the Studio makes the address there; nobody else's account is involved. Cloudflare needs Node.js, and the Studio can install it. Then select **Make a code** and scan the picture, or open the address and type the code. The code works once, for five minutes. Every Studio makes its own codes, so a phone reaches only the PC that paired it.
 
-On the phone you follow a chat live in the compact layout, open a step to see its command and output, answer, send messages, and stop a turn. The microphone writes Greek or English; the speech model runs on your PC. A message uses the model and approval mode this PC last used in that project. The PC must be on and awake.
+On the phone you follow a chat live in the compact layout, open a step to see its command and output, answer, send messages and pictures, and stop a turn. The list shows the last used workspace first, with one line for each agent at work. The microphone writes Greek or English; the speech model runs on your PC. The model button chooses the agent, the model and the effort; without a choice, a message uses what this PC last used in that project. The approval mode is always the one set on the PC. **+** starts a new chat. Pictures, video and sound that the agent names show in the chat, and **files changed** opens the changes of the last turn. When an agent asks for permission, you answer with one tap.
+
+Switch **notifications** on with the bell: the phone tells you when a turn ends or an agent waits for you. On an iPhone, add the page to the Home Screen first. The message is encrypted on your PC; the phone maker's push service carries it and cannot read it. The PC stays awake while an agent works (**Settings → Phone → Keep the PC awake**).
 
 Phone access is off by default and has its own port (8778); the Studio's main port stays on this PC. Without **Use it anywhere** the phone works only on your Wi-Fi, without encryption and without the microphone. Cloudflare can read what passes through it, as for every site behind it; Tailscale cannot.
+
+### Work together
+
+The **Team** tab connects your Studio with another person's. One of you makes a code, the other one pastes it. The one who makes the code needs an address (the same **Use it anywhere** as for the phone, with their own account); the other one needs nothing. On the same Wi-Fi no address is necessary.
+
+You then share one to-do list: tasks with a prompt and pictures, for either of you, sorted into projects. Each person chooses their own folder for a project; the other person does not see it. **Send to agent** gives a task to an agent in the workspace you choose. Nothing starts by itself: read a task before you send it, because the agent does what it says, on your PC and with your settings. The other person reaches only the shared tasks and their pictures, not your chats or files. What you write while the other PC is off arrives later.
 
 
 **A local-first desktop studio for running coding agents on your own machine — and for making the
@@ -124,6 +132,7 @@ and whatever you had half-typed.
 | **Who changed what** | File changes are attributed to the agent that was running, and you are warned when two agents touch the same code. |
 | **Mission Control** | One command centre across *every* Claude Code project on the machine, not just the ones open here. |
 | **Workflows** | A live dashboard of the Workflow tool's multi-agent runs — phases and agents as they go. |
+| **Team** | A to-do list shared with another person's Studio: prompts with pictures, sent to an agent in the folder you choose. |
 | **Bottom bar** | CPU, RAM, GPU, VRAM, temperature, disk, the Claude CLI version, the running-agent count, and whether the headless browser is up. Choose what it shows. |
 | **Notifications** | An OS toast and a taskbar flash when a turn finishes, on a switch. |
 | **Stray windows** | A sweeper keeps automation-spawned windows off your main screen (Windows only). |
