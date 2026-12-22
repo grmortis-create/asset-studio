@@ -359,13 +359,18 @@ def _end_tunnel() -> None:
     global _tunnel
     import psutil
     p, _tunnel = _tunnel, None
-    if p is not None and p.poll() is None:
-        p.kill()
+    try:                                  # wait for the end: until then it holds its log file
+        if p is not None and p.poll() is None:
+            p.kill()
+            p.wait(5)
+    except (OSError, subprocess.SubprocessError):
+        pass
     try:
         d = json.loads((_CF / "running.json").read_text(encoding="utf-8"))
         old = psutil.Process(int(d["pid"]))
         if abs(old.create_time() - float(d["at"])) < 1 and old.name().lower().startswith("cloudflared"):
             old.kill()
+            old.wait(5)
     except (OSError, ValueError, KeyError, psutil.Error):
         pass
     try:
@@ -395,10 +400,15 @@ def _cloudflare(run: int) -> None:
     _CF.mkdir(parents=True, exist_ok=True)
     # An empty settings file: one the user has for other tunnels must not steer this one.
     (_CF / "config.yml").write_text("{}", encoding="utf-8")
-    log, wait = _CF / "tunnel.log", 2.0
+    wait = 2.0
     while run == _run:
         _end_tunnel()
-        log.unlink(missing_ok=True)
+        for old in _CF.glob("tunnel*.log"):
+            try:
+                old.unlink()
+            except OSError:                   # still held: the new name below does not care
+                pass
+        log = _CF / f"tunnel-{_random(6)}.log"
         with _lock:
             if run != _run:
                 return
