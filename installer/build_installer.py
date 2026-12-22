@@ -138,7 +138,8 @@ def ensure_wheels(pydir: Path) -> Path:
 
 # ---------------------------------------------------------------------------------------------
 # THIS PC's settings, minus what only means something on this PC.
-_DROP_KEYS = {"workspace_roots", "chrome_path", "services", "blender_mcp", "videoloop_films", "shared_memory_since", "codex_path", "new_game_parent"}
+_DROP_KEYS = {"workspace_roots", "chrome_path", "services", "blender_mcp", "videoloop_films", "shared_memory_since", "codex_path", "new_game_parent",
+              "phone_access", "phone_away"}        # each user switches their own phone on, in their own account
 _ABS = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/)")
 
 
@@ -171,6 +172,10 @@ def seed_settings() -> tuple[dict, list]:
 
     seed = clean(data)
     if isinstance(seed.get("ui_prefs"), dict) and seed["ui_prefs"]:
+        # How much an agent may do without asking is each user's own choice, never this PC's.
+        for k in [k for k in seed["ui_prefs"] if k.startswith("cc-mode-")]:
+            del seed["ui_prefs"][k]
+            dropped.append("ui_prefs." + k)
         # Tells the new PC's window that these preferences come from the installer, so they win
         # over the defaults its first load wrote (see seedUiPrefs in frontend/src/uiPrefs.ts).
         seed["ui_prefs_install_seed"] = True

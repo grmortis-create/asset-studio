@@ -110,13 +110,14 @@ def _get_catalog() -> dict:
         if status == 200 and not cat.get("off") and os.environ.get("STUDIO_TEAM"):
             cat["tools"].extend([
                 {"name": "delegate_agent", "method": "POST", "path": "/api/mcp/team",
-                 "description": "When the user requests delegation to another provider, start a read-only "
-                 "subagent in this workspace. The user sees the result in chat. Call agent_result with "
+                 "description": "When the user requests delegation to another provider, start a Studio "
+                 "subagent with the parent chat’s workspace edit access. Call agent_result with "
                  "the returned job_id to retrieve its answer before synthesizing.",
                  "inputSchema": {"type": "object", "required": ["agent", "task"], "properties": {
                      "agent": {"type": "string", "description": "claude, codex, deepseek or a configured provider id"},
                      "task": {"type": "string", "description": "Self-contained request and context"},
-                     "model": {"type": "string", "description": "Optional model id for this provider"}}}},
+                     "model": {"type": "string", "description": "Optional model id for this provider"},
+                     "effort": {"type": "string", "description": "Optional effort: low, medium, high, xhigh or max"}}}},
                 {"name": "agent_result", "method": "POST", "path": "/api/mcp/team",
                  "description": "Wait up to 10 seconds for a delegated agent. Repeat while running is true.",
                  "inputSchema": {"type": "object", "required": ["job_id"],
@@ -152,7 +153,7 @@ def _call(name: str, arguments: dict) -> dict:
                 "isError": True}
     args = dict(arguments or {})
     if name in ("delegate_agent", "agent_result"):
-        keys = ("job_id",) if name == "agent_result" else ("agent", "task", "model")
+        keys = ("job_id",) if name == "agent_result" else ("agent", "task", "model", "effort", "mode")
         args = {k: args[k] for k in keys if k in args}
         args["token"] = os.environ.get("STUDIO_TEAM", "")
     want_picture = args.pop("picture", True) is not False

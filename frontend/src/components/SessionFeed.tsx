@@ -1,11 +1,13 @@
 import type { TeamReply } from "../types";
 import { createContext, Fragment, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, Bot, Brain, Check, ChevronDown, ChevronRight, ChevronUp, Clock, Copy, CornerDownRight, FileText, MessageSquarePlus, Network as NetworkIcon, FolderOpen, Globe, HelpCircle, Image as ImageIcon, ListChecks, Loader2, Pencil, Play, RotateCcw, Search, Terminal, Wrench, X } from "lucide-react";
+import { AlertTriangle, Bot, Brain, Check, ChevronDown, ChevronRight, ChevronUp, Clock, Copy, CornerDownRight, FileText, MessageSquarePlus, Network as NetworkIcon, FolderOpen, ExternalLink, Globe, HelpCircle, Image as ImageIcon, ListChecks, Loader2, Pencil, Play, RotateCcw, Search, Terminal, Wrench, X } from "lucide-react";
 import { api } from "../api/client";
 import { useStore, type EditReview } from "../store/useStore";
 import { SubAgentCard } from "./SubAgentCard";
+import { viewImage } from "./ImageView";
 import { resultView } from "./feedDetail";
+import { errorLine, isStep, pairSteps, shortResult, type StepItem } from "./steps";
 import { markSeen } from "./attention";
 import Prism from "prismjs";
 import "prismjs/components/prism-typescript";
@@ -16,7 +18,7 @@ import "prismjs/components/prism-bash";
 import "prismjs/components/prism-json";
 import "prismjs/components/prism-yaml";
 import type { FeedDiffLine, FeedEvent, FeedTodo } from "../types";
-import { localHtmlPath, ABS_FILE_RE, FILE_EXTS, FOLDER_ONE, HOME_DIR, NAME_ONE, pathsSeen } from "./feedLinks";
+import { localHtmlPath, localLink, splitLink, peelFileUrl, withoutLine, MD_LINK, FILE_URL, ABS_FILE_RE, FILE_EXTS, FOLDER_ONE, foldersNamed, HOME_DIR, NAME_ONE, pathsSeen, seenFor, longerNames, type SeenPaths, spacedFile, spacedFolder } from "./feedLinks";
 
 // prismjs was already a dependency but never wired up — fenced code blocks rendered as plain
 // monospace. Aliases map the fence tag people actually type onto Prism's grammar names.
@@ -134,6 +136,8 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
   // renderers, so switching mid-turn keeps every message and every streamed token where it was.
   const studioCli = useStore((s) => s.skin) === "cli";
   const cli = cliLook ?? studioCli;
+  // Settings → Appearance → Chat layout. Studio look only: the console look folds in its own way.
+  const compact = useStore((s) => s.chatCompact) && !cli;
   const missionFont = useStore((s) => s.missionFont);
   const font = fontProp ?? missionFont;
   const feedJump = useStore((s) => s.feedJump);
@@ -407,8 +411,8 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
         // Superseded: a newer window owns the feed now, and this answer describes the old one.
         if (mine !== loadGen.current) return;
         if (key !== convKey.current || rewinding.current) return;
-        const lines = (r.lines || []).map(e => e.kind==="user" && e.text?.match(/\[Asset Studio (shared project context|manual asset review)\]/)
-          ? {...e, text:e.text.split(/\[Asset Studio (?:shared project context|manual asset review)\]/)[0].trimEnd()} : e);
+        const lines = (r.lines || []).map(e => e.kind==="user" && e.text?.match(/\[Asset Studio (shared project context|manual asset review|delegation)\]/)
+          ? {...e, text:e.text.split(/\[Asset Studio (?:shared project context|manual asset review|delegation)\]/)[0].trimEnd()} : e);
         setEvents(lines);
         setReportedPlan((r as { plan?: FeedTodo[] }).plan);
         if (lines.length) {         // remembered so that coming back to this chat paints at once
@@ -487,11 +491,14 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
   // it. Grouped here rather than inside the row so a fold keeps its open/closed state across
   // re-renders — and singles fold too, because "Read 1 file" is exactly the line the console
   // prints and the reason it stays readable through a long turn.
-  const cliRows = useMemo<{ e?: FeedEvent; run?: FeedEvent[]; i: number }[]>(() => {
-    const out: { e?: FeedEvent; run?: FeedEvent[]; i: number }[] = [];
+  const cliRows = useMemo<{ e?: FeedEvent; run?: FeedEvent[]; steps?: FeedEvent[]; i: number }[]>(() => {
+    const out: { e?: FeedEvent; run?: FeedEvent[]; steps?: FeedEvent[]; i: number }[] = [];
     let run: FeedEvent[] = [];
     let at = 0;
+    let steps: FeedEvent[] = [];
+    let stepsAt = 0;
     const flush = () => {
+      if (steps.length) { out.push({ steps, i: stepsAt }); steps = []; }
       if (!run.length) return;
       out.push({ run, i: at });
       run = [];
@@ -508,6 +515,7 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
         e = { ...e, kind:"text", text:e.subtitle, todos:undefined };
       }
       if (cli && !e.imagePath && isFoldableTool(e)) { if (!run.length) at = i; run.push(e); continue; }
+      if (compact && isStep(e)) { if (!steps.length) stepsAt = i; steps.push(e); continue; }
       flush();
       out.push({ e, i });
       const next = events[i + 1];
@@ -519,7 +527,7 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
     }
     flush();
     return out;
-  }, [events, cli]);
+  }, [events, cli, compact]);
 
   // Keep each peer with its turn, including after a reload or a second co-run.
   const replies = useMemo(() => {
@@ -793,7 +801,7 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
       {mightHaveMore && (
         // break out of the container's padding so the strip sits flush under the header bar,
         // full-width, with the two controls merged into one seamless bar (no gaps)
-        <div className={cls("sticky -top-2 z-10 -mt-2 mb-2 flex border-b border-line bg-panel", cli ? "-mx-3" : "-mx-2")}>
+        <div className={cls("sticky -top-2 z-10 -mt-2 mb-2 flex border-b border-line side-black", cli ? "-mx-3" : "-mx-2")}>
           {/* THE COUNT, ON THE BUTTON. The view is deliberately held where it was when history
               arrives above it, so a press that worked looked exactly like a press that did not —
               which is how a dead button went unnoticed twice. This number moves. */}
@@ -824,8 +832,20 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
       ) : (
         <div className="relative">
           {!cli && <div className="absolute left-[4px] top-1 bottom-1 w-px bg-line/70" />}
-          {cliRows.map(({ e, run, i }) => {
-            if (run) return <div key={i} data-anchor={rowName(run[0], "run")}><CliToolRun run={run} /></div>;
+          {cliRows.map(({ e, run, steps, i }, n) => {
+            if (steps) return <div key={i} data-anchor={rowName(steps[0], "steps")}>
+              {replies.get(i)}
+              <div className="relative pl-5 py-[3px]">
+                <span className="absolute left-0 top-[7px] h-2.5 w-2.5 rounded-full ring-2 ring-bg"
+                  style={{ background: steps.some((s) => s.ok === false) ? "rgb(var(--c-danger))" : "rgb(var(--c-accent))" }} />
+                <Ts ts={steps[0].ts} at={steps[0].at} />
+                <RowTime.Provider value={steps[steps.length - 1].at || 0}>
+                  <StepBox steps={steps} live={(working || liveWorking) && n === cliRows.length - 1} onOpenAgent={onOpenAgent} />
+                </RowTime.Provider>
+              </div>
+            </div>;
+            if (run) return <div key={i} data-anchor={rowName(run[0], "run")}>
+              <RowTime.Provider value={run[run.length - 1].at || 0}><CliToolRun run={run} /></RowTime.Provider></div>;
             const ev = e as FeedEvent;
             const k = ev.kind === "user" ? `u:${(ev.text || "").slice(0, 120)}`
               : ev.kind === "text" ? `a:${(ev.text || "").slice(0, 120)}` : "";
@@ -833,8 +853,10 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
               <div key={i} data-anchor={rowName(ev, String(i))} ref={k ? (el) => { rowEls.current[k] = el; } : undefined}
                 className={cls(k && hlKey === k && "rounded-md ring-2 ring-brand/70 bg-brand/5 transition-all")}>
                 {replies.get(i)}
+                <RowTime.Provider value={ev.at || 0}>
                 {cli ? <CliRow e={ev} onAnswer={onAnswer} onRewind={rewindFrom} onOpenAgent={onOpenAgent} />
                      : <EventRow e={ev} onAnswer={onAnswer} onRewind={rewindFrom} onOpenAgent={onOpenAgent} />}
+                </RowTime.Provider>
               </div>
             );
           })}
@@ -983,20 +1005,26 @@ function FeedDiff({ e }: { e: FeedEvent }) {
 // around a filename, and a Bash subtitle like `npm run build && cp a.js b.js` would become one
 // giant fake link. So a space is only allowed when the path is ANCHORED — it starts with a drive
 // letter or ./ — which is exactly the case that was failing.
-const SEG_STRICT = String.raw`[\w.\-()&]`;                 // no spaces: safe anywhere in prose
+const SEG_STRICT = String.raw`[\p{L}\p{N}_.\-()&%]`;        // no spaces: safe anywhere in prose
 const SEG_LOOSE = String.raw`[^\\/:*?"<>|\r\n]`;           // spaces allowed, anchored paths only
 const ANCHOR = String.raw`(?:[A-Za-z]:[\\/]|\.{1,2}[\\/])`;
 // The final segment is LAZY so the match stops at the FIRST extension instead of running on to a
 // later one in the same sentence ("C:\a\b file.png and more.png" is one path, not one blob).
 const PATH_ANCHORED = String.raw`${ANCHOR}(?:${SEG_LOOSE}*[\\/])*${SEG_LOOSE}*?\.(?:${FILE_EXTS})\b`;
 const PATH_PLAIN = String.raw`${ANCHOR}?(?:${SEG_STRICT}+[\\/])*${SEG_STRICT}+\.(?:${FILE_EXTS})\b`;
-const FILE_RE = new RegExp(`${PATH_ANCHORED}|${PATH_PLAIN}`, "g");
-const FILE_ONE = new RegExp(`^(?:${PATH_ANCHORED}|${PATH_PLAIN})$`);
+const FILE_RE = new RegExp(`${PATH_ANCHORED}|${PATH_PLAIN}`, "gu");
+const FILE_ONE = new RegExp(`^(?:${PATH_ANCHORED}|${PATH_PLAIN})$`, "u");
 
 // extensions "Run" knows how to launch (keep in sync with RUNNABLE_EXTS in workspace.py). HTML is
 // served on a local http server + opened (so ES-module imports work); scripts run in a console.
 const OS_OPEN = new Set(["mp4", "webm", "mov", "mkv", "avi", "mp3", "wav", "ogg", "flac", "m4a", "zip", "7z",
-  "rar", "pdf", "blend", "fbx", "psd", "exe", "msi", "docx", "xlsx", "pptx"]);
+  "rar", "pdf", "blend", "fbx", "psd", "exe", "msi", "docx", "xlsx", "pptx", "doc", "xls", "ppt", "gz", "tgz", "tar",
+  "m4v", "aiff", "aif", "opus", "heic", "exr", "hdr", "ttf", "otf", "apk"]);
+// keep in sync with _VIDEO_EXT / _AUDIO_EXT in workspace.py
+const PLAYABLE = new Set(["mp4", "webm", "mov", "m4v", "mkv", "mp3", "wav", "ogg", "m4a", "aac", "flac", "opus"]);
+// Programs. A link that shows a LABEL hides the file name, so a click on it shows the program in
+// its folder and never starts it. The same name written in full still opens, as before.
+const PROGRAM = new Set(["exe", "msi", "com", "scr", "lnk", "cmd", "bat", "vbs", "ps1"]);
 const RUNNABLE = new Set(["bat", "cmd", "ps1", "py", "pyw", "exe", "msi", "com", "lnk", "html", "htm", "sh"]);
 const runLabel = (ext: string) =>
   ext === "html" || ext === "htm" ? "Run (serve & open in browser)"
@@ -1008,6 +1036,8 @@ const runLabel = (ext: string) =>
 // the link did nothing and the thumbnail hid itself. Carried as one string, so an answer that is
 // still streaming does not re-render its finished head on every chunk.
 const MessageDirs = createContext<string>("");
+// ...and the ones it names without a place ("in the `That Went Sideways` folder"), under the project.
+const MessageFolders = createContext<string>("");
 // The answer for each "folders + name" asked, so a message that scrolls back into view asks nothing.
 const namedSeen = new Map<string, string>();
 
@@ -1016,7 +1046,12 @@ const namedSeen = new Map<string, string>();
 // C:/tmp/forge/q. The answer alone does not say where; the feed does: every Write, Read, Edit and
 // shell command above it is in `events`. Every absolute path in those is kept, newest first, and a
 // bare name in an answer is looked for among them before anything else is searched.
-const FeedPaths = createContext<{ files: string[]; dirs: string[] }>({ files: [], dirs: [] });
+const FeedPaths = createContext<SeenPaths>({ files: [], dirs: [] });
+// WHEN THE ROW WAS WRITTEN (seconds). An agent renders over the same `shot.png` again and again. The
+// preview in an old message stayed as it was and a click read the file of NOW: two different pictures
+// for one link. With this time both ask for the picture as it was then.
+const RowTime = createContext<number>(0);
+const IMAGE_EXT = /\.(?:png|jpe?g|gif|webp|svg|bmp|ico|avif|tiff?)$/i;
 // A name that was not found is asked again at most this often. Every new tool call changes the
 // folders above; without a pause every dead link in a long chat was asked again on each one.
 const namedMiss = new Map<string, number>();
@@ -1046,6 +1081,11 @@ export function dirsIn(text: string): string {
     else if (FILE_ONE.test(t)) add(parent(t));
     else if (!/\.[A-Za-z0-9]{1,5}$/.test(t)) add(t);
   }
+  // `[the folder](<C:/out/My Shorts/>)`, `[film](C:/out/a%20b.mp4)`: a link target is exact too.
+  for (const m of (text || "").matchAll(new RegExp(MD_LINK, "gi"))) {
+    const t = localLink(splitLink(m[0]).target);
+    if (t && ABS_DIR.test(t)) add(/\.[A-Za-z0-9]{1,5}$/.test(t) ? parent(t) : t);
+  }
   // In prose only what cannot swallow the words around it: a folder ending in a slash, or a file.
   for (const m of (text || "").matchAll(/[A-Za-z]:[\\/](?:[\w.\-()&]+[\\/])+/g)) add(m[0]);
   for (const m of (text || "").matchAll(FILE_RE)) if (ABS_DIR.test(m[0])) add(parent(m[0]));
@@ -1057,10 +1097,16 @@ const samePath = (a: string, b: string) =>
 
 /** Where a name written in a message really is: in a folder the message named, when the file is
  *  there. `null` while that is being asked, so no thumbnail of a same-named file elsewhere flashes up. */
-function useNamedPath(path: string): string | null {
+function useNamedPath(path: string, at = 0): string | null {
   const dirs = useContext(MessageDirs);
   const feed = useContext(FeedPaths);
+  const folders = useContext(MessageFolders);
+  const { path: workspace } = useContext(FeedProject);
   const relative = !/^([A-Za-z]:[\\/]|[\\/])/.test(path);
+  // A name with spaces is a link only when it is found (NamedLink), so the project itself is asked too.
+  // An ordinary `a.png` is a link either way, and the backend looks in the project when it is clicked.
+  const spaced = /\s/.test(path);
+  const isFile = /\.[A-Za-z0-9]{1,5}$/.test(path);
   // Every place this name can be, best first: under a folder the message names; a file above in
   // this chat whose path ENDS with what was written (`vlad-boots.png`, `shots/vlad-boots.png`);
   // under a folder the chat's tool calls worked in.
@@ -1070,22 +1116,27 @@ function useNamedPath(path: string): string | null {
       const sep = d.includes("/") && !d.includes("\\") ? "/" : "\\";
       return d + sep + path.replace(/[\\/]/g, sep);
     };
-    const tail = "/" + path.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
     const out = [
       ...(dirs ? dirs.split("\n").map(join) : []),
-      ...feed.files.filter((k) => k.replace(/\\/g, "/").toLowerCase().endsWith(tail)).slice(0, 4),
+      ...(workspace && folders ? folders.split("\n").filter((f) => f !== path).map((f) => join(workspace + "\\" + f)) : []),
+      ...(workspace && spaced ? [join(workspace)] : []),
+      ...seenFor(feed, path, at).slice(0, 4),
       ...feed.dirs.slice(0, 16).map(join),
     ];
     return Array.from(new Set(out)).slice(0, 40).join("\n");
-  }, [feed, dirs, path, relative]);
+  }, [feed, dirs, folders, workspace, path, relative, spaced, at]);
+  // A picture is pinned to ONE file before it is drawn. Left as a bare name, the preview and the
+  // click each searched for it, and a newer file of the same name came between them.
+  const picture = relative && IMAGE_EXT.test(path);
   // Where to look by NAME when no exact place exists: a file moved later into a subfolder.
-  const under = useMemo(() => !relative ? ""
-    : [...(dirs ? dirs.split("\n") : []), ...feed.dirs.slice(0, 4)].slice(0, 8).join("\n"), [feed, dirs, relative]);
-  const { path: workspace } = useContext(FeedProject);
-  const key = workspace + "|" + dirs + "|" + path;
-  const [found, setFound] = useState<string | null>(relative && cands ? (namedSeen.get(key) ?? null) : path);
+  // Not for a spaced name with no extension: most of those are words in backticks, not folders.
+  const under = useMemo(() => !relative || (spaced && !isFile) ? ""
+    : [...(dirs ? dirs.split("\n") : []), ...(spaced && workspace ? [workspace] : []), ...feed.dirs.slice(0, 4)].slice(0, 8).join("\n"),
+    [feed, dirs, relative, spaced, isFile, workspace]);
+  const key = workspace + "|" + dirs + "|" + folders + "|" + path + "|" + Math.round(at);
+  const [found, setFound] = useState<string | null>(relative && (cands || picture) ? (namedSeen.get(key) ?? null) : path);
   useEffect(() => {
-    if (!relative || !cands) { setFound(path); return; }
+    if (!relative || !(cands || picture)) { setFound(path); return; }
     const known = namedSeen.get(key);
     if (known !== undefined) { setFound(known); return; }
     const missed = namedMiss.get(key);
@@ -1099,19 +1150,31 @@ function useNamedPath(path: string): string | null {
         // ONE exact check of every place at once: a stat each, never a search. The ordinary
         // resolver searched every project by name after a miss, up to 3.6 s each, and a long chat
         // filled the backend's threads with them until its health check timed out.
-        const r = await askNamed(() => api.wsFirst(cands.split("\n"), under ? under.split("\n") : [], path));
+        const r = await askNamed(() => cands
+          ? api.wsFirst(cands.split("\n"), under ? under.split("\n") : [], path)
+              .catch((e) => { if (picture) return api.wsResolve(path, workspace); throw e; })
+          : api.wsResolve(path, workspace));
         if (r && r.path) { namedSeen.set(key, r.path); namedMiss.delete(key); if (live) setFound(r.path); return; }
       } catch { /* none of them is there */ }
       namedMiss.set(key, Date.now());
       if (live) setFound(path);
     })();
     return () => { live = false; };
-  }, [path, key, cands, under, relative]);
+  }, [path, key, cands, under, relative, picture, workspace]);
   return found;
 }
 
 // A whole folder path in backticks: `C:\out\renders`, `Downloads/KAPOW-3d`, `D:\x\y\`.
 // A short relative name in backticks that MAY be a folder or file under a folder the message names.
+
+/** A file or folder name with spaces, alone in backticks: a link once it is found on the disk, plain
+ *  code until then and when it is not a file at all. */
+function NamedLink({ name }: { name: string }) {
+  const at = useNamedPath(name);
+  return at && at !== name
+    ? <code className="px-1 py-0.5 rounded bg-panel2 font-mono text-[0.92em]"><FileLink path={at} label={name} /></code>
+    : <code className="px-1 py-0.5 rounded bg-panel2 text-accent font-mono text-[0.92em]">{name}</code>;
+}
 
 /** `1-shots` in an answer that said "Folder: `C:\...\KAPOW-trailer-parts`": a link to that
  *  folder's `1-shots`, but only once it is known to exist there. Anything else stays code. */
@@ -1173,43 +1236,40 @@ async function openOnPc(p: { path: string; root: string }, reveal: boolean): Pro
   else await api.wsOpen(p.path, p.root);
 }
 
-/** A picture at full size inside the Studio: it opens at once, where the Windows viewer can take
- *  seconds to start. Click the picture for 1:1, Esc or a click outside to close. */
-function ImageView({ src, name, onClose, onOpen, onReveal }: {
-  src: string; name: string; onClose: () => void; onOpen: () => void; onReveal: () => void;
-}) {
-  const [full, setFull] = useState(false);
-  useEffect(() => {
-    const k = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
-    window.addEventListener("keydown", k);
-    return () => window.removeEventListener("keydown", k);
-  }, [onClose]);
-  return createPortal(
-    <div className="fixed inset-0 z-[1300] bg-black/85 flex flex-col" onClick={onClose}>
-      <div className="flex items-center gap-2 px-4 py-2 text-xs text-white/80" onClick={(e) => e.stopPropagation()}>
-        <span className="font-mono truncate flex-1" title={name}>{name}</span>
-        <button className="px-2 py-1 rounded bg-white/10 hover:bg-white/20" onClick={onOpen}>Open in Windows</button>
-        <button className="px-2 py-1 rounded bg-white/10 hover:bg-white/20" onClick={onReveal}>Show in folder</button>
-        <button className="px-2 py-1 rounded bg-white/10 hover:bg-white/20" onClick={onClose}>Close (Esc)</button>
-      </div>
-      <div className={full ? "flex-1 overflow-auto" : "flex-1 flex items-center justify-center p-4 min-h-0"}>
-        <img src={src} alt={name} onClick={(e) => { e.stopPropagation(); setFull((v) => !v); }}
-          className={full ? "max-w-none cursor-zoom-out" : "max-w-full max-h-full object-contain cursor-zoom-in"} />
-      </div>
-    </div>,
-    document.body,
+/** A small copy button that shows on hover. `text` is read at the click, never on render. */
+function CopyButton({ text, title, className }: { text: () => string; title: string; className?: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <button type="button" title={title} aria-label={title}
+      className={cls("opacity-0 focus-visible:opacity-100 transition-opacity rounded p-1 select-none",
+        copied ? "text-ok" : "text-muted/70 hover:text-text", className)}
+      onClick={(e) => {
+        e.stopPropagation();
+        navigator.clipboard?.writeText(text()).then(
+          () => { setCopied(true); window.setTimeout(() => setCopied(false), 1400); },
+          () => useStore.getState().toast("Copy failed", "danger"));
+      }}>
+      {copied ? <Check size={12} /> : <Copy size={12} />}
+    </button>
   );
 }
 
-function FileLink({ path: written, label, framedImage }: { path: string; label?: string; framedImage?: boolean }) {
+function FileLink({ path: written, label, framedImage, quiet, before = "" }: {
+  path: string; label?: string; framedImage?: boolean;
+  /** only the link, no picture under it: the name came out of a command, nobody showed it */
+  quiet?: boolean;
+  /** the text in front of a bare name: the file can have a longer name with spaces in it */
+  before?: string;
+}) {
   const { id: pid, path: projectPath } = useContext(FeedProject);
-  const named = useNamedPath(written);
+  const rowAt = useContext(RowTime);
+  const [at] = useState(() => rowAt || Date.now() / 1000);   // fixed, so the preview and the click agree
+  const named = useNamedPath(written, at);
   const path = named || written;
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
-  const [viewing, setViewing] = useState(false);
   const last = path.split(/[\\/]/).pop() || "";
   // A FOLDER has no extension: `1-shots`, `C:\out\renders`. Clicked, it opens in Explorer.
-  const isFolder = !/\.[A-Za-z0-9]{1,6}$/.test(last);
+  const isFolder = !/\.(?!\d+$)[A-Za-z0-9]{1,6}$/.test(last);   // `build-1.2` is a folder too
   const ext = isFolder ? "" : (last.split(".").pop() || "").toLowerCase();
   const runnable = RUNNABLE.has(ext);
   const isImage = ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "avif", "tiff", "tif"].includes(ext);
@@ -1217,6 +1277,8 @@ function FileLink({ path: written, label, framedImage }: { path: string; label?:
   // its own program, the way a double-click in Explorer does.
   const isHtml = ext === "html" || ext === "htm";
   const osOpen = isHtml || isFolder || isImage || OS_OPEN.has(ext);
+  // Video and sound play in the file panel beside the chat; their own program is one right-click away.
+  const playable = PLAYABLE.has(ext);
 
   // relative paths (".studio-uploads/x.png") → absolute, resolved against this feed's project root
   // The path AS WRITTEN, plus the project it was written in. Joining it onto the root here was
@@ -1230,20 +1292,34 @@ function FileLink({ path: written, label, framedImage }: { path: string; label?:
     return { path, root: projectPath || "" };
   }
   const toast = (m: string, k?: "ok" | "danger") => useStore.getState().toast(m, k);
+  async function onPc(reveal: boolean) {
+    try { await openOnPc(target(), reveal); }
+    catch (e) {
+      for (const name of longerNames(before, written)) {
+        const r = await api.wsResolve(name, projectPath).catch(() => null);
+        if (r?.path) return openOnPc({ path: r.path, root: "" }, reveal);
+      }
+      throw e;
+    }
+  }
   const openIt = () => { setMenu(null); useStore.getState().openFileInWorkspace(path, pid || undefined); };
   const openImageIt = async () => {
     setMenu(null);
     // Its own program (the Windows viewer, a video player, Explorer for a folder) - works for
     // files ANYWHERE, incl. renders that live outside the project.
-    try { await openOnPc(target(), false); }
+    try { await onPc(false); }
     catch (e: any) { toast(`Open failed: ${e.message}`, "danger"); }
   };
   const revealIt = async () => {
     setMenu(null);
-    try { await openOnPc(target(), true); }
+    try { await onPc(true); }
     catch (e: any) { toast(`Show in folder failed: ${e.message}`, "danger"); }
   };
-  const rawSrc = `/api/workspace/raw?path=${encodeURIComponent(path)}` + (projectPath ? `&root=${encodeURIComponent(projectPath)}` : "");
+  const query = `?path=${encodeURIComponent(path)}` + (projectPath ? `&root=${encodeURIComponent(projectPath)}` : "");
+  const then = `&at=${at.toFixed(1)}`;
+  const rawSrc = `/api/workspace/raw${query}${then}`;
+  const viewIt = () => viewImage({ src: rawSrc, current: `/api/workspace/raw${query}`,
+    info: `/api/workspace/picture-info${query}${then}`, name: path, onOpen: openImageIt, onReveal: revealIt });
   const runIt = async () => {
     setMenu(null);
     try {
@@ -1261,7 +1337,10 @@ function FileLink({ path: written, label, framedImage }: { path: string; label?:
   return (
     <>
       <button
-        onClick={(ev) => { ev.stopPropagation(); if (isImage) setViewing(true); else if (osOpen) openImageIt(); else openIt(); }}
+        onClick={(ev) => { ev.stopPropagation(); if (isImage) viewIt();
+          else if (PROGRAM.has(ext) && label && label !== path) revealIt();
+          else if (playable) openIt();
+          else if (osOpen) openImageIt(); else openIt(); }}
         onContextMenu={(ev) => { ev.preventDefault(); ev.stopPropagation(); setMenu({ x: ev.clientX, y: ev.clientY }); }}
         title={isFolder
           ? `${path} · left-click: open the folder · right-click: copy the path`
@@ -1279,18 +1358,15 @@ function FileLink({ path: written, label, framedImage }: { path: string; label?:
             className="h-full w-full object-contain" decoding="async" />
         ) : label || written}
       </button>
-      {viewing && <ImageView src={rawSrc} name={path} onClose={() => setViewing(false)}
-        onOpen={() => { setViewing(false); openImageIt(); }} onReveal={() => { setViewing(false); revealIt(); }} />}
       {/* Inline thumbnail: seeing a generated render beats reading its filename. /raw resolves the
           same way the links do, so bare names and out-of-project outputs display too; a path that
           can't be resolved just hides itself instead of showing a broken-image icon. */}
-      {!framedImage && isImage && named !== null && (
+      {!framedImage && !quiet && isImage && named !== null && (
         // `w=640`: a small preview made by the backend. The full file (1.8 MB for one agent
         // screenshot) is fetched only when it is opened full size.
-        <img key={path} src={`/api/workspace/raw?path=${encodeURIComponent(path)}`
-          + (projectPath ? `&root=${encodeURIComponent(projectPath)}` : "") + "&w=640"} alt={path} loading="lazy" decoding="async"
+        <img key={path} src={rawSrc + "&w=640"} alt={path} loading="lazy" decoding="async"
           title="Click to view it full size"
-          onClick={(ev) => { ev.stopPropagation(); setViewing(true); }}
+          onClick={(ev) => { ev.stopPropagation(); viewIt(); }}
           onError={(ev) => { (ev.currentTarget as HTMLImageElement).style.display = "none"; }}
           className="block mt-1 mb-0.5 max-h-[min(48vh,420px)] max-w-full rounded-xl border border-line shadow-sm cursor-zoom-in hover:border-accent/60" />
       )}
@@ -1314,8 +1390,13 @@ function FileLink({ path: written, label, framedImage }: { path: string; label?:
               ? <button className={cls(item, "text-ok font-medium")} onClick={openImageIt}><FolderOpen size={13} /> Open the folder</button>
               : isImage
               ? <>
-                  <button className={cls(item, "text-ok font-medium")} onClick={() => { setMenu(null); setViewing(true); }}><ImageIcon size={13} /> View it here</button>
+                  <button className={cls(item, "text-ok font-medium")} onClick={() => { setMenu(null); viewIt(); }}><ImageIcon size={13} /> View it here</button>
                   <button className={item} onClick={openImageIt}><ImageIcon size={13} /> Open in Windows viewer</button>
+                </>
+              : playable
+              ? <>
+                  <button className={cls(item, "text-ok font-medium")} onClick={openIt}><Play size={13} /> Play it here</button>
+                  <button className={item} onClick={openImageIt}><ExternalLink size={13} /> Open in its own program</button>
                 </>
               : osOpen
               ? <button className={cls(item, "text-ok font-medium")} onClick={openImageIt}><Play size={13} /> Open it</button>
@@ -1339,7 +1420,7 @@ const rowName = (e: FeedEvent, extra: string) =>
 const LIB_NOT_FILE = /^(node|three|pdf|vue|next|nuxt|p5|d3|chart|fabric|konva|babylon|matter|howler|tone|socket\.io|angular|react|ember|backbone)\.js$/i;
 
 // split plain text into [string | <FileLink/>] nodes; `prefix` keeps keys unique in the parent array
-function fileLinkNodes(text: string, prefix: string): React.ReactNode[] {
+function fileLinkNodes(text: string, prefix: string, quiet = false): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
   let last = 0, j = 0;
   FILE_RE.lastIndex = 0;
@@ -1350,15 +1431,43 @@ function fileLinkNodes(text: string, prefix: string): React.ReactNode[] {
     const tok = m[0].slice(lead.length);
     if (!tok || (!/[\\/]/.test(tok) && LIB_NOT_FILE.test(tok))) continue;   // plain library name in prose
     if (m.index + lead.length > last) nodes.push(text.slice(last, m.index + lead.length));
-    nodes.push(<FileLink key={`${prefix}-${j++}`} path={tok} />);
+    nodes.push(<FileLink key={`${prefix}-${j++}`} path={tok} quiet={quiet}
+      before={/[\\/]/.test(tok) ? "" : text.slice(Math.max(0, m.index - 160), m.index + lead.length)} />);
     last = FILE_RE.lastIndex;
   }
   if (last < text.length) nodes.push(text.slice(last));
   return nodes;
 }
 
-function Linkify({ text }: { text: string }) {
-  if (/file:\/\/\/|\]\([^\n]*?\.html?\b/i.test(text)) return <>{parseInline(text)}</>;
+/** `[4K master](./film/a%20b.mp4)` or `file:///C:/a.mp4` as a link; null when it is not a file here. */
+function fileTokenNodes(tok: string, key: React.Key): React.ReactNode[] | null {
+  if (/^!?\[/.test(tok)) {
+    const { label, target } = splitLink(tok);
+    const path = localLink(target, label);
+    return path ? [<FileLink key={key} path={path} label={label || undefined} />] : null;
+  }
+  const [url, tail] = tok[0] === "<" ? [tok, ""] : peelFileUrl(tok);
+  const path = localLink(url);
+  return path ? [<FileLink key={key} path={path} />, tail] : null;
+}
+
+const FILE_TOKEN = `(?:${MD_LINK})|${FILE_URL}`;
+/** `raw`: a command or its output. It is shown exactly as it ran, so a markdown link stays text, and a
+ *  picture's name is a link without the picture: a list of 40 file names is not 40 pictures.
+ *  `plain`: the text between two links this function already made. */
+function Linkify({ text, raw, plain }: { text: string; raw?: boolean; plain?: boolean }) {
+  if (!raw && !plain && /\]\(|file:\/\/\/|<\/?[a-z]:[\\/]/i.test(text || "")) {
+    const out: React.ReactNode[] = [];
+    let last = 0;
+    for (const m of text.matchAll(new RegExp(FILE_TOKEN, "gi"))) {
+      const nodes = fileTokenNodes(m[0], `t${m.index}`);
+      if (!nodes) continue;
+      if (m.index! > last) out.push(<Linkify key={`s${last}`} text={text.slice(last, m.index)} plain />);
+      out.push(...nodes);
+      last = m.index! + m[0].length;
+    }
+    if (out.length) return <>{out}{last < text.length && <Linkify text={text.slice(last)} plain />}</>;
+  }
   const parts = (text || "").split(URL_RE);
   return (
     <>
@@ -1366,28 +1475,27 @@ function Linkify({ text }: { text: string }) {
         /^https?:\/\//.test(p) ? (
           <UrlAnchor key={i} url={p} />
         ) : (
-          <span key={i}>{fileLinkNodes(p, `f${i}`)}</span>
+          <span key={i}>{fileLinkNodes(p, `f${i}`, raw)}</span>
         )
       )}
     </>
   );
 }
 
+// Groups: 1 code, 2 web link, 3 bold, 4 web address, 5 italic, 6 a link to a file.
+const INLINE = String.raw`(\x60[^\x60]+\x60)|(\[[^\]\n]+\]\((?:https?:\/\/|mailto:)[^\s)]+\))|(\*\*[^*]+?\*\*)|(https?:\/\/[^\s<>")]+)|(\*[^*\n]+?\*|_[^_\n]+?_)|(${FILE_TOKEN})`;
 function parseInline(text: string): React.ReactNode[] {
-  const re = /(`[^`]+`)|(\[[^\]\n]+\]\((?:https?:\/\/|mailto:)[^\s)]+\))|(\*\*[^*]+?\*\*)|(https?:\/\/[^\s<>")]+)|(\*[^*\n]+?\*|_[^_\n]+?_)|(!?\[[^\]\n]*\]\((?!https?:|data:|\/\/)(?:[^()\n]|\([^()\n]*\))+\.(?:png|jpe?g|gif|webp|bmp|avif|svg)\))|(\[[^\]\n]+\]\((?:<[^<>\n]+\.html?>|(?:[^()\n]|\([^()\n]*\))+?\.html?)\))|(<file:\/\/\/[a-z]:\/[^<>\n]+\.html?>|file:\/\/\/[a-z]:\/[^\s<>"`]+?\.html?\b)/gi;
+  const re = new RegExp(INLINE, "gi");
   const nodes: React.ReactNode[] = [];
   let last = 0;
   let m: RegExpExecArray | null;
   let k = 0;
   while ((m = re.exec(text)) !== null) {
+    const file = m[6] ? fileTokenNodes(m[0], k++) : null;
+    if (m[6] && !file) { re.lastIndex = m.index + 1; continue; }   // `a[0](x)`: ordinary text
     if (m.index > last) nodes.push(...fileLinkNodes(text.slice(last, m.index), `p${k++}`));
     const tok = m[0];
-    if (m[7] || m[8]) {
-      const cut = tok.indexOf("](");
-      const path = localHtmlPath(m[7] ? tok.slice(cut + 2, -1) : tok);
-      if (path) nodes.push(<FileLink key={k++} path={path} label={m[7] ? tok.slice(1, cut) : undefined} />);
-      else nodes.push(tok);
-    }
+    if (file) nodes.push(...file);
     else if (m[1]) {
       const inner = tok.slice(1, -1);
       // a backticked "watch live" command (e.g. `/workflows`) becomes a real clickable chip that
@@ -1399,10 +1507,14 @@ function parseInline(text: string): React.ReactNode[] {
         nodes.push(<code key={k++} className="px-1 py-0.5 rounded bg-panel2 font-mono text-[0.92em]"><UrlAnchor url={inner.trim()} /></code>);
       else if (localHtmlPath(inner))
         nodes.push(<FileLink key={k++} path={localHtmlPath(inner)!} />);
-      else if (FILE_ONE.test(inner.trim()) || FOLDER_ONE.test(inner.trim()))
+      else if (/^file:\/\/\//i.test(inner.trim()) && localLink(inner))
+        nodes.push(<FileLink key={k++} path={localLink(inner)!} />);
+      else if (FILE_ONE.test(withoutLine(inner.trim())) || FOLDER_ONE.test(inner.trim()))
         // a backticked file path (`.studio-uploads/x.png`) opens right in the editor; a backticked
         // FOLDER (`C:\out\renders`, `Downloads/KAPOW-3d`) opens in Explorer
-        nodes.push(<code key={k++} className="px-1 py-0.5 rounded bg-panel2 font-mono text-[0.92em]"><FileLink path={inner.trim()} /></code>);
+        nodes.push(<code key={k++} className="px-1 py-0.5 rounded bg-panel2 font-mono text-[0.92em]"><FileLink path={withoutLine(inner.trim())} label={inner.trim()} /></code>);
+      else if (spacedFile(inner.trim()) || spacedFolder(inner.trim()))
+        nodes.push(<NamedLink key={k++} name={inner.trim()} />);
       else if (NAME_ONE.test(inner.trim()))
         // `1-shots`: a link only if it IS there, under a folder this message names
         nodes.push(<MaybeLink key={k++} name={inner.trim()} />);
@@ -1419,13 +1531,6 @@ function parseInline(text: string): React.ReactNode[] {
     else if (m[3]) nodes.push(<strong key={k++} className="font-semibold text-text">{parseInline(tok.slice(2, -2))}</strong>);
     else if (m[4]) nodes.push(<UrlAnchor key={k++} url={tok} />);
     else if (m[5]) nodes.push(<em key={k++}>{tok.slice(1, -1)}</em>);
-    else if (m[6]) {
-      const cut = tok.indexOf("](");
-      let path = tok.slice(cut + 2, -1).replace(/^file:\/\/\/(?=[a-z]:)/i, "").replace(/^file:\/\//i, "");
-      try { path = decodeURIComponent(path); } catch { /* literal percent in a filename */ }
-      if (/^(?:\\\\|\/\/|[a-z][a-z+.-]+:)/i.test(path)) nodes.push(tok);
-      else nodes.push(<FileLink key={k++} path={path} label={tok.slice(tok.indexOf("[") + 1, cut) || undefined} />);
-    }
     last = re.lastIndex;
   }
   if (last < text.length) nodes.push(...fileLinkNodes(text.slice(last), `p${k++}`));
@@ -1459,6 +1564,9 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
 
 const TABLE_SEP = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
 const cells = (s: string) => s.replace(/^\s*\|/, "").replace(/\|\s*$/, "").split("|").map((c) => c.trim());
+/** A table for the clipboard: tabs between cells, so it lands in cells in Excel and Sheets. */
+const tableText = (rows: string[][], width: number) => rows.map((r) =>
+  Array.from({ length: width }, (_, c) => (r[c] ?? "").replace(/\*\*|`/g, "").replace(/<br\s*\/?>/gi, " ")).join("\t")).join("\n");
 type MdAlign = "left" | "center" | "right";
 const alignOf = (s: string): MdAlign =>
   /^\s*:-+:\s*$/.test(s) ? "center" : /^\s*-+:\s*$/.test(s) ? "right" : "left";
@@ -1467,8 +1575,17 @@ const Markdown = memo(function Markdown({ text }: { text: string }) {
   const outer = useContext(MessageDirs);
   const own = useMemo(() => dirsIn(text), [text]);
   const dirs = outer || own;
-  return <MessageDirs.Provider value={dirs}><MarkdownBody text={text} /></MessageDirs.Provider>;
+  const outerFolders = useContext(MessageFolders);
+  const ownFolders = useMemo(() => foldersNamed(text), [text]);
+  return <MessageDirs.Provider value={dirs}><MessageFolders.Provider value={outerFolders || ownFolders}>
+    <MarkdownBody text={text} /></MessageFolders.Provider></MessageDirs.Provider>;
 });
+
+/** The chat's own Markdown for a text outside the feed (the /btw popup), with working file links. */
+export function ChatMarkdown({ text, projectId, path }: { text: string; projectId: string; path: string }) {
+  const ctx = useMemo(() => ({ id: projectId, path, notes: "" }), [projectId, path]);
+  return <FeedProject.Provider value={ctx}><Markdown text={text} /></FeedProject.Provider>;
+}
 
 const MarkdownBody = memo(function MarkdownBody({ text }: { text: string }) {
   const src = (text || "").split("\n");
@@ -1497,22 +1614,29 @@ const MarkdownBody = memo(function MarkdownBody({ text }: { text: string }) {
       const rows: string[][] = [];
       while (i < src.length && src[i].includes("|") && src[i].trim() !== "") rows.push(cells(src[i++]));
       out.push(
-        <div key={k++} className="my-1.5 overflow-x-auto">
+        // A grey panel with thin lines. The frame is on the wrapper: a table with collapsed borders
+        // cannot round its own corners. Wide tables scroll inside it, so the copy button, which
+        // sits on the outer box, stays in its corner.
+        <div key={k++} className="group/table relative my-2.5 w-fit max-w-full">
+        <CopyButton title="Copy this table" text={() => tableText([head, ...rows], head.length)}
+          className="absolute right-3 -top-3 z-[1] bg-panel2 border border-line group-hover/table:opacity-100" />
+        <div className="md-table max-w-full overflow-x-auto rounded-[14px] border border-line bg-panel">
           <table className="text-[0.95em] border-collapse">
-            <thead><tr className="bg-panel2">
+            <thead><tr className="bg-bg/60">
               {head.map((h, c) => (
                 <th key={c} style={{ textAlign: al[c] || "left" }}
-                  className="border border-line px-2 py-1 font-semibold text-text">{parseInline(h)}</th>))}
+                  className="px-3.5 py-2 border-b border-line text-[0.92em] font-medium text-muted whitespace-nowrap">{parseInline(h)}</th>))}
             </tr></thead>
             <tbody>
               {rows.map((r, ri) => (
-                <tr key={ri} className={ri % 2 ? "bg-panel2/40" : ""}>
+                <tr key={ri} className={cls(ri < rows.length - 1 && "border-b border-line/60")}>
                   {head.map((_, c) => (
                     <td key={c} style={{ textAlign: al[c] || "left" }}
-                      className="border border-line px-2 py-1 align-top">{parseInline(r[c] ?? "")}</td>))}
+                      className={cls("px-3.5 py-2 align-top", c === 0 && "font-medium text-text")}>{parseInline(r[c] ?? "")}</td>))}
                 </tr>))}
             </tbody>
           </table>
+        </div>
         </div>);
       continue;
     }
@@ -1648,6 +1772,7 @@ function UserEvent({ e, onRewind, cli }: { e: FeedEvent; onRewind?: (uuid: strin
           )}
           <Markdown text={clean} />
         </div>
+        <CopyButton title="Copy this message" text={() => clean} className="shrink-0 self-start !p-0 mt-1 group-hover:opacity-100" />
         {canEdit && (
           <button onClick={() => { setDraft(clean); setEditing(true); }}
             className="opacity-0 group-hover:opacity-100 shrink-0 self-start text-muted/70 hover:text-warn transition-opacity"
@@ -1659,7 +1784,7 @@ function UserEvent({ e, onRewind, cli }: { e: FeedEvent; onRewind?: (uuid: strin
     );
 
   return (
-    <div className="group rounded-md border border-warn/45 bg-warn/[0.06] px-2 py-1 my-0.5 flex gap-1.5">
+    <div className="group rounded-[14px] bg-panel2 px-3.5 py-2.5 my-1 flex gap-2">
       <span className="text-warn font-bold shrink-0" title="Your prompt">›</span>
       <div className="flex-1 min-w-0 text-text/90">
         {steered && (
@@ -1670,6 +1795,7 @@ function UserEvent({ e, onRewind, cli }: { e: FeedEvent; onRewind?: (uuid: strin
         )}
         <Markdown text={clean} />
       </div>
+      <CopyButton title="Copy this message" text={() => clean} className="shrink-0 self-start !p-0 mt-1 group-hover:opacity-100" />
       {canEdit && (
         <button onClick={() => { setDraft(clean); setEditing(true); }}
           className="opacity-0 group-hover:opacity-100 shrink-0 self-start mt-0.5 text-muted/70 hover:text-warn transition-opacity"
@@ -1687,7 +1813,7 @@ function PendingRow({ text, queued }: { text: string; queued: boolean }) {
   return (
     <div className="relative pl-5 py-[3px]">
       <span className="absolute left-0 top-[7px] h-2.5 w-2.5 rounded-full ring-2 ring-bg bg-warn/50" />
-      <div className="rounded-md border border-warn/25 bg-warn/[0.04] px-2 py-1 my-0.5 flex gap-1.5 items-center">
+      <div className="rounded-[14px] bg-panel2/70 px-3.5 py-2.5 my-1 flex gap-2 items-center">
         <span className="text-warn/60 font-bold shrink-0" title="Your prompt">›</span>
         <div className="flex-1 min-w-0 text-text/70 truncate">{text}</div>
         <span className="shrink-0 inline-flex items-center gap-1 text-[10px] text-muted/70">
@@ -1721,14 +1847,39 @@ function sameEvent(a: { e: FeedEvent }, b: { e: FeedEvent }) {
 export function FeedLines({ lines, cli, className }: {
   lines: FeedEvent[]; cli?: boolean; className?: string;
 }) {
+  // THE SAME PICTURE AS THE MAIN CHAT. A subagent's "Generate image" row and the picture's path
+  // row are merged into one card with the picture in its frame, exactly as the main feed merges
+  // them (cliRows above): two rows, a box saying 100% and a bare link under it, was the old look.
+  const rows = useMemo(() => {
+    const out: FeedEvent[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      const e = lines[i];
+      const next = lines[i + 1];
+      if (e.tool === "ImageGen" && e.ok !== false && next?.kind === "text" && next.at === e.at
+        && next.text && /\.(?:png|jpe?g|webp|gif|avif)$/i.test(next.text.trim())) {
+        out.push({ ...e, imagePath: next.text.trim() });
+        i++;
+        continue;
+      }
+      out.push(e);
+    }
+    return out;
+  }, [lines]);
   return (
     <div className={cls(cli ? "font-mono text-[13px] px-3 py-2" : "px-3 py-2 space-y-0.5", className)}>
-      {lines.map((e, i) => (cli
+      {rows.map((e, i) => (cli
         ? <CliRow key={i} e={e} />
         : <EventRow key={i} e={e} />))}
-      {!lines.length && <div className="text-xs text-muted/60 py-6 text-center">nothing recorded yet</div>}
+      {!rows.length && <div className="text-xs text-muted/60 py-6 text-center">nothing recorded yet</div>}
     </div>
   );
+}
+
+/** A subagent's image still being made: the main chat's "Creating image" card, with its
+ *  progress measured from when the step started (the row's `at`, in seconds). */
+function liveImageOf(e: FeedEvent): LiveImage | undefined {
+  if (!e.running || e.at == null) return undefined;
+  return { id: "sub-" + e.at, startedAt: performance.now() - Math.max(0, Date.now() - e.at * 1000) };
 }
 
 const EventRow = memo(function EventRow({ e, onAnswer, onRewind, onOpenAgent }: { e: FeedEvent; onAnswer?: (t: string) => void; onRewind?: (uuid: string, text: string, restoreFiles: boolean) => void; onOpenAgent?: (id: string) => void }) {
@@ -1872,7 +2023,7 @@ function CliTool({ e }: { e: FeedEvent }) {
   const [showCmd, setShowCmd] = useState(false);
   if (e.diff && e.subtitle && !e.command && !e.imagePath && !e.todos?.length) return <EditedFile e={e} />;
   if (e.imagePath && e.tool !== "ImageGen") return <FileLink path={e.imagePath} />;
-  if (e.tool === "ImageGen") return <ImageGenerationCard failed={e.ok === false} path={e.imagePath} />;
+  if (e.tool === "ImageGen") return <ImageGenerationCard live={liveImageOf(e)} failed={e.ok === false} path={e.imagePath} />;
   const sub = (e.subtitle || "").trim();
   // The console puts the COMMAND in the parentheses for a shell call, which is the line you
   // actually want to read; the Studio's plain-English description follows it, dimmed.
@@ -1921,7 +2072,7 @@ function CliTool({ e }: { e: FeedEvent }) {
             {moreCmd && (showCmd ? (
               <>
                 <pre className="whitespace-pre-wrap break-words text-text/80">
-                  <span className="text-ok select-none">$ </span><Linkify text={e.command || ""} />
+                  <span className="text-ok select-none">$ </span><Linkify raw text={e.command || ""} />
                 </pre>
                 <button onClick={(ev) => { ev.stopPropagation(); setShowCmd(false); }}
                   className="text-[0.85em] text-muted/70 hover:text-text">hide the full command</button>
@@ -2002,6 +2153,132 @@ function CliToolRun({ run }: { run: FeedEvent[] }) {
   );
 }
 
+/* ═══════════════════════════════════════════════════════════════════════════════
+   COMPACT CHAT (Settings → Appearance → Chat layout)
+
+   The Studio look with the steps between two answers folded into ONE box on the rail:
+   a summary line on top ("Thought 180 tokens · 8 steps · 1m 14s · 6 ✓ 1 ✗"), then one line
+   per step with its short result on the right. A step opens on click to show its command
+   and its full output. What you would lose by folding stays open: an edit's diff, a failed
+   step's error line, a picture and a subagent's card. Answers, your prompts and questions
+   are not steps, so they keep their own rows, the blue line and the dots.
+   ═════════════════════════════════════════════════════════════════════════════ */
+
+const PICTURE = /\.(png|jpe?g|webp|gif|avif|bmp)$/i;
+
+function StepLine({ it, live, onOpenAgent }: { it: StepItem; live: boolean; onOpenAgent?: (id: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const e = it.e;
+  if (e.kind === "agent" && e.agent)
+    return <div className="px-2 py-1"><SubAgentCard agent={e.agent} onOpen={onOpenAgent} /></div>;
+  if (e.kind === "thinking")
+    return (
+      <div className="px-2.5 py-1 flex gap-1.5 text-text italic text-[0.92em]">
+        <Brain size={12} className="shrink-0 mt-[0.35em] text-accent" />
+        <span className="min-w-0 whitespace-pre-wrap break-words"><Linkify text={(e.text || "").trim()} /></span>
+      </div>
+    );
+  if (e.kind === "graph")
+    return (
+      <div className="px-2.5 py-1 text-[0.92em] flex items-center gap-2 min-w-0">
+        <NetworkIcon size={12} className="shrink-0 text-ok" />
+        <span className="font-semibold text-text/90 shrink-0">Code graph</span>
+        {e.symbol && <span className="font-mono text-muted truncate">{e.symbol}</span>}
+        <span className="ml-auto text-muted truncate max-w-[50%]"><Linkify text={(e.text || "").split("\n")[0]} /></span>
+      </div>
+    );
+  if (e.kind === "result")   // an output with no tool before it in this box
+    return <div className="px-2 py-1"><ResultBlock text={e.text || ""} ok={e.ok} /></div>;
+
+  const Icon = toolIcon(e.icon);
+  const r = it.result;
+  const failed = r?.ok === false || e.ok === false;
+  const sub = (e.subtitle || "").trim();
+  const head = (e.command || "").split("\n")[0].trim();
+  const what = sub || head;
+  const short = shortResult(r);
+  const hasMore = !!e.command || !!r?.text?.trim() || !!e.todos?.length;
+  const diffOpen = !!e.diff?.hunks?.length;
+  return (
+    <div className={cls("min-w-0", failed && "bg-danger/[0.04]")}>
+      <div role={hasMore ? "button" : undefined} tabIndex={hasMore ? 0 : undefined}
+        onClick={hasMore ? () => setOpen((v) => !v) : undefined}
+        onKeyDown={hasMore ? (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); setOpen((v) => !v); } } : undefined}
+        title={hasMore ? (open ? "Hide the output" : "Show the command and its output") : whenText(e)}
+        className={cls("flex items-center gap-2 px-2.5 py-[5px] min-w-0 text-[0.92em]", hasMore && "cursor-pointer hover:bg-panel2/50")}>
+        <Icon size={12} className="shrink-0 text-muted" />
+        <span className="font-semibold text-text/90 shrink-0 min-w-[3.2rem]">{e.title}</span>
+        <span className="min-w-0 flex-1 truncate text-text/75" onClick={(ev) => { if (FILE_ONE.test(what)) ev.stopPropagation(); }}>
+          {what && (FILE_ONE.test(what) ? <FileLink path={what} quiet /> : <span title={e.command || what}>{what}</span>)}
+          {e.bg && <span className="chip text-[9px] text-accent ml-1.5" title="Started in the background — it keeps running past this line">background</span>}
+        </span>
+        {short && <span className="shrink-0 max-w-[40%] truncate font-mono text-[0.88em] text-muted" title={r?.text}>{short}</span>}
+        <ChangeCounts added={e.diff?.added} removed={e.diff?.removed} />
+        <span className="shrink-0 w-3.5 flex justify-center">
+          {failed ? <X size={13} className="text-danger" />
+            : r ? <Check size={13} className="text-ok" />
+            : live ? <Loader2 size={12} className="animate-spin text-brand" /> : null}
+        </span>
+      </div>
+      {failed && r && !open && (
+        <div className="mx-2.5 mb-1.5 px-2 py-1 rounded border border-danger/40 bg-danger/[0.06] font-mono text-[0.84em] text-danger/90 truncate"
+          title={r.text}>{errorLine(r)}</div>
+      )}
+      {diffOpen && <div className="px-2.5 pb-1.5 min-w-0"><FeedDiff e={e} /></div>}
+      {e.imagePath && <div className="px-2.5 pb-1.5"><FileLink path={e.imagePath} /></div>}
+      {/* a picture the step read or wrote is shown, as the Standard layout shows it */}
+      {!e.imagePath && FILE_ONE.test(what) && PICTURE.test(what) && <div className="px-2.5 pb-1.5"><FileLink path={what} /></div>}
+      {open && (
+        <div className="px-2.5 pb-2 space-y-1 min-w-0">
+          {e.command && (
+            <pre className="bg-panel2 border border-line rounded px-2 py-1 overflow-x-auto font-mono text-[0.86em] text-text/90 whitespace-pre-wrap break-words">
+              <span className="text-ok select-none">$ </span><Linkify raw text={e.command} />
+            </pre>
+          )}
+          {e.todos && e.todos.length > 0 && <TodoView todos={e.todos} />}
+          {r?.text?.trim() && <ResultBlock text={r.text} ok={r.ok} />}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** The steps between two answers, folded into one box on the rail. */
+function StepBox({ steps, live, onOpenAgent }: { steps: FeedEvent[]; live: boolean; onOpenAgent?: (id: string) => void }) {
+  const [open, setOpen] = useState(true);
+  const items = useMemo(() => pairSteps(steps), [steps]);
+  const thought = steps.reduce((n, e) => n + (e.kind === "thinking" ? e.tokens || 0 : 0), 0);
+  const tools = items.filter((it) => it.e.kind === "tool" || it.e.kind === "agent");
+  const failed = tools.filter((it) => it.result?.ok === false || it.e.ok === false).length;
+  const ok = tools.filter((it) => it.result && it.result.ok !== false && it.e.ok !== false).length;
+  const first = steps[0]?.at, last = steps[steps.length - 1]?.at;
+  const took = first && last && last > first ? fmtSecs(last - first) : "";
+  const head = [
+    thought ? `Thought ${fmtTokens(thought)} tokens` : steps.some((e) => e.kind === "thinking") ? "Thought" : "",
+    tools.length ? `${tools.length} step${tools.length === 1 ? "" : "s"}` : "",
+    took,
+  ].filter(Boolean).join(" · ");
+  return (
+    <div className="my-0.5 rounded-xl border border-line bg-panel/60 overflow-hidden">
+      <button type="button" onClick={() => setOpen((v) => !v)} aria-expanded={open}
+        className={cls("w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-[0.92em] hover:bg-panel2/50",
+          open && items.length > 0 && "border-b border-line/70")}>
+        {live ? <Loader2 size={12} className="shrink-0 animate-spin text-brand" />
+          : <ListChecks size={12} className="shrink-0 text-muted" />}
+        <span className="font-semibold text-text/90 truncate">{head || "Working"}</span>
+        {ok > 0 && <span className="shrink-0 text-ok text-[0.9em] inline-flex items-center gap-0.5"><Check size={11} />{ok}</span>}
+        {failed > 0 && <span className="shrink-0 text-danger text-[0.9em] inline-flex items-center gap-0.5"><X size={11} />{failed}</span>}
+        <ChevronRight size={13} className={cls("ml-auto shrink-0 text-muted motion-safe:transition-transform", open && "rotate-90")} />
+      </button>
+      {open && items.length > 0 && (
+        <div className="divide-y divide-line/50">
+          {items.map((it, i) => <StepLine key={i} it={it} live={live && i === items.length - 1} onOpenAgent={onOpenAgent} />)}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** A message you sent that the transcript has not echoed back yet. */
 function CliPendingRow({ text, queued }: { text: string; queued: boolean }) {
   return (
@@ -2078,8 +2355,10 @@ const CliRow = memo(function CliRow({ e, onAnswer, onRewind, onOpenAgent }: { e:
           it earns its place: it marks where an answer starts and ends in a long scroll, and it
           turns warn-coloured when the model stopped at its output limit, which is a thing the
           console cannot tell you at all. Fidelity to the console is not the goal on its own. */}
-      <div className={cls("flex-1 min-w-0 text-text/90 border-l-2 pl-2",
+      <div className={cls("group/answer relative flex-1 min-w-0 text-text/90 border-l-2 pl-2",
         e.cut ? "border-warn/70" : "border-brand/70")}>
+        <CopyButton title="Copy this answer" text={() => e.text || ""}
+          className="absolute right-0 -top-1 z-[2] bg-bg group-hover/answer:opacity-100" />
         <Markdown text={e.text || ""} />
         {e.cut && (
           <div className="text-warn text-[0.9em] mt-0.5"
@@ -2142,7 +2421,9 @@ function EventBody({ e, onAnswer, onRewind }: { e: FeedEvent; onAnswer?: (t: str
     return <UserEvent e={e} onRewind={onRewind} />;
   if (e.kind === "text")
     return (
-      <div className={cls("border-l-2 pl-2 text-text/90", e.cut ? "border-warn/70" : "border-brand/60")} title="My answer">
+      <div className={cls("group/answer relative border-l-2 pl-2 text-text/90", e.cut ? "border-warn/70" : "border-brand/60")} title="My answer">
+        <CopyButton title="Copy this answer" text={() => e.text || ""}
+          className="absolute right-0 -top-1 z-[2] bg-bg group-hover/answer:opacity-100" />
         <Markdown text={e.text || ""} />
         {/* the MODEL hit its output ceiling — say so, so a genuinely cut answer is never
             mistaken for the Studio dropping text */}
@@ -2337,7 +2618,7 @@ function ToolEvent({ e }: { e: FeedEvent }) {
   const [showCmd, setShowCmd] = useState(false);
   if (e.diff && e.subtitle && !e.command && !e.imagePath && !e.todos?.length) return <EditedFile e={e} />;
   if (e.imagePath && e.tool !== "ImageGen") return <FileLink path={e.imagePath} />;
-  if (e.tool === "ImageGen") return <ImageGenerationCard failed={e.ok === false} path={e.imagePath} />;
+  if (e.tool === "ImageGen") return <ImageGenerationCard live={liveImageOf(e)} failed={e.ok === false} path={e.imagePath} />;
   // NOTHING DESCRIBES IT, SO THE COMMAND DOES. Codex sends no plain-English line with a command,
   // and a card that said only "PowerShell" hid what ran behind a click. Its first line takes the
   // subtitle's place, the way the console look already prints it in the parentheses; the rest is
@@ -2374,7 +2655,7 @@ function ToolEvent({ e }: { e: FeedEvent }) {
       {moreCmd && (showCmd ? (
         <div className="mt-1">
           <pre className="bg-panel2 border border-line rounded px-2 py-1 overflow-x-auto font-mono text-text/90 whitespace-pre-wrap break-words">
-            <span className="text-ok select-none">$ </span><Linkify text={e.command || ""} />
+            <span className="text-ok select-none">$ </span><Linkify raw text={e.command || ""} />
           </pre>
           <button onClick={(ev) => { ev.stopPropagation(); setShowCmd(false); }}
             className="mt-0.5 text-[10px] text-muted hover:text-text inline-flex items-center gap-0.5">
@@ -2429,7 +2710,7 @@ function ResultBlock({ text, ok, cli }: { text: string; ok?: boolean; cli?: bool
               {gutter && <span className="select-none opacity-30 w-9 shrink-0 text-right pr-2 tabular-nums">{m ? m[1] : ""}</span>}
               <span className={cls("flex-1 min-w-0 whitespace-pre-wrap break-words",
                 ok === false ? "text-danger/90" : cli ? "text-muted" : "text-text/70")}>
-                <Linkify text={m ? m[3] : l} />
+                <Linkify raw text={m ? m[3] : l} />
               </span>
             </div>
           );
@@ -2626,7 +2907,9 @@ function StreamingMarkdown({ text }: { text: string }) {
   if (plan) return plan.rest ? <Markdown text={plan.rest} /> : null;
   const [head, tail] = splitStable(text);
   const dirs = dirsIn(text);
-  return <MessageDirs.Provider value={dirs}>{head && <Markdown text={head} />}<Markdown text={tail} /></MessageDirs.Provider>;
+  return <MessageDirs.Provider value={dirs}><MessageFolders.Provider value={foldersNamed(text)}>
+    {head && <Markdown text={head} />}<Markdown text={tail} />
+  </MessageFolders.Provider></MessageDirs.Provider>;
 }
 
 function ChatPlan({ events, plan, running }: { events: FeedEvent[]; plan?: FeedTodo[]; running: boolean }) {

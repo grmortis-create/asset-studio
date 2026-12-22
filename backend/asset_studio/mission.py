@@ -15,6 +15,7 @@ computed in parallel, and the whole overview is cached for a few seconds.
 from __future__ import annotations
 
 import atexit
+import calendar
 import json
 import os
 import re
@@ -190,8 +191,32 @@ def alt_prefix(project_id: str) -> str:
     return best
 
 
+def _last_spoke(f: Path, mtime: float) -> float:
+    """When the last message of this transcript was written. The file's own time is not that: the CLI
+    adds bookkeeping lines (cost-state) to a conversation nobody has spoken in for two weeks."""
+    try:
+        with open(f, "rb") as fh:
+            fh.seek(max(0, os.path.getsize(f) - 262_144))
+            found = re.findall(rb'"timestamp":"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)', fh.read())
+        return max(calendar.timegm(time.strptime(t.decode(), "%Y-%m-%dT%H:%M:%S")) for t in found[-50:])
+    except (OSError, ValueError):
+        return mtime
+
+
+def working_agents(slug: str) -> list[str]:
+    """The engines at work in this folder right now, the one that started last first."""
+    from . import cc_session
+    rows = []
+    for pid, w in (cc_session.live_status().get("work") or {}).items():
+        agent = str(w.get("agent") or "claude")
+        bare = pid[len(agent) + 2:] if pid.startswith(agent + "--") else pid
+        if bare.lower() == slug.lower():
+            rows.append((float(w.get("elapsed") or 0), agent))
+    return [a for _, a in sorted(rows)]
+
+
 def last_agent_for(path: str) -> dict:
-    """Which engine most recently ran in this folder.
+    """Which engine most recently ran in this folder, and which ones run there now (`working`).
 
     The workspace already carries the answer and nobody was reading it: Claude Code files its
     transcripts under <engine home>/projects/<slug>, one home per engine, so the newest transcript
@@ -201,9 +226,9 @@ def last_agent_for(path: str) -> dict:
         from .workspace import _claude_id
         slug = _claude_id(path)
     except Exception:
-        return {"agent": "", "at": 0.0}
+        return {"agent": "", "at": 0.0, "working": []}
     if not slug:
-        return {"agent": "", "at": 0.0}
+        return {"agent": "", "at": 0.0, "working": []}
 
     cands = [("claude", claude_projects_dir() / slug)]
     for pfx, dirname in alt_homes().items():
@@ -223,20 +248,28 @@ def last_agent_for(path: str) -> dict:
         try:
             if not d.is_dir():
                 continue
-            at = max((f.stat().st_mtime for f in d.glob("*.jsonl")), default=0.0)
+            at, newest = max(((f.stat().st_mtime, f) for f in d.glob("*.jsonl")), default=(0.0, None))
         except OSError:
             continue
+        if newest is not None and at > best_at:       # a transcript never speaks after its file time
+            at = _last_spoke(newest, at)
         if at > best_at:
             best, best_at = name, at
-    # Codex keeps its conversations in its own home; the Studio's index of them says when it ran
+    # Codex keeps its conversations in its own home; the Studio's index of them says when it ran. Each
+    # thread's own time, not the file's: to open an old thread or start a new chat writes the file too.
     try:
         from .config import DATA_DIR
-        at = (DATA_DIR / "codex" / "projects" / f"{slug}.json").stat().st_mtime
+        idx = json.loads((DATA_DIR / "codex" / "projects" / f"{slug}.json").read_text(encoding="utf-8"))
+        at = max((float(t.get("updated") or 0) for t in (idx.get("threads") or {}).values()), default=0.0)
         if at > best_at:
             best, best_at = "codex", at
-    except OSError:
+    except (OSError, ValueError, AttributeError, TypeError):
         pass
-    return {"agent": best, "at": best_at}
+    try:
+        working = working_agents(slug)
+    except Exception:
+        working = []
+    return {"agent": best, "at": best_at, "working": working}
 
 
 def project_dir(project_id: str) -> tuple[Path, Path, str]:
@@ -1437,11 +1470,22 @@ def model_window(model: str, used: int = 0) -> int:
     on_1m = (
         ("1m" in ml)
         or ("fable" in ml) or ("mythos" in ml)     # 1M-native — always the big window
+        # Sonnet 5.5 and 5.6 are 1M-native too: a live call on each reported a 1M window with no
+        # suffix (2026-12-21). The meter said 200k for them until a turn passed 200k.
+        or bool(re.search(r"sonnet-5-(?:[5-9]|\d{2})(?!\d)", ml))
         or ("kimi-k3" in ml)                       # Kimi K3 is 1M-context too
         or (used > 200_000)
         or (bool(settings.get("cc_1m", True)) and "opus" in ml)
     )
-    return 1_000_000 if on_1m else 200_000
+    if on_1m:
+        return 1_000_000
+    if re.match(r"claude-(?:sonnet-5|haiku-4-5)(?:-\d{8})?$", ml):
+        return 200_000                 # measured on real turns: 200k until a turn proves more
+    try:
+        from . import agent_profiles
+        return agent_profiles.window(ml) or 200_000      # a model this file has never heard of
+    except Exception:
+        return 200_000
 
 
 def _context_info(entries: list[dict]) -> dict:
@@ -1482,6 +1526,10 @@ def _context_info(entries: list[dict]) -> dict:
             # lot; a warm one is the reverse, and a run of cold turns means something in the
             # prompt prefix is moving between requests.
             cache = {"cache_read": read, "cache_write": write, "fresh_in": fresh}
+            # an API key gets five minutes unless asked otherwise; a subscription gets the hour
+            made = u.get("cache_creation") or {}
+            if made.get("ephemeral_5m_input_tokens") and not made.get("ephemeral_1h_input_tokens"):
+                cache["cache_hour"] = False
             model = m.get("model", "") or ""
             break
     just_compacted = False

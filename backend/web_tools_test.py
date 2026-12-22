@@ -144,6 +144,12 @@ else:
         # target: getting past Cloudflare and being handed a 404 is a pass for the code under
         # test and a failure for the URL, and only one of those is worth a red line.
         skipped("crunchbase.com comes back", "that company page has moved (404)")
+    elif r.get("ok") and r.get("tier") == "http":
+        # THE SITE STOPPED BLOCKING, THE FETCHER DID NOT BREAK (December 2026: crunchbase answered
+        # the plain tier with a 200). The page still has to come back with real content.
+        skipped("the plain tier is refused", "crunchbase no longer blocks robots: plain HTTP got the page")
+        check("the page still comes back with real content", len(r.get("text") or "") > 1000,
+              len(r.get("text") or ""))
     else:
         tried = r.get("tried") or []
         check("the plain tier is refused, as it always is",

@@ -16,10 +16,9 @@ def voice_status():
 
 @router.post("/enable")
 def voice_enable():
-    """Turn voice on: install faster-whisper (self-contained) + start loading the model. Background —
+    """Turn voice on: install the chosen engine (self-contained) + start loading its model. Background —
     returns immediately; the UI polls /status until ready."""
-    voice.ensure_installed()
-    voice.ensure_worker()
+    voice.enable()
     return voice.status()
 
 
@@ -37,6 +36,6 @@ def voice_transcribe(audio: UploadFile = File(...), task: str = Form("")):
 def voice_preview(audio: UploadFile = File(...), task: str = Form("")):
     """Short provisional clips always stay on the local worker."""
     data = audio.file.read(2_000_001)
-    if not data or len(data) > 2_000_000 or not voice.is_installed():
+    if not data or len(data) > 2_000_000 or not voice.preview_ready():
         return {"error": "Local preview unavailable"}
     return voice.transcribe(data, filename="preview.webm", task=task, preview=True)

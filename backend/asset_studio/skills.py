@@ -305,11 +305,10 @@ def agent_note(cwd: str) -> str:
             return "Asset Studio skills are off for this workspace. Ignore earlier Studio skill lists."
         names = ", ".join(a["id"] for a in active)
         revision = hashlib.sha256(payload.encode()).hexdigest()[:10]
-        return ("Asset Studio skills enabled for this workspace: " +
+        return ("Studio skills enabled here: " +
                 (names if len(names) <= 1500 else str(len(active)) + " skills") +
-                ". The current catalog (" + revision + ") with descriptions and exact SKILL.md paths is " + str(dest) +
-                ". Check the catalog for relevant skills, read their SKILL.md before using them, "
-                "and resolve supporting files relative to each skill folder. Only use enabled Studio "
-                "skills. Share this catalog path with any delegated agents.")
+                ". Catalog (" + revision + ") with descriptions and SKILL.md paths: " + str(dest) +
+                ". Read a skill's SKILL.md before using it and resolve its files from its folder. Use only "
+                "these skills; give delegated agents the catalog path.")
     except (OSError, ValueError, KeyError, TypeError):
         return ""

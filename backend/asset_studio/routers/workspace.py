@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import mimetypes
 import os
+import threading
+import time
 from pathlib import Path
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
@@ -118,14 +120,127 @@ def _thumb(rp: Path, w: int) -> Path | None:
         return None
 
 
+# THE PICTURE AS IT WAS. An agent renders over the same `shot.png` many times. The chat kept the
+# preview it had drawn and a click read the file of now, so one link showed two pictures. Each
+# version that was shown is kept for a while, and a message asks for the one of its own time.
+_SHOT_MAX = 16 * 1024 * 1024          # one picture
+_SHOTS_CAP = 400 * 1024 * 1024        # all of them; the oldest go first
+_shots_pruned = 0.0
+
+
+def _shots_dir(rp: Path) -> Path:
+    import hashlib
+    from ..config import DATA_DIR
+    return DATA_DIR / "cache" / "shots" / hashlib.sha1(os.path.normcase(str(rp)).encode("utf-8", "ignore")).hexdigest()[:24]
+
+
+def _keep_shot(rp: Path, st: os.stat_result) -> None:
+    import shutil
+    if st.st_size > _SHOT_MAX or not st.st_size:
+        return
+    out = _shots_dir(rp) / f"{st.st_mtime_ns}{rp.suffix.lower()}"
+    if out.exists():
+        return
+    tmp = out.with_name(f"{out.name}.{os.getpid()}-{threading.get_ident()}.tmp")
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(rp, tmp)
+        now = rp.stat()
+        if (now.st_mtime_ns, now.st_size) != (st.st_mtime_ns, st.st_size):
+            return                         # written while it was copied: the next look keeps it
+        os.replace(tmp, out)
+        _prune_shots()
+    except OSError:
+        pass
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _prune_shots() -> None:
+    global _shots_pruned
+    if time.time() - _shots_pruned < 300:
+        return
+    _shots_pruned = time.time()
+    from ..config import DATA_DIR
+    rows = []
+    for f in (DATA_DIR / "cache" / "shots").glob("*/*"):
+        try:
+            st = f.stat()
+            rows.append((st.st_ctime, st.st_size, f))
+        except OSError:
+            continue
+    total = sum(r[1] for r in rows)
+    for _t, size, f in sorted(rows, key=lambda r: r[0]):
+        if total <= _SHOTS_CAP:
+            break
+        try:
+            f.unlink()
+            total -= size
+        except OSError:
+            continue
+
+
+def picture_at(rp: Path, at: float) -> Path:
+    """The version of this picture that a message written at `at` showed: the newest one not newer
+    than the message, else the first one after it (a message can name a file that is still rendering).
+    The same question always has the same answer, so a preview and its click agree."""
+    if at <= 0 or rp.suffix.lower() not in _THUMB_EXT:
+        return rp
+    edge = int((at + 2) * 1e9)
+    kept = []
+    try:
+        for f in _shots_dir(rp).iterdir():
+            if f.stem.isdigit() and f.suffix != ".tmp":
+                kept.append((int(f.stem), f))
+    except OSError:
+        pass
+    try:
+        st = rp.stat()
+        _keep_shot(rp, st)
+        kept = [k for k in kept if k[0] != st.st_mtime_ns] + [(st.st_mtime_ns, rp)]
+    except OSError:
+        pass                               # deleted since: an older copy can still be shown
+    if not kept:
+        return rp
+    before = [k for k in kept if k[0] <= edge]
+    return (max(before, key=lambda k: k[0]) if before else min(kept, key=lambda k: k[0]))[1]
+
+
+def _picture(path: str, root: str, at: float) -> "tuple[Path, Path]":
+    """(the file the link means, the version to show)."""
+    try:
+        rp = workspace._locate_for_view(path, root)
+    except FileNotFoundError:
+        p = Path(path)
+        if at <= 0 or not p.is_absolute():
+            raise
+        rp = p.resolve()
+        old = picture_at(rp, at)
+        if not old.exists():
+            raise
+        return rp, old
+    return rp, picture_at(rp, at)
+
+
+@router.get("/picture-info")
+def picture_info(path: str = Query(...), root: str = Query(""), at: float = Query(0.0)):
+    """Is the picture a message shows still the one on the disk?"""
+    rp, shown = _guard(_picture, path, root, at)
+    return {"path": str(rp), "older": shown != rp}
+
+
 @router.get("/raw")
-def raw(path: str = Query(...), root: str = Query(""), w: int = Query(0)):
+def raw(path: str = Query(...), root: str = Query(""), w: int = Query(0), at: float = Query(0.0)):
     # View-only byte serving (inline chat thumbnails). Uses the same resolver as reveal/open so a
     # bare filename, or a render that lives outside every project, still displays — matching what
     # the chat links already do. `run` stays strictly project-scoped via _locate().
     # `root` is the workspace the link came from: a bare name like "final.png" resolves inside its
     # OWN project instead of the first open project that happens to contain that name.
-    rp = _guard(workspace._locate_for_view, path, root)
+    # `at` is when the message was written: a picture written over later still shows as it was.
+    rp = _guard(_picture, path, root, at)[1]
     # `w` = a preview at most this wide (the chat's inline thumbnails). Absent = the file itself.
     if w > 0:
         small = _thumb(Path(rp), max(64, min(int(w), 2048)))
@@ -226,6 +341,12 @@ def resolve_path(path: str = Query(...), root: str = Query(""), strict: bool = F
 
 
 def _exact(path: str) -> str:
+    """The exact place as written, else with its web escapes read (`Doom%20-%204K.mp4`)."""
+    plain = workspace.unescaped(path or "")
+    return _exact_written(path) or (_exact_written(plain) if plain != path else "")
+
+
+def _exact_written(path: str) -> str:
     """The exact file or folder, or "". Absolute, or from the user's own folder
     (`Downloads/KAPOW-3d/vlad-boots.png`). Never a search: a stat or two."""
     try:

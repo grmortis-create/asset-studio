@@ -11,7 +11,7 @@
 import { readdirSync, readFileSync, statSync } from "fs";
 import { join } from "path";
 import {
-  agentKey, effortKey, feedAgent, folderAgent, folderIds, modeFallback, pinnedAgent, prefKey,
+  agentKey, agentToShow, effortKey, feedAgent, folderAgent, folderIds, modeFallback, notePick, pinnedAgent, prefKey,
   readEffort, readPref, sendSettings, writeEffort, writePref,
 } from "../src/components/sendPrefs";
 
@@ -158,6 +158,30 @@ const real = () => new Mem({
   }
   ok("every sender reads model, effort, mode and agent through sendPrefs.ts",
     files.length > 50 && bad.length === 0, bad.join(", ") || `${files.length} files`);
+}
+
+// ---- which agent a folder opens on (2026-12-15: a click on a folder where Claude worked showed Codex)
+{
+  const now = Date.parse("2026-12-15T20:00:00Z"), min = 60_000, sec = now / 1000;
+  const box = (pin: string) => new Mem(pin ? { [agentKey(STUDIO)]: pin } : {});
+  const all = () => true;
+  const show = (m: Mem, seen: { agent: string; at: number; working?: string[] }, known = all) => agentToShow(STUDIO, seen, known, m, now);
+  ok("an old pin gives way to the agent at work", show(box("codex"), { agent: "codex", at: sec - 60, working: ["claude"] }) === "claude");
+  ok("...and to the agent that worked last", show(box("codex"), { agent: "claude", at: sec - 9e5, working: [] }) === "claude");
+  ok("two at work: the pinned one", show(box("codex"), { agent: "claude", at: sec, working: ["claude", "codex"] }) === "codex");
+  ok("two at work, neither pinned: the latest to start", show(box("river"), { agent: "codex", at: sec, working: ["claude", "codex"] }) === "claude");
+  const m = box("codex");
+  notePick(STUDIO, m, now - 5 * min);
+  ok("a fresh pick by hand holds", show(m, { agent: "claude", at: sec - 600 }) === "codex");
+  ok("...not against work that came after it", show(m, { agent: "claude", at: sec - 60 }) === "claude");
+  ok("...not against work going on", show(m, { agent: "claude", at: sec - 600, working: ["claude"] }) === "claude");
+  ok("the pick counts under the other drive-letter case", agentToShow("C" + STUDIO.slice(1), { agent: "claude", at: sec - 600 }, all, m, now) === "codex");
+  notePick(STUDIO, m, now - 40 * min);
+  ok("...and not for ever", show(m, { agent: "claude", at: sec - 3600 }) === "claude");
+  ok("an open terminal stays", show(box("term:claude"), { agent: "codex", at: sec, working: ["codex"] }) === "term:claude");
+  ok("an engine that was removed is not shown", show(box("claude"), { agent: "gone", at: sec, working: ["gone"] }, (a) => a !== "gone") === "claude");
+  ok("a folder nobody worked in keeps its pin", show(box("river"), { agent: "", at: 0 }) === "river");
+  ok("a backend without `working` still answers", show(box("codex"), { agent: "claude", at: sec }) === "claude");
 }
 
 console.log(fails.length ? `\n  ${pass} passed, ${fails.length} FAILED\n  FAIL  ${fails.join("\n  FAIL  ")}` : `\n  ${pass} passed`);

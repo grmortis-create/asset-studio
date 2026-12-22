@@ -23,6 +23,7 @@ import threading
 import time
 from pathlib import Path
 
+from . import voice_fast
 from .config import DATA_DIR, settings
 
 _NF = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -143,7 +144,39 @@ def _gpu_present() -> bool:
     return bool(shutil.which("nvidia-smi"))
 
 
+def engine() -> str:
+    """The chosen engine: local (Whisper), fast (voice_fast.py), groq or openai."""
+    return str(settings.get("voice_engine") or "local").lower()
+
+
+def enable() -> None:
+    """Install and load whatever the chosen engine needs. Background; the UI polls status()."""
+    if engine() == "fast":
+        if voice_fast.ensure_installed():
+            voice_fast.warm()
+        return
+    ensure_installed()
+    ensure_worker()
+
+
+def preview_ready() -> bool:
+    return voice_fast.installed() or is_installed()
+
+
 def status() -> dict:
+    out = _status()
+    fast = out["fast"] = voice_fast.status()
+    if out["engine"] == "fast":
+        # Ready means installed: its model loads in about half a second, so there is no wait to show.
+        out.update(installed=fast["installed"], ready=fast["installed"], installing=fast["installing"],
+                   install_error=fast["install_error"], worker_error=fast["worker_error"], loading=False,
+                   device="cpu", model=fast["name"], loaded_model=fast["name"])
+    elif fast["installed"]:
+        out["installed"] = True      # the live preview can use it, whatever engine writes the final text
+    return out
+
+
+def _status() -> dict:
     return {
         "installed": _py().exists(),
         "installing": bool(_INSTALL["installing"]),
@@ -159,7 +192,7 @@ def status() -> dict:
         "language": spoken_language(),
         # Which engine actually answers, and whether the cloud one is usable. The UI shows
         # "Groq (no key)" rather than letting the user discover it on their first dictation.
-        "engine": str(settings.get("voice_engine") or "local").lower(),
+        "engine": engine(),
         "groq_model": str(settings.get("voice_groq_model") or "whisper-large-v3"),
         "groq_key": bool(groq_key()),
         "openai_key": bool(openai_key()),
@@ -225,7 +258,9 @@ def ensure_worker(block: bool = False, timeout: float = 1800.0, preview: bool = 
     if not is_installed():
         ensure_installed()
         return
-    want = "small" if settings.get("voice_engine") in ("groq","openai") else settings.get("voice_model") or "large-v3"
+    # The fast engine only comes here to translate, and only the big model translates Greek well.
+    want = ("large-v3" if engine() == "fast" else "small" if engine() in ("groq", "openai")
+            else settings.get("voice_model") or "large-v3")
     with _wlock:
         p = _WORKER["proc"]
         alive = p is not None and p.poll() is None
@@ -422,6 +457,15 @@ def transcribe(audio: bytes, filename: str = "audio.webm", task: str = "", previ
         return _openai_transcribe(audio, filename, task)
     if not preview and str(settings.get("voice_engine") or "local").lower() == "groq":
         return _groq_transcribe(audio, filename, task)
+    if engine() == "fast" and not voice_fast.ensure_installed():
+        return {"error": "Voice is still installing — try again in a moment."}
+    # Live previews use the fast engine whenever it is installed: more accurate than Whisper Small,
+    # which wrote them before, and it needs no video memory.
+    if engine() == "fast" or (preview and voice_fast.installed()):
+        r = voice_fast.transcribe(audio, filename, task, spoken_language(), preview)
+        if r is not None:
+            return r if r.get("text") or r.get("error") or preview else {"error": "No speech detected."}
+        # None: this clip must be translated, and only Whisper can do that.
     if not is_installed():
         ensure_installed()
         return {"error": "Voice is still installing — try again in a moment."}
@@ -522,7 +566,7 @@ def reap_orphans() -> int:
     killed = 0
     for p in psutil.process_iter(["pid", "cmdline"]):
         try:
-            if p.pid in (me, cur_pid):
+            if p.pid in (me, cur_pid, voice_fast.worker_pid()):
                 continue
             cl = " ".join(p.info.get("cmdline") or [])
             if "ASSET_STUDIO_VOICE_WORKER" in cl:
@@ -536,6 +580,7 @@ def reap_orphans() -> int:
 
 
 def shutdown() -> None:
+    voice_fast.shutdown()
     p = _WORKER.get("proc")
     if p is not None:
         try:

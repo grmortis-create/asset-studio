@@ -230,6 +230,7 @@ def _snapshot(row, detail=False, target=""):
                     status="failed" if co["error"] else "completed")
     agents = []
     evidence = []
+    texts = []   # every agent's text, so a run that is not 3D work still finds the pictures it saved
     for aid, info in {"main": primary, **children}.items():
         if target and target != aid:
             continue
@@ -271,6 +272,8 @@ def _snapshot(row, detail=False, target=""):
         modeling = not info.get("earlier") and any(_MODEL.search(v) for v in signals)
         if modeling:
             evidence.append(text)
+        elif not info.get("earlier"):
+            texts.append(text)
         agents.append(dict(index=len(agents), agentId=aid, label=label,
                            phaseIndex=1 if info.get("earlier") else 0,
                            phaseTitle="Earlier in this conversation" if info.get("earlier") else "",
@@ -292,7 +295,7 @@ def _snapshot(row, detail=False, target=""):
                totalToolCalls=sum(a["toolCalls"] for a in agents), modeling=bool(evidence), defaultModel=model)
     if detail:
         out.update(agents=agents, phases=[], logs=[], taskFull=task, result="", summary="", scriptName="",
-                   outputs=_outputs(cwd, "\n".join(evidence), start, end) if evidence else [])
+                   path=cwd, outputs=_outputs(cwd, "\n".join(evidence or texts), start, end))
     return out
 
 

@@ -66,6 +66,42 @@ export function pinnedAgent(pid: string, r: Reader | null = store()): string {
   return first(r, folderIds(pid).map(agentKey)) || "";
 }
 
+// WHICH AGENT A FOLDER OPENS ON.
+//
+// The pin used to win for ever. It records what was picked, not what ran: Claude worked in a folder
+// from another pane, a schedule or an earlier day, the pin still said Codex, and a click on the folder
+// showed an idle Codex chat while Claude typed out of sight. So opening a folder asks what happened
+// there. The pin is still what the chat box uses while you stay.
+const PICK_HOLDS_MS = 30 * 60_000;
+const pickedKey = (pid: string) => `cc-agent-at:${pid}`;
+
+/** The user chose this folder's agent by hand just now (a menu, a drag), as opposed to the app. */
+export function notePick(pid: string, w: Writer | null = store(), now = Date.now()) {
+  if (w && pid) w.setItem(pickedKey(pid), String(now));
+}
+
+/** When that was (ms), 0 for never. */
+export function pickedAt(pid: string, r: Reader | null = store()): number {
+  return Number(r && first(r, folderIds(pid).map(pickedKey))) || 0;
+}
+
+/** 1. The agent at work there now. With several at work the pinned one, else the latest to start.
+ *  2. An agent picked by hand after the last work there, for half an hour: you choose one, look
+ *     something up in another folder, come back, and your choice is still there.
+ *  3. The agent that worked there last.
+ *  A terminal pin ("term:…") is a screen the user opened, so it stays until they close it. */
+export function agentToShow(pid: string, seen: { agent: string; at: number; working?: string[] },
+                            known: (a: string) => boolean = () => true,
+                            r: Reader | null = store(), now = Date.now()): string {
+  const pin = pinnedAgent(pid, r);
+  if (pin.startsWith("term:")) return pin;
+  const working = (seen.working || []).filter(known);
+  if (working.length) return working.includes(pin) ? pin : working[0];
+  const picked = pickedAt(pid, r);
+  if (pin && picked > seen.at * 1000 && now - picked < PICK_HOLDS_MS) return pin;
+  return seen.agent && known(seen.agent) ? seen.agent : pin;
+}
+
 /** The agent the chat box in this folder talks to: the folder's pin, else the last one picked. */
 export function folderAgent(pid: string, r: Reader | null = store()): string {
   if (!r) return "claude";

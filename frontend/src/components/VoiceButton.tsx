@@ -5,8 +5,15 @@ import { cls } from "./ui";
 
 type St = "idle" | "setup" | "recording" | "transcribing";
 
+// The engine select, here and in Settings: one value per engine, and what each one saves.
+export type VoiceProfile = "fast" | "small" | "local" | "groq" | "openai";
+export const voiceProfile = (s: { engine?: string; model?: string }): VoiceProfile =>
+  s.engine === "openai" || s.engine === "groq" || s.engine === "fast" ? s.engine : s.model === "small" ? "small" : "local";
+export const voiceSettings = (v: string) => v === "groq" || v === "openai" || v === "fast" ? { voice_engine: v }
+  : { voice_engine: "local", voice_model: v === "small" ? "small" : "large-v3" };
+
 // On-device voice input: click once to start recording, click again to stop & transcribe. The first
-// use installs faster-whisper (local Whisper) and downloads the model — the button shows that progress.
+// use installs the chosen local engine and downloads its model — the button shows that progress.
 // task="translate" → English (any spoken language, incl. Greek); "transcribe" → keep the spoken language.
 export function VoiceButton({ onText, task, className, onPreview, onTask }: {
   onPreview: (s:string)=>void; onTask: (s:string)=>void;
@@ -26,6 +33,7 @@ export function VoiceButton({ onText, task, className, onPreview, onTask }: {
   const [lang,setLang]=useState("en");
   const [live,setLive]=useState(()=>localStorage.getItem("voice-preview")!=="off");
   const previewReady=useRef(false);
+  const fastPreview=useRef(false);     // the fast engine writes the drafts, so they can come sooner
   const finishPreview=useRef<()=>void>(()=>{});
   const rec = useRef<MediaRecorder | null>(null);
   const chunks = useRef<Blob[]>([]);
@@ -40,7 +48,8 @@ export function VoiceButton({ onText, task, className, onPreview, onTask }: {
   function sync() {
     return api.voiceStatus().then(s=>{
       setEngine(s.engine||"local");
-      setProfile(s.engine==="openai"?"openai":s.engine==="groq"?"groq":s.model==="small"?"small":"local");
+      setProfile(voiceProfile(s));
+      fastPreview.current=!!s.fast?.installed;
       setLang(s.language??"en");
       setReady(usable(s));
       previewReady.current=!!s.preview && s.installed;
@@ -77,7 +86,7 @@ export function VoiceButton({ onText, task, className, onPreview, onTask }: {
         stopPoll();
         return;
       }
-      if (s.installing) setHint("installing voice…");
+      if (s.installing) setHint((s.engine==="fast" && s.fast?.step) || "installing voice…");
       else if (s.loading) setHint("downloading model (one-time)…");
       if (s.install_error || s.worker_error) { setHint(s.install_error || s.worker_error); setSt("idle"); stopPoll(); return; }
       if (usable(s)) { previewReady.current=!!s.preview; setReady(true); setHint(""); setSt("idle"); stopPoll(); }
@@ -148,7 +157,7 @@ export function VoiceButton({ onText, task, className, onPreview, onTask }: {
       }
     };
     start();
-    timer = window.setInterval(tick, 1050);
+    timer = window.setInterval(tick, fastPreview.current ? 700 : 1050);
     finishPreview.current = () => {
       active = false;
       clearInterval(timer);
@@ -202,10 +211,10 @@ export function VoiceButton({ onText, task, className, onPreview, onTask }: {
   const title = st === "recording" ? "Recording — click to stop & transcribe"
     : st === "transcribing" ? "Transcribing…"
     : st === "setup" ? (hint || "Setting up voice…")
-    : ready ? `Voice input via ${engine==="openai"?"OpenAI API":engine === "groq" ? "Groq" : "local Whisper"} — click to record `
+    : ready ? `Voice input via ${engine==="openai"?"OpenAI API":engine === "groq" ? "Groq" : engine === "fast" ? "the fast local model" : "local Whisper"} — click to record `
               + `(${task === "translate" ? "→ English" : "as spoken"})`
     : cloud ? (hint || "Missing voice API key — add one in Settings → General → Voice input")
-    : (hint || "Enable voice input (installs local Whisper on first use)");
+    : (hint || "Enable voice input (installs the local engine on first use)");
 
   const Icon = st === "recording" ? Square
     : (st === "transcribing" || st === "setup") ? Loader2
@@ -222,12 +231,13 @@ export function VoiceButton({ onText, task, className, onPreview, onTask }: {
         <label className="block">Engine<select autoFocus className="input !text-xs mt-1" value={profile} onChange={async e=>{
           const v=e.target.value;
           try {
-            await api.updateSettings(v==="groq"||v==="openai"?{voice_engine:v}:{voice_engine:"local",voice_model:v==="small"?"small":"large-v3"});
+            await api.updateSettings(voiceSettings(v));
             if(v!=="groq"&&v!=="openai") await api.voiceEnable();
             setHint("");await sync();
+            if(v==="fast") {setSt("setup");pollReady()}
           } catch {setHint("Could not change voice engine")}
         }}>
-          <option value="small">Local · Whisper Small</option><option value="local">Local · Whisper Large v3</option><option value="groq">Groq · Cloud</option><option value="openai">OpenAI · Paid API</option>
+          <option value="fast">Local · Fast (no GPU)</option><option value="small">Local · Whisper Small</option><option value="local">Local · Whisper Large v3</option><option value="groq">Groq · Cloud</option><option value="openai">OpenAI · Paid API</option>
         </select></label>
         <label className="block">Spoken language<select className="input !text-xs mt-1" value={lang} onChange={async e=>{
           const v=e.target.value;await api.updateSettings({voice_language:v});setLang(v)
@@ -236,10 +246,11 @@ export function VoiceButton({ onText, task, className, onPreview, onTask }: {
         </select></label>
         <label className="flex items-center gap-2"><input type="checkbox" checked={task==="translate"} onChange={e=>onTask(e.target.checked?"translate":"transcribe")}/> Translate to English</label>
         <label className="flex items-center gap-2"><input type="checkbox" checked={live} onChange={e=>{setLive(e.target.checked);localStorage.setItem("voice-preview",e.target.checked?"on":"off")}}/> Live local preview</label>
-        <p className="text-muted text-[11px]">Local previews use Whisper on this PC. Cloud engines receive the final recording. Set up live previews and keys in Settings → General → Voice input.</p>
+        <p className="text-muted text-[11px]">Local previews are made on this PC. Cloud engines receive the final recording. Set up live previews and keys in Settings → General → Voice input.</p>
       </div>
     </>}
-    <button type="button" onClick={click} onContextMenu={e=>{e.preventDefault();e.stopPropagation();if(st==="idle"){sync();setMenu(true)}}}
+    <button type="button" onClick={click}
+      onPointerEnter={()=>{if(engine==="fast"&&ready&&st==="idle") api.voiceEnable().catch(()=>{})}} onContextMenu={e=>{e.preventDefault();e.stopPropagation();if(st==="idle"){sync();setMenu(true)}}}
       title={(hint||title)+" · Right-click for voice options"} aria-label="voice input"
       className={cls(className,
         st === "recording" && "!text-danger !border-danger/50 !bg-danger/10",

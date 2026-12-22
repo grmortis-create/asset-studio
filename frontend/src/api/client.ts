@@ -63,6 +63,14 @@ const SHARE_MS = 900;
 const SHARE_RE = /^\/api\/(mission\/(live-status|agents)|engine\/state)$|\/context$/;
 const _shared = new Map<string, { at: number; p: Promise<unknown> }>();
 
+export interface PhoneStatus {
+  on: boolean; running: boolean; error: string; port: number; code_live: boolean;
+  addresses: { ip: string; network: string; away: boolean; url: string }[];
+  devices: { id: string; name: string; paired: number; seen: number; ip: string }[];
+  away: { kind: "" | "cloudflare" | "tailscale"; url: string; link: string; error: string;
+    step: "off" | "install" | "installing" | "signin" | "approve" | "starting" | "ready" | "error" };
+}
+
 async function req<T>(path: string, init?: Init): Promise<T> {
   const method = ((init || {}).method || "GET").toUpperCase();
   if (method !== "GET" || !SHARE_RE.test(path)) return send<T>(path, init);
@@ -252,7 +260,7 @@ export const api = {
     req<{ todos: { content: string; status: string; active_form: string; detail?: string }[]; ts?: string; done: number; total: number; source?: string; earlier?: number; finished?: boolean; runs?: number }>(
       `/api/mission/projects/${encodeURIComponent(projectId)}/todos`),
   lastAgent: (path: string) =>
-    req<{ agent: string; at: number }>(`/api/mission/last-agent?path=${encodeURIComponent(path)}`),
+    req<{ agent: string; at: number; working?: string[] }>(`/api/mission/last-agent?path=${encodeURIComponent(path)}`),
   reviewStatus: () =>
     req<{ ok: boolean; error: string; running: boolean; idle_s: number;
           gpu: boolean; quality: string }>("/api/review/status"),
@@ -420,9 +428,16 @@ export const api = {
           limits: { kind: string; label: string; model: string; percent: number; resets_at: string }[] }>(
       "/api/auth/claude/limits"),
   // voice input (local Whisper) — status/enable are JSON; transcribe is multipart (raw fetch).
+  phoneStatus: () => req<PhoneStatus>("/api/phone"),
+  phoneSwitch: (on: boolean) => req<PhoneStatus>("/api/phone", { method: "POST", body: JSON.stringify({ on }) }),
+  phoneAway: (kind: "" | "cloudflare" | "tailscale", install = false) =>
+    req<PhoneStatus>("/api/phone/away", { method: "POST", body: JSON.stringify({ kind, install }) }),
+  phoneCode: () => req<{ code: string; seconds: number }>("/api/phone/code", { method: "POST" }),
+  phoneForget: (id: string) => req<PhoneStatus>(`/api/phone/devices/${encodeURIComponent(id)}`, { method: "DELETE" }),
   voiceStatus: () =>
     req<{ installed: boolean; installing: boolean; install_error: string; ready: boolean; loading: boolean; device: string; model: string; worker_error: string; task: string;
-      preview?: boolean; loaded_model?: string; engine?: string; openai_model?:string; openai_key?:boolean; groq_model?: string; groq_key?: boolean; language?: string }>("/api/voice/status"),
+      preview?: boolean; loaded_model?: string; engine?: string; openai_model?:string; openai_key?:boolean; groq_model?: string; groq_key?: boolean; language?: string;
+      fast?: { installed: boolean; step: string } }>("/api/voice/status"),
   voiceEnable: () => req<any>("/api/voice/enable", { method: "POST" }),
   voiceTranscribe: async (blob: Blob, task: string, preview = false) => {
     const fd = new FormData();
@@ -652,9 +667,21 @@ export const api = {
   missionUsage: () => req<import("../types").UsageSummary>("/api/mission/usage"),
   missionContext: (projectId: string) =>
     req<import("../types").ContextInfo>(`/api/mission/projects/${encodeURIComponent(projectId)}/context`, { timeoutMs: 12_000 }),
+  cacheDue: () => req<{ ok: boolean; auto: boolean; due: import("../types").CacheDue[] }>("/api/mission/cache", { timeoutMs: 20_000 }),
+  cacheCompact: (projectId: string) =>
+    req<{ ok: boolean; error?: string }>(`/api/mission/projects/${encodeURIComponent(projectId)}/cache/compact`, { method: "POST", timeoutMs: 60_000 }),
+  mcpServers: (projectId: string) =>
+    req<import("../types").McpServers>(`/api/mcp/servers?project_id=${encodeURIComponent(projectId)}`),
+  mcpServersCheck: (projectId: string) =>
+    req<import("../types").McpServers>(`/api/mcp/servers/check?project_id=${encodeURIComponent(projectId)}`, { method: "POST", timeoutMs: 45_000 }),
+  mcpServerSwitch: (projectId: string, name: string, on: boolean) =>
+    req<import("../types").McpServers>("/api/mcp/servers",
+      { method: "POST", body: JSON.stringify({ project_id: projectId, name, on }) }),
   claudeStatus: () => req<{ available: boolean; path: string; models: string[]; modes: string[]; efforts: string[]; agents: import("../types").AgentInfo[];
     /** models the CLI offers that this account was refused on a real turn, keyed by model id */
-    model_access?: Record<string, { reason: string; at: number }> }>("/api/mission/claude"),
+    model_access?: Record<string, { reason: string; at: number }>;
+    /** the account's own live model list; empty when the CLI has none yet */
+    picker?: { id: string; name: string; fast: boolean }[] }>("/api/mission/claude"),
   agentSpend: () => req<{ total: number; today: number; turns: number; projects: number;
     by_model: Record<string, number>; top: { project: string; cost: number; turns: number }[];
     days: Record<string, number> }>("/api/mission/spend"),
@@ -689,13 +716,17 @@ export const api = {
     req<{ ok: boolean; running?: boolean; error?: string }>(
       "/api/codex/install", { method: "POST", body: JSON.stringify({ update }), timeoutMs: 30_000 }),
   missionSlash: (projectId = "") => req<{ commands: import("../types").SlashCommand[] }>(`/api/mission/slash-commands${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`),
+  askChat: (projectId: string, body: { message: string; agent: string; session: string; model: string;
+      effort: string; permission_mode: string; images: string[]; path: string }) =>
+    req<{ok: boolean; error?: string; queued?: boolean}>(`/api/mission/projects/${encodeURIComponent(projectId)}/ask`,
+      { method: "POST", body: JSON.stringify(body) }),
   sessionSend: (projectId: string, body: { message: string; model: string; permission_mode: string; fork: boolean; images?: string[]; effort?: string; thinking?: boolean; agent?: string; new_session?: boolean; session?: string; path?: string; companions?: { id: string; model?: string; effort?: string; permission_mode?: string }[] }) =>
     req<any>(`/api/mission/projects/${encodeURIComponent(projectId)}/send`, { method: "POST", body: JSON.stringify(body) }),
   sessionSending: (projectId: string) =>
     req<{ sending: boolean; pending?: number }>(`/api/mission/projects/${encodeURIComponent(projectId)}/sending`),
   liveStatus: () => req<{ statuses: Record<string, boolean>;
     agents?: Record<string, string>;
-    agent_feeds?: Record<string, {root:string;agent:string;count:number}>;
+    agent_feeds?: Record<string, {root:string;agent:string;count:number;providers?:string[]}>;
     work?: Record<string, import("../types").LiveWork>;
     /** subagents in flight per project: writing right now PLUS dispatched and quiet */
     running_agents?: Record<string, number>;
@@ -756,6 +787,18 @@ export const api = {
     req<{ id: string; log: string; sending: boolean }>(`/api/mission/projects/${encodeURIComponent(projectId)}/agent-log?lines=${lines}`),
   /** `agent` = "codex" stops only the Codex turn; left out, the Claude session stops (and a Codex
    *  turn in the same folder with it). */
+  // /btw: a question on the side. The answer comes back on the same request; the agent keeps working.
+  btwAsk: (projectId: string, body: { question: string; id: string; agent: string; model: string; effort: string;
+                                      permission_mode: string; session: string; path: string }) =>
+    req<{ ok: boolean; id?: string; answer?: string; seconds?: number; error?: string; cancelled?: boolean }>(
+      `/api/mission/projects/${encodeURIComponent(projectId)}/btw`, { method: "POST", body: JSON.stringify(body) }),
+  btwEarlier: (projectId: string, agent: string, session: string) =>
+    req<{ session: string; items: { id: string; question: string; answer: string; seconds: number }[] }>(
+      `/api/mission/projects/${encodeURIComponent(projectId)}/btw?agent=${encodeURIComponent(agent)}&session=${encodeURIComponent(session)}`),
+  btwClear: (projectId: string, agent: string, session: string) =>
+    req<{ ok: boolean }>(`/api/mission/projects/${encodeURIComponent(projectId)}/btw?agent=${encodeURIComponent(agent)}&session=${encodeURIComponent(session)}`,
+      { method: "DELETE" }),
+  btwCancel: (id: string) => req<{ ok: boolean }>(`/api/mission/btw/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
   sessionCancel: (projectId: string, agent = "") =>
     req<any>(`/api/mission/projects/${encodeURIComponent(projectId)}/cancel-send${agent ? `?agent=${encodeURIComponent(agent)}` : ""}`, { method: "POST" }),
   sessionRewind: (projectId: string, body: { uuid: string; message: string; model?: string; permission_mode?: string; fork?: boolean; effort?: string; thinking?: boolean; session?: string; path?: string; restore_files?: boolean }) =>
@@ -796,6 +839,18 @@ export const api = {
     req<{ ok: boolean; error?: string; command?: string }>("/api/auth/claude/login", { method: "POST" }),
   claudeRecheck: () =>
     req<{ ok: boolean; needs_login: boolean; logged_in: boolean; reason: string }>("/api/auth/claude/recheck", { method: "POST" }),
+  // Several Claude accounts, one in use. A switch asks the CLI to confirm, so it can take seconds.
+  claudeAccounts: () => req<import("../types").ClaudeAccounts>("/api/auth/claude/accounts", { timeoutMs: 30_000 }),
+  claudeAccountSwitch: (account: string) =>
+    req<import("../types").ClaudeAccounts>("/api/auth/claude/accounts/switch",
+      { method: "POST", body: JSON.stringify({ account }), timeoutMs: 90_000 }),
+  claudeAccountForget: (account: string) =>
+    req<import("../types").ClaudeAccounts>("/api/auth/claude/accounts/forget",
+      { method: "POST", body: JSON.stringify({ account }), timeoutMs: 30_000 }),
+  claudeAccountAdd: () =>
+    req<{ ok: boolean; error?: string }>("/api/auth/claude/accounts/add", { method: "POST", timeoutMs: 30_000 }),
+  claudeAccountAddCancel: () =>
+    req<{ ok: boolean }>("/api/auth/claude/accounts/add/cancel", { method: "POST", timeoutMs: 30_000 }),
   compare: (body: any) =>
     req<AgentRun>("/api/agent/compare", { method: "POST", body: JSON.stringify(body) }),
 

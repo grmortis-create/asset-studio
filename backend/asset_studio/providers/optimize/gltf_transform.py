@@ -12,6 +12,7 @@ in ``meta['method']`` and the output size is compared against the web budget.
 """
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 from ...models import AssetType, ProviderKind, ProviderParam, StageType
@@ -142,7 +143,6 @@ class GltfTransformProvider(Provider):
         Falls back to a plain ``draco`` pass if the ``optimize`` subcommand fails
         (e.g. older CLI without it). Returns the method string for metadata.
         """
-        import subprocess
 
         argv = [cmd, "optimize", str(mesh), str(out)]
         if draco:

@@ -6,6 +6,7 @@ sensible empty values instead of raising.
 """
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import time
@@ -130,6 +131,42 @@ def _collect_uncached() -> SystemStats:
     s.gpus = _gpu_stats()
     s.headless_browsers = _headless_browsers()
     return s
+
+
+def commit_free_gb() -> float | None:
+    """How much more memory Windows will promise to programs, in GB. None where it is not known.
+
+    NOT the free RAM. Programs fail when this reaches zero, and that night 8 GB of RAM was still
+    free: one program had reserved 48 GB, the disk had no room for a larger page file, and every
+    other program that asked for memory was the one that crashed."""
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    class Status(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32)] + [
+            (f, ctypes.c_uint64) for f in
+            ("ram", "free_ram", "commit", "available", "virtual", "free_virtual", "extended")]
+    st = Status()
+    st.length = ctypes.sizeof(st)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+        return None
+    return round(st.available / 1024 ** 3, 2)
+
+
+def memory_top(limit: int = 5) -> list[dict]:
+    """The programs that hold the most memory, added up per program name. Walks every process, so
+    it is asked for only when memory is low."""
+    if not psutil:
+        return []
+    total: dict[str, int] = {}
+    for p in psutil.process_iter(["name", "memory_info"]):
+        mi = p.info.get("memory_info")
+        if mi:
+            name = p.info.get("name") or "?"
+            total[name] = total.get(name, 0) + int(getattr(mi, "private", 0) or mi.rss)
+    best = sorted(total.items(), key=lambda kv: -kv[1])[:limit]
+    return [{"name": n, "gb": round(b / 1024 ** 3, 2)} for n, b in best]
 
 
 def _headless_browsers() -> int:

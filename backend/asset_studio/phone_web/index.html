@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#000000">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Studio">
+<title>Asset Studio</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.png">
+<link rel="apple-touch-icon" href="/icon.png">
+<link rel="stylesheet" href="/phone.css">
+</head>
+<body>
+<div id="offline" hidden>Cannot reach the PC. Trying again…</div>
+
+<main id="pair" hidden>
+  <img src="/icon.png" alt="" width="72" height="72">
+  <h1>Asset Studio</h1>
+  <p>On your PC, open Settings, then Phone, and make a code.</p>
+  <p id="ioshint" class="card" hidden>First tap <b>Share</b>, then <b>Add to Home Screen</b>. Open Studio from there and type the code in it. The code works once, so do not use it here.</p>
+  <form id="pairform">
+    <input id="code" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false"
+           maxlength="9" placeholder="XXXX-XXXX" aria-label="Code from Settings">
+    <button class="main">Connect</button>
+  </form>
+  <p id="pairerr" class="err" role="alert"></p>
+</main>
+
+<main id="list" hidden>
+  <header><h1 id="pc">Studio</h1></header>
+  <input id="find" type="search" placeholder="Search chats" aria-label="Search chats">
+  <div id="chats"></div>
+</main>
+
+<main id="chat" hidden>
+  <header>
+    <button id="back" aria-label="Back to chats">‹</button>
+    <div class="grow"><h2 id="name"></h2><div id="agent"></div></div>
+  </header>
+  <div id="feed"></div>
+  <div id="busy" hidden><i class="dot work"></i><span id="doing"></span><button id="stop">Stop</button></div>
+  <p id="senderr" class="err" role="alert"></p>
+  <form id="sendform">
+    <div id="micbox">
+      <button type="button" id="lang" aria-label="Language of the microphone">ΕΛ</button>
+      <button type="button" id="mic" aria-label="Speak"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
+    </div>
+    <textarea id="text" rows="1" placeholder="Message" aria-label="Message"></textarea>
+    <button class="main" aria-label="Send">↑</button>
+  </form>
+</main>
+<script src="/phone.js"></script>
+</body>
+</html>

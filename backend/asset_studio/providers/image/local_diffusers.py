@@ -11,8 +11,23 @@ is strongly recommended; CPU works but is very slow.
 """
 from __future__ import annotations
 
+import importlib.util
+import shutil
+from pathlib import Path
+
 from ...models import AssetType, ProviderKind, ProviderParam, StageType
 from ..base import JobContext, Provider, slugify
+
+
+def _cuda_likely(torch_init: str | None) -> bool:
+    """A CUDA build of PyTorch, on a PC with an NVIDIA driver. Read from its version file."""
+    if not shutil.which("nvidia-smi"):
+        return False
+    try:
+        text = (Path(torch_init or "").parent / "version.py").read_text(encoding="utf-8")
+    except OSError:
+        return True                     # cannot tell: do not warn about a GPU that may be there
+    return "+cpu" not in text
 
 
 class DiffusersImageProvider(Provider):
@@ -54,16 +69,14 @@ class DiffusersImageProvider(Provider):
 
     # --- availability ------------------------------------------------------
     def is_available(self) -> tuple[bool, str]:
-        try:
-            import torch
-        except Exception:
+        # Answered WITHOUT loading PyTorch: this runs every 25 s in the main backend, and the
+        # library stays in memory once it is loaded.
+        spec = importlib.util.find_spec("torch")
+        if spec is None:
             return False, "pip install torch diffusers accelerate (heavy, needs CUDA)"
-        try:
-            if not torch.cuda.is_available():
-                # runnable on CPU, but warn that it will be slow
-                return True, "No CUDA GPU detected — generation will run on CPU and be very slow."
-        except Exception:
-            return True, ""
+        if not _cuda_likely(spec.origin):
+            # runnable on CPU, but warn that it will be slow
+            return True, "No CUDA GPU detected — generation will run on CPU and be very slow."
         return True, ""
 
     # --- pipeline cache ----------------------------------------------------

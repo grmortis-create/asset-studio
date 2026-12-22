@@ -33,12 +33,29 @@ print("The picker offers it, and still offers Opus 5")
 M = cc_session.MODELS
 check("Opus 5.5 is on the list", "claude-opus-5-5" in M)
 check("Sonnet 5.5 is on the list", "claude-sonnet-5-5" in M)
-check("Sonnet 5.5 has its own price row", pricing.tier_for("claude-sonnet-5-5") == "tier_2_10", pricing.tier_for("claude-sonnet-5-5"))
+check("Sonnet 5.5 has its own price row", pricing.tier_for("claude-sonnet-5-5") == "tier_2_10_cr010", pricing.tier_for("claude-sonnet-5-5"))
 check("Sonnet 5.5 gets no [1m] suffix (its 1M is native)", cc_session._apply_1m("claude-sonnet-5-5") == "claude-sonnet-5-5")
 check("Opus 5 is still on the list", "claude-opus-5" in M)
 check("Opus 4.8 and the alias survive", "claude-opus-4-8" in M and "opus" in M)
 check("the newest Opus comes first", M.index("claude-opus-5-5") < M.index("claude-opus-5"), M)
 check("no duplicate ids", len(M) == len(set(M)), M)
+
+print()
+print("Opus 5.6 and Sonnet 5.6 (CLI 2.1.354, 2026-12-21)")
+check("Opus 5.6 is on the list, first", M.index("claude-opus-5-6") == 1, M)
+check("Sonnet 5.6 comes before Sonnet 5.5", M.index("claude-sonnet-5-6") < M.index("claude-sonnet-5-5"), M)
+check("Opus 5.6 is priced as Opus 5.5 (4 / 20, cache reads 0.20)",
+      pricing.tier_for("claude-opus-5-6[1m]") == "tier_4_20_cr020", pricing.tier_for("claude-opus-5-6"))
+check("Sonnet 5.6 reads cache at 0.10, not Sonnet 5's 0.20",
+      abs(pricing.cost("claude-sonnet-5-6", {"cache_read": 1_000_000}) - 0.1) < 1e-9)
+check("Sonnet 5 keeps 0.20", abs(pricing.cost("claude-sonnet-5", {"cache_read": 1_000_000}) - 0.2) < 1e-9)
+check("Haiku 5.5 has a price (the up-to-100k rate)", pricing.tier_for("claude-haiku-5-5") == "haiku_55")
+check("Haiku 4.5 by its dated id keeps its own", pricing.tier_for("claude-haiku-4-5-20251001") == "haiku_45")
+for m in ("claude-sonnet-5-6", "claude-sonnet-5-5"):
+    check(m + " is a 1M window with no suffix (a live call said so)", mission.model_window(m) == 1_000_000,
+          mission.model_window(m))
+check("Sonnet 5 is still 200k until a turn proves more", mission.model_window("claude-sonnet-5") == 200_000)
+check("Opus 5.6 is a 1M window", mission.model_window("claude-opus-5-6[1m]") == 1_000_000)
 
 print()
 print("The rate card is the CLI's own")

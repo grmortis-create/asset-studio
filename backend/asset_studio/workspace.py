@@ -31,6 +31,11 @@ _IMG_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".ico"}
 _MODEL_EXT = {".glb", ".gltf"}
 _MESH_EXT = {".obj", ".stl", ".ply", ".off"}   # converted to GLB on the fly so they're viewable
 _HTML_EXT = {".html", ".htm"}
+# Played in the panel from /raw, which answers range requests, so a 9 GB film starts at once and
+# seeks without being read whole. The size cap is for text and never applied to these.
+_VIDEO_EXT = {".mp4", ".webm", ".mov", ".m4v", ".mkv", ".ogv"}
+_AUDIO_EXT = {".mp3", ".wav", ".ogg", ".oga", ".m4a", ".aac", ".flac", ".opus", ".weba"}
+_HEAD_MAX = 256_000     # what a text file over the cap still shows of its start
 
 
 def _project_roots(fresh: bool = False) -> list[Path]:
@@ -334,12 +339,16 @@ def read_file(path: str) -> dict:
     # the converted bytes from /api/workspace/model rather than the raw file.
     if ext in _MESH_EXT:
         return {"path": str(rp), "kind": "model", "size": size, "mtime": mtime, "convert": True}
+    if ext in _VIDEO_EXT:
+        return {"path": str(rp), "kind": "video", "size": size, "mtime": mtime, "ext": ext}
+    if ext in _AUDIO_EXT:
+        return {"path": str(rp), "kind": "audio", "size": size, "mtime": mtime, "ext": ext}
     if size > _TEXT_MAX:
         # Still previewable when it is HTML: the preview serves the file over http and never reads
         # it into the editor, so the text cap has nothing to do with it. A big generated page was
         # exactly the case that showed "File too large to open here" and offered no way to look at it.
         return {"path": str(rp), "kind": "toobig", "size": size, "mtime": mtime,
-                "previewable": ext in _HTML_EXT}
+                "previewable": ext in _HTML_EXT, "head": _text_head(rp)}
     try:
         text = rp.read_text(encoding="utf-8")
         # `previewable` = the editor can offer a live Preview toggle beside the code. HTML stays a
@@ -348,6 +357,20 @@ def read_file(path: str) -> dict:
                 "ext": ext, "previewable": ext in _HTML_EXT}
     except (UnicodeDecodeError, OSError):
         return {"path": str(rp), "kind": "binary", "size": size, "mtime": mtime}
+
+
+def _text_head(rp: Path) -> str:
+    """The start of a big text file (a log, a CSV, a JSON dump). "" for a binary one."""
+    try:
+        with open(rp, "rb") as fh:
+            raw = fh.read(_HEAD_MAX)
+    except OSError:
+        return ""
+    if b"\x00" in raw[:8192]:
+        return ""
+    text = raw.decode("utf-8", "ignore")
+    cut = text.rfind("\n")
+    return text[:cut + 1] if cut > len(text) // 2 else text
 
 
 def preview_url(path: str) -> dict:
@@ -709,7 +732,28 @@ def _from_user_home(p: Path) -> Optional[Path]:
     return cand if cand.exists() else None
 
 
+def unescaped(path: str) -> str:
+    """`film/Doom%20-%204K.mp4` -> `film/Doom - 4K.mp4`. Agents write link targets as a web address."""
+    from urllib.parse import unquote
+    try:
+        return unquote(str(path), errors="strict")
+    except UnicodeDecodeError:
+        return str(path)
+
+
 def _locate_for_view(path: str, prefer: str = "") -> Path:
+    """`_locate_written`, then the same path with its web escapes read. In that order: a download
+    can really be called `a%20b.glb`."""
+    try:
+        return _locate_written(path, prefer)
+    except FileNotFoundError:
+        plain = unescaped(path)
+        if plain == str(path):
+            raise
+        return _locate_written(plain, prefer)
+
+
+def _locate_written(path: str, prefer: str = "") -> Path:
     """Resolver for REVEAL / OPEN (viewing) — NOT for run. Viewing a file the assistant put in the
     chat is safe even when it lives OUTSIDE any project (renders, output/ dirs, temp shots, sibling
     folders), so an existing absolute path is allowed as-is. A relative or slightly-off path still
@@ -746,9 +790,13 @@ def _locate_for_view(path: str, prefer: str = "") -> Path:
             return hit
     # relative first: joining onto the open roots is far more likely to be right than resolving
     # against the backend's own working directory, which is never what a chat link meant
-    rel = _try_relative(p, rest)
-    if rel is not None:
-        return rel
+    #
+    # Not for a bare name when the project is known: `preview.png` was drawn from the top folder of
+    # another open project. A path with folders (`kappow/src/a.ts`) still says which one it means.
+    if home is None or len([x for x in p.parts if x not in (".", "")]) > 1:
+        rel = _try_relative(p, rest)
+        if rel is not None:
+            return rel
     try:
         rp = p.resolve()
     except Exception:

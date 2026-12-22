@@ -1,9 +1,9 @@
 import { GameDashboard } from "../components/GameDashboard";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Activity,
   AlertTriangle,
-  Bot, Box, FolderOpen, Images,
+  Bot, Box, Check, ExternalLink, Eye, FolderOpen, Images,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -31,6 +31,7 @@ import BlenderWatch from "../components/BlenderWatch";
 import ModelViewer from "../components/ModelViewer";
 import { api } from "../api/client";
 import { cls, useSetting } from "../components/ui";
+import { useStore } from "../store/useStore";
 import type { WorkflowAgent, WorkflowAgentEvent, WorkflowDetail, WorkflowPhase, WorkflowRun } from "../types";
 
 // ───────── formatting helpers ─────────
@@ -351,74 +352,312 @@ function WorkflowView({ d, onAgent }: { d: WorkflowDetail; onAgent: (a: Workflow
   // useTick(d.live) above re-renders while the run is live, so this age stays current on its own.
   const stalledCount = d.agents.reduce((n, a) => n + (stalledFor(a, Date.now()) ? 1 : 0), 0);
 
+  const openInWorkspace = useStore((s) => s.openInWorkspace);
+  // Which of the two agent views to draw. Kept per PC, not per run: it is how you like to read.
+  const [view, setView] = useState<AgentView>(() => {
+    const v = localStorage.getItem("workflow-agent-view");
+    return v === "cards" || v === "timeline" ? v : "both";
+  });
+  const pickView = (v: AgentView) => { setView(v); localStorage.setItem("workflow-agent-view", v); };
+  const started = d.startMs ? new Date(d.startMs).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "";
+  const outputs = d.outputs || [];
+
   return (
     <div className="h-full overflow-y-auto">
-      {/* header */}
-      <div className="relative overflow-hidden border-b border-line">
-        <div className="absolute inset-0 wf-aurora opacity-60" />
-        <div className="relative p-4">
-          <div className="flex items-start gap-3">
-            <div className="mt-0.5 h-10 w-10 rounded-xl bg-panel/70 backdrop-blur flex items-center justify-center ring-1 ring-line shrink-0">
-              <WorkflowIcon size={20} className="text-brand" />
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2 flex-wrap">
-                <h2 className="text-xl font-bold tracking-tight bg-gradient-to-r from-text to-text/70 bg-clip-text">{d.name}</h2>
-                <StatusBadge status={d.status} live={d.live} />
-                <span className="text-[11px] text-muted/80">{d.project_name}</span>
-              </div>
-              {(d.taskFull || d.task) && (
-                <p className="text-[13px] text-text/80 mt-1 line-clamp-2 leading-snug">{d.taskFull || d.task}</p>
-              )}
-            </div>
-          </div>
-          {/* stat chips */}
-          <div className="flex items-center gap-2 mt-3 flex-wrap">
-            <Stat icon={Bot} label="agents" value={`${Math.round(agentsDone)}/${d.agentCount}`} tone="brand" />
-            <Stat icon={Zap} label="new tokens" value={fmtTok(Math.round(tok))} tone="accent"
-              title={"New tokens: the input each agent had not sent before, and what it wrote. Every API call counted once; the cache reads (the same context sent again on each call) are not in it."} />
-            <Stat icon={Wrench} label="tool calls" value={String(Math.round(tools))} tone="ok" />
-            <Stat icon={Layers} label="phases" value={String(d.phaseCount)} tone="muted" />
-            <Stat icon={Clock} label={d.live ? "elapsed" : "took"} value={fmtDur(elapsed)} tone={d.live ? "ok" : "muted"} />
-            {d.defaultModel && <Stat icon={Cpu} label="model" value={modelShort(d.defaultModel)} tone="muted" />}
-            {d.running > 0 && (
-              <span className="inline-flex items-center gap-1 text-[11px] text-warn font-medium ml-1">
-                <Loader2 size={12} className="animate-spin" />{d.running} working now
-              </span>
-            )}
-            {stalledCount > 0 && (
-              <span className="inline-flex items-center gap-1 text-[11px] text-danger font-medium ml-1"
-                title={`${stalledCount} agent${stalledCount > 1 ? "s have" : " has"} reported no progress for over `
-                  + `${Math.round(STALL_MS / 60000)} min. A phase waits for every agent in it, so a wedged agent `
-                  + `holds up the whole run — that's why it can look "slow" when it is actually stuck.`}>
-                <AlertTriangle size={12} />{stalledCount} stalled
-              </span>
-            )}
-          </div>
+      {/* header: what was asked, who runs it, and the two things you can do about it */}
+      <div className="px-4 pt-3.5 pb-3 border-b border-line flex items-start gap-3">
+        <div className="mt-0.5 h-9 w-9 rounded-xl bg-panel2 flex items-center justify-center ring-1 ring-line shrink-0">
+          <WorkflowIcon size={18} className="text-brand" />
         </div>
-      </div>
-
-      {/* phase pipeline */}
-      {d.phases.length > 0 && <PhasePipeline phases={d.phases} />}
-
-      {/* body: agents + logs */}
-      <div className="flex gap-3 p-3 items-start">
-        <div className="flex-1 min-w-0">
-          <AgentBoard agents={d.agents} phases={d.phases} onAgent={onAgent} />
-        </div>
-        {d.logs.length > 0 && (
-          <div className="w-72 shrink-0 hidden xl:block sticky top-2">
-            <LogStream logs={d.logs} live={d.live} />
+        <div className="min-w-0 flex-1">
+          <h2 className="text-[15px] font-semibold leading-snug line-clamp-2" title={d.taskFull || d.task || d.name}>
+            {d.name}
+          </h2>
+          <div className="mt-1 flex items-center gap-2 flex-wrap text-[12px] text-muted">
+            <StatusBadge status={d.status} live={d.live} />
+            {d.defaultModel && <span>{modelShort(d.defaultModel)}</span>}
+            <span className="text-muted/50">·</span>
+            <span className="inline-flex items-center gap-1"><FolderOpen size={12} />{d.project_name}</span>
+            {started && <><span className="text-muted/50">·</span><span>started {started}</span></>}
           </div>
+          {(d.taskFull || d.task) && d.name !== (d.taskFull || d.task) && (
+            <p className="text-[12.5px] text-text/75 mt-1.5 line-clamp-2 leading-snug">{d.taskFull || d.task}</p>
+          )}
+        </div>
+        {d.path && (
+          <button className="btn !py-1.5 !px-3 !text-xs shrink-0 inline-flex items-center gap-1.5"
+            onClick={() => openInWorkspace(d.path!)} title={`Open ${d.path} in the Workspace`}>
+            <Eye size={13} /> Open in Workspace
+          </button>
         )}
       </div>
 
-      {/* result (finished runs) */}
-      {d.result && (
-        <div className="px-3 pb-4">
+      <div className="p-3 space-y-3">
+        {/* the steps, the way version 1 drew them: one line, the time each one took */}
+        {d.phases.length > 0 && <PhaseSteps phases={d.phases} agents={d.agents} live={d.live} />}
+
+        {/* the numbers, one strip */}
+        <div className="flex rounded-xl border border-line bg-panel overflow-hidden">
+          <StatCell icon={Bot} label="agents" value={`${Math.round(agentsDone)}/${d.agentCount}`}
+            note={d.running > 0 ? `${d.running} working` : ""} />
+          <StatCell icon={Zap} label="new tokens" value={fmtTok(Math.round(tok))}
+            title={"New tokens: the input each agent had not sent before, and what it wrote. Every API call counted once; the cache reads (the same context sent again on each call) are not in it."} />
+          <StatCell icon={Wrench} label="tool calls" value={String(Math.round(tools))} />
+          <StatCell icon={Clock} label={d.live ? "elapsed" : "took"} value={fmtDur(elapsed)} />
+          {outputs.length > 0 && <StatCell icon={Images} label="outputs" value={String(outputs.length)} />}
+          {stalledCount > 0 && (
+            <StatCell icon={AlertTriangle} label="stalled" value={String(stalledCount)} danger
+              title={`${stalledCount} agent${stalledCount > 1 ? "s have" : " has"} reported no progress for over `
+                + `${Math.round(STALL_MS / 60000)} min. A phase waits for every agent in it, so a wedged agent `
+                + `holds up the whole run — that's why it can look "slow" when it is actually stuck.`} />
+          )}
+        </div>
+
+        {/* agents: the timeline of version 2, the cards, or both */}
+        <div className="flex items-center gap-2">
+          <span className="text-[13px] font-semibold">Agents</span>
+          <span className="text-[12px] text-muted">{d.agentCount}</span>
+          {d.running > 0 && <Loader2 size={12} className="text-warn animate-spin" />}
+          <div className="ml-auto flex p-0.5 rounded-lg bg-bg border border-line" role="group" aria-label="Agent view">
+            {([["both", "Timeline + cards"], ["cards", "Cards only"], ["timeline", "Timeline only"]] as const).map(([id, label]) => (
+              <button key={id} type="button" aria-pressed={view === id} onClick={() => pickView(id)}
+                className={cls("px-2.5 py-1 rounded-md text-[11.5px] font-medium transition-colors inline-flex items-center gap-1.5",
+                  view === id ? "bg-panel2 text-text" : "text-muted hover:text-text")}>
+                {id === "both" && <Clock size={12} />}{label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {view !== "cards" && d.agents.length > 0 && <AgentTimeline d={d} onAgent={onAgent} />}
+
+        {view !== "timeline" && (
+          <div className="flex gap-3 items-start">
+            <div className="flex-1 min-w-0">
+              <AgentBoard agents={d.agents} phases={d.phases} onAgent={onAgent} />
+            </div>
+            {d.logs.length > 0 && (
+              <div className="w-72 shrink-0 hidden xl:block sticky top-2">
+                <LogStream logs={d.logs} live={d.live} />
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* what the run saved: pictures and models, the same viewer the 3D view uses */}
+        {outputs.length > 0 && (
+          <Section title={`Outputs · ${outputs.length}`} icon={Images} defaultOpen>
+            <OutputsGallery files={outputs} live={d.live} />
+          </Section>
+        )}
+
+        {/* result (finished runs) */}
+        {d.result && (
           <Section title="Result" icon={Sparkles} defaultOpen={!d.live}>
             <pre className="text-[12px] text-text/85 whitespace-pre-wrap break-words font-mono bg-panel/50 rounded-lg p-3 border border-line max-h-[420px] overflow-auto">{d.result}</pre>
           </Section>
+        )}
+      </div>
+    </div>
+  );
+}
+
+type AgentView = "both" | "cards" | "timeline";
+
+function StatCell({ icon: Icon, label, value, note, title, danger }: {
+  icon: any; label: string; value: string; note?: string; title?: string; danger?: boolean;
+}) {
+  return (
+    <div title={title} className="flex-1 min-w-0 px-3.5 py-2 border-r border-line last:border-r-0">
+      <div className={cls("flex items-center gap-1.5 text-[10.5px] uppercase tracking-wide font-semibold",
+        danger ? "text-danger" : "text-muted")}>
+        <Icon size={12} />{label}
+      </div>
+      <div className="mt-0.5 font-semibold text-[16px] tabular-nums truncate">
+        {value}{note && <span className="ml-1.5 text-[11.5px] font-medium text-muted">{note}</span>}
+      </div>
+    </div>
+  );
+}
+
+// ───────── when each agent ran ─────────
+// A journal agent knows when it started. An agent seen in a chat knows only when it last moved
+// and how long it ran, so it is placed back from its last move. Neither is ever guessed further.
+function agentSpan(a: WorkflowAgent, d: WorkflowDetail, now: number): [number, number] | null {
+  // Last resort, the run's own start and end: a chat's main agent carries no times of its own.
+  const runEnd = d.live ? now : (d.startMs ? d.startMs + (d.durationMs || 0) : 0);
+  const end = a.state === "running"
+    ? (d.live ? now : (a.lastProgressAt || now))
+    : (a.startedAt && a.durationMs ? a.startedAt + a.durationMs : (a.lastProgressAt || runEnd));
+  const start = a.startedAt || (end && a.durationMs ? end - a.durationMs : 0) || d.startMs || 0;
+  if (!start || !end) return null;
+  return [start, Math.max(end, start)];
+}
+
+function clock(ms: number) {
+  return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
+// ───────── the steps, on one line ─────────
+function PhaseSteps({ phases, agents, live }: { phases: WorkflowPhase[]; agents: WorkflowAgent[]; live: boolean }) {
+  const now = Date.now();
+  // How long a step took: its first agent's start to its last agent's end.
+  const took = (p: WorkflowPhase) => {
+    let a0 = 0, a1 = 0;
+    for (const a of agents) {
+      if ((a.phaseIndex || 0) !== p.index || !a.startedAt) continue;
+      const end = a.state === "running" ? (live ? now : a.lastProgressAt || now) : a.startedAt + (a.durationMs || 0);
+      a0 = a0 ? Math.min(a0, a.startedAt) : a.startedAt;
+      a1 = Math.max(a1, end);
+    }
+    return a0 && a1 > a0 ? a1 - a0 : 0;
+  };
+  return (
+    <div className="flex items-center rounded-xl border border-line bg-panel px-4 py-2.5 overflow-x-auto">
+      {phases.map((p, i) => {
+        const ms = took(p);
+        const next = phases[i + 1];
+        return (
+          <Fragment key={p.index}>
+            <div className={cls("flex items-center gap-2 text-[12.5px] whitespace-nowrap shrink-0",
+              p.state === "pending" && "text-muted")} title={p.detail || p.title}>
+              <span className={cls("h-[22px] w-[22px] rounded-full grid place-items-center text-[11px] font-bold border-[1.5px]",
+                p.state === "done" ? "bg-ok/15 border-ok text-ok"
+                  : p.state === "running" ? "border-brand text-brand ring-4 ring-brand/15"
+                  : "border-line text-muted")}>
+                {p.state === "done" ? <Check size={12} strokeWidth={3} /> : i + 1}
+              </span>
+              <span className={cls(p.state === "running" && "font-medium")}>{p.title}</span>
+              <span className="text-[11px] text-muted/80">
+                {p.state === "running" ? `running${ms ? " " + fmtDur(ms) : ""}` : p.state === "done" && ms ? fmtDur(ms) : ""}
+                {p.agentCount > 1 ? ` · ${p.done}/${p.agentCount}` : ""}
+                {p.error ? <span className="text-danger"> · {p.error} failed</span> : null}
+              </span>
+            </div>
+            {next && (
+              <span className={cls("flex-1 h-[2px] mx-3 rounded-full min-w-[24px]",
+                p.state === "done" && next.state !== "pending" ? "bg-ok"
+                  : p.state === "done" ? "bg-gradient-to-r from-ok to-line"
+                  : p.state === "running" ? "bg-gradient-to-r from-brand from-50% to-line to-50%"
+                  : "bg-line")} />
+            )}
+          </Fragment>
+        );
+      })}
+    </div>
+  );
+}
+
+// ───────── the timeline: one lane per agent ─────────
+function AgentTimeline({ d, onAgent }: { d: WorkflowDetail; onAgent: (a: WorkflowAgent) => void }) {
+  const now = Date.now();
+  const spans = d.agents.map((a) => agentSpan(a, d, now));
+  const known = spans.filter(Boolean) as [number, number][];
+  if (!known.length) return null;
+  const t0 = Math.min(d.startMs || Infinity, ...known.map((s) => s[0]));
+  const t1 = Math.max(d.live ? now : 0, ...known.map((s) => s[1]), t0 + 60_000);
+  const pct = (t: number) => ((t - t0) / (t1 - t0)) * 100;
+  const ticks = Array.from({ length: 6 }, (_, i) => t0 + ((t1 - t0) * i) / 5);
+  return (
+    <div className="rounded-xl border border-line bg-panel overflow-hidden">
+      <div className="flex text-[10.5px] text-muted/80 font-mono border-b border-line">
+        <div className="w-[190px] shrink-0 px-3 py-1.5">agent</div>
+        <div className="flex-1 relative py-1.5 mr-3">
+          {ticks.map((t, i) => (
+            <span key={i} className="absolute -translate-x-1/2 whitespace-nowrap" style={{ left: `${(i / 5) * 100}%` }}>
+              {i === 0 ? <span className="translate-x-1/2 inline-block">{clock(t)}</span> : i === 5 ? <span className="-translate-x-1/2 inline-block">{clock(t)}</span> : clock(t)}
+            </span>
+          ))}
+          &nbsp;
+        </div>
+      </div>
+      <div className="max-h-[300px] overflow-y-auto">
+        {d.agents.map((a, i) => {
+          const s = spans[i];
+          const stalled = stalledFor(a, now);
+          const bar = stalled || a.state === "error" ? "bg-danger/25 border-danger/60 text-danger"
+            : a.state === "running" ? "bg-brand/20 border-brand/60 text-brand wf-stripes"
+            : a.state === "done" ? "bg-ok/15 border-ok/45 text-ok"
+            : "bg-panel2 border-line border-dashed text-muted";
+          const left = s ? pct(s[0]) : d.live ? pct(now) : 0;
+          const width = s ? Math.max(pct(s[1]) - pct(s[0]), 0.8) : 0;
+          return (
+            <button key={a.agentId} type="button" onClick={() => onAgent(a)}
+              className="w-full flex items-center text-left border-b border-line/50 last:border-b-0 hover:bg-panel2/40 h-9">
+              <div className="w-[190px] shrink-0 px-3 flex items-center gap-2 min-w-0">
+                <AgentDot state={a.state} />
+                <span className="min-w-0">
+                  <span className="block text-[12px] font-medium truncate">{a.label || `agent ${a.index}`}</span>
+                  {a.model && <span className="block text-[10px] text-muted truncate -mt-0.5">{modelShort(a.model)}</span>}
+                </span>
+              </div>
+              <div className="flex-1 relative h-full mr-3">
+                {ticks.slice(1, 5).map((_, k) => (
+                  <span key={k} className="absolute top-0 bottom-0 w-px bg-line/40" style={{ left: `${((k + 1) / 5) * 100}%` }} />
+                ))}
+                {s ? (
+                  <span className={cls("absolute top-1.5 bottom-1.5 rounded-md border px-1.5 text-[10.5px] leading-[22px] truncate", bar)}
+                    style={{ left: `${left}%`, width: `${width}%`, minWidth: 6 }}
+                    title={`${a.label} · ${clock(s[0])}–${clock(s[1])} · ${fmtDur(s[1] - s[0])}`}>
+                    {width > 9 ? (a.state === "running" ? (a.lastTool || "working") : fmtDur(s[1] - s[0])) : ""}
+                  </span>
+                ) : (
+                  <span className={cls("absolute top-1.5 bottom-1.5 rounded-md border px-1.5 text-[10.5px] leading-[22px]", bar)}
+                    style={{ left: `${Math.min(left, 88)}%` }}>queued</span>
+                )}
+                {d.live && <span className="absolute top-0 bottom-0 w-[2px] bg-danger/80" style={{ left: `${pct(now)}%` }} />}
+              </div>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+// ───────── saved pictures and models ─────────
+type OutputFile = NonNullable<WorkflowDetail["outputs"]>[number];
+function OutputsGallery({ files, live, big }: { files: OutputFile[]; live: boolean; big?: boolean }) {
+  const [picked, setPicked] = useState("");
+  const file = files.find(f => f.path === picked) || files[0];
+  const model = file?.kind === "model";
+  const canOrbit = model && /\.(glb|obj|stl|ply)$/i.test(file.name);
+  const url = file && (/\.(obj|stl|ply)$/i.test(file.name) ? api.wsModel(file.path) : api.wsRaw(file.path)) + "&v=" + file.modified;
+  return (
+    <div className="space-y-2">
+      <section className="rounded-xl border border-line bg-panel/40 overflow-hidden">
+        <div className={cls("flex items-center justify-center bg-black/30", big ? "h-[clamp(240px,49vh,740px)]" : "h-[clamp(220px,40vh,520px)]")}>
+          {!file ? (
+            <div className="text-center text-muted text-xs space-y-2 px-4">
+              <Images className="mx-auto text-brand/70" size={30} />
+              <p>{live ? "Waiting for a saved render or model export..." : "No saved previews found for this run."}</p>
+              <p>Previews update when the agent saves a file.</p>
+            </div>
+          ) : !model ? <img key={url} alt={file.name} src={url} className="object-contain w-full h-full" />
+            : canOrbit ? <ModelViewer src={url} />
+            : <button className="text-sm text-brand hover:underline" onClick={() => api.wsOpen(file.path)}>Open {file.name} in its desktop app</button>}
+        </div>
+        {file && <div className="flex items-center gap-3 text-xs px-3 py-2 border-t border-line">
+          <span className="truncate" title={file.path}>{file.name}</span>
+          <span className="text-muted shrink-0">{timeAgo(file.modified)}</span>
+          <button onClick={() => setPicked("")} className={cls("ml-auto shrink-0", picked ? "text-muted hover:text-text" : "text-brand")}>
+            {picked ? "Follow latest" : "Following latest"}
+          </button>
+          <button title="Open in its program" onClick={() => api.wsOpen(file.path)} className="text-muted hover:text-text"><ExternalLink size={15} /></button>
+          <button title="Show in folder" onClick={() => api.wsReveal(file.path)} className="text-muted hover:text-text"><FolderOpen size={15} /></button>
+        </div>}
+      </section>
+      {files.length > 1 && (
+        <div className="flex gap-2 overflow-x-auto pb-1">
+          {files.map(f => (
+            <button key={f.path} onClick={() => setPicked(f.path)} title={f.path}
+              className={cls("w-32 shrink-0 rounded-lg border bg-panel overflow-hidden text-xs",
+                file === f ? "border-brand text-brand" : "border-line text-muted hover:text-text")}>
+              {f.kind === "image" ? <img src={api.wsRaw(f.path) + "&w=256&v=" + f.modified} loading="lazy"
+                alt="" className="h-20 w-full object-cover" /> : <Box className="mx-auto h-20" />}
+              <div className="truncate px-2 py-1">{f.name}</div>
+            </button>
+          ))}
         </div>
       )}
     </div>
@@ -435,63 +674,6 @@ function StatusBadge({ status, live }: { status: string; live: boolean }) {
         : status === "completed" ? <CheckCircle2 size={12} /> : status === "killed" ? <Square size={11} /> : <XCircle size={12} />}
       {sm.label}
     </span>
-  );
-}
-
-function Stat({ icon: Icon, label, value, tone, title }: { icon: any; label: string; value: string; tone: Tone; title?: string }) {
-  return (
-    <span title={title} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-panel/60 backdrop-blur ring-1 ring-line">
-      <Icon size={13} className={TONE[tone].text} />
-      <span className="font-mono font-semibold text-[13px] text-text">{value}</span>
-      <span className="text-[10px] text-muted/80 uppercase tracking-wide">{label}</span>
-    </span>
-  );
-}
-
-// ───────── phase pipeline ─────────
-function PhasePipeline({ phases }: { phases: WorkflowPhase[] }) {
-  return (
-    <div className="px-3 py-3 border-b border-line bg-panel/20 overflow-x-auto">
-      <div className="flex items-stretch gap-0 min-w-min">
-        {phases.map((p, i) => (
-          <div key={p.index} className="flex items-stretch">
-            <PhaseNode p={p} />
-            {i < phases.length - 1 && (
-              <div className="flex items-center px-1 self-center" style={{ minWidth: 34 }}>
-                <div className="h-[3px] w-full rounded-full bg-line overflow-hidden">
-                  {(p.state === "done" || p.state === "running") && <div className="h-full w-full wf-flow" />}
-                </div>
-              </div>
-            )}
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-function PhaseNode({ p }: { p: WorkflowPhase }) {
-  const Icon = phaseIcon(p.title);
-  const tone: Tone = p.state === "done" ? "ok" : p.state === "running" ? "warn" : "muted";
-  const pct = p.agentCount ? Math.round((p.done / p.agentCount) * 100) : p.state === "done" ? 100 : 0;
-  return (
-    <div className={cls("rounded-xl px-3 py-2 border bg-panel/50 min-w-[136px] transition-all",
-      p.state === "running" ? "border-warn/50 wf-glow" : p.state === "done" ? "border-ok/40" : "border-line")}>
-      <div className="flex items-center gap-1.5">
-        <span className={cls("h-6 w-6 rounded-lg flex items-center justify-center shrink-0", TONE[tone].soft)}>
-          {p.state === "running" ? <Loader2 size={13} className="text-warn animate-spin" />
-            : p.state === "done" ? <CheckCircle2 size={14} className="text-ok" />
-            : <Icon size={13} className="text-muted" />}
-        </span>
-        <div className="min-w-0">
-          <div className="text-[12px] font-semibold truncate">{p.title}</div>
-          <div className="text-[10px] text-muted">{p.done}/{p.agentCount || 0} agents{p.error ? ` · ${p.error}✗` : ""}</div>
-        </div>
-      </div>
-      <div className="mt-1.5 h-1 rounded-full bg-panel2 overflow-hidden">
-        <div className={cls("h-full rounded-full transition-all duration-500", TONE[tone].bar)} style={{ width: `${pct}%` }} />
-      </div>
-    </div>
   );
 }
 
@@ -837,12 +1019,7 @@ function AgentEventRow({ e }: { e: WorkflowAgentEvent }) {
 }
 
 function ModelWork({ d, onAgent }: { d: WorkflowDetail; onAgent: (a: WorkflowAgent) => void }) {
-  const [picked, setPicked] = useState("");
   const files = d.outputs || [];
-  const file = files.find(f => f.path === picked) || files[0];
-  const model = file?.kind === "model";
-  const canOrbit = model && /\.(glb|obj|stl|ply)$/i.test(file.name);
-  const url = file && (/\.(obj|stl|ply)$/i.test(file.name) ? api.wsModel(file.path) : api.wsRaw(file.path)) + "&v=" + file.modified;
   return (
     <div className="h-full overflow-y-auto p-4 space-y-4">
       <div className="flex items-center gap-2">
@@ -865,38 +1042,7 @@ function ModelWork({ d, onAgent }: { d: WorkflowDetail; onAgent: (a: WorkflowAge
           </button>
         ))}
       </div>
-      <section className="rounded-xl border border-line bg-panel/40 overflow-hidden">
-        <div className="flex items-center justify-center h-[clamp(240px,49vh,740px)] bg-black/30">
-          {!file ? (
-            <div className="text-center text-muted text-xs space-y-2 px-4">
-              <Images className="mx-auto text-brand/70" size={30} />
-              <p>{d.live ? "Waiting for a saved render or model export..." : "No saved previews found for this run."}</p>
-              <p>Previews update when the agent saves a file.</p>
-            </div>
-          ) : !model ? <img key={url} alt={file.name} src={url} className="object-contain w-full h-full" />
-            : canOrbit ? <ModelViewer src={url} />
-            : <button className="text-sm text-brand hover:underline" onClick={() => api.wsOpen(file.path)}>Open {file.name} in its desktop app</button>}
-        </div>
-        {file && <div className="flex items-center gap-3 text-xs px-3 py-2 border-t border-line">
-          <span className="truncate" title={file.path}>{file.name}</span>
-          <span className="text-muted shrink-0">{timeAgo(file.modified)}</span>
-          <button onClick={() => setPicked("")} className={cls("ml-auto shrink-0", picked ? "text-muted hover:text-text" : "text-brand")}>
-            {picked ? "Follow latest" : "Following latest"}
-          </button>
-          <button title="Show in folder" onClick={() => api.wsReveal(file.path)}><FolderOpen size={16} /></button>
-        </div>}
-      </section>
-      <div className="flex gap-2 overflow-x-auto pb-2">
-        {files.map(f => (
-          <button key={f.path} onClick={() => setPicked(f.path)} title={f.path}
-            className={cls("w-32 shrink-0 rounded-lg border bg-panel overflow-hidden text-xs",
-              file === f ? "border-brand text-brand" : "border-line text-muted hover:text-text")}>
-            {f.kind === "image" ? <img src={api.wsRaw(f.path) + "&w=256&v=" + f.modified} loading="lazy"
-              alt="" className="h-20 w-full object-cover" /> : <Box className="mx-auto h-20" />}
-            <div className="truncate px-2 py-1">{f.name}</div>
-          </button>
-        ))}
-      </div>
+      <OutputsGallery files={files} live={d.live} big />
     </div>
   );
 }

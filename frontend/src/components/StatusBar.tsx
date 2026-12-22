@@ -106,7 +106,7 @@ export default function StatusBar() {
   const showEngine = statusItems.includes("engine");
 
   return (
-    <div className={cls("shrink-0 border-t border-line bg-panel flex items-center select-none font-mono text-muted",
+    <div className={cls("side-black shrink-0 border-t border-line flex items-center select-none font-mono text-muted",
       z.bar, z.pad, z.gap, z.text)}>
       {showEngine && <EnginePill compact={statusSize === "compact"} />}
       <div className={cls("flex items-center min-w-0 overflow-x-auto whitespace-nowrap [&>*]:shrink-0 [scrollbar-width:none]",z.gap)}>

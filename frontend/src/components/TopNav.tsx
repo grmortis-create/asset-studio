@@ -3,6 +3,8 @@ import { MoreHorizontal, Sparkles, Square } from "lucide-react";
 import { api } from "../api/client";
 import { activeJobs, TabId, useStore } from "../store/useStore";
 import { cls } from "./ui";
+import CacheOffer from "./CacheOffer";
+import UpdateBanner from "./UpdateBanner";
 import { JobProgress } from "./TopJobProgress";
 
 
@@ -74,7 +76,7 @@ export default function TopNav({ showJobProgress }: { showJobProgress: boolean }
   }
 
   return (
-    <div className="shrink-0 border-b border-line bg-panel">
+    <div className="side-black shrink-0 border-b border-line">
       <div className="h-11 flex items-center px-2 gap-1">
       <Sparkles size={18} className="text-brand shrink-0 mx-1" />
 
@@ -120,7 +122,8 @@ export default function TopNav({ showJobProgress }: { showJobProgress: boolean }
         </div>
       )}
 
-      {/* Claude usage-limit meter — the binding /usage bucket; hides at 100% until reset */}
+      <CacheOffer />
+      <UpdateBanner />
 
       {/* feed text-size stepper — Mission Control + Workspace (each keeps its own size) */}
       {showFont && (

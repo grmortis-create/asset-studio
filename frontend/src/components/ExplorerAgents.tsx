@@ -2,6 +2,7 @@
 import { createPortal } from "react-dom";
 import { Bot, X } from "lucide-react";
 import type { AgentInfo, WorkspaceRoot } from "../types";
+import { agentRank } from "./busyAgents";
 
 export function agentColor(id:string, fallback="#8b8b8b") {
   if (id==="codex") return "#10b981";
@@ -40,8 +41,7 @@ function read(key:string) {
   return null;
 }
 export function orderedAgents(agents: AgentInfo[]) {
-  const priority: Record<string,number> = {claude:0, codex:1, deepseek:2, river:3};
-  return [...agents].sort((a,b)=>(priority[a.id] ?? 4)-(priority[b.id] ?? 4));
+  return [...agents].sort((a,b)=>agentRank(a.id)-agentRank(b.id));
 }
 
 export function agentLabel(a: AgentInfo) {

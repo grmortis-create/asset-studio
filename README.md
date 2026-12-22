@@ -8,6 +8,14 @@ The Windows 10/11 x64 installer includes Python, backend wheels, Electron and a 
 
 In **Settings → General → Voice input**, choose **OpenAI API**, select a transcription model or enter a supported model ID, and save your own key. API usage is billed separately. Select **Set up live preview** once to download local Whisper. Right-click the microphone and enable **Live local preview**. Drafts stay on your PC. When you stop recording, Studio sends the full clip to your selected cloud provider. Turn off **Translate to English** to use your chosen transcription model. OpenAI translation uses Whisper instead.
 
+### Your chats on your phone
+
+In **Settings → Phone**, switch **Phone access** on. For any network, set up **Use it anywhere** once: **Cloudflare** is the fastest, **Tailscale** is the other choice. You sign in once with **your own** free account, and the Studio makes the address there; nobody else's account is involved. Cloudflare needs Node.js, and the Studio can install it. Then select **Make a code** and scan the picture, or open the address and type the code. The code works once, for five minutes. Every Studio makes its own codes, so a phone reaches only the PC that paired it.
+
+On the phone you follow a chat live in the compact layout, open a step to see its command and output, answer, send messages, and stop a turn. The microphone writes Greek or English; the speech model runs on your PC. A message uses the model and approval mode this PC last used in that project. The PC must be on and awake.
+
+Phone access is off by default and has its own port (8778); the Studio's main port stays on this PC. Without **Use it anywhere** the phone works only on your Wi-Fi, without encryption and without the microphone. Cloudflare can read what passes through it, as for every site behind it; Tailscale cannot.
+
 
 **A local-first desktop studio for running coding agents on your own machine — and for making the
 game assets they need.**
@@ -58,9 +66,9 @@ everything around it.
 | **Context meter** | How full the window is, and how far from a compaction — read from the session's own hook events, not guessed from the transcript. |
 | **Plan usage** | Session (5h) and Weekly (7d) buckets against your real plan limits, each model's bucket separately. |
 | **What a turn cost** | Banked per turn: tokens in and out, cache reads, dollars. And tokens/sec per workspace, so you can see which model is actually fast here. |
-| **`/btw` side notes** | Say something to a turn that is already running. It is delivered **into** the turn rather than queued behind it. |
+| **`/btw` side questions** | Ask about the conversation while the agent works. The answer opens in a popup on any tab; the turn goes on and the chat gets no extra text. |
 | **Scheduled messages** | Send a message in 20 minutes, or every weekday at 09:00. |
-| **Voice input** | On-device speech to text in the composer. Free, private, no key. A Groq cloud engine is available if you want it. |
+| **Voice input** | On-device speech to text in the composer. Free, private, no key. The **Fast** engine (Cohere Transcribe 2 Nano) runs on the CPU and needs no video memory. A Groq cloud engine is available if you want it. |
 | **Checkpoints** | A checkpoint before every turn: see exactly what the agent changed, and revert it. |
 | **Skills** | Every installed Claude skill listed, each one switchable, with when it was added. |
 | **Auto-learn** | Off by default. Mines finished transcripts for validated build patterns and banks them as reusable skills — with a local model doing the polishing, so it costs no tokens. |

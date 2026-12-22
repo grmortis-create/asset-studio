@@ -118,6 +118,10 @@ interface AppState {
   feedDetail: FeedDetail;
   composerLayout: "toolbar" | "classic";
   setComposerLayout: (layout: "toolbar" | "classic") => void;
+  // COMPACT CHAT (Studio look only): the steps between two answers fold into one box, one
+  // line per step. The rail, the answers, your prompts and the questions are drawn as before.
+  chatCompact: boolean;
+  setChatCompact: (on: boolean) => void;
   setFeedDetail: (d: FeedDetail) => void;
 
   // Workspaces that have switched themselves to the console look, whatever `skin` says.
@@ -290,6 +294,11 @@ export const useStore = create<AppState>((set, get) => ({
 
   feedDetail: getStoredDetail(),
   composerLayout: localStorage.getItem("ws-composer-layout") === "classic" ? "classic" : "toolbar",
+  chatCompact: (() => { try { return localStorage.getItem("ws-chat-compact") === "1"; } catch { return false; } })(),
+  setChatCompact: (chatCompact) => {
+    set({ chatCompact });
+    try { localStorage.setItem("ws-chat-compact", chatCompact ? "1" : "0"); } catch { /* session only */ }
+  },
   setComposerLayout: (composerLayout) => {
     set({ composerLayout });
     try { localStorage.setItem("ws-composer-layout", composerLayout); } catch { /* session only */ }

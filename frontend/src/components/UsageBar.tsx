@@ -9,55 +9,8 @@ import { api } from "../api/client";
 import type { UsageSummary } from "../types";
 import { JobProgress } from "./TopJobProgress";
 import { cls, pollWhileVisible } from "./ui";
-
-const fmtDur = (s: number) => {
-  if (s < 3600) return `${Math.round(s / 60)}m`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.round((s % 3600) / 60)}m`;
-  return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
-};
-const shortLabel = (key: string) =>
-  key === "session" ? "Session (5h)" : key === "weekly" ? "Weekly (7d)"
-    : key === "weekly_opus" ? "Opus (7d)" : key === "weekly_sonnet" ? "Sonnet (7d)" : key;
-const tinyLabel = (key: string) =>
-  key === "session" ? "5h" : key === "weekly" ? "wk" : shortLabel(key);
-
-/** One meter, whichever list it came from. */
-interface Row { key: string; label: string; short: string; percent: number; reset_seconds: number }
-
-/** Every limit this account has, in one list.
- *
- *  `windows` carries the shared buckets — the 5h session and the weekly total. The PER-MODEL
- *  ones are only in `limits`, and a Fable allowance is exactly that: a separate weekly pot,
- *  half the plan's usage on some accounts, which the bar never showed at all.
- *
- *  It used to be readable only from a pill in the far top-right corner, and that pill did not
- *  show Fable either — it took whichever bucket was FULLEST, so with the session at 9% and
- *  Fable at 0% it read "5h 9%". A meter named after one thing and showing another is worse than
- *  no meter. The scoped buckets are drawn here instead, beside the two they belong with.
- *
- *  A scoped bucket is kept even at 0%: an untouched allowance is a fact worth seeing, and
- *  hiding it is how it became invisible in the first place. */
-function rowsOf(usage: UsageSummary | null): Row[] {
-  const wins = (usage?.windows || []).filter((w) => w.key === "session" || w.key === "weekly" || w.percent > 0);
-  const out: Row[] = wins.map((w) => ({
-    key: w.key, label: shortLabel(w.key), short: tinyLabel(w.key),
-    percent: w.percent, reset_seconds: w.resets_at
-      ? Math.max(0, (Date.parse(w.resets_at) - Date.now()) / 1000)
-      : w.reset_seconds,
-  }));
-  const seen = new Set(out.map((r) => r.label.toLowerCase()));
-  for (const l of usage?.limits || []) {
-    if (!l.model) continue;                       // shared buckets are already above
-    const label = `${l.model} (7d)`;
-    if (seen.has(label.toLowerCase())) continue;  // the window list already had this model
-    seen.add(label.toLowerCase());
-    // `windows` gets its countdown from the backend; a scoped bucket carries only the timestamp.
-    const secs = l.resets_at ? Math.max(0, (new Date(l.resets_at).getTime() - Date.now()) / 1000) : 0;
-    out.push({ key: `scoped:${l.model}`, label, short: l.model.toLowerCase(),
-               percent: l.percent, reset_seconds: secs });
-  }
-  return out;
-}
+import { ACCOUNT_EVENT, ClaudeAccountList } from "./ClaudeAccounts";
+import { fmtDur, rowsOf, shortLabel, tinyLabel, type Row } from "./usageRows";
 
 const providers = ["claude","codex","river"] as const;
 type Provider = typeof providers[number];
@@ -157,10 +110,18 @@ function ProviderUsage({id,compact}:{id:Provider;compact:boolean}){
     },60000);
     return ()=>{live=false;stop();};
   },[id,revision]);
+  // Another Claude account is in use now. Its numbers replace the old ones at once; until they are
+  // in, the bar shows nothing rather than the other account's allowance.
+  useEffect(()=>{
+    if(id!=="claude")return;
+    const changed=()=>{setUsage(null);setUpdated(0);reload(n=>n+1);};
+    window.addEventListener(ACCOUNT_EVENT,changed);
+    return ()=>window.removeEventListener(ACCOUNT_EVENT,changed);
+  },[id]);
   const rows=rowsOf(usage);
   const common=rows.filter(w=>w.key==="session"||w.key==="weekly");
   const shown=compact&&common.length?common:rows;
-  const title=[names[id],usage?.plan,usage?.stale?"Cached":null,error||usage?.error,
+  const title=[names[id],usage?.account?.email,usage?.plan,usage?.stale?"Cached":null,error||usage?.error,
     ...rows.map(w=>w.label+" "+w.percent+"% used"+(w.reset_seconds>0?" · resets in "+fmtDur(w.reset_seconds):""))].filter(Boolean).join("\n");
   return <><button type="button" aria-expanded={!!anchor} aria-label={names[id]+" usage"}
     onClick={e=>setAnchor(e.currentTarget.getBoundingClientRect())}
@@ -190,7 +151,7 @@ export function UsageLimitsBar({provider,folder,engine}:{provider:string;folder:
     return ()=>usePlan.setState({agent:"claude",folder:"",engine:"claude"});
   },[provider,folder,engine]);
   if(visible && folder && place==="bottom")return null;
-  return <div className="flex items-center gap-3 px-3 py-1 bg-panel border-b border-line min-h-8">
+  return <div className="flex items-center gap-3 px-3 py-1 side-black border-b border-line min-h-8">
     <PlanStrip/><JobProgress showIdle className="ml-auto shrink-0"/>
   </div>;
 }
@@ -260,19 +221,11 @@ function UsageCard({id,anchor,usage,counts,updated,error,close,refresh}:{
         const result=await api.codexAccounts(account);
         if(!result.ok)throw Error(result.error||"Switch failed");
         setList(result);setEmail("");refresh(true);void refreshCodex(true);
-      }else if(codex){
+      }else{
         const r=await api.codexLogin("chatgpt");
         if(!r.ok)throw Error(r.error||"Sign-in failed");
         if(!r.opened && r.login?.auth_url)window.open(r.login.auth_url,"_blank","noopener,noreferrer");
         setWaiting(true);setMessage("Complete sign-in in your browser.");
-      }else if(waiting){
-        const r=await api.claudeRecheck();
-        if(!r.logged_in)throw Error(r.reason||"Complete sign-in first.");
-        setWaiting(false);refresh(true);
-      }else{
-        const r=await api.claudeLogin();
-        if(!r.ok)throw Error(r.error||"Unable to start sign-in.");
-        setWaiting(true);setMessage("Finish Claude login, then check the account.");
       }
     }catch(e){setMessage(String(e));}
     finally{setPending(false);}
@@ -289,12 +242,12 @@ function UsageCard({id,anchor,usage,counts,updated,error,close,refresh}:{
     <div role="dialog" aria-label={names[id]+" account usage"} style={style}
       className="fixed overflow-y-auto rounded-xl border border-line bg-panel p-3 text-xs text-text shadow-2xl font-sans">
       <div className="flex items-center gap-2 mb-3"><AgentMark id={id}/><b>{names[id]}</b>
-        <span className="ml-auto text-[11px] text-muted">{usage?.stale?"Cached":!updated?"":age?"Checked "+age+"m ago":"Checked just now"}</span>
+        <span className="ml-auto text-[11px] text-muted">{usage?.stale?(usage.as_of?"Last read "+new Date(usage.as_of*1000).toLocaleString([],{weekday:"short",hour:"2-digit",minute:"2-digit"}):"Cached"):!updated?"":age?"Checked "+age+"m ago":"Checked just now"}</span>
         <button title="Refresh usage" onClick={()=>{refresh();setTick(n=>n+1);}}><RefreshCw size={13}/></button>
         <button title="Close usage" onClick={close}><X size={14}/></button>
       </div>
       <div className="rounded-lg border border-line bg-panel2/50 p-3 space-y-3">
-        <div className="flex items-center gap-2"><strong className="truncate">{active?.name||email||names[id]}</strong>
+        <div className="flex items-center gap-2"><strong className="truncate">{active?.name||email||usage?.account?.email||names[id]}</strong>
           {usage?.plan&&<span className="chip ml-auto">{usage.plan}</span>}</div>
         {rows.map(r=><div key={r.key}>
           <div className="font-medium">{r.label}</div>
@@ -329,12 +282,13 @@ function UsageCard({id,anchor,usage,counts,updated,error,close,refresh}:{
         })}
         <p className="px-1 text-[11px] text-muted">{list?.busy?"Wait for active Codex work to finish before switching.":list?.error||"Switching applies to Codex across all workspaces."}</p>
       </div>}
+      {id==="claude"&&<div className="mt-3"><ClaudeAccountList/></div>}
       {message&&<p className="text-warn my-2 break-words">{message}</p>}
-      <div className="mt-3 border-t border-line pt-2">
+      {id!=="claude"&&<div className="mt-3 border-t border-line pt-2">
         {id==="river"?<button className="hover:text-brand" onClick={()=>{localStorage.setItem("settings-pane","models");useStore.getState().setTab("settings");close();}}>Manage River AI key in Settings</button>:
           <button disabled={disabled} onClick={()=>change()} className="flex gap-1 items-center hover:text-brand disabled:opacity-50">
-            <Plus size={14}/>{codex?"Sign in with another account":waiting?"Check Claude sign-in":"Switch Claude account"}</button>}
-      </div>
+            <Plus size={14}/>Sign in with another account</button>}
+      </div>}
     </div>
   </div>,document.body);
 }

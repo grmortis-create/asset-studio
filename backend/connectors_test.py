@@ -14,7 +14,6 @@ class ConnectorTests(unittest.TestCase):
                 patch.object(cc_session, "_mcp_on", return_value=False), \
                 patch.object(cc_session, "_blender_mcp_server", return_value=None), \
                 patch.object(codex_app, "_mcp_config", return_value=None), \
-                patch.object(codex_app, "_developer_notes", return_value=""), \
                 patch("asset_studio.team.note", return_value=""):
             sig = connectors.signature()
             local = {"type":"stdio","command":"example","args":["run"],"env":{"MODE":"test"}}

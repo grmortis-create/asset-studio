@@ -233,6 +233,27 @@ try:
     d2.get("file|11|99", slow)
     ok("...and a changed file (a new key) is work again", built["n"] == 2, built["n"])
 
+    # A read that FAILS (no memory left) must not empty the file at the next save.
+    kept = json.loads(d2.path.read_text(encoding="utf-8"))
+    d4 = perf.DiskMemo("t_ledgers", save_every=0.0)
+    real_loads = perf.json.loads
+
+    def no_memory(*_a, **_k):
+        raise MemoryError()
+
+    perf.json.loads = no_memory
+    try:
+        d4.get("file|12|99", slow)
+        during = d4.path.read_text(encoding="utf-8")
+    finally:
+        perf.json.loads = real_loads
+    ok("a cache that could not be read is not written over", json.loads(during) == kept)
+    d4.get("file|13|99", slow)
+    after = json.loads(d4.path.read_text(encoding="utf-8"))
+    ok("...and later it keeps the old answers and adds the new ones",
+       set(after) == set(kept) | {"file|12|99", "file|13|99"}, sorted(after))
+    built["n"] = 2
+
     cur_f = TMP / "parent.jsonl"
     cur_f.write_text("".join('{"i": %d}\n' % i for i in range(50)), encoding="utf-8")
     size = cur_f.stat().st_size

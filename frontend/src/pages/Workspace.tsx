@@ -1,7 +1,9 @@
 import { Gamepad2 as ReviewIcon } from "lucide-react";
+import { BigFilePane, MediaPane } from "../components/FilePanes";
 import { Gallery, useGallery } from "../components/Gallery";
-import { useSkillFilters } from "../components/SkillFilters";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { useSkillFilters, FavStar } from "../components/SkillFilters";
+import { lazy, Suspense, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   AppWindow,
   Box,
@@ -43,18 +45,24 @@ import {
   Scissors,
   Sparkles,
   Trash2,
+  Film,
+  Music,
+  Plug,
   Wand2,
   X,
 } from "lucide-react";
 import { api } from "../api/client";
 import { useStore, type EditReview } from "../store/useStore";
 import { AgentMark, agentColor, ExplorerAgents, workspaceAgentsFor } from "../components/ExplorerAgents";
-import type { AgentInfo, Checkpoint, CheckpointChange, EntryInfo, FileResult, Session, Skill, TreeEntry, WorkspaceRoot } from "../types";
+import { busyAgentsOf } from "../components/busyAgents";
+import type { AgentInfo, Checkpoint, CheckpointChange, EntryInfo, FileResult, LiveWork, Session, Skill, TreeEntry, WorkspaceRoot } from "../types";
 import { cls, pollWhileVisible, timeAgo, useSetting } from "../components/ui";
-import { folderAgent, sendSettings } from "../components/sendPrefs";
+import { agentToShow, folderAgent, notePick, pickedAt, sendSettings } from "../components/sendPrefs";
 import { WorktreeDialog } from "../components/WorktreeDialog";
 import { CHAT_DND, ProjectDropZone, ProjectChats, useProjectGroups } from "../components/ProjectGroups";
-import { ConnectorButton } from "../components/ConnectorButton";
+import { openConnectors } from "../components/connectors";
+import { LeftSide } from "../components/leftSide";
+import { RunningNow, runningRows } from "../components/RunningNow";
 import { NewGameButton } from "../components/NewGameDialog";
 
 // Loaded on demand, not with the page.
@@ -112,7 +120,7 @@ import { SpeedMeter } from "../components/SpeedMeter";
 
 const GALLERY_TAB = "__generated_gallery__";
 const REVIEW_TAB = "__edit_review__";
-interface OpenTab { path: string; name: string; kind: FileResult["kind"] | "prompts" | "checkpoints" | "skills" | "todos" | "inspect" | "review" | "gallery"; review?: EditReview & { file: string; project: string; full: string }; text: string; dirty: boolean; mtime: number; diskChanged?: boolean; previewable?: boolean; convert?: boolean; }
+interface OpenTab { path: string; name: string; kind: FileResult["kind"] | "prompts" | "checkpoints" | "skills" | "todos" | "inspect" | "review" | "gallery"; review?: EditReview & { file: string; project: string; full: string }; text: string; dirty: boolean; mtime: number; diskChanged?: boolean; previewable?: boolean; convert?: boolean; head?: string; size?: number; }
 
 /** The next shape up. Used when a file needs somewhere to go and every pane on screen is an
  *  agent: grow the room rather than close somebody's conversation to make space. */
@@ -300,7 +308,7 @@ export default function Workspace() {
   const feedOf = (root: WorkspaceRoot | null, provider?:string) =>
     root ? altFeedPrefix(provider || selectedProvider(root.id), customAgents) + root.id : "";
   const backToChat = (root: WorkspaceRoot | null) => {
-    if (root?.id) localStorage.setItem(`cc-agent:${root.id}`, "claude");
+    if (root?.id) { localStorage.setItem(`cc-agent:${root.id}`, "claude"); notePick(root.id); }
     localStorage.setItem("cc-agent", "claude");
     window.dispatchEvent(new Event("cc-agent"));
     setAgentTick((n) => n + 1);
@@ -320,6 +328,7 @@ export default function Workspace() {
     setReviewWidth(value);
     localStorage.setItem("game-review-width",String(value));
   }
+  const leftSide = useContext(LeftSide);
   const gameOn = useSetting("cc_new_game", false);
   const pickOn = useSetting("live_pick", true);
   // The bottom bar is global and the subagents are not, so tell it which project is in front.
@@ -367,10 +376,12 @@ export default function Workspace() {
   const toggleTree = () => setShowTree((v) => { const n = !v; try { localStorage.setItem("ws-showtree", n ? "1" : "0"); } catch { /* ignore */ } return n; });
   // per-workspace status: working (spinner) / done-unseen (green tick) / idle (grey)
   const [busyMap, setBusyMap] = useState<Record<string, boolean>>({});
-  // Which agent is working in each folder, and the colour it was given in Settings → Models.
+  // Which agents are working in each folder (there can be several), and the colour each was given in Settings → Models.
   // Claude keeps the blue it has always had; every other engine shows its own, so a glance at
   // the list says both THAT something is running and WHICH agent is running it.
-  const [busyAgent, setBusyAgent] = useState<Record<string, string>>({});
+  const [busyAgents, setBusyAgents] = useState<Record<string, string[]>>({});
+  // What each of them is doing, for "Running now" at the top of the Explorer.
+  const [liveWork, setLiveWork] = useState<Record<string, LiveWork>>({});
   // Subagents in flight per workspace. It rides on the same 1.5s poll as the spinner, because
   // "working" alone cannot tell one agent from a fan-out of nine, and those are the difference
   // between waiting a minute and waiting an hour.
@@ -389,10 +400,7 @@ export default function Workspace() {
   useEffect(() => {
     api.missionAgents().then(r=>setWorkspaceAgents(r.agents)).catch(()=>{});
   }, []);
-  const workingColour = (wid: string) => {
-    const a = busyAgent[wid] || "claude";
-    return agentColor(a, workspaceAgents.find(x=>x.id===a)?.color);
-  };
+  const workingColour = (agent: string) => agentColor(agent, workspaceAgents.find(x=>x.id===agent)?.color);
   // Publish which workspace is on screen so the turn-end notifier (App -> useTurnEndNotifier)
   // can stay quiet about the one you are already watching, while still telling you about the
   // other 38. It lives in localStorage rather than the store because that hook runs on every
@@ -449,7 +457,8 @@ export default function Workspace() {
       });
       prevBusy.current = next;
       setBusyMap(next);
-      setBusyAgent(r.agents || {});
+      setBusyAgents(busyAgentsOf(r));
+      setLiveWork(r.work || {});
       setFanout(r.running_agents || {});
       setAgentFeeds(r.agent_feeds || {});
       setQuiet(r.quiet_agents || {});
@@ -708,6 +717,16 @@ export default function Workspace() {
       // (chat paths are often written relative to a subfolder, shortened, or slightly off)
       let target = (await api.wsStat(full).catch(() => null)) ? full : "";
       const base = p.split("/").pop() || p;
+      // A full path outside the open folders: the editor may not read it, but it is there. Show it
+      // in Explorer. The search by name below would open a same-named file of this project.
+      if (!target && isAbs) {
+        const there = await api.wsFirst([p]).catch(() => null);
+        if (there?.path) {
+          api.wsReveal(there.path).catch((e: any) => toast(`Show in folder failed: ${e.message}`, "danger"));
+          toast(`${base} is outside the open folders. I show it in Explorer.`, "ok");
+          return;
+        }
+      }
       if (!target && activeRoot) {
         const s = await api.wsSearch(activeRoot.path, base, 8).catch(() => null);
         const hit = s?.entries?.find((en) => en.name.toLowerCase() === base.toLowerCase()) || s?.entries?.[0];
@@ -801,7 +820,8 @@ export default function Workspace() {
       // carry previewable/convert — without previewable the Preview button never appears, which
       // is why a big generated page could only ever say "File too large to open here"
       setTabs((ts) => [...ts, { path: entry.path, name: entry.name, kind: f.kind, text: f.text || "",
-                                dirty: false, mtime: f.mtime || 0, previewable: f.previewable, convert: f.convert }]);
+                                dirty: false, mtime: f.mtime || 0, previewable: f.previewable, convert: f.convert,
+                                head: f.head, size: f.size }]);
       // nothing else can be shown for an over-cap page, so open it rendered straight away
       if (f.kind === "toobig" && f.previewable) setPreviewOn((p) => ({ ...p, [entry.path]: true }));
     } catch (e: any) {
@@ -973,6 +993,7 @@ export default function Workspace() {
     try { setRoots(applyRootPrefs(await api.wsRoots())); } catch { /* the toast still lands */ }
     // LAND IN IT. Opening a folder and being left where you were is a step you would then have to
     // take by hand every single time - the same reason the worktree dialog opens what it made.
+    pinNew(opened);
     if (opened[0]) { openInPane(opened[0]); setWsPanel(false); }
     const said = openedMessage(opened.map((r) => r.name), already, failed, plan.skipped);
     toast(said.text, said.tone);
@@ -1262,7 +1283,21 @@ export default function Workspace() {
       if (r.ok) setSess(paneId, { type: "live" }); else toast(r.error || "send failed", "danger");
     } catch (e: any) { toast(e.message, "danger"); }
   }
+  /** A project you just added goes to the pinned list, so it is easy to find. One that was already
+   *  in the list keeps the place you gave it, and so does one in a category of yours. */
+  function pinNew(added: WorkspaceRoot[]) {
+    const known = new Set(roots.map((r) => wsNorm(r.path)));
+    const fresh = added.filter((r) => !known.has(wsNorm(r.path)) && !groups.groupOf(r.path));
+    if (!fresh.length) return;
+    setPinned((ps) => {
+      const next = [...ps, ...fresh.map((r) => wsNorm(r.path)).filter((k) => !ps.includes(k))];
+      try { localStorage.setItem("ws-pinned", JSON.stringify(next)); } catch { /* ignore */ }
+      return next;
+    });
+    if (!showPinned) togglePinned();
+  }
   function selectRoot(r: WorkspaceRoot) {
+    pinNew([r]);
     setRoots((rs) => rs.some((x) => x.path === r.path) ? rs : [...rs, r]);
     openInPane(r);
   }
@@ -1385,6 +1420,7 @@ export default function Workspace() {
   function retarget(paneId: string, root: WorkspaceRoot) {
     setLayout({ ...layout, panes: pinAll(layout.panes).map((p) =>
       p.id === paneId ? { ...p, ref: root.id, agent:undefined } : p) });
+    followAgent(root);
     setSess(paneId, { type: "live" });
     setFocusPane(paneId);
     setActiveRoot(root);
@@ -1455,6 +1491,7 @@ ${text.trim()}`;
   function openInPane(r: WorkspaceRoot) {
     const already = selectedChat(r.id);
     if (already) {
+      followAgent(r);
       setFocusPane(already.id);
       setActiveRoot(r);
       // Full screen on some other pane: stay full screen, on this one.
@@ -1466,6 +1503,54 @@ ${text.trim()}`;
     if (target) retarget(target.id, r);
     else setActiveRoot(r);
   }
+
+  /** Opening a project shows the agent that works there now, else the one that worked there last
+   *  (agentToShow, sendPrefs.ts). Asked on OPENING only, so nothing changes under your hands while you
+   *  stay, and a click on another pane of the grid is not an opening. */
+  const followSeq = useRef(0);
+  const opened = useRef<() => void>(() => {});
+  function followAgent(r: WorkspaceRoot) {
+    const seq = ++followSeq.current;
+    const before = pickedAt(r.id);
+    api.lastAgent(r.path).then((seen) => {
+      // Another project was opened since, or an agent was picked by hand: that is the newer wish.
+      if (seq !== followSeq.current || pickedAt(r.id) !== before) return;
+      const known = (a: string) => !workspaceAgentsRef.current.length || workspaceAgentsRef.current.some((x) => x.id === a);
+      const want = agentToShow(r.id, seen, known);
+      if (want) showAgentRef.current(r, want);
+    }).catch(() => {});
+  }
+  // Read when the answer arrives: the layout of the click is a render old by then.
+  const workspaceAgentsRef = useRef(workspaceAgents);
+  workspaceAgentsRef.current = workspaceAgents;
+  const showAgentRef = useRef<(r: WorkspaceRoot, want: string) => void>(() => {});
+  showAgentRef.current = (r, want) => {
+    const mine = chatPanes.filter((p) => rootOf(p)?.id === r.id);
+    const has = mine.find((p) => paneProvider(p, r.id) === want);
+    if (has) {
+      if (mine.length > 1 && has.id !== focusPane) {
+        setFocusPane(has.id);
+        if (maxPane) setMaxPane(has.id);
+      }
+      return;
+    }
+    // Two agents of one project side by side is an arrangement somebody made; leave it.
+    if (mine.length > 1) return;
+    const pane = mine[0];
+    if (pane?.agent) setLayout({ ...layout, panes: layout.panes.map((p) => p.id === pane.id ? { ...p, agent: want } : p) });
+    if (pane) setSess(pane.id, { type: "live" });      // an old session of the other agent is not this one's
+    localStorage.setItem(`cc-agent:${r.id}`, want);
+    localStorage.setItem("cc-agent", want);
+    window.dispatchEvent(new Event("cc-agent"));
+  };
+  // The project the page starts on was opened by nobody's click, and needs the same answer once.
+  opened.current = () => { if (activeRoot) followAgent(activeRoot); };
+  const startedOn = useRef(false);
+  useEffect(() => {
+    if (startedOn.current || !activeRoot) return;
+    startedOn.current = true;
+    opened.current();
+  }, [activeRoot]);
   const homeOf = (path: string) => {
     const want = tabPane[path];
     return want && editorIds.includes(want) ? want : (editorIds[0] || "");
@@ -1574,6 +1659,7 @@ ${text.trim()}`;
   };
 
   function placeChat(paneId:string, root:WorkspaceRoot, agent:string, session?:string) {
+    notePick(root.id);
     const panes = pinAll(layout.panes).map(p=>{
       if(p.id===paneId)return {...p,kind:"chat" as const,ref:root.id,agent};
       if(p.kind==="chat" && p.ref===root.id && !p.agent)return {...p,agent:agentOf(root.id)};
@@ -1627,6 +1713,7 @@ ${text.trim()}`;
   function dropProjectInto(paneId: string, root: WorkspaceRoot) {
     setLayout({ ...layout, panes: pinAll(layout.panes).map((p) =>
       p.id === paneId ? { ...p, kind: "chat" as const, agent:undefined, ref: root.id } : p) });
+    followAgent(root);
     setSess(paneId, { type: "live" });
     setFocusPane(paneId);
     setActiveRoot(root);
@@ -1684,7 +1771,7 @@ ${text.trim()}`;
         // the agent you want replaced, and that is the big rectangle, not the 32px bar on top.
         onDragOver={paneOver(pane.id, false)} onDragLeave={paneLeave} onDrop={paneDrop(pane.id, false)}>
         {dropVeil(pane.id)}
-        <div className="pane-head h-8 shrink-0 bg-panel border-b border-line flex items-center px-2 text-xs">
+        <div className="pane-head side-black h-8 shrink-0 border-b border-line flex items-center px-2 text-xs">
           {/* Two groups, not one flat row. The left one is squeezed and clipped; the right one
               never is. Flat, the row grew straight past the pane and painted the localhost chip
               on top of the file beside it — a pane has to end where its cell ends.
@@ -1861,6 +1948,8 @@ ${text.trim()}`;
               onOpenAgent={(id)=>openAgentPane(id,feed)}
               session={mode.type === "session" ? mode.id : ""} fresh={mode.type === "new"} />
             <ChatComposer paneAgent={pane.agent} paneFeed={feed}
+              askPanes={target => chatPanes.filter(p => (p.ref || activeRoot?.id) === rid &&
+                paneProvider(p, rid) === target).map(p => sessOf(p.id))}
               onPaneAgent={pane.agent ? changeProvider : undefined}
               acceptInsert={selectedChat(rid)?.id===pane.id}
               projectId={root.id} rootPath={root.path} rootName={root.name} variant="panel"
@@ -1945,7 +2034,7 @@ ${text.trim()}`;
                     ? "bg-bg text-text border-l-brand"
                     : "bg-panel text-muted hover:text-text border-l-brand/25")}
                 onClick={() => focusTab(pane.id, t.path)}>
-                {t.kind === "image" || t.kind==="gallery" ? <ImageIcon size={12} /> : t.kind === "model" ? <Box size={12} /> : t.kind === "todos" ? <ListChecks size={12} /> : t.kind === "prompts" ? <History size={12} /> : t.kind === "checkpoints" ? <RotateCcw size={12} /> : t.kind === "inspect" ? <Crosshair size={12} /> : t.kind === "skills" ? <Wand2 size={12} /> : <FileIcon size={12} />}
+                {t.kind === "video" ? <Film size={12} /> : t.kind === "audio" ? <Music size={12} /> : t.kind === "image" || t.kind==="gallery" ? <ImageIcon size={12} /> : t.kind === "model" ? <Box size={12} /> : t.kind === "todos" ? <ListChecks size={12} /> : t.kind === "prompts" ? <History size={12} /> : t.kind === "checkpoints" ? <RotateCcw size={12} /> : t.kind === "inspect" ? <Crosshair size={12} /> : t.kind === "skills" ? <Wand2 size={12} /> : <FileIcon size={12} />}
                 {t.name}{t.dirty && <span className="text-warn">●</span>}
                 {t.diskChanged && <span className="text-accent" title="changed on disk">↻</span>}
                 <button className="opacity-0 group-hover:opacity-100 hover:text-danger" onClick={(e) => { e.stopPropagation(); closeTab(t.path); }}><X size={12} /></button>
@@ -2070,13 +2159,21 @@ ${text.trim()}`;
         </Suspense>
       );
     }
-    return (
-      <div className="h-full flex items-center justify-center text-muted text-sm">
-        {tab.kind === "toobig" ? "File too large to open here." : "Binary file — not shown."}
-      </div>
-    );
+    if (tab.kind === "video" || tab.kind === "audio")
+      return <MediaPane path={tab.path} kind={tab.kind} size={tab.size} mtime={tab.mtime} />;
+    return <BigFilePane path={tab.path} size={tab.size} head={tab.head} binary={tab.kind === "binary"} />;
   }
 
+  /** Go to one agent's chat in a project: the pane that already shows it, else the pane in use. */
+  function pickChat(r:WorkspaceRoot, agent:string, session?:Session) {
+    const match = chatPanes.find(p=>rootOf(p)?.id===r.id && paneProvider(p,r.id)===agent);
+    const pane = match || selectedChat(r.id) || chatPanes.find(p=>p.id===focusPane) || chatPanes[0];
+    if(!pane)return;
+    if(match && !session){
+      setFocusPane(match.id);setActiveRoot(r);setWsPanel(false);flash(match.id);
+      if(maxPane)setMaxPane(match.id);
+    }else placeChat(pane.id,r,agent,session?.id);
+  }
   const chatRows = {
     category: (r:WorkspaceRoot)=>groups.groupOf(r.path)?.color,
     toggleChats: groups.toggle,
@@ -2088,15 +2185,7 @@ ${text.trim()}`;
         e.dataTransfer.effectAllowed="move";
         setChatDrag({root:r,agents,session});
       }}
-      manage={()=>setShortcutRoot(r)} busy={busyMap[r.id] ? busyAgent[r.id] : undefined} onPick={(agent,session)=>{
-      const match = chatPanes.find(p=>rootOf(p)?.id===r.id && paneProvider(p,r.id)===agent);
-      const pane = match || selectedChat(r.id) || chatPanes.find(p=>p.id===focusPane) || chatPanes[0];
-      if(!pane)return;
-      if(match && !session){
-        setFocusPane(match.id);setActiveRoot(r);setWsPanel(false);flash(match.id);
-        if(maxPane)setMaxPane(match.id);
-      }else placeChat(pane.id,r,agent,session?.id);
-    }}/>
+      manage={()=>setShortcutRoot(r)} busy={busyMap[r.id] ? busyAgents[r.id] : undefined} onPick={(agent,session)=>pickChat(r,agent,session)}/>
   };
   function finishProjectDrop(path:string,anchor:string,after:boolean) {
     if(anchor && anchor!==path)reorderRoots(path,anchor,after);
@@ -2110,7 +2199,7 @@ ${text.trim()}`;
                 onSelect={openInPane} onContext={(r, x, y) => openRootMenu(r, x, y)}
                 statusOf={wsStatus} timeOf={wsTime} fanoutOf={(id) => fanout[id] || 0}
                 quietOf={(id) => quiet[id] || 0}
-                agentOf={(id) => busyAgent[id] || ""} colourOf={workingColour}
+                agentsOf={(id) => busyAgents[id] || []} colourOf={workingColour}
                 drag={{
                   path: pinDrag,
                   onStart: (r, e) => {
@@ -2279,6 +2368,7 @@ ${text.trim()}`;
             on: async () => {
               try {
                 const r = await api.wsAddRoot(e.path);
+                pinNew([r]);
                 setRoots((rs) => rs.some((x) => wsNorm(x.path) === wsNorm(r.path)) ? rs : [...rs, r]);
                 loadGitMap();
                 openInPane(r);
@@ -2369,8 +2459,13 @@ ${text.trim()}`;
           lets the user choose which readings deserve a permanent place. */}
       <UsageLimitsBar provider={usageAgent} folder={activeRoot?.id || ""} engine={usageEngine} />
       <div className="relative flex-1 flex min-h-0">
+        {/* The icon bar and the Explorer are drawn in App's left column, so they start
+            at the top of the window with the top bar beside them. Still children here in React, so
+            every drag and drop on them reaches the same handlers. */}
+        {leftSide && createPortal(<div data-skin={chromeCli ? "cli" : undefined}
+          className={cls("h-full flex min-h-0 text-text text-sm side-black", reviewEnabled && reviewRoot && "max-[850px]:hidden")}>
         {/* activity bar */}
-        <div className="w-11 shrink-0 bg-panel border-r border-line flex flex-col items-center py-2 gap-1 select-none relative">
+        <div className="side-rail w-9 shrink-0 border-r border-line flex flex-col items-center py-2 gap-1 select-none relative">
           <button className={cls("p-2 rounded", showExplorer ? "text-brand bg-panel2" : "text-muted hover:text-text")} title="Toggle the file explorer" onClick={toggleExplorer}><FolderTree size={20} /></button>
           {/* Phases — the TodoWrite plan behind the "3/9" counter. The badge shows it without opening. */}
           {phasesOn && <button className={cls("p-2 rounded relative", todoCount ? "text-brand hover:text-brand-600" : "text-muted hover:text-text")}
@@ -2407,7 +2502,8 @@ ${text.trim()}`;
               </span>
             )}
           </button>
-          <ConnectorButton />
+          <button className="p-2 rounded text-muted hover:text-text" title="Connectors: see them and choose which ones this project uses"
+            disabled={!activeRoot} onClick={() => activeRoot && openConnectors(activeRoot.id, activeRoot.name)}><Plug size={20} /></button>
           {gameOn && <NewGameButton variant="rail" current={activeRoot} onCreated={selectRoot} />}
           <button className="p-2 rounded text-muted hover:text-brand" title="Image gallery · All projects" onClick={()=>openGallery()}><ImageIcon size={19}/></button>
           <button className="p-2 rounded text-muted hover:text-text" title="New project (created & opened here)" onClick={newProject}><FolderPlus size={20} /></button>
@@ -2476,7 +2572,7 @@ ${text.trim()}`;
                     onContext={(r, x, y) => { setWsPanel(false); openRootMenu(r, x, y); }}
                     statusOf={wsStatus} timeOf={wsTime} fanoutOf={(id) => fanout[id] || 0}
                     quietOf={(id) => quiet[id] || 0}
-                    agentOf={(id) => busyAgent[id] || ""} colourOf={workingColour}
+                    agentsOf={(id) => busyAgents[id] || []} colourOf={workingColour}
                     // Dragging a project into a pane worked from the old picker, so it has to work
                     // from here. Reordering does not: that is the pinned strip's job, and the
                     // panel is sorted by the workspace list's own order.
@@ -2515,7 +2611,7 @@ ${text.trim()}`;
            and the gaps between them all mean the same thing - open it - so one target covers
            them instead of four that each have to be found. The file tree inside has its own,
            narrower meaning (import into the open project) and stops the event there. */
-        <div className={cls("w-60 shrink-0 bg-panel/60 border-r border-line flex flex-col min-h-0 relative",
+        <div className={cls("w-60 shrink-0 border-r border-line flex flex-col min-h-0 relative",
                             folderDrop === "explorer" && "ring-2 ring-inset ring-brand/60 bg-brand/5")}
           {...folderTarget("explorer")}>
           {folderDrop === "explorer" && (
@@ -2534,6 +2630,10 @@ ${text.trim()}`;
                 onClick={() => activeRoot && detachWorkspace(activeRoot.path)} disabled={!activeRoot}><AppWindow size={14} /></button>
             </div>
           </div>
+          <RunningNow activeId={activeRoot?.id} onContext={openRootMenu}
+            rows={runningRows({roots:gitRoots,busy:busyMap,agents:busyAgents,work:liveWork,
+              asks:id=>wsStatus(id)==="asks",timeOf:wsTime,colourOf:workingColour})}
+            onPick={row=>row.agent ? pickChat(row.root,row.agent) : openInPane(row.root)} />
           <div className="px-2 mb-1">
             <button className="input !py-1.5 text-xs flex items-center gap-2 w-full text-left hover:bg-panel2"
               onClick={() => { setWsPanel(true); setWsQuery(""); }}
@@ -2595,6 +2695,7 @@ ${text.trim()}`;
           </div>
         </div>
         )}
+        </div>, leftSide)}
 
         {/* The main area. Every pane is a cell on one grid, so nothing can fall out of line —
             the seams ARE the grid tracks, not bars laid over them. The chat is a pane like any
@@ -2606,10 +2707,10 @@ ${text.trim()}`;
             : pane.kind === "agent"
             ? agentPane(pane, isMax, toggleMax)
             : filePane(pane, isMax, toggleMax)} />
-        {rightFiles && <aside className="w-60 shrink-0 border-l border-line bg-panel flex flex-col min-h-0">{treePanel}</aside>}
+        {rightFiles && <aside className="side-black w-60 shrink-0 border-l border-line flex flex-col min-h-0">{treePanel}</aside>}
         {reviewEnabled && reviewRoot && <aside aria-label="Game review panel"
           className={reviewWide?"absolute inset-0 z-40 bg-panel":"relative shrink-0 bg-panel max-[850px]:absolute max-[850px]:inset-0 max-[850px]:z-40"}
-          style={reviewWide?{}:{width:"min("+reviewWidth+"px, max(340px, 100% - "+(showExplorer?620:360)+"px))"}}
+          style={reviewWide?{}:{width:"min("+reviewWidth+"px, max(340px, 100% - 336px))"}}
           >
           {!reviewWide && <div role="separator" aria-orientation="vertical" aria-label="Resize game review" tabIndex={0}
             className="absolute inset-y-0 -left-1 z-20 w-2 cursor-col-resize touch-none group max-[850px]:hidden"
@@ -3138,6 +3239,7 @@ function SkillsPanel({ root }: { root: WorkspaceRoot }) {
               <div className="flex items-center gap-2">
                 <Wand2 size={13} className={cls("shrink-0", sk.enabled ? "text-brand" : "text-muted/60")} />
                 <span className={cls("font-medium text-[13px] truncate", !sk.enabled && "text-muted")}>{sk.name}</span>
+                <FavStar id={sk.id} name={sk.name} />
                 {sk.category && <span className="chip text-[9px] shrink-0">{sk.category}</span>}
                 <span className="chip text-[9px] shrink-0">{sk.scope}</span>
                 <button className="ml-auto shrink-0 disabled:opacity-50" disabled={!!busy} role="switch" aria-checked={sk.enabled} aria-label={sk.name}

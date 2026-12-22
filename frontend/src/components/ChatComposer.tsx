@@ -1,4 +1,8 @@
 import { MemoryPanel } from "./MemoryPanel";
+import { friendlyModel } from "./modelLabel";
+import { ConnectorSwitches } from "./ConnectorSwitches";
+import { connectorHits, connectorSlug, connectorTitle, loadConnectors, openConnectors, switchConnector, useConnectors } from "./connectors";
+import { ClaudeAccountList } from "./ClaudeAccounts";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AtSign,
@@ -16,6 +20,7 @@ import {
   Loader2,
   MessageSquarePlus,
   Network,
+  Plug,
   Scissors,
   Send,
   SlidersHorizontal,
@@ -26,13 +31,16 @@ import {
   Zap, Globe,} from "lucide-react";
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
+import { askTarget, askSession, type AskPane } from "./askChat";
+import { btwQuestion, useBtw } from "./btw";
 import { notesToPrompt } from "./diffNotes";
 import { FEED_DETAILS } from "./feedDetail";
 import { AgentMark, ExplorerAgents, orderedAgents, agentLabel } from "./ExplorerAgents";
-import type { AgentInfo, ScheduledJob, SearchEntry, SlashCommand, WorkspaceRoot } from "../types";
+import type { AgentInfo, McpServerRow, ScheduledJob, SearchEntry, SlashCommand, WorkspaceRoot } from "../types";
 import { cls, pollWhileVisible } from "./ui";
-import { agentKey, folderAgent, modeFallback, pinnedAgent, readEffort, readPref, writeEffort, writePref } from "./sendPrefs";
+import { agentKey, folderAgent, modeFallback, notePick, pinnedAgent, readEffort, readPref, writeEffort, writePref } from "./sendPrefs";
 import { VoiceButton } from "./VoiceButton";
+import { viewImage } from "./ImageView";
 import { CODEX_ACCESS, CodexSettings, CodexSignIn, codexEffortRows, codexModeOf, codexModelRows, refreshCodex, useCodex } from "./CodexPanel";
 
 // Every version we name is pinned by FULL id, never by a bare alias, so a label can't start lying when
@@ -49,7 +57,12 @@ import { CODEX_ACCESS, CodexSettings, CodexSignIn, codexEffortRows, codexModeOf,
 // says: 1M native, June 2026 cutoff, 128k max output where Opus 5 defaults to 64k, every effort
 // level, fast mode, and $4/$20 per million with cache reads at $0.20 — against Opus 5's $5/$25 and
 // $0.50. Its own default effort is medium, not high. Opus 5 stays on the list beside it.
-const MODELS: [string, string][] = [["default", "Default"], ["claude-opus-5-5", "Opus 5.5"], ["claude-opus-5", "Opus 5"], ["claude-opus-4-8", "Opus 4.8"], ["opus", "Opus (auto)"], ["claude-fable-5-2", "Fable 5.2"], ["claude-fable-5-1", "Fable 5.1"], ["claude-fable-5", "Fable 5"], ["claude-sonnet-5-5", "Sonnet 5.5"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]];
+// Opus 5.6 and Sonnet 5.6 arrived with CLI 2.1.354 (2026-12-21). The account's model catalog: 1M
+// native, 128k output, every effort level, medium by default, thinking always on, and no fast mode.
+// Prices as 5.5. The `opus` alias, and so "Default", now run Opus 5.6.
+// Since 2026-12-22 this list is only the fallback: the picker shows the account's own catalog, which
+// the CLI keeps up to date (agent_profiles.picker), so a new model appears without an update here.
+const MODELS: [string, string][] = [["default", "Default"], ["claude-opus-5-6", "Opus 5.6"], ["claude-opus-5-5", "Opus 5.5"], ["claude-opus-5", "Opus 5"], ["claude-opus-4-8", "Opus 4.8"], ["opus", "Opus (auto)"], ["claude-fable-5-2", "Fable 5.2"], ["claude-fable-5-1", "Fable 5.1"], ["claude-fable-5", "Fable 5"], ["claude-sonnet-5-6", "Sonnet 5.6"], ["claude-sonnet-5-5", "Sonnet 5.5"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]];
 // Kimi runs through the same Claude Code engine (Moonshot endpoint) — model rides the spawn env
 const KIMI_MODELS: [string, string][] = [["default", "Kimi K3"], ["kimi-k3", "Kimi K3 (pinned)"], ["kimi-k2-turbo-preview", "Kimi K2 Turbo"]];
 // Qwen rides the SAME Claude Code engine (DashScope's Anthropic-compatible endpoint), so the model
@@ -66,8 +79,11 @@ const MODES = ["default", "plan", "acceptEdits", "bypassPermissions"];
 // Models where fast mode actually engages. Checked against the CLI: opus-5, opus-5[1m] and
 // opus-4-8 report fast_mode_state "on"; the Fable models, sonnet and haiku stay "off" —
 // and the catalog agrees, listing `fast_mode` as an Opus-only capability. Opus 5.5 carries it
-// too (2.1.280 catalog), and the pattern below already covers every `claude-opus-` id.
-const FAST_MODELS = /^(claude-)?opus(-|$)|^claude-opus-|^opus$/i;
+// too (2.1.280 catalog). Opus 5.6 does NOT (its catalog entry has no fast_mode, and the CLI says
+// "Opus 5.6 runs at standard speed"), and the `opus` alias and "Default" now run 5.6 - so the
+// pattern names the Opus versions that have it instead of matching every Opus id. Fallback only,
+// like MODELS: the account's catalog says which models have fast mode.
+const FAST_MODELS = /^claude-opus-(5-5|5|4-\d)(\[|-\d{8}|$)/i;
 // An engine the user added in Settings → Models. It runs the same Claude Code loop, so it gets the
 // same effort / mode / thinking controls; only the model list comes from the provider.
 const isAltEngine = (a: AgentInfo | null) => !!a && (a.custom || a.id === "kimi" || a.id === "qwen");
@@ -137,12 +153,13 @@ function readDraft(projectId: string): { msg: string; files: string[]; images: s
 let takenInsert = 0;
 
 export function ChatComposer({
-  projectId, paneAgent, paneFeed, onPaneAgent, acceptInsert=true, rootPath, rootName, variant = "panel", disabled, onSendingChange,
+  projectId, paneAgent, paneFeed, askPanes, onPaneAgent, acceptInsert=true, rootPath, rootName, variant = "panel", disabled, onSendingChange,
   session = "", newSession = false, onSent, onClear, cliLook, onTerminalCommand,
 }: {
   projectId: string;
   paneAgent?: string;
   paneFeed?: string;
+  askPanes?: (agent: string) => AskPane[];
   onPaneAgent?: (agent:string)=>void;
   acceptInsert?: boolean;
   rootPath?: string;
@@ -230,7 +247,7 @@ export function ChatComposer({
   const channel = paneFeed || projectId;
   const changeAgent = (id:string) => {
     if (onPaneAgent) onPaneAgent(id);
-    else { setAgentId(id); rememberAgent(projectId,id); }
+    else { setAgentId(id); notePick(projectId); rememberAgent(projectId,id); }
   };
   const [sharedOpen,setSharedOpen]=useState(false);
   const [explorerAgents,setExplorerAgents] = useState(false);
@@ -325,7 +342,14 @@ export function ChatComposer({
   const [customModels, setCustomModels] = useState<Record<string, [string, string][]>>({});
   const modelsFor = (id: string): [string, string][] =>
     customModels[id] || (id === "codex" ? codexModelRows(codex.models, codex.def) : id === "kimi" ? KIMI_MODELS
-      : id === "qwen" ? QWEN_MODELS : MODELS);
+      : id === "qwen" ? QWEN_MODELS : claudeRows);
+  // The live model list. A model that was chosen earlier and is no longer offered stays visible, or
+  // the select would show another model than the one the next message uses.
+  const [picker, setPicker] = useState<{ id: string; name: string; fast: boolean }[]>([]);
+  const claudeRows: [string, string][] = picker.length ? picker.map((m) => [m.id, m.name]) : [...MODELS];
+  if (agentId === "claude" && model && !claudeRows.some(([v]) => v === model)) claudeRows.push([model, friendlyModel(model) || model]);
+  const hasFast = (v: string) => picker.length ? !!picker.find((m) => m.id === v.split("[")[0])?.fast : FAST_MODELS.test(v);
+  const loadModels = () => api.claudeStatus().then((s) => { setNoAccess(s.model_access || {}); setPicker(s.picker || []); }).catch(() => {});
 
   // Models this account was refused on a real turn — learned by the backend from the CLI's own
   // message, never probed. A model the CLI knows about can still be unreachable here while it
@@ -361,7 +385,7 @@ export function ChatComposer({
       own("cc_web_tools", "cc-web-tools", setWebTools);
     }).catch(() => {});
     api.missionAgents().then((r) => setAgents(r.agents)).catch(() => {});
-    api.claudeStatus().then((s) => setNoAccess(s.model_access || {})).catch(() => {});
+    loadModels();
     api.terminalAgents().then((r) => setTermAgents(r.agents || [])).catch(() => {});
     api.chatProviders().then((r) => {
       const m: Record<string, [string, string][]> = {};
@@ -488,13 +512,24 @@ export function ChatComposer({
     }, 120) as unknown as number;
   }, [trigger, rootPath]);
 
+  // The connectors of this project: the count on the plug, and "/gmail" in the menu below.
+  const usesConnectors = !!projectId && (agentId === "claude" || isAltEngine(agent));
+  const connectors = useConnectors((s) => s.by[projectId]?.rows);
+  useEffect(() => { if (usesConnectors) void loadConnectors(projectId); }, [projectId, usesConnectors]);
   const LOCAL_AGENT_SLASH: SlashCommand[] = [
+    { name: "/mcp", desc: "Connectors: see them and choose which ones this project uses", scope: "builtin" },
+    { name: "/ask", desc: "Send to an existing chat here · /ask codex, claude or deepseek + message", scope: "builtin" },
     { name: "/codex", desc: "Run this prompt with Codex — Claude stays idle, watch it live", scope: "builtin" },
     { name: "/claude", desc: "Run this prompt with Claude", scope: "builtin" },
-    { name: "/btw", desc: "Live side-note — Claude sees it while working, keeps the main task going", scope: "builtin" },
+    { name: "/btw", desc: "Ask a side question without interrupting the agent", scope: "builtin" },
     { name: "/SE", desc: "Studio engine: give this conversation the forge, modelling tools and live game link", scope: "builtin" },
   ];
-  const slashHits = [...LOCAL_AGENT_SLASH, ...slash].filter((c) => c.name.slice(1).toLowerCase().startsWith((trigger?.query || "").toLowerCase())).slice(0, 10);
+  type SlashHit = Omit<SlashCommand, "scope"> & { scope: string; connector?: McpServerRow };
+  const slashConnectors: SlashHit[] = trigger?.type === "slash" && usesConnectors
+    ? connectorHits(connectors, trigger.query).map((r) => ({ name: "/" + connectorSlug(r.name), connector: r, scope: r.on ? "on" : "off",
+        desc: r.on ? `Use ${connectorTitle(r.name)} in this message` : `Turn on ${connectorTitle(r.name)} in this project and use it` })) : [];
+  const slashNamed: SlashHit[] = [...LOCAL_AGENT_SLASH, ...slash].filter((c) => c.name.slice(1).toLowerCase().startsWith((trigger?.query || "").toLowerCase()));
+  const slashHits = [...slashNamed.slice(0, 10), ...slashConnectors];
   const menuOpen = !!trigger && (trigger.type === "file" ? fileHits.length > 0 : slashHits.length > 0);
   const menuItems: { label: string; sub: string; tag?: string }[] = trigger?.type === "file"
     ? fileHits.map((f) => ({ label: f.name, sub: f.rel }))
@@ -504,7 +539,16 @@ export function ChatComposer({
     if (!trigger) return;
     if (trigger.type === "slash") {
       const c = slashHits[idx]; if (!c) return;
-      setMsg(c.name + " ");
+      if (c.name === "/mcp") {
+        setMsg(""); setTrigger(null); openConnectors(projectId, rootName);
+        return;
+      }
+      if (c.connector) {
+        const { name, on } = c.connector, title = connectorTitle(name);
+        setMsg(`Use the ${title} connector: `);
+        if (!on) void switchConnector(projectId, name, true).then((ok) =>
+          ok ? toast(`${title} is on in this project from your next message`, "ok") : toast(`${title} could not be turned on`, "danger"));
+      } else setMsg(c.name + " ");
     } else {
       const f = fileHits[idx]; if (!f) return;
       const before = msg.slice(0, trigger.start);
@@ -711,6 +755,33 @@ export function ChatComposer({
   }
   function send() {
     let text = msg.trim();
+    if (/^\/(mcp|connectors)$/i.test(text)) { snapshot(msg, true); setMsg(""); setTrigger(null); openConnectors(projectId, rootName); return; }
+    if (/^\/ask(?:\s|$)/i.test(text)) {
+      try {
+        const target = askTarget(text, agents, agentId);
+        if (!target) return;
+        const {id, name} = target.agent;
+        const destination = askSession(askPanes?.(id) || []);
+        const cfg = agentCfg(id);
+        const message = target.message + (files.length ? "\n\nReferenced files — please Read:\n" + files.join("\n") : "");
+        const deliveryId = Date.now() + "-" + Math.random();
+        sendingIds.add(deliveryId);
+        saveDeliveries([...deliveries(), {id: deliveryId, key: deliveryKey, msg, files, images}]);
+        snapshot(msg, true);
+        setMsg(""); setImages([]); setFiles([]); setTrigger(null);
+        // Keep the source pane, its pending messages and any co-run selection untouched.
+        void api.askChat(projectId, {agent:id, session:destination, message, images:[...images], path:rootPath || "",
+          model:cfg.model, effort:cfg.effort, permission_mode:cfg.mode}).then(r => {
+          if (!r.ok) throw Error(r.error || "Could not reach that chat.");
+          forgetDelivery(deliveryId);
+          toast((r.queued ? "Queued in " : "Sent to ") + name + " · " + (rootName || "this workspace"), "ok");
+        }).catch(e => toast(e.message, "danger")).finally(() => {
+          sendingIds.delete(deliveryId);
+          window.dispatchEvent(new Event("studio-delivery"));
+        });
+      } catch (e: any) { toast(e.message, "warn"); }
+      return;
+    }
     // "/codex …" or "/claude …" runs THIS prompt on that agent (one-shot). For /codex, Claude
     // stays idle — Codex does the work and you watch it stream live in the feed below.
     let ov: { agent: string; model: string; effort: string; mode: string } | undefined;
@@ -741,6 +812,20 @@ export function ChatComposer({
       }
       toast(`${effAgent} isn't ready — set it up in the agent menu first`, "warn");
       setAgentMenu(true);
+      return;
+    }
+    // /btw: a question on the side, in its own popup. It is not a message, so nothing is sent to
+    // the agent, the turn goes on, and attachments stay for the next real message.
+    const side = btwQuestion(text);
+    if (side !== null) {
+      const cfg = ov ?? { agent: agentId, model, effort, mode };
+      const chat = { projectId, agent: cfg.agent, agentName: agents.find((a) => a.id === cfg.agent)?.name || cfg.agent,
+        rootName: rootName || "", path: rootPath || "", model: cfg.model, effort: cfg.effort, mode: cfg.mode,
+        session: ov ? "" : session, fresh: newSession };
+      snapshot(msg, true);
+      setMsg(""); setTrigger(null);
+      if (side) useBtw.getState().ask(chat, side, ta.current);
+      else useBtw.getState().reopen(chat, ta.current).then((ok) => { if (!ok) toast("Usage: /btw <your question>", "info"); });
       return;
     }
     // /clear: start a fresh conversation instead of round-tripping the command.
@@ -1014,7 +1099,7 @@ export function ChatComposer({
             {trigger?.type === "file" ? <><AtSign size={10} /> add file as context</> : <><Hash size={10} /> slash commands</>}
           </div>
           {menuItems.map((it, i) => (
-            <button key={it.label + i}
+            <button key={it.label + i} ref={i === mi ? (el) => el?.scrollIntoView({ block: "nearest" }) : undefined}
               className={cls("w-full text-left px-2 py-1 rounded flex items-center gap-2 text-xs", i === mi ? "bg-brand/15" : "hover:bg-panel2")}
               onMouseEnter={() => setMi(i)} onClick={() => accept(i)}>
               {trigger?.type === "file" ? <FileText size={12} className="text-muted shrink-0" /> : <Terminal size={12} className="text-brand shrink-0" />}
@@ -1104,17 +1189,17 @@ export function ChatComposer({
             {/* fast mode — Opus, faster output. Opus-only, so the row states which models it covers. */}
             <button className="w-full flex items-center gap-2 rounded-md border border-line bg-panel2/40 px-2 py-1.5 hover:bg-panel2"
               onClick={toggleFastMode}
-              title={"Fast mode runs Claude Opus with faster output — it does NOT swap to a smaller model.\n"
-                + "Applies to: Opus 5.5, Opus 5, Opus 5 [1m], Opus 4.8.\n"
-                + "Fable, Sonnet and Haiku ignore it (verified against the CLI)."}>
+              title={"Fast mode gives faster output — it does NOT swap to a smaller model.\n"
+                + "Applies to: " + (picker.length ? picker.filter((m) => m.fast).map((m) => m.name).join(", ") || "no model of this account" : "Opus 5.5, Opus 5, Opus 4.8")
+                + ".\nThe other models run at standard speed."}>
               <Zap size={14} className={cls("shrink-0", fastMode ? "text-brand" : "text-muted/60")} />
               <span className="text-left min-w-0">
                 <span className={cls("block text-xs font-medium", !fastMode && "text-muted")}>Fast mode</span>
                 <span className={cls("block text-[10px] leading-tight",
-                  fastMode && !FAST_MODELS.test(model) ? "text-warn/90" : "text-muted/70")}>
-                  {fastMode && !FAST_MODELS.test(model)
-                    ? `on — but ${model === "default" ? "the default model" : model} ignores it (Opus only)`
-                    : "Opus, faster output · same model"}
+                  fastMode && !hasFast(model) ? "text-warn/90" : "text-muted/70")}>
+                  {fastMode && !hasFast(model)
+                    ? `on — but ${model === "default" ? "the default model" : model} ignores it`
+                    : "faster output · same model"}
                 </span>
               </span>
               <span className={cls("ml-auto flex items-center h-5 w-9 rounded-full transition-colors px-0.5 shrink-0", fastMode ? "bg-brand-600 justify-end" : "bg-line justify-start")}>
@@ -1182,6 +1267,7 @@ export function ChatComposer({
                 <span className="h-4 w-4 rounded-full bg-white shadow" />
               </span>
             </button>
+            {agentId !== "codex" && projectId && <ConnectorSwitches projectId={projectId} name={rootName} />}
           </>}
           <h4>Chat</h4>
           {rootPath && <button className="config-line" onClick={()=>{setCfg(false);setSharedOpen(true)}}><Brain size={14}/> Shared memory & handoff</button>}
@@ -1318,6 +1404,7 @@ export function ChatComposer({
                   <a className="p-1 rounded hover:bg-line text-muted" title="Open docs" href={a.install_url} target="_blank" rel="noreferrer"><ExternalLink size={12} /></a>
                 </div>
               )}
+              {a.id === "claude" && a.available && <div className="mt-1 pl-4"><ClaudeAccountList compact /></div>}
             </div>
           ))}
           <p className="px-1.5 pt-1 text-[10px] text-muted/70 leading-snug">Co-run sends the same message and attachments to each selected agent. Replies appear together in this chat. Each agent uses its own quota.</p>
@@ -1471,7 +1558,15 @@ export function ChatComposer({
         <div className="flex gap-1.5 flex-wrap mb-2">
           {images.map((p, i) => (
             <div key={p} className="relative">
-              <img src={api.wsRaw(p, rootPath)} className="h-12 w-12 object-cover rounded border border-line" />
+              <button type="button" className="block cursor-zoom-in" title="Click to view it full size" aria-label="View this picture full size"
+                onClick={() => {
+                  const failed = (e: any) => useStore.getState().toast(`Open failed: ${e.message}`, "danger");
+                  viewImage({ src: api.wsRaw(p, rootPath), name: p.split(/[\\/]/).pop() || p,
+                    onOpen: () => { api.wsOpen(p, rootPath).catch(failed); },
+                    onReveal: () => { api.wsReveal(p, rootPath).catch(failed); } });
+                }}>
+                <img src={api.wsRaw(p, rootPath)} alt="" className="h-12 w-12 object-cover rounded border border-line hover:border-accent/60" />
+              </button>
               <button className="absolute -top-1 -right-1 bg-panel border border-line rounded-full p-0.5 text-muted hover:text-danger"
                 onClick={() => setImages((im) => im.filter((_, j) => j !== i))}><X size={10} /></button>
             </div>
@@ -1511,7 +1606,7 @@ export function ChatComposer({
         {/* settings */}
         <button className={cls(btnSmall, "relative", autolearn && "!text-brand/90")}
           title={`${model}${(agentId === "claude" || isAltEngine(agent)) ? ` · ${effort} · ${mode}` : ""}${autolearn ? " · auto-learn on" : ""}`}
-          onClick={() => { setCfg((v) => !v); setAgentMenu(false); }}>
+          onClick={() => { if (!cfg) loadModels(); setCfg((v) => !v); setAgentMenu(false); }}>
           <SlidersHorizontal size={14} />
           {toolbar && effortLabel && <span className="composer-effort inline-flex gap-1 items-center text-xs">
             {effortLabel.split(" (")[0]} <ChevronDown size={12} />
@@ -1523,6 +1618,12 @@ export function ChatComposer({
           )}
         </button>
         </div>
+        {toolbar && usesConnectors && (
+          <button className="composer-plug" title={connectors ? `Connectors: ${connectors.filter((r) => r.on).map((r) => connectorTitle(r.name)).join(", ") || "none"} on in this project (/mcp)` : "Connectors (/mcp)"}
+            aria-label="Connectors of this project" onClick={() => { setCfg(false); setAgentMenu(false); openConnectors(projectId, rootName); }}>
+            <Plug size={14} />{!!connectors?.some((r) => r.on) && <span className="tabular-nums">{connectors.filter((r) => r.on).length}</span>}
+          </button>
+        )}
         {/* the CLI draws a "> " inside the prompt box; the wrapper only positions that glyph —
             the textarea keeps its own auto-grow height, so nothing about typing changes */}
         <div className="composer-field relative flex-1 min-w-0 flex flex-col">

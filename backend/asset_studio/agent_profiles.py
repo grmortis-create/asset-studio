@@ -64,12 +64,14 @@ PROFILE_PROMPT = (
 )
 
 _ALL = list(EFFORT_ORDER)
-# What the catalog said on CLI 2.1.291 - the answer when the binary cannot be read (an npm install
-# keeps the catalog in a JS bundle, or the file is locked).
+# What the catalog said on CLI 2.1.291, with the 5.6 models of 2.1.354 added - the answer when
+# neither the account's catalog nor the binary can be read.
 FALLBACK: dict[str, dict] = {
+    "claude-opus-5-6": {"name": "Opus 5.6", "efforts": _ALL},
     "claude-opus-5-5": {"name": "Opus 5.5", "efforts": _ALL},
     "claude-opus-5": {"name": "Opus 5", "efforts": _ALL},
     "claude-opus-4-8": {"name": "Opus 4.8", "efforts": _ALL},
+    "claude-sonnet-5-6": {"name": "Sonnet 5.6", "efforts": _ALL},
     "claude-sonnet-5-5": {"name": "Sonnet 5.5", "efforts": _ALL},
     "claude-sonnet-5": {"name": "Sonnet 5", "efforts": _ALL},
     "claude-fable-5-2": {"name": "Fable 5.2", "efforts": _ALL},
@@ -81,6 +83,8 @@ FALLBACK: dict[str, dict] = {
 # An undated id only: "claude-haiku-4-5-20251001" is the same model under its dated name.
 _ID = re.compile(rb'id:"(claude-(?:opus|sonnet|fable|haiku)-\d+(?:-\d{1,2})?)"')
 _VER = re.compile(r"^claude-(opus|sonnet|fable|haiku)-(\d+)(?:-(\d{1,2}))?$")
+_ANY_VER = re.compile(r"^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?$")
+FAMILY_ORDER = ("opus", "fable", "sonnet", "haiku")      # as the picker has always shown them
 
 _lock = threading.Lock()
 _cat: dict = {"key": None, "models": None}
@@ -113,8 +117,123 @@ def _parse_binary(path: Path) -> dict[str, dict]:
     return out
 
 
+# THE ACCOUNT'S OWN CATALOG. From about CLI 2.1.347 the binary no longer holds `id:"claude-..."`
+# entries, so `_parse_binary` found nothing in any installed version and every session ran on
+# FALLBACK without a word - which is why Opus 5.6 could not appear by itself. The CLI now fetches the
+# model list for the signed-in organization and keeps it at
+# <config>/cache/model-catalog/<organization uuid>-<hash>-cc.json: every model with its name, its
+# effort levels, and whether it is deprecated or disabled. That file is the truth for this account.
+_ACCT: dict = {"key": None, "models": None, "raw": []}
+
+
+def _account_org() -> str:
+    for f in (_config_dir() / ".claude.json", Path.home() / ".claude.json"):
+        try:
+            acct = json.loads(f.read_text(encoding="utf-8")).get("oauthAccount") or {}
+        except (OSError, ValueError, AttributeError):
+            continue
+        if acct.get("organizationUuid"):
+            return str(acct["organizationUuid"])
+    return ""
+
+
+def _parse_account(data: dict) -> dict[str, dict]:
+    cfg = (data.get("catalog") or {}).get("config") or {}
+    out: dict[str, dict] = {}
+    for m in cfg.get("models") or []:
+        if not isinstance(m, dict):
+            continue
+        mid = re.sub(r"-\d{8}$", "", str(m.get("id") or ""))      # a dated id is the same model
+        if not _VER.match(mid) or mid in out or m.get("disabled") or m.get("section") == "deprecated":
+            continue
+        levels = (m.get("runtime") or {}).get("effort_levels") or []
+        out[mid] = {"name": str(m.get("name") or mid), "efforts": [e for e in EFFORT_ORDER if e in levels]}
+    return out
+
+
+def _account_catalog() -> Optional[dict[str, dict]]:
+    """The signed-in organization's model list, newest fetch first; None when there is none."""
+    files = sorted((_config_dir() / "cache" / "model-catalog").glob("*-cc.json"),
+                   key=lambda f: f.stat().st_mtime if f.exists() else 0, reverse=True)
+    if not files:
+        return None
+    org = _account_org()
+    mine = [f for f in files if org and f.name.startswith(org + "-")]
+    f = (mine or files)[0]
+    try:
+        st = f.stat()
+        key = "%s|%d|%d" % (f, st.st_size, st.st_mtime_ns)
+        if _ACCT["key"] == key:
+            return _ACCT["models"]
+        data = json.loads(f.read_text(encoding="utf-8"))
+        models = _parse_account(data) or None
+    except (OSError, ValueError):
+        return None
+    _ACCT.update(key=key, models=models, raw=_parse_raw(data))
+    return models
+
+
+def _parse_raw(data: dict) -> list[dict]:
+    """Every usable model of the catalog in its own order, of ANY family: a family nobody has heard of
+    yet must reach the model picker too."""
+    out: list[dict] = []
+    for m in ((data.get("catalog") or {}).get("config") or {}).get("models") or []:
+        if not isinstance(m, dict) or m.get("disabled") or m.get("section") == "deprecated":
+            continue
+        mid = re.sub(r"-\d{8}$", "", str(m.get("id") or ""))
+        v = _ANY_VER.match(mid)
+        if v and all(r["id"] != mid for r in out):
+            out.append({"id": mid, "name": str(m.get("name") or mid), "family": v.group(1),
+                        "version": (int(v.group(2)), int(v.group(3) or 0)), "fast": bool(m.get("fast_mode")),
+                        "window": int((m.get("runtime") or {}).get("max_input_tokens") or 0)})
+    return out
+
+
+def account_models() -> list[dict]:
+    return _ACCT["raw"] if _account_catalog() else []
+
+
+_ALIASES = {"opus": "Opus (auto)", "sonnet": "Sonnet", "haiku": "Haiku"}
+
+
+def picker(fixed: list[str]) -> list[dict]:
+    """The rows of the model picker, [{id, name, fast}], from the account's own catalog, so that a new
+    model appears by itself; [] when there is no catalog, and the UI then uses its built-in list.
+
+    `fixed` is that built-in list. It still decides how far back a family goes: a model older than the
+    oldest one listed there stays out, or the picker would fill up with models nobody asked for."""
+    models = account_models()
+    if not models:
+        return []
+    listed = [v.groups() for v in map(_ANY_VER.match, fixed) if v]
+    oldest: dict[str, tuple] = {}
+    for fam, major, minor in listed:
+        ver = (int(major), int(minor or 0))
+        oldest[fam] = min(ver, oldest.get(fam, ver))
+    rows = [{"id": "default", "name": "Default", "fast": False}]
+    for fam in dict.fromkeys([*FAMILY_ORDER, *(m["family"] for m in models)]):
+        mine = sorted((m for m in models if m["family"] == fam and m["version"] >= oldest.get(fam, (0, 0))),
+                      key=lambda m: m["version"], reverse=True)
+        rows += [{k: m[k] for k in ("id", "name", "fast")} for m in mine]
+        if fam in _ALIASES and mine:
+            rows.append({"id": fam, "name": _ALIASES[fam], "fast": mine[0]["fast"]})
+            if fam == "opus":                      # "Default" runs the newest Opus
+                rows[0]["fast"] = mine[0]["fast"]
+    return rows
+
+
+def window(model: str) -> int:
+    """The context window the catalog gives this model; 0 when it does not know it."""
+    mid = re.sub(r"-\d{8}$", "", (model or "").split("[")[0].strip().lower())
+    return next((m["window"] for m in account_models() if m["id"] == mid), 0)
+
+
 def catalog(exe: str = "") -> dict[str, dict]:
-    """The models the installed CLI knows, cached per binary (path, size, mtime) in memory and on disk."""
+    """The models this account can use: the CLI's own account catalog when it has one; otherwise the
+    installed binary, cached per binary (path, size, mtime) in memory and on disk; otherwise FALLBACK."""
+    acct = _account_catalog()
+    if acct:
+        return acct
     p = Path(exe) if exe else None
     try:
         st = p.stat() if p and p.suffix.lower() == ".exe" else None
@@ -191,8 +310,7 @@ def build(session_model: str = "", exe: str = "") -> dict[str, dict]:
         name = info.get("name") or mid
         efforts = info.get("efforts") or []
         for eff in (efforts or [""]):
-            d = {"description": (f"{name} at {eff} effort ({mid})." if eff
-                                 else f"{name} ({mid}); this model has no effort setting."),
+            d = {"description": (f"{mid}, {eff} effort." if eff else f"{mid}, no effort setting."),
                  "prompt": PROFILE_PROMPT,
                  "model": mid}
             if eff:
@@ -229,12 +347,11 @@ def routing_note(defs: dict[str, dict]) -> str:
                 break
     eg += [n for n in names if not any(n.endswith("-" + e) for e in EFFORT_ORDER)][:1]
     eg = eg or names[:3]
-    return ("AGENT PROFILES: subagent types named <model>-<effort> (" + ", ".join(eg)
-            + ", and the rest of the agent list) run exactly that model at that effort. When the user asks "
-            "for agents on a named model or effort, launch the matching profile as subagent_type (in a "
-            "Workflow: agentType) without asking. No version named = the newest profile; no model named = "
-            "the profile of your own model. The Agent tool's model parameter cannot set effort. No exact "
-            "match: use the nearest profile and say which. Each agent's card shows its real model and effort.")
+    return ("AGENT PROFILES: subagent types <model>-<effort> (" + ", ".join(eg)
+            + ", ... see the Agent tool) run exactly that model and effort. When the user names a model or "
+            "effort for agents, use the matching profile as subagent_type (Workflow: agentType) without asking. "
+            "No version = newest; no model = your own. The model parameter cannot set effort. No exact match: "
+            "nearest, and say which.")
 
 
 def _config_dir() -> Path:

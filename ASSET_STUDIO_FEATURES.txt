@@ -406,9 +406,9 @@ TRELLIS/TRELLIS2 and Hunyuan3D-2. [services.py _default_specs]
   python .loop/loop.py status | run | approve <shot> | install
 
 ------------------------------------------------------------------------------------------------
-20. SETTINGS — THE 10 PANES IN DETAIL  [pages/Settings.tsx, SettingsPanes.tsx, SettingsEngine.tsx]
+20. SETTINGS — THE 11 PANES IN DETAIL  [pages/Settings.tsx, SettingsPanes.tsx, SettingsEngine.tsx]
 ------------------------------------------------------------------------------------------------
-The left rail has 10 panes. A "Find a setting" box searches them, opens the pane and highlights
+The left rail has 11 panes. A "Find a setting" box searches them, opens the pane and highlights
 the row (landOn). The pane choice is remembered as settings-pane. A LookSwitcher sits at the
 bottom of the rail. [Settings.tsx:2059-2131]
 
@@ -416,10 +416,23 @@ bottom of the rail. [Settings.tsx:2059-2131]
 - Appearance: Look (Studio, or the Claude Code CLI look); Command output detail (Minimal, Normal,
   Full; default Normal); Theme (inert while the CLI look is on); Show bottom status bar + its
   editor; Tell me when a turn finishes (notify_turn_end, default on).
-- Voice: Engine local or groq (voice_engine, default local); Language en, el or auto
+- Voice: Engine fast, local, groq or openai (voice_engine, default local); Language en, el or auto
   (voice_language, default en); Groq key (stored in the key slot voice:groq).
 - Tools: ComfyUI URL, Blender path, gltf-transform command, TRELLIS URL, Hunyuan3D URL and UniRig
   path, saved together through updateSettings({tools}).
+
+20.1b PHONE — follow and answer chats from a phone  [pages/PhonePane.tsx, phone.py, phone_away.py, phone_web/]
+- Phone access (phone_access, default off): starts a second small server on phone_port (8778). The
+  main port stays local. The phone can list, read, send, answer, stop and dictate; nothing else.
+- Use it anywhere (phone_away: "", cloudflare or tailscale): one fixed https address. Cloudflare = a
+  Worker + private tunnel in the USER'S OWN free account (data/phone/cloudflare/ keeps the tunnel key);
+  Tailscale = Funnel. One sign-in each; the Cloudflare sign-in is removed again after the setup.
+- Make a code: 8 characters + QR, one use, 5 minutes, dead after 8 wrong guesses. The phone gets its
+  own key (HttpOnly cookie, 180 days); data/phone/devices.json holds only its SHA-256.
+- Connected phones: name, last use, Remove.
+- Chat: the compact layout, live (the PC holds each question until something changes).
+- Microphone: Greek or English with voice_fast.py on this PC, whichever engine the desktop uses.
+- A message uses the model, mode and effort the PC last used there (data/phone/last_send.json).
 
 20.2 MODELS — Chat models + API keys
 - The built-in agents, read-only, each with an availability dot and its install command.

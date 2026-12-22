@@ -13,6 +13,9 @@ Two things worth knowing before reading a figure out of here:
 * A turn's cost ALREADY INCLUDES the subagents it spawned — `modelUsage` on the same event lists
   every model the turn touched, sub-models included. So a fan-out's price is a BREAKDOWN of the
   turn, never something to add to it. `subagents.cost` exists to attribute, not to total.
+* `total_cost_usd` is the running total of one CLI process, not of one turn. Until 2026-12-22 it was
+  added up turn by turn, which showed $355,797. `cc_session._turn_cost` takes the difference now,
+  and `_rebuild` replaced the old figures once (they stay in spend.before-per-turn.json).
 * On a Max subscription none of this is billed. It is the API list price of the same work, which
   is what makes two models, two effort levels or two ways of asking comparable.
 """
@@ -42,9 +45,41 @@ def _load() -> dict:
             _state = d if isinstance(d, dict) else {}
         except Exception:
             _state = {}
+        if _state and not _state.get("per_turn"):
+            _state = _rebuild()
+        _state["per_turn"] = True
         _state.setdefault("projects", {})
         _state.setdefault("days", {})
     return _state
+
+
+def _rebuild() -> dict:
+    """The old file added running totals. Count again from the kept turns (about eight weeks)."""
+    from . import turns
+    backup = _FILE.with_name("spend.before-per-turn.json")
+    try:
+        if not backup.exists():
+            backup.write_bytes(_FILE.read_bytes())
+    except OSError:
+        pass
+    state: dict = {"projects": {}, "days": {}}
+    for r in turns._all():
+        if r["cost"] > 0:
+            _add(state, r["project"], r["model"], r["cost"], r.get("tokens") or 0, float(r["ts"]))
+    return state
+
+
+def _add(s: dict, project_id: str, model: str, cost: float, tokens: int, at: float) -> None:
+    p = s["projects"].setdefault(project_id, {"total": 0.0, "turns": 0, "tokens": 0,
+                                              "by_model": {}, "last": 0.0})
+    p["total"] = round(p["total"] + cost, 6)
+    p["turns"] += 1
+    p["tokens"] += int(tokens or 0)
+    m = (model or "unknown").split("[")[0]
+    p["by_model"][m] = round(p["by_model"].get(m, 0.0) + cost, 6)
+    p["last"] = at
+    day = datetime.fromtimestamp(at).strftime("%Y-%m-%d")
+    s["days"][day] = round(s["days"].get(day, 0.0) + cost, 6)
 
 
 def _save() -> None:
@@ -67,18 +102,9 @@ def record(project_id: str, model: str, cost: float, tokens: int = 0) -> None:
         return
     if cost <= 0 or not project_id:
         return
-    day = datetime.now().strftime("%Y-%m-%d")
     with _lock:
         s = _load()
-        p = s["projects"].setdefault(project_id, {"total": 0.0, "turns": 0, "tokens": 0,
-                                                  "by_model": {}, "last": 0.0})
-        p["total"] = round(p["total"] + cost, 6)
-        p["turns"] += 1
-        p["tokens"] += int(tokens or 0)
-        m = (model or "unknown").split("[")[0]
-        p["by_model"][m] = round(p["by_model"].get(m, 0.0) + cost, 6)
-        p["last"] = time.time()
-        s["days"][day] = round(s["days"].get(day, 0.0) + cost, 6)
+        _add(s, project_id, model, cost, tokens, time.time())
         if len(s["days"]) > _KEEP_DAYS:
             for k in sorted(s["days"])[:-_KEEP_DAYS]:
                 s["days"].pop(k, None)

@@ -1,9 +1,12 @@
-import { Suspense, lazy, useEffect } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
+import BtwOverlay from "./components/BtwOverlay";
 import ClaudeLoginModal from "./components/ClaudeLoginModal";
+import { ConnectorsHost } from "./components/ConnectorsPanel";
+import { ImageViewHost } from "./components/ImageView";
+import { LeftSide } from "./components/leftSide";
 import StatusBar from "./components/StatusBar";
 import Toasts from "./components/Toasts";
 import TopNav from "./components/TopNav";
-import UpdateBanner from "./components/UpdateBanner";
 import { cls } from "./components/ui";
 import { useTurnEndNotifier } from "./hooks/useTurnEndNotifier";
 import { tabFromPath, useStore } from "./store/useStore";
@@ -58,6 +61,7 @@ function EngineWindow() {
       <Suspense fallback={<PageLoading />}>
         <EnginePage />
       </Suspense>
+      <ImageViewHost />
       <Toasts />
     </div>
   );
@@ -91,8 +95,15 @@ function MainApp() {
   const fullWidth = effTab === "mission"; // canvas tab uses the whole window
   // these manage their own full-window layout
   const fullBleed = effTab === "workspace" || effTab === "chat" || effTab === "workflows" || effTab === "plans";
+  // The Workspace draws its icon bar and Explorer in here, beside the top bar instead of under it,
+  // so they reach from the top of the window down to the bottom bar. Empty, and so without width, on every other tab.
+  const [left, setLeft] = useState<HTMLDivElement | null>(null);
   return (
+    <LeftSide.Provider value={left}>
     <div className="h-screen flex flex-col bg-bg text-text">
+    <div className="flex-1 min-h-0 flex">
+    <div ref={setLeft} className="shrink-0 h-full" />
+    <div className="flex-1 min-w-0 h-full flex flex-col">
       <TopNav showJobProgress={effTab !== "workspace"} />
       <main className={cls("flex-1 min-h-0", fullBleed ? "overflow-hidden" : "overflow-y-auto")}>
         <Suspense fallback={<PageLoading />}>
@@ -105,6 +116,9 @@ function MainApp() {
           )}
         </Suspense>
       </main>
+    </div>
+    </div>
+      {/* Under both columns: the bottom bar keeps the whole width of the window. */}
       {showStatusBar ? (
         <StatusBar />
       ) : (
@@ -113,9 +127,12 @@ function MainApp() {
           <Gauge size={15} />
         </button>
       )}
-      <UpdateBanner />
+      <BtwOverlay />
+      <ConnectorsHost />
+      <ImageViewHost />
       <Toasts />
       <ClaudeLoginModal />
     </div>
+    </LeftSide.Provider>
   );
 }

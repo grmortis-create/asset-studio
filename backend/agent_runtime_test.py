@@ -20,7 +20,8 @@ def run():
         print('{"type":"result","result":"finished"}')
         return
     if sys.argv[-1] == "worker":
-        def answer(*args):
+        def answer(*args, work=False):
+            assert work, "DeepSeek should inherit Codex workspace edit access"
             return team._stream_answer([sys.executable, __file__, "provider"], root, os.environ, "test", args[-1])
         from asset_studio import cc_session as cc
         cc.alt_agent = lambda agent: ("river--", "", "")

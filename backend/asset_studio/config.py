@@ -227,7 +227,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # but ~3GB of VRAM competing with ComfyUI on an 8GB card). "groq" = the same Whisper family
     # hosted, so dictation costs the GPU nothing — exactly when it matters, because the GPU is
     # busy generating assets. Local stays the default: it needs no key and no network.
+    # "fast" = Cohere Transcribe 2 Nano on the CPU (voice_fast.py): private, no video memory, and as
+    # accurate as Whisper large-v3 in English and Greek. Whisper still does Greek speech -> English.
     "voice_engine": "local",
+    # The phone's own small server (phone.py). Off until the user switches it on in Settings -> Phone.
+    "phone_access": False,
+    "phone_port": 8778,
+    "phone_away": "",                # "cloudflare" or "tailscale": reachable outside the house (phone_away.py)
     # whisper-large-v3 on purpose, NOT -turbo. Turbo is a distilled model and Groq's translations
     # endpoint does not accept it at all — and voice_task defaults to "translate", so turbo would
     # break the one thing this is used for.
@@ -246,6 +252,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # reads it (rtk_tool.py). ON by default: the commands it touches are the ones whose long output
     # is noise, and it never touches a read, a search, a diff or a status the agent edits from.
     "cc_rtk": True,
+    # Compact a big idle Claude chat by itself shortly before its one-hour cache expires
+    # (cache_guard.py). Off: the window offers it, and the user decides.
+    "cc_auto_compact_idle": False,
+    # The user's own connector switches: {project id: [server name]}. Without one, a connector is off
+    # in a project that never used it (mcp_switches.py).
+    "cc_mcp_off": {},
+    "cc_mcp_on": {},
     # Read a page that refuses robots, and search without an API key. ON by default: a blocked
     # page is invisible otherwise — the agent writes up whatever was not blocked and nothing
     # says a source was missing. Costs one short note in the prompt and nothing when unused.
@@ -275,7 +288,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # /api/settings/engine-notes, where it reads the full notes when its task needs the engine.
     "cc_engine_subagents": False,
     # Agent profiles (agent_profiles.py): every Claude session gets a subagent type per model and
-    # effort - opus-5-5-xhigh, sonnet-5-5-high, fable-5-1-max, haiku-4-5, ... - so "send an Opus 5.5
+    # effort - opus-5-6-xhigh, sonnet-5-6-high, fable-5-2-max, haiku-5-5-low, ... - so "send an Opus 5.6
     # agent at xhigh" launches exactly that. The Agent tool alone cannot set an effort.
     "cc_agent_profiles": True,
     # default sheet detail: draft (~800 image tokens) | normal (~2200) | high (~4300). A single

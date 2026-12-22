@@ -131,6 +131,7 @@ class DiskMemo:
         self._v: Optional[dict] = None
         self._dirty = False
         self._saved = 0.0
+        self._unread = False       # the file is there, but this process could not read it yet
         _DISKS.append(self)
 
     @property
@@ -144,12 +145,21 @@ class DiskMemo:
         self._v = {}
         if not fast():
             return
+        self._v = self._read_file()
+
+    def _read_file(self) -> dict:
+        """The saved answers. "Could not read it now" is NOT "it is empty": with no memory left the
+        read failed, the cache started empty, and the next save replaced thousands of saved answers
+        with a handful. `_unread` makes `save` read the file again before it writes over it."""
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                self._v = raw
-        except (OSError, ValueError):
-            pass
+            self._unread = False
+            return raw if isinstance(raw, dict) else {}
+        except (FileNotFoundError, ValueError):
+            self._unread = False           # nothing there, or nothing usable: start again
+        except (OSError, MemoryError):
+            self._unread = True
+        return {}
 
     def get(self, key: str, build: Callable[[], Any]) -> Any:
         if not fast():
@@ -180,6 +190,12 @@ class DiskMemo:
             now = time.time()
             if not force and (now - self._saved) < self.save_every:
                 return
+            if self._unread:
+                old = self._read_file()
+                if self._unread:
+                    self._saved = now      # still unreadable: keep the file, try again later
+                    return
+                self._v = {**old, **self._v}
             data = dict(self._v)
             self._saved = now
             self._dirty = False
@@ -194,6 +210,7 @@ class DiskMemo:
     def drop(self) -> None:
         with self._lock:
             self._v = {}
+            self._unread = False
             self._dirty = True
 
 

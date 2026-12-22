@@ -58,7 +58,59 @@ ok("Opus allows every effort, xhigh included", cat[op]["efforts"] == list(ap.EFF
 # Haiku 4.5 had no effort setting; Haiku 5.5 has one. The rule is the catalog's, not the family's.
 ok("Haiku 4.5 has no effort setting", ap.FALLBACK["claude-haiku-4-5"]["efforts"] == [])
 ok("a dated id is not a second model", not any(k.endswith("-20251001") for k in cat), sorted(cat))
-ok("a launcher that is not an .exe falls back to the fixed table", ap.catalog("claude.cmd") == ap.FALLBACK)
+real_acct = ap._account_catalog
+try:
+    ap._account_catalog = lambda: None                              # type: ignore[assignment]
+    ok("a launcher that is not an .exe falls back to the fixed table", ap.catalog("claude.cmd") == ap.FALLBACK)
+    ok("the fixed table knows Opus 5.6 and Sonnet 5.6",
+       ap.newest(ap.FALLBACK, "opus") == "claude-opus-5-6" and ap.newest(ap.FALLBACK, "sonnet") == "claude-sonnet-5-6")
+finally:
+    ap._account_catalog = real_acct                                 # type: ignore[assignment]
+
+print("\nThe account's own catalog (<config>/cache/model-catalog)")
+_tmp = Path(tempfile.mkdtemp())
+_old_cfg = os.environ.get("CLAUDE_CONFIG_DIR")
+try:
+    os.environ["CLAUDE_CONFIG_DIR"] = str(_tmp)
+    ok("no catalog file: none", ap._account_catalog() is None)
+    (_tmp / ".claude.json").write_text(json.dumps({"oauthAccount": {"organizationUuid": "org-b"}}), encoding="utf-8")
+    d = _tmp / "cache" / "model-catalog"
+    d.mkdir(parents=True)
+    def entry(mid, levels, **kw):
+        return {"id": mid, "name": mid, "runtime": {"effort_levels": levels}, **kw}
+    (d / "org-a-1-cc.json").write_text(json.dumps({"catalog": {"config": {"models": [
+        entry("claude-opus-9", ["low"])]}}}), encoding="utf-8")
+    time.sleep(0.05)
+    (d / "org-b-2-cc.json").write_text(json.dumps({"catalog": {"config": {"models": [
+        entry("claude-opus-5-6", ["low", "medium", "high", "xhigh", "max"], name="Opus 5.6"),
+        entry("claude-opus-5-5", ["low", "medium", "high", "xhigh", "max"]),
+        entry("claude-haiku-4-5-20251001", None),
+        entry("claude-sonnet-4-6", ["low", "high"], section="deprecated"),
+        entry("claude-sonnet-5-6", ["max", "low"], disabled=True),
+        {"id": "not-a-claude-model"}]}}}), encoding="utf-8")
+    time.sleep(0.05)
+    (d / "org-a-3-cc.badges.json").write_text("{}", encoding="utf-8")
+    acct = ap._account_catalog() or {}
+    ok("the signed-in organization's file, not the newest other one", "claude-opus-9" not in acct, sorted(acct))
+    ok("Opus 5.6 with its name and every effort",
+       acct.get("claude-opus-5-6") == {"name": "Opus 5.6", "efforts": list(ap.EFFORT_ORDER)}, acct.get("claude-opus-5-6"))
+    ok("a dated id becomes the plain id, with no effort", acct.get("claude-haiku-4-5") == {"name": "claude-haiku-4-5-20251001", "efforts": []},
+       acct.get("claude-haiku-4-5"))
+    ok("deprecated and disabled models are left out", "claude-sonnet-4-6" not in acct and "claude-sonnet-5-6" not in acct, sorted(acct))
+    ok("it is what catalog() returns, whatever the launcher", ap.catalog("claude.cmd") == acct)
+    ok("the newest Opus comes from it", ap.newest(ap.catalog(""), "opus") == "claude-opus-5-6")
+    (_tmp / ".claude.json").write_text("{}", encoding="utf-8")
+    ok("no organization known: the newest file", "claude-opus-5-6" in (ap._account_catalog() or {}))
+    (d / "org-b-2-cc.json").write_text("not json", encoding="utf-8")
+    os.utime(d / "org-b-2-cc.json")
+    ok("a broken file is no catalog, not a crash", ap._account_catalog() is None)
+finally:
+    if _old_cfg is None:
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
+    else:
+        os.environ["CLAUDE_CONFIG_DIR"] = _old_cfg
+    ap._ACCT.update(key=None, models=None)
+    shutil.rmtree(_tmp, ignore_errors=True)
 
 print("\nNewest, and a refused model skipped")
 fake = {"claude-opus-5": {}, "claude-opus-5-5": {}, "claude-opus-4-8": {}, "claude-sonnet-5": {}}
@@ -73,7 +125,7 @@ finally:
 ok("no model of a family is no profile", ap.newest(fake, "fable") is None)
 
 print("\nThe profiles")
-defs = ap.build("claude-opus-5-5[1m]", EXE)
+defs = ap.build(op + "[1m]", EXE)            # the newest Opus, as a session runs it
 newest = [ap.newest(cat, f) for f in ap.FAMILIES]
 want = sum(max(1, len(cat[m]["efforts"])) for m in newest if m)
 ok("one per model and effort (one for a model with none)", len(defs) == want, (len(defs), want))
@@ -88,18 +140,30 @@ none = [m for m in newest if m and not cat[m]["efforts"]]
 for m in none:
     ok("%s has no effort, so its one profile has no effort field" % m,
        ap.profile_name(m) in defs and "effort" not in defs[ap.profile_name(m)], defs.get(ap.profile_name(m)))
-fb = ap.build("claude-opus-5-5", "claude.cmd")          # the fixed table, where Haiku 4.5 has no effort
+ap._account_catalog = lambda: None                      # type: ignore[assignment]
+try:
+    fb = ap.build("claude-opus-5-5", "claude.cmd")      # the fixed table, where Haiku 4.5 has no effort
+finally:
+    ap._account_catalog = real_acct                     # type: ignore[assignment]
 hk = ap.profile_name("claude-haiku-4-5")
 ok("a model with no effort gets one profile with no effort field", hk in fb and "effort" not in fb[hk], fb.get(hk))
 older = ap.build("claude-opus-5", EXE)
 ok("a session pinned to an older model also gets its own profiles",
    "opus-5-high" in older and "opus-5-high" not in defs, sorted(n for n in older if n.startswith("opus-5-")))
-ok("[1m] on the session model changes nothing", ap.build("claude-opus-5-5", EXE) == defs)
+ok("[1m] on the session model changes nothing", ap.build(op, EXE) == defs)
 
 if HAS_BIN:
     print("\nThe prompt still matches the CLI's own general-purpose agent")
     first = ap.PROFILE_PROMPT.split(". ")[0].encode()
-    ok("the first sentence is in the installed binary", first in Path(EXE).read_bytes(), first[:60])
+    blob = Path(EXE).read_bytes()
+    # From 2.1.347 the CLI no longer ships its general-purpose agent prompt as plain text (no
+    # "gold-plate", no "relay this to the user" anywhere in the binary), so there is nothing to
+    # compare against. Say so instead of failing on every run; still fail if the text IS there
+    # and has drifted away from ours.
+    if b"general-purpose" in blob and (b"gold-plate" in blob or b"Given the user's message" in blob):
+        ok("the first sentence is in the installed binary", first in blob, first[:60])
+    else:
+        print("  SKIP  this CLI does not ship the general-purpose prompt as plain text; nothing to compare")
 
 print("\nThe file and the note")
 p1 = ap.profiles_file(defs)

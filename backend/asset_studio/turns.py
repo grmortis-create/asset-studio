@@ -41,7 +41,7 @@ _cache: tuple = (0.0, 0, [])
 
 
 def record(project_id: str, model: str, effort: str, tokens: int, gen_s: float, wall_s: float,
-           messages: int = 0, cost: float = 0.0, compacting: bool = False) -> dict:
+           messages: int = 0, cost: float = 0.0, compacting: bool = False, total: float = 0.0) -> dict:
     """Bank one finished turn. Every turn, however small — that is the whole point of this file."""
     now = time.time()
     row = {
@@ -54,7 +54,8 @@ def record(project_id: str, model: str, effort: str, tokens: int, gen_s: float, 
         "gen_s": round(float(gen_s), 2),
         "wall_s": round(float(wall_s), 2),
         "messages": int(messages),
-        "cost": round(float(cost), 6),
+        "cost": round(float(cost), 6),             # this turn alone
+        "total": round(float(total or cost), 6),   # the CLI's running total, which `cost` came from
         "compacting": bool(compacting),
     }
     try:
@@ -80,6 +81,25 @@ def _trim_locked() -> None:
         pass
 
 
+def _per_turn(rows: list) -> list:
+    """Rows written before 2026-12-22 have the running total of the process in `cost` and no
+    `total`. Give each its own price: the step from the turn before it, in the same project."""
+    last: dict = {}
+    for r in rows:
+        project = r.get("project")
+        if "total" not in r:
+            total, before = float(r.get("cost") or 0), last.get(project, 0.0)
+            r["total"] = total
+            r["cost"] = round(total - before if total >= before else total, 6)
+        if r["total"]:
+            last[project] = float(r["total"])
+    return rows
+
+
+def last_total(project_id: str) -> float:
+    return next((float(r["total"]) for r in reversed(_all()) if r.get("project") == project_id and r["total"]), 0.0)
+
+
 def _all() -> list:
     global _cache
     try:
@@ -100,6 +120,7 @@ def _all() -> list:
                 continue                            # a half-written line is not a reason to fail
     except OSError:
         return []
+    rows = _per_turn(rows)
     _cache = (st.st_mtime, st.st_size, rows)
     return rows
 

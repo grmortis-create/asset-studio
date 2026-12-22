@@ -52,6 +52,11 @@ type Bridge = { restartBackend?: () => Promise<{ ok: boolean; error?: string }> 
 const RELOAD_KEY = "studio-auto-reload-at";
 const RELOAD_GUARD_MS = 30000;
 
+// It lives in the top bar. As a floating box at the bottom right it covered the Send button.
+const PILL = "relative shrink-0 ml-2 h-8 flex items-center gap-2 pl-2.5 pr-1 rounded-full border border-line bg-bg text-xs animate-in";
+const PILL_GO = "h-6 px-2.5 rounded-full font-medium bg-brand-600 hover:bg-brand-700 text-white";
+const PILL_NO = "h-6 px-2 rounded-full text-muted hover:text-text hover:bg-panel2";
+
 export default function UpdateBanner() {
   const [uiStale, setUiStale] = useState(false);
   const [ver, setVer] = useState<Ver | null>(null);
@@ -60,6 +65,7 @@ export default function UpdateBanner() {
   const [err, setErr] = useState("");
   const [waited, setWaited] = useState(0);          // seconds spent waiting, so it never looks stuck
   const [asking, setAsking] = useState(false);      // showing what a restart would cost
+  const [open, setOpen] = useState(false);          // the details under the pill, on a click
   const ticker = useRef<number | null>(null);
   const initial = useRef<string | null>(null);
   const boot = useRef<number | null>(null);         // the backend boot time we started talking to
@@ -213,18 +219,41 @@ export default function UpdateBanner() {
 
   if (phase === "reloading") {
     return (
-      <div className="fixed bottom-5 right-5 z-[200] card p-3 shadow-card animate-in border-brand/60 flex items-center gap-3">
-        <Loader2 size={16} className="text-brand shrink-0 animate-spin" />
-        <span className="text-sm">The backend restarted — reloading…</span>
+      <div className={PILL} role="status">
+        <Loader2 size={13} className="text-brand shrink-0 animate-spin" />
+        <span className="pr-2">Backend restarted, reloading…</span>
       </div>
     );
   }
 
+  if (!codeStale && !busyPhase) {
+    return (
+      <div className={PILL} role="status">
+        <Sparkles size={13} className="text-brand shrink-0" />
+        <span className="hidden md:inline">Update ready</span>
+        <button className={PILL_GO} onClick={() => location.reload()}>Reload</button>
+        <button className={PILL_NO} onClick={() => setUiStale(false)} title="Hide this">Ignore</button>
+      </div>
+    );
+  }
+
+  const details = open || asking || phase === "failed";
   return (
-    <div className={cls("fixed bottom-5 right-5 z-[200] card p-3 shadow-card animate-in max-w-[26rem]",
-      codeStale || busyPhase ? "border-warn/60" : "border-brand/60")}>
-      {codeStale || busyPhase ? (
-        <div className="space-y-2">
+    <div className={PILL} role="status">
+      <button className="flex items-center gap-2 hover:text-brand" aria-expanded={details} title="Show the details"
+        onClick={() => setOpen(!open)}>
+        {phase === "restarting" ? <Loader2 size={13} className="text-warn shrink-0 animate-spin" />
+          : <TriangleAlert size={13} className="text-warn shrink-0" />}
+        <span className={cls("tabular-nums", phase === "restarting" ? "pr-1.5" : "hidden md:inline")}>
+          {phase === "restarting" ? `Restarting ${waited}s` : phase === "failed" ? "Restart failed" : "Backend update"}</span>
+      </button>
+      {phase !== "restarting" && <>
+        <button className={PILL_GO} onClick={() => restart()}>Restart</button>
+        <button className={PILL_NO} title="Hide until the code changes again"
+          onClick={() => { setDismissed(ver?.code_now || "x"); setOpen(false); setAsking(false); if (phase === "failed") setPhase(""); }}>Ignore</button>
+      </>}
+      {details && (
+        <div className="absolute top-full right-0 mt-2 z-50 card p-3 shadow-card w-[24rem] max-w-[90vw] space-y-2">
           <div className="flex items-start gap-2.5">
             <TriangleAlert size={16} className="text-warn shrink-0 mt-0.5" />
             <div className="min-w-0">
@@ -238,9 +267,8 @@ export default function UpdateBanner() {
                   : "The window reloads by itself when the new process answers."}
               </div>
             </div>
-            <button className="ml-auto shrink-0 text-muted hover:text-text text-xs"
-              onClick={() => setDismissed(ver?.code_now || "x")}
-              title="Hide until the code changes again">✕</button>
+            {!asking && phase !== "failed" && <button className="ml-auto shrink-0 text-muted hover:text-text text-xs"
+              onClick={() => setOpen(false)} title="Close">✕</button>}
           </div>
 
           {asking ? (
@@ -304,13 +332,6 @@ export default function UpdateBanner() {
             )}
             {!asking && <span className="text-[11px] text-muted/70">the window reloads itself</span>}
           </div>
-        </div>
-      ) : (
-        <div className="flex items-center gap-3">
-          <Sparkles size={16} className="text-brand shrink-0" />
-          <span className="text-sm">An update is ready.</span>
-          <button className="btn-primary !py-1 !px-3 text-sm" onClick={() => location.reload()}>Reload</button>
-          <button className="text-muted hover:text-text text-xs" onClick={() => setUiStale(false)} title="dismiss">✕</button>
         </div>
       )}
     </div>

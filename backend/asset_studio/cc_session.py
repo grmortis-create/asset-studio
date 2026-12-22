@@ -11,7 +11,7 @@ typing in the integrated terminal would do); nothing leaves the machine.
 """
 from __future__ import annotations
 
-from . import skills as studio_skills, connectors, project_memory, game_review
+from . import skills as studio_skills, connectors, project_memory, game_review, side_question
 from .agent_runtime import team
 
 import itertools
@@ -33,10 +33,12 @@ from . import perf
 from . import mission
 from . import agent_profiles
 from . import plugins
+from . import claude_accounts
 from . import claude_auth
 from . import model_access
 from . import hook_events
 from . import web_tools
+from . import cache_guard, mcp_switches
 
 SESS_DIR = DATA_DIR / "sessions"
 SESS_DIR.mkdir(parents=True, exist_ok=True)
@@ -85,7 +87,7 @@ class _Live:
                  "turn_committed", "cur_tokens", "cur_chars", "activity", "turn_started",
                  # generation-only timing: tokens/second means nothing measured over a turn
                  # that spent two minutes inside a tool, so only message windows are clocked
-                 "gen_s", "msg_started", "turn_model", "turn_msgs",
+                 "gen_s", "msg_started", "turn_model", "turn_msgs", "cost_total",
                  # live streaming of the visible answer + the per-block token baseline + block kind
                  "cur_text", "cur_block_base", "cur_kind",
                  # True while the current turn is a /compact (so the UI shows "Compacting…")
@@ -122,6 +124,7 @@ class _Live:
         self.msg_started = 0.0       # epoch of the message being generated right now
         self.turn_model = ""         # the model that ACTUALLY served this turn
         self.turn_msgs = 0
+        self.cost_total = 0.0        # the CLI's running price of this PROCESS (None: adopted, not known)
         self.cur_text = ""           # the visible answer text streaming RIGHT NOW (text_delta)
         self.cur_block_base = 0      # cur_tokens banked when this content block started
         self.cur_kind = ""           # current content-block type: thinking / text / tool_use
@@ -138,8 +141,15 @@ class _Live:
 # holding "opus" the [1m] suffix (its catalog entry sets supports_1m_suffix), fast mode is a config
 # flag rather than a per-model argument, and --effort takes the same five levels.
 # Fable 5.2 arrived with 2.1.321: 1M native, 128k output, medium effort by default.
-MODELS = ["default", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "opus",
-          "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5", "claude-sonnet-5-5", "sonnet", "haiku"]
+# Opus 5.6 and Sonnet 5.6 arrived with 2.1.354 (2026-12-21). The account's model catalog says: 1M
+# native, 128k output, every effort level, medium by default, thinking cannot be switched off, and
+# NO fast mode (the CLI: "Opus 5.6 runs at standard speed"). A live call on each reported a 1M
+# window with and without the [1m] suffix, so `_apply_1m` adding it to Opus is harmless.
+MODELS = ["default", "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "opus",
+          "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5", "claude-sonnet-5-6", "claude-sonnet-5-5",
+          "sonnet", "haiku"]
+# This list is the fallback. The picker reads the account's own catalog (agent_profiles.picker), so a
+# new model appears there without a change here.
 PERMISSION_MODES = ["default", "plan", "acceptEdits", "bypassPermissions"]
 
 
@@ -207,7 +217,13 @@ def _find_claude_build(override: Optional[str]) -> Optional[str]:
 def status() -> dict:
     from . import agents
     exe = find_claude()
+    try:
+        picker = agent_profiles.picker(MODELS)
+    except Exception:              # a catalog in a new shape must not take the whole status down
+        picker = []
     return {"available": bool(exe), "path": exe or "", "models": MODELS,
+            # the account's live model list; empty = the UI uses its built-in one
+            "picker": picker,
             "modes": PERMISSION_MODES, "efforts": ["default", *EFFORT_LEVELS, "ultracode"],
             # models this account was refused on a real turn — the picker greys these
             "model_access": model_access.blocked(),
@@ -408,11 +424,21 @@ def live_status() -> dict:
                 feeds[pid] = {"root": bare, "agent": "codex", "count": n}
     except Exception:
         pass
-    for pid, n in team.running_counts().items():
+    # A worker can outlive a backend upgrade while a conversation is still running.
+    try:
+        running = team.running_counts(providers=True)
+    except RuntimeError as err:
+        if "unexpected keyword argument 'providers'" not in str(err):
+            raise
+        running = team.running_counts()
+    for pid, providers in running.items():
+        n = providers if isinstance(providers, int) else len(providers)
         pfx = "codex--" if pid.startswith("codex--") else mission.alt_prefix(pid)
         bare = pid[len(pfx):]
         agent = pfx[:-2] if pfx else "claude"
         feeds.setdefault(pid, {"root": bare, "agent": agent, "count": 0})["count"] += n
+        if isinstance(providers, list):
+            feeds[pid]["providers"] = sorted(set(providers))
         if not out.get(bare):
             who[bare] = agent
         out[pid] = out[bare] = True
@@ -1111,7 +1137,7 @@ def agent_notes_catalog(cwd: str = "") -> dict:
         {"key": "cc_force_plan", "label": "Force plan mode", "group": "studio", "default": dflt("cc_force_plan", False),
          "tokens": size(_plan_note), "why": "Starts every conversation in plan mode. The plan note is sent while a session is in plan mode."},
         {"key": "cc_memory", "label": "Memory", "group": "studio", "default": dflt("cc_memory", True),
-         "tokens": size(_memory_off_note), "why": "Off adds a short note that memory is not available; on costs nothing here."},
+         "tokens": 0, "why": "Off switches the CLI's own memory off (CLAUDE_CODE_DISABLE_AUTO_MEMORY): the memory index and its instructions stop riding every call, about 4,400 tokens a call on this PC. No note is sent."},
         {"key": "cc_forge", "label": "Forge", "group": "forge", "default": dflt("cc_forge", True),
          "tokens": size(_forge_note), "why": "Render asset code in a lit studio with numbers and a reference. Its own note: off, and the agent is never told it exists; the endpoint refuses too.",
          "needs": "a browser, and a page to build for"},
@@ -1141,7 +1167,7 @@ def agent_notes_catalog(cwd: str = "") -> dict:
     total = 0
     for r in rows:
         r["on"] = bool(settings.get(r["key"], r["default"]))
-        # Memory is the one inverted row: the note is sent when the switch is OFF.
+        # Memory is the one inverted row: OFF is the CLI's switch, and costs nothing (it saves).
         sent = (not r["on"]) if r["key"] == "cc_memory" else r["on"]
         if sent:
             total += int(r["tokens"])
@@ -1440,14 +1466,12 @@ def _web_note() -> str:
     """
     base = "http://127.0.0.1:8777/api/web"
     return (
-        "BLOCKED WEB PAGE? A 403, or a page whose text is 'Just a moment…' / 'verify you are "
-        "human', means the site refuses robots — not that it is down. The Studio has a stealth "
-        "fetcher that gets past it, and a keyless search:\n"
+        "BLOCKED WEB PAGE: a 403 or a 'Just a moment…'/'verify you are human' page means the site "
+        "blocks robots, not that it is down. Use the Studio's stealth fetcher or keyless search:\n"
         f"  curl -s -X POST {base}/fetch -H 'content-type: application/json' "
         "-d '{\"url\":\"<url>\",\"chars\":20000}'\n"
         f"  curl -s --get {base}/search --data-urlencode 'q=<query>'\n"
-        "Never report a page as unreachable without trying it. Do not install scrapling or a "
-        "browser yourself — one is already running."
+        "Never call a page unreachable before trying it. Do not install scrapling or a browser."
     )
 
 
@@ -1461,32 +1485,18 @@ def _graphify_note() -> str:
         host = "127.0.0.1"
     base = f"http://{host}:{settings.get('port') or 8777}/api/graphify/query"
     return (
-        "GRAPHIFY — USE IT FIRST, BEFORE ANY GREP OR GLOB, TO LOCATE CODE.\n"
-        "This project has a live code knowledge-graph that the Studio keeps current in the background. "
-        "Querying it is a single cheap curl; it answers 'where is X', 'what calls X', 'what does X use', "
-        "and 'how does A reach B' with exact file:line.\n"
+        "GRAPHIFY: locate code with the live code graph BEFORE any Grep/Glob for a symbol. It answers "
+        "where X is, what calls X, what X uses and how A reaches B, as file:line, for a few hundred tokens:\n"
         f"  curl -s --get '{base}' --data-urlencode 'root=<ABSOLUTE WORKSPACE PATH>' "
         "--data-urlencode 'q=<symbol or file>'\n"
-        f"  curl -s --get '{base}' --data-urlencode 'root=<PATH>' --data-urlencode 'q=<A>' "
-        "--data-urlencode 'to=<B>'      # shortest path between two symbols\n"
-        f"  curl -s --get '{base}' --data-urlencode 'root=<PATH>'                      "
-        "# a map: size, biggest files, most-connected symbols\n"
-        "A query costs a few hundred tokens and returns in milliseconds.\n"
-        "DO NOT read `graphify-out/graph.json` yourself — it is MEGABYTES (hundreds of thousands of "
-        "tokens) and reading it is far more expensive than the grep you were avoiding. That file is the "
-        "server's data, not something to open. Query the endpoint instead.\n"
-        "Use it for: finding a function/class/component, seeing a symbol's callers before changing it, "
-        "and orienting in an unfamiliar area. Grep is still right for string/content searches (an error "
-        "message, a TODO, a config value) — the graph indexes SYMBOLS, not arbitrary text.\n"
-        "If a query returns no graph yet, the Studio is still building it (first build takes ~a minute); "
-        "grep meanwhile and switch over once it answers. Do NOT pip/pipx-install graphify yourself.\n"
-        "This is ENFORCED, not just advised: a PreToolUse hook answers a symbol-shaped Grep from the "
-        "graph automatically, and refuses a Read of graph.json. The hook is wired per session via "
-        "`--settings` (data/btw/<project>.settings.json) — `~/.claude/settings.json` will show "
-        "`hooks: {}` and that is NOT evidence the hook is missing.\n"
-        "PROPAGATE TO AGENTS: subagents and Workflow agents do NOT inherit this note — put the curl "
-        "command above in each agent's prompt when you delegate. A fan-out of N agents each re-discovering "
-        "the repo by grep is N× the waste, and it is the single biggest token sink on a large codebase."
+        "  add --data-urlencode 'to=<B>' for the path from q to B; omit q for a map (size, biggest "
+        "files, most-connected symbols).\n"
+        "Grep stays right for literal text (an error string, a TODO, a config value). No graph yet = "
+        "the Studio is still building it (about a minute): grep meanwhile. Never read "
+        "graphify-out/graph.json (megabytes) and never pip-install graphify. A PreToolUse hook, wired by "
+        "--settings (so ~/.claude/settings.json shows no hooks), answers symbol-shaped Greps from the "
+        "graph and blocks reads of graph.json. When you delegate (Agent or Workflow), put the curl "
+        "line in the agent's prompt."
     )
 
 
@@ -1507,14 +1517,10 @@ def _graphify_subagent_note(cwd: str = "") -> str:
     base = f"http://{host}:{settings.get('port') or 8777}/api/graphify/query"
     root = cwd or "<the absolute path of the project you are working in>"
     return (
-        "LOCATING CODE: this project has a code knowledge-graph. Query it BEFORE grepping or "
-        "globbing for a symbol — it returns exact file:line for a few hundred tokens.\n"
+        "LOCATING CODE: query the code graph BEFORE grepping for a symbol (file:line, a few hundred tokens):\n"
         f"  curl -s --get '{base}' --data-urlencode 'root={root}' --data-urlencode 'q=<symbol>'\n"
-        "  add --data-urlencode 'to=<other symbol>' for how one reaches another; omit q for a map "
-        "of the codebase.\n"
-        "Do NOT read `graphify-out/graph.json` — it is megabytes and would blow your context. "
-        "Grep is still correct for literal text (an error string, a TODO, a config value); the "
-        "graph indexes SYMBOLS. If the query reports no graph yet, grep instead."
+        "  add --data-urlencode 'to=<other symbol>' for how one reaches the other; omit q for a map.\n"
+        "Never read graphify-out/graph.json (megabytes). Grep is right for literal text; no graph yet = grep."
     )
 
 
@@ -1608,24 +1614,47 @@ def _browser_rule_note() -> str:
         host = "127.0.0.1"
     port = settings.get("port") or 8777
     return (
-        "SHARED BROWSER: a headless Chrome is already running on this machine and other agents "
-        "may be using it right now. NEVER kill browsers by name — taskkill /IM, pkill, killall, "
-        "Stop-Process -Name — that kills the user's own browser with every tab they had open, "
-        "and every other agent's mid-screenshot. Stop only what you started, by pid. "
+        "SHARED BROWSER: a headless Chrome is already running and other agents may be using it. "
+        "NEVER kill browsers by name (taskkill /IM, pkill, killall, Stop-Process -Name): that closes "
+        "the user's own browser and other agents' work. Stop only what you started, by pid. "
         # Measured on this machine: forcing software cost 25 of 32 cores rendering one 3D scene,
         # with the GPU idle. `--enable-unsafe-swiftshader` alone is the right flag — it PERMITS
         # a fallback when no GPU is usable, which is what stops a 3D shot coming back black.
-        "If you launch a browser yourself, never pass --use-angle=swiftshader: it FORCES software "
-        "rendering (measured here at 11x slower, and 25 of 32 cores on one 3D page). Pass only "
-        "--enable-unsafe-swiftshader, which permits a fallback without demanding one. For a "
-        "screenshot use the shared browser, which needs nothing launched or cleaned up:\n"
+        "If you launch one, pass --enable-unsafe-swiftshader and never --use-angle=swiftshader "
+        "(forced software rendering, 11x slower). For a screenshot use the shared one:\n"
         f"  curl -s -X POST http://{host}:{port}/api/review/render -H 'content-type: application/json' "
         "-d '{\"project\":\"<abs path>\",\"mode\":\"scene\",\"times\":[0,500,1200]}'"
     )
 
 
+def with_memory(env: dict) -> dict:
+    """The Studio's Memory switch, applied to a CLI's environment, both ways.
+
+    OFF sets the CLI's own switch. ON removes it: the backend is sometimes restarted from inside
+    a Claude chat, and then inherits CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 — after which turning
+    memory on in Settings would silently have done nothing."""
+    if settings.get("cc_memory", True):
+        env.pop("CLAUDE_CODE_DISABLE_AUTO_MEMORY", None)
+    else:
+        env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+    return env
+
+
+def memory_env() -> dict:
+    """Memory OFF, the way the CLI itself turns it off.
+
+    This used to be a note ("memory is disabled, do not use it") — while the CLI went on loading
+    the memory index and its instructions into every call regardless. Measured on CLI 2.1.347,
+    plain `claude -p` with the same message: 39,648 tokens a call, 35,239 with this variable. So
+    off now really means off, and the note (which told the model to ignore 4.4k tokens it was
+    still sent) is gone. Spawn sites use with_memory(), which also clears an inherited switch."""
+    if settings.get("cc_memory", True):
+        return {}
+    return {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+
+
 def _memory_off_note() -> str:
-    """Injected when cc_memory is OFF: don't read/use/update the persistent auto-memory."""
+    """The note memory OFF used to send. Kept for the record: memory_env() replaced it."""
     return (
         "PERSISTENT MEMORY IS DISABLED this session: do NOT read, rely on, or update the auto-memory "
         "(MEMORY.md / the memory directory). Treat it as off and don't save new memories."
@@ -1890,7 +1919,7 @@ def _claude_args(exe: str, message: str, session_id: Optional[str], model: str,
     if permission_mode and permission_mode != "default":
         args += ["--permission-mode", permission_mode]
     skill_note = studio_skills.agent_note(cwd)
-    notes = [t for t in (skill_note, team.note(project_id, cwd)) if t]
+    notes = [t for t in (skill_note, team.note(project_id, cwd), mcp_switches.note()) if t]
     # Two conditions, and the second is the one that was missing: the note only exists when a
     # generator is actually switched on. Turning the tabs off used to hide the buttons while
     # still telling the agent the API was there.
@@ -1904,8 +1933,7 @@ def _claude_args(exe: str, message: str, session_id: Optional[str], model: str,
         notes.append(_graphify_note())
     if settings.get("cc_blender_kiln"):
         notes.append(_blender_kiln_note())
-    if not settings.get("cc_memory", True):
-        notes.append(_memory_off_note())
+    # Memory off: the CLI's own switch (memory_env), not a note — see memory_env.
     win_note = _context_window_note(model)   # model already carries [1m] — _apply_1m runs before this
     if win_note:
         notes.append(win_note)
@@ -1966,6 +1994,8 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
         args += ["--resume", session_id]
         if fork:
             args += ["--fork-session"]
+        if not mission.alt_prefix(project_id):
+            args += claude_accounts.resume_flags(exe)
     # Kimi engine: model selection travels via ANTHROPIC_MODEL in the spawn env (the CLI's
     # --model validates against Anthropic ids and would reject kimi-k3), so skip the flag.
     if model and model != "default" and not mission.alt_prefix(project_id):
@@ -1973,7 +2003,7 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
     if permission_mode and permission_mode != "default":
         args += ["--permission-mode", permission_mode]
     skill_note = studio_skills.agent_note(cwd)
-    notes = [t for t in (skill_note, team.note(project_id, cwd)) if t]
+    notes = [t for t in (skill_note, team.note(project_id, cwd), mcp_switches.note()) if t]
     # Two conditions, and the second is the one that was missing: the note only exists when a
     # generator is actually switched on. Turning the tabs off used to hide the buttons while
     # still telling the agent the API was there.
@@ -2031,8 +2061,7 @@ def _claude_stream_args(exe: str, session_id: Optional[str], model: str,
         notes.append(_code_tools_note())
     if permission_mode == "plan":
         notes.append(_plan_note())
-    if not settings.get("cc_memory", True):
-        notes.append(_memory_off_note())
+    # Memory off: the CLI's own switch (memory_env), not a note — see memory_env.
     win_note = _context_window_note(model)   # model already carries [1m] — _apply_1m runs before this
     if win_note:
         notes.append(win_note)
@@ -2405,13 +2434,31 @@ def _register(live: "_Live", cwd: str) -> None:
         _reg_path(live.project_id).write_text(json.dumps({
             "project_id": live.project_id, "pid": getattr(live.proc, "pid", 0),
             "session_id": live.session_id or "", "cwd": cwd,
-            "log": str(live.log_path), "offset": 0,
+            "log": str(live.log_path), "offset": 0, "cost_total": live.cost_total,
             # how the NEXT backend talks to this session without restarting it
             "inbox": live.inbox, "keeper_pid": live.keeper_pid,
             "sig": list(live.sig or ()), "started": time.time(),
         }), encoding="utf-8")
     except Exception:
         pass
+
+
+def _turn_cost(live: "_Live", total) -> float:
+    """The price of one turn. `total_cost_usd` is the running total of the whole process, so adding
+    it up turn by turn counted the first turn again and again ($936 for two days that cost $254)."""
+    try:
+        total = float(total or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if total <= 0:
+        return 0.0                 # a failed turn carries no price; the running total stands
+    before = live.cost_total
+    if before is None:             # a session adopted from a backend that did not keep the total
+        from . import turns
+        before = turns.last_total(live.project_id)
+    live.cost_total = total
+    # The kept totals are rounded to six digits, so "the same" can look a hair smaller.
+    return max(0.0, total - before) if total > before - 1e-5 else total
 
 
 def _reg_checkpoint(live: "_Live") -> None:
@@ -2422,6 +2469,7 @@ def _reg_checkpoint(live: "_Live") -> None:
     except Exception:
         return
     d["offset"] = int(live.read_from)
+    d["cost_total"] = live.cost_total
     if live.session_id:
         d["session_id"] = live.session_id
     try:
@@ -2491,6 +2539,9 @@ def _tail_lines(live: "_Live"):
                     time.sleep(0)               # let the request threads run between lines
                 if pos <= catchup and (line.startswith(b'{"type":"user"') or line.startswith(b'{"type":"stream_event"')):
                     continue
+                # Before the line is handled: the checkpoint at a turn's end must lie AFTER that end, or
+                # every new backend reads the last turn's end again and counts the turn twice.
+                live.read_from = pos
                 yield line
             live.read_from = f.tell() - len(buf)
         if buf.strip():
@@ -2517,14 +2568,21 @@ def _live_reader(live: "_Live") -> None:
             except Exception:
                 continue
             typ = ev.get("type")
-            if typ == "system" and ev.get("subtype") == "init":
+            if typ == "control_response":
+                side_question.on_event(ev)     # the answer to a /btw; it is not part of any turn
+            elif typ == "system" and ev.get("subtype") == "init":
                 sid = ev.get("session_id")
                 if sid:
                     live.session_id = sid
                     # pin it: this is the conversation the Studio is really running, so a
                     # restart resumes THIS one even if something else touched the folder
                     mission.remember_active_session(live.project_id, sid)
+                try:
+                    mcp_switches.note_servers(ev.get("mcp_servers"))
+                except Exception:
+                    pass
             elif typ == "result":
+                cost = _turn_cost(live, ev.get("total_cost_usd"))
                 _reg_checkpoint(live)          # a new backend may safely resume from here
                 with live.lock:
                     live.turn_active = False   # turn finished
@@ -2543,7 +2601,7 @@ def _live_reader(live: "_Live") -> None:
                             # every subagent the turn spawned. Banked rather than discarded — see
                             # spend.py for why the Dashboard's cost card was the smallest number
                             # on the screen.
-                            "cost": float(ev.get("total_cost_usd") or 0)}
+                            "cost": cost}
                     live.cur_tokens = 0
                     live.cur_text = ""
                     live.cur_kind = ""
@@ -2573,7 +2631,8 @@ def _live_reader(live: "_Live") -> None:
                     from . import turns as _turns
                     _turns.record(live.project_id, str(turn["model"]), str(turn["effort"]),
                                   int(turn["tokens"]), float(turn["gen_s"]), float(turn["wall_s"]),
-                                  int(turn["msgs"]), float(turn["cost"]), bool(turn["compacting"]))
+                                  int(turn["msgs"]), float(turn["cost"]), bool(turn["compacting"]),
+                                  total=float(live.cost_total or 0))
                 except Exception:
                     pass
                 # A turn error MIGHT be auth — but it's just as likely a 429, a tool failure, a refusal,
@@ -2599,6 +2658,10 @@ def _live_reader(live: "_Live") -> None:
                 except Exception:
                     pass
                 _publish_live(live, force=True)   # turn ended → clients update instantly
+                try:
+                    cache_guard.turn_ended(live)  # its cache lives an hour from now
+                except Exception:
+                    pass
                 # /btw turn-end fallback: the turn finished before any tool boundary consumed the
                 # note (e.g. it was pure text generation) → deliver it now as a queued message.
                 # The hook claims the file atomically (os.replace), so this can't double-send.
@@ -2947,6 +3010,34 @@ def sweep_keeper_mail() -> int:
     return gone
 
 
+def session_env(project_id: str, model: str = "default") -> dict:
+    """The environment a Claude session of this project runs in, whoever starts it."""
+    env = {**os.environ, "CLAUDE_CODE_ENABLE_APPEND_SUBAGENT_PROMPT": "1"}
+    # A forge build through the Studio's MCP tool can take minutes; the CLI's own tool timeout
+    # would cut it off first. Only when the MCP server is on, and never over the user's own value.
+    if _mcp_on() and "MCP_TOOL_TIMEOUT" not in env:
+        env["MCP_TOOL_TIMEOUT"] = "900000"
+    # WAIT FOR THE CONNECTORS BEFORE THE FIRST MESSAGE. A stream-json session does not wait by itself:
+    # on every restart (15 idle minutes are enough) it told the model that all 126 connector tools were
+    # gone, and one step later that they were back. Both lists stay in the chat: 6,398 tokens per
+    # restart, measured; 80 with this, for half a second at the start. A server that is not up after
+    # six seconds joins later, as before.
+    env.setdefault("MCP_CONNECTION_NONBLOCKING", "0")
+    env.setdefault("MCP_CONNECT_TIMEOUT_MS", "6000")
+    # The phase tools (TaskCreate/TaskUpdate) ship to Haiku only by default — measured on 2.1.235,
+    # an Opus 5 or Sonnet 5 session is handed no phase tool of any kind, which is why the Phases
+    # panel sat empty on every workspace. This flag restores them for every model (verified: opus
+    # goes 29 tools -> 33 with TaskCreate present). Off by settings.cc_phases, same switch as the
+    # note, so one toggle governs the whole feature.
+    if settings.get("cc_phases", True):
+        env["CLAUDE_CODE_ENABLE_TODO_TOOLS"] = "1"
+    with_memory(env)
+    alt = mission.alt_prefix(project_id)
+    if alt:
+        env.update(_alt_env(alt, model))
+    return env
+
+
 def _spawn_live(project_id: str, args: list[str], cwd: str, sig: tuple) -> "_Live":
     # A /btw note still pending from the OLD process must survive the respawn (it used to be
     # deleted here and lost). Claim it now, re-deliver it into the new session below.
@@ -2965,21 +3056,7 @@ def _spawn_live(project_id: str, args: list[str], cwd: str, sig: tuple) -> "_Liv
     # or hand-run `claude`) and reap ones left behind by a crashed/killed previous backend.
     # --append-subagent-system-prompt is gated behind this flag in the CLI; without it the
     # subagent instruction is silently ignored.
-    env = {**os.environ, "ASSET_STUDIO_CC": "1", "CLAUDE_CODE_ENABLE_APPEND_SUBAGENT_PROMPT": "1"}
-    # A forge build through the Studio's MCP tool can take minutes; the CLI's own tool timeout
-    # would cut it off first. Only when the MCP server is on, and never over the user's own value.
-    if _mcp_on() and "MCP_TOOL_TIMEOUT" not in env:
-        env["MCP_TOOL_TIMEOUT"] = "900000"
-    # The phase tools (TaskCreate/TaskUpdate) ship to Haiku only by default — measured on 2.1.235,
-    # an Opus 5 or Sonnet 5 session is handed no phase tool of any kind, which is why the Phases
-    # panel sat empty on every workspace. This flag restores them for every model (verified: opus
-    # goes 29 tools -> 33 with TaskCreate present). Off by settings.cc_phases, same switch as the
-    # note, so one toggle governs the whole feature.
-    if settings.get("cc_phases", True):
-        env["CLAUDE_CODE_ENABLE_TODO_TOOLS"] = "1"
-    alt = mission.alt_prefix(project_id)
-    if alt:
-        env.update(_alt_env(alt, str(sig[2]) if len(sig) > 2 else "default"))
+    env = {**session_env(project_id, str(sig[2]) if len(sig) > 2 else "default"), "ASSET_STUDIO_CC": "1"}
     # stdout goes to the LOG, not a pipe. A pipe dies with this process and takes the session
     # with it; a file does not, so the session survives a restart or a crash and the next backend
     # picks the tail up where this one stopped.
@@ -3049,6 +3126,44 @@ def _is_compact_cmd(message: str) -> bool:
     return (message or "").strip().lower().startswith("/compact")
 
 
+def _put_line(live: "_Live", data: bytes) -> bool:
+    """One line into the session's stdin. False means the session is gone (see _write_msg)."""
+    with live.lock:
+        if not live.alive or live.proc.poll() is not None:
+            live.alive = False
+            return False
+        inbox = live.inbox
+        if not inbox and live.proc.stdin is None:
+            # An inherited session from before the keeper existed: alive, watchable, but with
+            # nobody holding its stdin. Say so honestly rather than marking a running process
+            # dead — the caller decides, and it knows about the agents.
+            return False
+    if inbox:
+        # Outside the lock: delivery can wait on another process, and the reader thread needs
+        # this lock to keep the feed moving while it does.
+        if not _inbox_put(live, data):
+            with live.lock:
+                live.alive = False
+            return False
+    else:
+        with live.lock:
+            if not live.alive or live.proc.stdin is None or live.proc.poll() is not None:
+                live.alive = False
+                return False
+            live.proc.stdin.write(data)
+            live.proc.stdin.flush()
+    return True
+
+
+def write_control(live: "_Live", data: bytes) -> bool:
+    """A control request (a /btw side question, its cancel). Not a message: it starts no turn, so
+    the busy state, the timer and the token count stay as they are."""
+    try:
+        return _put_line(live, data)
+    except Exception:
+        return False
+
+
 def _write_msg(live: "_Live", text: str, compact: bool = False) -> bool:
     """Queue a user message for the live session. False means the SESSION IS GONE.
 
@@ -3062,30 +3177,8 @@ def _write_msg(live: "_Live", text: str, compact: bool = False) -> bool:
                "content": [{"type": "text", "text": text}]}}
     data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
     try:
-        with live.lock:
-            if not live.alive or live.proc.poll() is not None:
-                live.alive = False
-                return False
-            inbox = live.inbox
-            if not inbox and live.proc.stdin is None:
-                # An inherited session from before the keeper existed: alive, watchable, but with
-                # nobody holding its stdin. Say so honestly rather than marking a running process
-                # dead — the caller decides, and it knows about the agents.
-                return False
-        if inbox:
-            # Outside the lock: delivery can wait on another process, and the reader thread needs
-            # this lock to keep the feed moving while it does.
-            if not _inbox_put(live, data):
-                with live.lock:
-                    live.alive = False
-                return False
-        else:
-            with live.lock:
-                if not live.alive or live.proc.stdin is None or live.proc.poll() is not None:
-                    live.alive = False
-                    return False
-                live.proc.stdin.write(data)
-                live.proc.stdin.flush()
+        if not _put_line(live, data):
+            return False
         with live.lock:
             live.outstanding += 1
             live.last_write = time.time()
@@ -3358,7 +3451,8 @@ def _start_reaper() -> None:
             now = time.time()
             for pid, live in list(_live.items()):
                 dead = (not live.alive) or live.proc.poll() is not None
-                idle = (not _stream_busy(live)) and (now - live.last_write) > _IDLE_TIMEOUT
+                idle = ((not _stream_busy(live)) and (now - live.last_write) > _IDLE_TIMEOUT
+                        and not side_question.busy(pid))
                 if dead or idle:
                     # A Workflow/subagent fan-out keeps running after the chat turn ends and never
                     # touches the stream — reaping the "idle" process would kill the whole workflow
@@ -3582,6 +3676,7 @@ def _adopt_one(rec: dict) -> bool:
     # never got to read.
     live.read_from = int(rec.get("offset") or 0)
     live.adopted = True
+    live.cost_total = rec.get("cost_total")
     # THE POINT OF THE KEEPER. Before it, an adopted session could be watched and stopped but not
     # written to, so the next message respawned the process -- and a background agent lives INSIDE
     # the process. The inbox belongs to the SESSION, not to whichever backend started it, so an
@@ -4002,6 +4097,7 @@ def _btw_settings_file(project_id: str) -> Path:
     if settings.get("cc_fast_mode"):
         cfg["flagSettings"] = {"fastMode": True}
         cfg["fastMode"] = True
+    cfg.update(mcp_switches.session_settings(project_id))      # connectors this project does not use
     sf = _BTW_DIR / f"{project_id}.settings.json"
     sf.write_text(json.dumps(cfg), encoding="utf-8")
     return sf
@@ -4105,11 +4201,14 @@ def _send_streaming(project_id: str, message: str, cwd: str, model: str,
                 # without this the toggle would appear to do nothing until something else respawned
                 bool(settings.get("cc_fast_mode")),
                 # ...and so does every switch that adds or removes a note.
-                _note_sig(), connectors.signature(), studio_skills.agent_note(cwd), team.register(project_id, cwd),
+                _note_sig(), connectors.signature() + "|".join(mcp_switches.off(project_id)), studio_skills.agent_note(cwd), team.register(project_id, cwd),
                 # The agents a session can launch are read when it starts: the Studio's profiles and
                 # the user's own .claude/agents files. A new or edited one restarts the session at the
                 # next idle send (resumed, so the conversation continues) instead of never loading.
-                agent_profiles.signature(cwd, model, exe, bool(mission.alt_prefix(project_id))))
+                agent_profiles.signature(cwd, model, exe, bool(mission.alt_prefix(project_id))),
+                # WHOSE LOGIN. A process keeps the account it started with, so a new one - switched in
+                # the Studio or signed in from a terminal - restarts the session at the next idle send.
+                "" if mission.alt_prefix(project_id) else claude_accounts.current()["id"])
     # /compact INTERRUPTS THE TURN, AND A BACKGROUND AGENT DOES NOT SURVIVE THAT.
     #
     # Compaction is not a quiet bookkeeping step: the CLI stops what it is doing to make room.
@@ -4339,12 +4438,20 @@ def send(
     path: str = "",
     thinking: bool = False,
     companions: Optional[list[dict]] = None,
+    direct: bool = False,
 ) -> dict:
     # Launch peers only after a primary accepted the message. Keep the primary's
     # provider prefix and conversation id, even when the worker uses another CLI.
     started = time.time()
+    if team.routing_hint(message or ""):
+        from . import agent_runtime
+        agent_runtime.ensure_delegation_support()
     result = _send_primary(project_id, message, model, permission_mode, fork, images, effort,
-                           agent, new_session, session, path, thinking)
+                           agent, new_session, session, path, thinking, direct=direct)
+    if result.get("ok") and not direct:
+        from . import phone                   # a phone answers with the settings the PC last used
+        prefix = "codex--" if agent == "codex" else (alt_agent(agent) or ("",))[0]
+        phone.note_send(project_id.removeprefix(prefix), agent, model, permission_mode, effort)
     if (result.get("ok") and not result.get("approval") and not result.get("compacting")
             and not message.lstrip().startswith("/") and result.get("cwd")):
         try:
@@ -4389,11 +4496,12 @@ def _send_primary(
     session: str = "",
     path: str = "",
     thinking: bool = False,
+    direct: bool = False,
 ) -> dict:
     from . import agents
     if agent == "codex":
         return _send_codex(project_id, message, model, permission_mode, images, effort,
-                           new_session, session, path)
+                           new_session, session, path, direct=direct)
     if images:
         refs = "\n".join(f"  {i + 1}. {p}" for i, p in enumerate(images))
         message = (message.strip() + "\n\nAttached screenshot(s) — please Read these image files:\n" + refs).strip()
@@ -4429,6 +4537,8 @@ def _send_primary(
                                   # (kimi/qwen: model rides ANTHROPIC_MODEL in the spawn env instead)
 
     resolved_cwd, newest_session = _resolve(project_id)
+    if direct and not resolved_cwd:
+        return {"ok": False, "error": "Could not resolve the receiving conversation."}
     if resolved_cwd and not Path(resolved_cwd).exists() and path and Path(path).exists():
         resolved_cwd = path   # renamed project: the UI's root path is the live truth
     # for a freshly-opened folder with no Claude project yet, start a session in it
@@ -4469,7 +4579,14 @@ def _send_primary(
         except Exception:
             pass
 
+    if agent == "claude":
+        try:
+            team.register(project_id, cwd, permission=permission_mode)
+        except RuntimeError as err:
+            if "unexpected keyword argument 'permission'" not in str(err):
+                raise
     provider = alt[0].removesuffix("--") if alt else agent
+    message += team.routing_hint(message)
     message += game_review.agent_note(cwd, message)
     message += project_memory.prepare(cwd, provider, message, new_session or fork)
     # Claude: stream the message into a persistent session so several can be fired
@@ -4489,7 +4606,7 @@ def _send_primary(
         # sync in _alt_env fills .claude.json with the user's servers; the Studio's own server
         # and Blender are named here, so this send has the same tools as a streaming turn.
         alt_pfx = mission.alt_prefix(project_id)
-        if project_id and ((alt_pfx and (_mcp_on() or settings.get("cc_blender_kiln"))) or connectors.active()):
+        if project_id and (_mcp_on() or (alt_pfx and settings.get("cc_blender_kiln")) or connectors.active()):
             try:
                 args += ["--mcp-config", str(_mcp_config_file(project_id, cwd))]
             except Exception:
@@ -4523,9 +4640,9 @@ def _send_primary(
             args, cwd=cwd, stdout=logf, stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL, creationflags=flags,
             # same gate as the streaming path, or the subagent instruction is dropped here
-            env={**os.environ, "CLAUDE_CODE_ENABLE_APPEND_SUBAGENT_PROMPT": "1",
+            env=with_memory({**os.environ, "CLAUDE_CODE_ENABLE_APPEND_SUBAGENT_PROMPT": "1",
                  **({"CLAUDE_CODE_ENABLE_TODO_TOOLS": "1"} if settings.get("cc_phases", True) else {}),
-                 **agent_env},
+                 **agent_env}),
         )
     except Exception as e:
         try:
@@ -4548,7 +4665,7 @@ def _send_primary(
 
 def _send_codex(project_id: str, message: str, model: str, permission_mode: str,
                 images: Optional[list[str]], effort: str, new_session: bool, session: str,
-                path: str) -> dict:
+                path: str, direct: bool = False) -> dict:
     """Codex goes through its own app-server (codex_app.py): signed in there, its own models,
     one conversation per folder, streamed into the feed under "codex--<folder>". Pictures travel
     as pictures, not as a list of paths to read."""
@@ -4579,11 +4696,12 @@ def _send_codex(project_id: str, message: str, model: str, permission_mode: str,
             graphify_index.refresh(cwd)
         except Exception:
             pass
+    message += team.routing_hint(message)
     message += game_review.agent_note(cwd, message)
     message += project_memory.prepare(cwd, "codex", message, new_session)
     result = codex_app.send(project_id, message, cwd, model=model, effort=effort, mode=permission_mode,
                           images=images, new_session=new_session, session=session,
-                          fast=bool(settings.get("codex_fast")))
+                          fast=bool(settings.get("codex_fast")), **({"direct": True} if direct else {}))
     if result.get("ok"):
         result.setdefault("cwd", cwd)
     return result
@@ -4732,6 +4850,7 @@ def become_terminal(project_id: str, cols: int = 100, rows: int = 30, model: str
     env["CLAUDE_CODE_ENABLE_APPEND_SUBAGENT_PROMPT"] = "1"
     if settings.get("cc_phases", True):
         env["CLAUDE_CODE_ENABLE_TODO_TOOLS"] = "1"
+    with_memory(env)
     # Deliberately NOT ASSET_STUDIO_CC=1: that marker means "a Studio live-stream process", and
     # it is what makes reaping and adoption safe. A terminal is neither.
 

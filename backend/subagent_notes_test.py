@@ -53,7 +53,11 @@ real = cc_session.settings
 try:
     # The engine on, as on this PC; the two cases differ only in the new switch.
     base = dict(cc_live=True, cc_forge=True, cc_scene_edit=True, cc_engine_on_demand=False)
+    # Measured under the same switches as the prompts below, not this PC's own: with the engine
+    # off here, the notes were 652 chars and the size check compared against the wrong thing.
+    cc_session.settings = Over(real, cc_engine_subagents=False, **base)
     engine = cc_session._engine_subagent_notes(CWD)
+    cc_session.settings = real
     if not engine:
         print("SKIP: no engine notes here (no browser, or the engine switches are off on this PC)")
     else:

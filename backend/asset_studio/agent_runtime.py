@@ -26,8 +26,9 @@ _METHODS = {
         send cancel known_cwd is_sending live_rows live_state command_state
         feed sessions context todos subagents subagent_detail live_children
         status recheck login login_cancel logout models account_usage account_sessions install sandbox_setup
+        side_question side_cancel
     """.split())),
-    "team": (_team, frozenset("register note state launch delegate running_counts cards detail".split())),
+    "team": (_team, frozenset("register note state launch delegate delegation_version running_counts cards detail".split())),
 }
 _lock = threading.Lock()
 _connected = False
@@ -85,7 +86,7 @@ def _call(module, method, *args, **kwargs):
     payload = json.dumps([module, method, args, kwargs], ensure_ascii=False).encode()
     with _connect() as conn:
         conn.send_bytes(payload)
-        if not conn.poll(180 if method == "send" else 90):
+        if not conn.poll(180 if method in ("send", "side_question") else 90):
             raise TimeoutError("Chat worker did not answer. Check the conversation before retrying.")
         reply = json.loads(conn.recv_bytes())
     if "error" in reply:
@@ -139,6 +140,40 @@ def detach():
     _halt.set()
     if not _connected:
         _codex.shutdown()
+
+
+def ensure_delegation_support():
+    """Only check on a cross-provider request. Leave an active older worker intact."""
+    if not _connected:
+        return
+    try:
+        if _call("team", "delegation_version") < _team.delegation_version():
+            renew_if_idle()
+    except RuntimeError as err:
+        if "Unknown agent operation" not in str(err):
+            raise
+        renew_if_idle()
+
+
+def renew_if_old():
+    """The startup check. A worker that cannot answer now is checked again at the next delegation."""
+    try:
+        ensure_delegation_support()
+    except Exception as err:
+        print(f"[startup] agent worker check: {err}")
+
+
+def renew_if_idle() -> bool:
+    """Stop a worker that has nothing to do, so the next call starts one with today's code. Its
+    conversations are on disk. False when it works on something: that is never cut off."""
+    if not _connected:
+        return False
+    if _call("runtime", "snapshots") or _call("team", "running_counts"):
+        return False
+    from . import cc_session
+    cc_session._force_kill_tree(int(_call("runtime", "pid")))
+    time.sleep(.5)
+    return True
 
 
 def _dispatch(module, method, args, kwargs):
@@ -195,6 +230,9 @@ def serve():
                 os._exit(0)
 
     with Listener(address, family="AF_PIPE", authkey=key) as listener:
+        # Only the pipe owner may resume a turn. A web backend reconnect must not replay it.
+        from . import codex_recovery
+        codex_recovery.schedule()
         threading.Thread(target=idle_exit, daemon=True).start()
         while True:
             try:

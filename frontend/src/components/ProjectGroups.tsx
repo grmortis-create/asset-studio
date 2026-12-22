@@ -237,7 +237,7 @@ export function useProjectGroups(roots: WorkspaceRoot[]) {
 
 export const CHAT_DND = "application/x-studio-agent-chat";
 export function ProjectChats({root,onPick,busy,selected,agents,manage,onDragChat}: {
-  root:WorkspaceRoot; busy?:string; selected?:string; agents:AgentInfo[]; manage:()=>void;
+  root:WorkspaceRoot; busy?:string[]; selected?:string; agents:AgentInfo[]; manage:()=>void;
   onPick:(agent:string,session?:Session)=>void;
   onDragChat:(e:React.DragEvent,agents:AgentInfo[],session?:Session)=>void;
 }) {
@@ -270,7 +270,7 @@ export function ProjectChats({root,onPick,busy,selected,agents,manage,onDragChat
           <button aria-current={current ? "true" : undefined} className="flex gap-1 items-center flex-1 truncate" onClick={()=>onPick(a.id)}>
             <AgentMark id={a.id} color={a.color} size={15}/><span className="truncate">{agentLabel(a)}</span>
           </button>
-          {busy===a.id && <span className="animate-pulse rounded-full w-1.5 h-1.5" style={{background:color}}/>}
+          {busy?.includes(a.id) && <span title={agentLabel(a)+" is working here"} className="shrink-0 animate-pulse rounded-full w-1.5 h-1.5" style={{background:color}}/>}
         </div>
         {open===a.id && <div className="ml-4 border-l border-line pl-1">
           {!sessions[a.id] && !error && <span className="text-muted">Loading...</span>}

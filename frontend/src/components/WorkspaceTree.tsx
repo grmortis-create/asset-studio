@@ -64,9 +64,9 @@ export interface WorkspaceTreeProps {
   fanoutOf: (id: string) => number;
   /** of those, how many are quiet rather than writing - for the tooltip only */
   quietOf?: (id: string) => number;
-  /** which engine is working there, and the colour it was given in Settings → Models */
-  agentOf?: (id: string) => string;
-  colourOf?: (id: string) => string;
+  /** every engine working there, and the colour an engine was given in Settings → Models */
+  agentsOf?: (id: string) => string[];
+  colourOf?: (agent: string) => string;
   /** drag support — only the pinned strip reorders, so this is optional */
   drag?: {
     path: string | null;
@@ -110,7 +110,9 @@ function Row({ p, x, kids, openKids, child }: {
   const n = p.fanoutOf(x.id);
   const q = p.quietOf ? p.quietOf(x.id) : 0;
   const category = p.category?.(x);
-  const colour = (st === "working" ? p.colourOf?.(x.id) : category) || "";
+  const at = p.agentsOf?.(x.id) || [];
+  const who = (at.length ? at : ["claude"]).map((id) => ({ id, colour: p.colourOf?.(id) || "rgb(var(--c-brand))" }));
+  const colour = (st === "working" ? who[0].colour : category) || "";
   const working = st === "working" && colour;
   const d = p.drag;
   return (
@@ -123,7 +125,11 @@ function Row({ p, x, kids, openKids, child }: {
       onDragEnd={d ? () => d.onEnd() : undefined}
       onContextMenu={p.onContext ? (e) => { e.preventDefault(); e.stopPropagation(); p.onContext!(x, e.clientX, e.clientY); } : undefined}
       style={WS_MARK[st] ? {
-        boxShadow: `inset 3px 0 0 ${working || WS_MARK[st]}`,
+        // Two agents at work share the edge, a length each in its own colour.
+        ...(working && who.length > 1
+          ? { backgroundImage: `linear-gradient(${who.map((w, i) => `${w.colour} ${i * 100 / who.length}% ${(i + 1) * 100 / who.length}%`).join(", ")})`,
+              backgroundSize: "3px 100%", backgroundRepeat: "no-repeat" }
+          : { boxShadow: `inset 3px 0 0 ${working || WS_MARK[st]}` }),
         backgroundColor: working ? `color-mix(in srgb, ${working} ${p.activePath === x.path ? 19 : 9}%, transparent)` : undefined,
       } : undefined}
       className={cls("group w-full flex items-center gap-1.5 rounded text-xs text-left cursor-pointer",
@@ -141,9 +147,9 @@ function Row({ p, x, kids, openKids, child }: {
             ? "Hide this repository's other folders"
             : `Show this repository's ${kids.length} other folder${kids.length > 1 ? "s" : ""} — worktrees and scoped folders`}
           onClick={(e) => { e.stopPropagation(); p.onToggle(x.repo || x.path); }}>
-          <StateIcon st={st} colour={colour} who={p.agentOf ? p.agentOf(x.id) : ""} />
+          <StateIcon st={st} colour={colour} who={who} />
         </button>
-      ) : <StateIcon st={st} colour={colour} who={p.agentOf ? p.agentOf(x.id) : ""} />}
+      ) : <StateIcon st={st} colour={colour} who={who} />}
 
       <span className="truncate flex-1 min-w-0">{x.name}</span>
       {category && st !== "idle" && st !== "sleeping" &&
@@ -189,14 +195,19 @@ function Row({ p, x, kids, openKids, child }: {
 /** The shape at the left of a project row: what it is doing, in place of the folder
  *  (2026-11-22, the owner's pick from mockup D). One shape per state, so it reads without colour
  *  too: an agent icon works, a diamond asks, a tick is done, a ring is idle, a faint ring sleeps. */
-function StateIcon({ st, colour, who }: { st: WsState; colour: string; who: string }) {
+function StateIcon({ st, colour, who }: { st: WsState; colour: string; who: { id: string; colour: string }[] }) {
   const box = "shrink-0 flex items-center justify-center w-[13px] h-[13px]";
   if (st === "working") {
-    const c = colour || "rgb(var(--c-brand))";
+    // One icon per agent, each with its own dot, so two at work never look like one.
     return (
-      <span className="relative shrink-0 flex items-center" title={`${who || "claude"} is working here`}>
-        <AgentMark id={who || "claude"} color={c} size={17}/>
-        <span className="absolute -bottom-0.5 -right-0.5 rounded-full w-1.5 h-1.5 animate-pulse" style={{background:c}}/>
+      <span className="shrink-0 flex items-center gap-1"
+        title={`${who.map((w) => w.id).join(" and ")} ${who.length > 1 ? "are" : "is"} working here`}>
+        {who.map((w) => (
+          <span key={w.id} className="relative flex items-center">
+            <AgentMark id={w.id} color={w.colour} size={17}/>
+            <span className="absolute -bottom-0.5 -right-0.5 rounded-full w-1.5 h-1.5 animate-pulse" style={{background:w.colour}}/>
+          </span>
+        ))}
       </span>
     );
   }

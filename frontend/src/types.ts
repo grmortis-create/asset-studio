@@ -440,8 +440,10 @@ export interface TreeEntry {
 export interface FileResult {
   path: string;
   /** "model" = .glb/.gltf, rendered by <model-viewer> instead of the code editor */
-  kind: "text" | "image" | "binary" | "toobig" | "model";
+  kind: "text" | "image" | "binary" | "toobig" | "model" | "video" | "audio";
   text?: string;
+  /** the start of a text file over the editor's cap, shown read-only */
+  head?: string;
   size: number;
   mtime?: number;
   ext?: string;
@@ -500,6 +502,8 @@ export interface FeedEvent {
   command?: string;
   icon?: string;
   imagePath?: string;
+  /** A step a subagent has started and not finished (Codex subagent cards send this). */
+  running?: boolean;
   ok?: boolean;
   tokens?: number;
   /** the model stopped at its output limit (stop_reason: max_tokens) — the answer really is cut */
@@ -620,7 +624,43 @@ export interface UsageSummary {
   stale?: boolean;
   source?: string;
   generated_at?: number;
+  /** when a stale answer was really read (seconds); `generated_at` is when it was served */
+  as_of?: number;
+  /** whose numbers these are (Claude) */
+  account?: { id: string; email: string };
 }
+
+/** The Claude logins saved on this PC (backend/asset_studio/claude_accounts.py). Never a token. */
+export interface ClaudeAccount {
+  id: string;
+  name: string;          // the email
+  workspace: string;     // the organisation
+  plan: string;
+  active: boolean;
+  expired: boolean;      // its saved login is too old to use: sign in again
+  /** what its meters last showed; buckets that have reset since are left out */
+  usage: { windows: UsageWindow[]; limits: UsageLimit[]; at: number } | null;
+}
+export interface ClaudeAccounts {
+  ok: boolean;
+  error?: string;
+  accounts?: ClaudeAccount[];
+  /** chats that still have their prompt cache; a switch loses it, so each is sent in full once */
+  warm?: { chats: number; tokens: number };
+  /** folders where Claude works now; a switch waits for them */
+  busy?: string[] | boolean;
+  login?: { pending: boolean; success?: boolean; error?: string; email?: string; same?: boolean };
+}
+
+/** A big idle chat whose prompt cache expires soon. */
+export interface CacheDue { project_id: string; tokens: number; idle_s: number; left_s: number }
+export interface McpServerRow {
+  name: string; on: boolean;
+  source?: "claudeai" | "pc" | "studio";
+  /** what the last check found; absent until there was one */
+  status?: string; error?: string; tools?: string[];
+}
+export interface McpServers { ok: boolean; error?: string; servers: McpServerRow[]; built_in?: McpServerRow[]; checked_at?: number }
 
 export interface ContextInfo {
   model?: string;
@@ -913,6 +953,8 @@ export interface WorkflowRun {
 }
 export interface WorkflowDetail extends WorkflowRun {
   outputs?: { path: string; name: string; modified: number; kind: "image" | "model" }[];
+  /** the run's folder, so the page can open it in the Workspace */
+  path?: string;
   phases: WorkflowPhase[]; agents: WorkflowAgent[]; logs: string[];
   defaultModel: string; scriptName: string; taskFull: string; summary: string; result: string;
 }

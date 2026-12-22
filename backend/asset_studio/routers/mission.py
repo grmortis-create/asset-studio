@@ -6,7 +6,7 @@ from typing import Optional
 from fastapi import APIRouter
 from pydantic import BaseModel
 
-from .. import cc_session, mission, usage
+from .. import cc_session, mission, side_question, usage
 
 router = APIRouter(prefix="/api/mission", tags=["mission"])
 
@@ -66,6 +66,20 @@ def river_usage():
 def usage_summary(force: bool = False):
     """Session/Daily/Weekly token usage computed from local transcripts."""
     return usage.compute(force=force)
+
+
+@router.get("/cache")
+def cache_due():
+    """Big idle chats whose prompt cache expires soon (cache_guard.py)."""
+    from .. import cache_guard
+    from ..config import settings
+    return {"ok": True, "due": cache_guard.due(), "auto": bool(settings.get("cc_auto_compact_idle", False))}
+
+
+@router.post("/projects/{project_id}/cache/compact")
+def cache_compact(project_id: str):
+    from .. import cache_guard
+    return cache_guard.compact(project_id)
 
 
 @router.get("/projects/{project_id}/context")
@@ -217,6 +231,67 @@ def send_message(project_id: str, body: SendBody):
                            body.fork, body.images, body.effort, body.agent,
                            body.new_session, body.session, body.path, body.thinking,
                            companions=body.companions)
+
+
+@router.post("/projects/{project_id}/ask")
+def ask_chat(project_id: str, body: SendBody):
+    """Resolve the recipient in the same project. Never borrow the sender's session or co-runners."""
+    from .. import agent_runtime
+    if not body.message.strip() or body.message.lstrip().startswith("/"):
+        return {"ok": False, "error": "Send a message, not a slash command, after the agent name."}
+    if mission.alt_prefix(project_id) or project_id.startswith("codex--"):
+        return {"ok": False, "error": "Choose a workspace first."}
+    alt = cc_session.alt_agent(body.agent)
+    if body.agent not in ("codex", "claude") and not alt:
+        return {"ok": False, "error": "Choose an agent with a Studio conversation."}
+    prefix = "codex--" if body.agent == "codex" else alt[0] if alt else ""
+    feed = prefix + project_id
+    if body.agent == "codex":
+        agent_runtime.ensure_delegation_support()
+    sessions = mission.list_sessions(feed)
+    target = next((s for s in sessions if (s["id"] == body.session if body.session else s["active"])), None)
+    if not target or not target["id"]:
+        return {"ok": False, "error": "Open an existing chat for that agent in this workspace first."}
+    if body.agent != "codex" and cc_session.is_sending(feed):
+        live = cc_session._live.get(feed)
+        if not live or live.session_id != target["id"]:
+            return {"ok": False, "error": "That agent is busy in another conversation. Try again when it finishes."}
+    return cc_session.send(project_id, body.message, body.model, body.permission_mode,
+                           images=body.images, effort=body.effort, agent=body.agent,
+                           session=target["id"], path=body.path, direct=True)
+
+
+class BtwBody(BaseModel):
+    question: str
+    id: str = ""                 # made by the window, so it can cancel a question it still waits for
+    agent: str = "claude"
+    model: str = "default"
+    effort: str = "default"
+    permission_mode: str = "default"
+    session: str = ""
+    path: str = ""
+
+
+@router.post("/projects/{project_id}/btw")
+def btw_ask(project_id: str, body: BtwBody):
+    """/btw: one question on the side. Answers when the answer is there; the main turn goes on."""
+    return side_question.ask(project_id, body.question, body.id, body.agent, body.model, body.effort,
+                             body.permission_mode, body.session, body.path)
+
+
+@router.get("/projects/{project_id}/btw")
+def btw_earlier(project_id: str, agent: str = "claude", session: str = ""):
+    return side_question.earlier(project_id, agent, session)
+
+
+@router.delete("/projects/{project_id}/btw")
+def btw_clear(project_id: str, agent: str = "claude", session: str = ""):
+    return side_question.clear(project_id, agent, session)
+
+
+@router.post("/btw/{qid}/cancel")
+def btw_cancel(qid: str):
+    return side_question.cancel(qid)
 
 
 @router.get("/attention")

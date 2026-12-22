@@ -14,9 +14,15 @@ from pydantic import BaseModel
 from .. import __version__, keychain
 from ..config import FRONTEND_DIST, settings
 from ..providers.registry import LOAD_ERRORS
-from ..system_stats import collect
+from ..system_stats import collect, commit_free_gb, memory_top
 
 router = APIRouter(prefix="/api/system", tags=["system"])
+
+
+@router.get("/memory")
+def memory():
+    """Free memory promise and the biggest programs — asked by the desktop app when it is low."""
+    return {"commit_free_gb": commit_free_gb(), "top": memory_top()}
 
 
 @router.get("/stats")

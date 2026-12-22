@@ -9,6 +9,7 @@ so no compiler is required.
 """
 from __future__ import annotations
 
+import importlib.util
 import sys
 import types
 from pathlib import Path
@@ -81,15 +82,13 @@ class TripoSRProvider(Provider):
     ]
 
     def is_available(self) -> tuple[bool, str]:
-        try:
-            import torch  # noqa: F401
-        except Exception:
+        # LOOK FOR THE PACKAGES, DO NOT LOAD THEM. This runs every 25 s in the main backend, and
+        # loading PyTorch and mcubes here held about 1.5 GB for as long as the Studio was open.
+        if importlib.util.find_spec("torch") is None:
             return False, "Local 3D needs PyTorch (pip install torch --index-url …/cu124)."
         if not (_REPO / "tsr").exists():
             return False, "TripoSR not installed (clone into backend/third_party/TripoSR)."
-        try:
-            import mcubes  # noqa: F401
-        except Exception:
+        if importlib.util.find_spec("mcubes") is None:
             return False, "pip install PyMCubes (mesh extraction without a compiler)."
         return True, ""
 

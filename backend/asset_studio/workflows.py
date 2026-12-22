@@ -528,8 +528,14 @@ def _model_work(out, agents, pdir, full):
         if agent["modeling"]:
             evidence.append(text)
     out["modeling"] = len(evidence) > 2 or bool(workflow_sessions._MODEL.search(" ".join(evidence)))
-    if full and out["modeling"]:
+    if full:
+        # Every run shows what it saved (pictures and models), not only a 3D run: the Workflows
+        # page draws them under the agents. A run that saved nothing gets an empty list.
         cwd = (mission._index_one(pdir) or {}).get("path") or ""
+        out["path"] = cwd
+        if not out["modeling"]:
+            evidence += [" ".join(str(a.get(k) or "") for k in ("promptPreview", "lastToolSummary", "resultPreview", "files"))
+                         for a in agents]
         end = time.time() if out["live"] else out["updatedMs"] / 1000
         out["outputs"] = workflow_sessions._outputs(cwd, "\n".join(evidence), out["startMs"] / 1000, end)
 

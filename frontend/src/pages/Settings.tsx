@@ -1,4 +1,4 @@
-import { useSkillFilters } from "../components/SkillFilters";
+import { useSkillFilters, useFavorites, FavStar } from "../components/SkillFilters";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -19,6 +19,7 @@ import {
   Save,
   Server,
   Settings as SettingsIcon,
+  Smartphone,
   SlidersHorizontal,
   Sparkles,
   SquareTerminal,
@@ -30,8 +31,10 @@ import {
 import { api } from "../api/client";
 import { EnginePane } from "./SettingsEngine";
 import { settingSlug } from "../components/ui";
+import { voiceProfile, voiceSettings } from "../components/VoiceButton";
 import { FEED_DETAILS, detailSummary } from "../components/feedDetail";
 import AgentTerminal from "../components/AgentTerminal";
+import { ClaudeAccountsCard } from "../components/ClaudeAccounts";
 import { CodexAccountCard } from "../components/CodexPanel";
 import { LookSwitcher } from "../components/LookSwitcher";
 import { BarEditorBody } from "../components/StatusBar";
@@ -41,6 +44,7 @@ import type { Generator, KeyInfo, ProviderInfo, SetupTask, StageType } from "../
 import { Empty, Section, Spinner, cls, fmtCost } from "../components/ui";
 import { THEMES } from "../theme";
 import { ChatModelsSection, PluginsSection } from "./SettingsPanes";
+import PhonePane from "./PhonePane";
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -1165,8 +1169,8 @@ function VoiceEngineSection() {
   function refresh() {
     api.voiceStatus().then((s) => {
       setPaidModel(s.openai_model||"gpt-4o-transcribe");
-      setPreviewStatus(s.install_error||s.worker_error||(s.installing?"Installing…":s.loading?"Loading…":s.ready?"Ready":s.installed?"Installed":"Requires a one-time download"));
-      setEngine(s.engine==="openai"?"openai":s.engine === "groq" ? "groq" : s.model==="small" ? "small" : "local");
+      setPreviewStatus(s.install_error||s.worker_error||(s.installing?s.fast?.step||"Installing…":s.loading?"Loading…":s.ready?"Ready":s.installed?"Installed":"Requires a one-time download"));
+      setEngine(voiceProfile(s));
       setHasKey(s.engine==="openai"?!!s.openai_key:!!s.groq_key);
       setTask(s.task || "translate");
       setLang(s.language ?? "en");
@@ -1175,7 +1179,7 @@ function VoiceEngineSection() {
   useEffect(refresh, []);
   return (
     <Section title="Voice input"
-      desc="Live drafts use local Whisper. Cloud engines receive the full clip when recording stops.">
+      desc="Live drafts are made on this PC. Cloud engines receive the full clip when recording stops.">
       <div className="max-w-xs">
         <label className="label">Engine</label>
         <select className="input" value={engine}
@@ -1183,19 +1187,28 @@ function VoiceEngineSection() {
             const v = e.target.value;
             setEngine(v);
             setKeyInput("");setHasKey(false);
-            api.updateSettings(v==="groq"||v==="openai"?{voice_engine:v}:{voice_engine:"local",voice_model:v==="small"?"small":"large-v3"}).then(() => {
-              note(v==="openai"?"OpenAI API selected.":v === "groq"
+            api.updateSettings(voiceSettings(v)).then(() => {
+              if (v === "fast") api.voiceEnable().then(refresh).catch(() => {});
+              note(v==="fast"?"Fast local engine — private, offline, no GPU.":v==="openai"?"OpenAI API selected.":v === "groq"
                 ? "Groq selected."
                 : "Local Whisper — private and offline.");
               refresh();
             }).catch(() => {});
           }}>
-          <option value="small">Local — Whisper Small (fast, offline)</option>
+          <option value="fast">Local — Fast: Cohere Transcribe 2 Nano (private, no GPU)</option>
+          <option value="small">Local — Whisper Small (offline)</option>
           <option value="local">Local — faster-whisper large-v3 (private, offline)</option>
           <option value="openai">OpenAI API · paid transcription</option>
             <option value="groq">Groq — whisper-large-v3 (free tier, no GPU cost)</option>
         </select>
       </div>
+      {engine === "fast" && (
+        <p className="text-[11px] text-muted mt-1.5 max-w-md">
+          {previewStatus} <button onClick={refresh} title="Refresh status">↻</button>. One download of about 530 MB.
+          It writes 14 languages, English and Greek included. For Greek speech → English text the Studio
+          uses Whisper large-v3, which needs the GPU for that moment.
+        </p>
+      )}
       {/* Whisper guesses the language from the accent when it is not told: English spoken with a
           Greek accent came back written in Greek. Pinning it is what "as spoken" needs. */}
       <div className="max-w-xs mt-3">
@@ -1335,6 +1348,8 @@ function ProjectPreferences() {
 function AppearanceSection() {
   const layout = useStore(s => s.composerLayout);
   const setLayout = useStore(s => s.setComposerLayout);
+  const chatCompact = useStore(s => s.chatCompact);
+  const setChatCompact = useStore(s => s.setChatCompact);
   const theme = useStore((s) => s.theme);
   const setTheme = useStore((s) => s.setTheme);
   const skin = useStore((s) => s.skin);
@@ -1371,6 +1386,24 @@ function AppearanceSection() {
         <p className="text-[11px] text-muted mt-1.5 leading-snug">
           {layout === "toolbar" ? "Controls sit below the message inside the box." : "Compact controls sit beside the message in wide panes."}
           {" "}The box grows as you type. Drag its top handle to adjust the maximum height.
+        </p>
+      </div>
+      <div className="max-w-md mb-4" data-setting={settingSlug("Chat layout")}>
+        <div className="label">Chat layout</div>
+        <div className="flex rounded-md border border-line overflow-hidden" role="group" aria-label="Chat layout">
+          {([false, true] as const).map(on => (
+            <button type="button" key={String(on)} aria-pressed={chatCompact === on} onClick={() => setChatCompact(on)}
+              className={cls("flex-1 px-3 py-1.5 text-xs transition-colors",
+                chatCompact === on ? "bg-brand-600 text-white" : "text-muted hover:bg-panel2")}>
+              {on ? "Compact" : "Standard"}
+            </button>
+          ))}
+        </div>
+        <p className="text-[11px] text-muted mt-1.5 leading-snug">
+          {chatCompact
+            ? "The steps between two answers fold into one box, one line per step. Click a step to see its output. Errors, diffs and pictures stay visible."
+            : "Each step and its output has its own row."}
+          {skin === "cli" && " The CLI look has its own layout, so this applies when you go back to the Studio look."}
         </p>
       </div>
       {/* THE SAME STORE FIELD AS THE COMPOSER'S MENU. A write is untouched by all three: an
@@ -1466,7 +1499,7 @@ const NOTE_CATALOG: NoteRow[] = [
     why: "The 2D and 3D generators behind the tabs, callable by curl." },
   { key: "cc_web_tools", label: "Blocked web pages and search", group: "studio", default: true, tokens: 138,
     why: "A stealth fetch for pages that refuse robots, and a keyless search." },
-  { key: "cc_graphify", label: "Code graph", group: "studio", default: true, tokens: 544,
+  { key: "cc_graphify", label: "Code graph", group: "studio", default: true, tokens: 234,
     why: "Where a symbol is and what calls it, from the live graph instead of grep." },
   { key: "cc_phases", label: "Build phases panel", group: "studio", default: true, tokens: 213,
     why: "Show Build phases in the left sidebar and let the agent update the phase list." },
@@ -1480,12 +1513,14 @@ const NOTE_CATALOG: NoteRow[] = [
     why: "The Blender MCP pipeline: source, generate, clean, texture, export." },
   { key: "cc_1m", label: "1M context", group: "studio", default: true, tokens: 97,
     why: "Tells the agent its window is a million tokens, so it does not compact early." },
+  { key: "cc_auto_compact_idle", label: "Compact idle chats by itself", group: "studio", default: false, tokens: 0,
+    why: "A Claude chat of 120,000 tokens or more is compacted after 50 idle minutes, before its one-hour cache expires. The next message then sends a summary, not the whole chat. A summary loses detail; off, the Studio asks you first." },
   { key: "cc_fable_efficient", label: "Fable token efficiency", group: "studio", default: true, tokens: 163,
     why: "Act on what is known, do not re-derive, lead with the outcome. Fable models only." },
   { key: "cc_force_plan", label: "Force plan mode", group: "studio", default: false, tokens: 174,
     why: "Starts every conversation in plan mode. The plan note is sent while a session is in plan mode." },
-  { key: "cc_memory", label: "Memory", group: "studio", default: true, tokens: 43,
-    why: "Off adds a short note that memory is not available; on costs nothing here." },
+  { key: "cc_memory", label: "Memory", group: "studio", default: true, tokens: 0,
+    why: "Off switches the CLI's own memory off: the memory index and its instructions stop riding every call (about 4,400 tokens a call here). No note is sent either way." },
   { key: "cc_forge", label: "The forge", group: "forge", default: true, tokens: 1194, needs: "a browser, and a page to build for",
     why: "Render asset code in a lit studio with numbers and a reference, batch several calls into one request, and ask the library what it exports. Its own note: off, and the agent is never told it exists; the endpoint refuses too." },
   { key: "cc_ops", label: "Mesh tools", group: "forge", default: true, tokens: 208,
@@ -1511,6 +1546,7 @@ function AgentNotesSection({ sync, refresh }: { sync: Record<string, (v: boolean
   const [measured, setMeasured] = useState(false);
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState("");
+  const [always, setAlways] = useState(146);   // the browser rule, as last measured
   useEffect(() => {
     let dead = false;
     api.settings().then((st) => {
@@ -1521,6 +1557,8 @@ function AgentNotesSection({ sync, refresh }: { sync: Record<string, (v: boolean
     api.agentNotes().then((d) => {
       if (dead || !d?.notes?.length) return;
       setRows((rs) => rs.map((r) => { const m = d.notes.find((n) => n.key === r.key); return m ? { ...r, tokens: m.tokens, on: m.on } : r; }));
+      const a = (d as { always?: { tokens?: number }[] }).always;
+      if (Array.isArray(a) && a.length) setAlways(a.reduce((s, x) => s + (Number(x?.tokens) || 0), 0));
       setMeasured(true);
     }).catch(() => {});
     return () => { dead = true; };
@@ -1533,8 +1571,8 @@ function AgentNotesSection({ sync, refresh }: { sync: Record<string, (v: boolean
       .catch((e) => setNote("could not save: " + String(e?.message || e)))
       .finally(() => setBusy(""));
   };
-  // Memory is the one inverted row: its note is sent when the switch is OFF.
-  const total = rows.reduce((s, r) => s + ((r.key === "cc_memory" ? !r.on : r.on) ? r.tokens : 0), 0) + 207;
+  // Memory is the one inverted row (OFF is the CLI's own switch; it costs nothing).
+  const total = rows.reduce((s, r) => s + ((r.key === "cc_memory" ? !r.on : r.on) ? r.tokens : 0), 0) + always;
   return (
     <div className="mt-6 pt-4 border-t border-line">
       <div className="flex items-baseline justify-between gap-3">
@@ -1576,7 +1614,7 @@ function AgentNotesSection({ sync, refresh }: { sync: Record<string, (v: boolean
       <div className="mt-3 flex items-start gap-2 select-none opacity-70">
         <input type="checkbox" className="mt-0.5" checked disabled />
         <span className="flex-1 min-w-0">
-          <span className="text-xs">Browser rule<span className="text-muted/70 tabular-nums"> · ~207 tokens · always</span></span>
+          <span className="text-xs">Browser rule<span className="text-muted/70 tabular-nums"> · ~{always} tokens · always</span></span>
           <span className="block text-[11px] text-muted max-w-xl">Never kill every browser on the machine. A safety rule, so it has no switch.</span>
         </span>
       </div>
@@ -1752,8 +1790,8 @@ function PlanningPane() {
           <span className="block text-xs text-muted mt-0.5 max-w-xl">
             Claude Code's Agent tool can pick a model family for a subagent, but never an exact version
             and never an effort. This gives every chat one agent type per model and effort, from the
-            installed Claude Code's own model list: <b className="text-text/80">opus-5-5-xhigh</b>,
-            sonnet-5-5-high, fable-5-1-max, haiku-4-5 and the rest. Ask for "an Opus 5.5 agent at
+            installed Claude Code's own model list: <b className="text-text/80">opus-5-6-xhigh</b>,
+            sonnet-5-6-high, fable-5-2-max, haiku-5-5-low and the rest. Ask for "an Opus 5.6 agent at
             xhigh" and that is what runs, with no question first. Each agent's card shows the model and
             effort it really ran at, read from its own transcript. Costs about 770 tokens a session
             (measured: the agent list and one short rule), read from the cache after the first
@@ -1889,8 +1927,10 @@ function SkillsSection() {
     } catch (e: any) { setErr(String(e?.message || e)); } finally { setBusy(""); }
   };
 
-  // On first, because "what is switched on" is the question this page answers.
-  const sorted = [...shown].sort((a, b) => (Number(b.enabled) - Number(a.enabled)) || a.name.localeCompare(b.name));
+  // Favourites first (the hook), then on, because "what is switched on" is the question this page answers.
+  const { isFav } = useFavorites();
+  const sorted = [...shown].sort((a, b) => (Number(isFav(b.id)) - Number(isFav(a.id)))
+    || (Number(b.enabled) - Number(a.enabled)) || a.name.localeCompare(b.name));
   const on = skills.filter((s) => s.enabled).length;
 
   return (
@@ -1922,6 +1962,7 @@ function SkillsSection() {
               <span className="min-w-0 flex-1">
                 <span className="flex items-center gap-2 flex-wrap">
                   <span className={cls("text-sm", !sk.enabled && "text-muted")}>{sk.name}</span>
+                  <FavStar id={sk.id} name={sk.name} />
                   <span className={cls("text-[10px] uppercase tracking-wide",
                     sk.enabled ? "text-ok" : "text-muted/60")}>{sk.enabled ? "on" : "off"}</span>
                   {sk.category && <span className="chip text-[9px]">{sk.category}</span>}
@@ -2094,6 +2135,8 @@ const FIND: Find[] = [
   { label: "Engine notes for subagents", pane: "planning", also: "subagent fan-out tokens forge live scene navigate bloat", what: "Full engine notes for every subagent, or one line that says where they are." },
   { label: "Auto-learn skills", pane: "planning", also: "learned mining sessions qwen local", what: "Mine finished sessions for validated learnings, with no tokens." },
   { label: "Blender kiln", pane: "planning", also: "mcp 3d pipeline export", what: "The Blender MCP asset pipeline." },
+  { label: "Compact idle chats by itself", pane: "planning", also: "tokens cache expire save usage automatic compact summary",
+    what: "Compact a big idle Claude chat before its one-hour cache expires." },
   { label: "Fable token efficiency", pane: "planning", also: "cheap model routing", what: "How Fable is told to spend." },
   { label: "Force plan mode", pane: "planning", also: "planning first ask", what: "Every turn starts in plan mode." },
   { label: "Memory", pane: "planning", also: "remember recall facts", what: "The file-backed memory an agent writes to." },
@@ -2102,7 +2145,12 @@ const FIND: Find[] = [
   { label: "Game dashboard", pane:"general", also:"asset review audio models", what:"Show game production tools in Workflows." },
   { label: "Shared project memory", pane:"general", also:"handoff agent context", what:"Share project notes across providers." },
   { label: "Chat composer", pane: "general", also: "message input box toolbar classic buttons layout", what: "Choose the workspace message layout." },
+  { label: "Chat layout", pane: "general", also: "compact standard steps fold dense chat tools", what: "Fold the steps of each answer into one compact box." },
   { label: "Appearance", pane: "general", also: "theme dark light skin look colour", what: "Theme and the look of the Studio." },
+  { label: "Phone access", pane: "phone", also: "mobile app iphone android pair code qr connect remote wifi tailscale device phone_access",
+    what: "Read and answer your chats from your phone. Make a code here and enter it on the phone." },
+  { label: "Use it anywhere", pane: "phone", also: "phone outside away remote internet cloudflare tunnel tailscale funnel domain microphone https phone_away",
+    what: "A fixed address, so the phone works on any network and its microphone works too." },
   { label: "Voice", pane: "general", also: "speech dictation groq whisper microphone", what: "Which engine turns your speech into text." },
   { label: "Tools", pane: "general", also: "comfyui blender path gltf-transform trellis hunyuan unirig", what: "Where the outside programs live on this machine." },
   { label: "Chat models", pane: "models", also: "opus sonnet fable haiku effort default", what: "Which model each new conversation starts on." },
@@ -2111,6 +2159,7 @@ const FIND: Find[] = [
   { label: "Default engines", pane: "generation", also: "provider image 3d rig texture", what: "Which generator each stage uses by default." },
   { label: "Custom engines", pane: "providers", also: "openrouter endpoint base url provider", what: "Providers you added yourself." },
   { label: "Cost", pane: "cost", also: "spend money usage dollars budget", what: "What the Studio has spent, and on what." },
+  { label: "Claude accounts", pane: "agents", also: "login sign in switch account email second max pro usage logout", what: "The Claude accounts saved on this PC, and which one is in use." },
   { label: "Coding agents", pane: "agents", also: "codex gemini cursor terminal cli", what: "Somebody else's CLI, in a box of its own." },
 ];
 
@@ -2141,6 +2190,10 @@ const PANES: { id: string; label: string; icon: React.ReactNode; render: () => R
   {
     id: "general", label: "General", icon: <SlidersHorizontal size={14} />,
     render: () => (<><AppearanceSection /><ProjectPreferences /><VoiceEngineSection /><ToolsSection /></>),
+  },
+  {
+    id: "phone", label: "Phone", icon: <Smartphone size={14} />,
+    render: () => <PhonePane />,
   },
   {
     id: "models", label: "Models", icon: <Boxes size={14} />,
@@ -2180,7 +2233,7 @@ const PANES: { id: string; label: string; icon: React.ReactNode; render: () => R
   // this one launches somebody else's program, in their interface, in a box of its own.
   {
     id: "agents", label: "Coding agents", icon: <SquareTerminal size={14} />,
-    render: () => <><CodexAccountCard /><AgentTerminal /></>,
+    render: () => <><ClaudeAccountsCard /><CodexAccountCard /><AgentTerminal /></>,
   },
 ];
 

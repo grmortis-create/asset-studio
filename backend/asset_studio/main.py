@@ -9,7 +9,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import threading
 import time
+
+from . import blas_threads  # noqa: F401 — FIRST: must run before anything imports numpy
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -26,6 +29,7 @@ from .routers import auth as auth_router
 from .routers import autolearn as autolearn_router
 from .routers import chat as chat_router
 from .routers import chat_models as models_router
+from .routers import phone as phone_router
 from .routers import plans as plans_router
 from .routers import review as review_router
 from .routers import services as services_router
@@ -48,7 +52,7 @@ from .routers import mcp as mcp_router
 from .routers import codex as codex_router
 from .routers import video_loop as video_loop_router
 from .routers import ws
-from .system_stats import collect
+from .system_stats import collect, commit_free_gb
 
 app = FastAPI(title="Asset Studio", version=__version__)
 
@@ -69,7 +73,7 @@ for r in (system.router, providers.router, jobs.router, catalog.router,
           review_router.router, worktrees_router.router, git_router.router,
           web_router.router, live_router.router, live_stream_router.router, engine_router.router,
           tools_router.router, mcp_router.router, codex_router.router,
-          video_loop_router.router, ws.router):
+          video_loop_router.router, phone_router.router, ws.router):
     app.include_router(r)
 
 
@@ -136,8 +140,9 @@ async def health():
     # and killing that leaves the real backend running, still holding port 8777. A restart then
     # looked successful (health answered, because the survivor answered it) while changing
     # nothing at all. The supervisor reads this to kill the process that is really serving.
+    # `commit_free_gb` is one Windows call (microseconds). The desktop app warns on it.
     return {"ok": True, "version": __version__, "active_jobs": len(queue.active()),
-            "pid": os.getpid()}
+            "pid": os.getpid(), "commit_free_gb": commit_free_gb()}
 
 
 async def _stats_broadcaster():
@@ -305,6 +310,9 @@ async def _startup():
         return
     from . import agent_runtime
     agent_runtime.attach()
+    # A worker outlives the app. After an update, replace an idle old one now, before a chat asks it
+    # for its instructions: changed instructions make each open chat re-send its history once.
+    threading.Thread(target=agent_runtime.renew_if_old, name="studio-worker-check", daemon=True).start()
     # Reap live claude streams orphaned by a previous backend (crash / hard restart) BEFORE
     # serving: a leftover duplicate on a project doubles its API calls and burns the rate limit
     # (429), which is what broke a workspace after a restart. This one genuinely cannot wait —
@@ -328,6 +336,17 @@ async def _startup():
         _cc.start_btw_sweeper()
     except Exception:
         pass
+    # Compact a big idle chat before its cache expires, when the user switched that on.
+    try:
+        from . import cache_guard
+        cache_guard.start()
+    except Exception:
+        pass
+    try:
+        from . import mcp_switches
+        mcp_switches.start()
+    except Exception:
+        pass
     # Keep the user's mouse: release a cursor trap set by a hidden browser an agent started
     # itself (a project's own Playwright harness has no page shim). See pointer_guard.py.
     try:
@@ -342,6 +361,16 @@ async def _startup():
         explorer_janitor.start()
     except Exception:
         pass
+    # The phone's own small server, only when the user switched it on. It binds in its own thread.
+    if settings.get("phone_access"):
+        try:
+            from . import phone
+            phone.start()
+            from . import phone_away
+            if phone_away.kind():
+                phone_away.on(phone_away.kind())
+        except Exception:
+            pass
     await queue.start()
     app.state._stats_task = asyncio.create_task(_stats_broadcaster())
     app.state._avail_task = asyncio.create_task(_availability_warmer())
@@ -391,6 +420,13 @@ async def _shutdown():
     try:
         from . import voice
         voice.shutdown()  # stop the Whisper worker if it's running
+    except Exception:
+        pass
+    try:
+        from . import phone
+        phone.stop()
+        from . import phone_away
+        phone_away.pause()
     except Exception:
         pass
     await queue.stop()

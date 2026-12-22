@@ -11,6 +11,7 @@ const path = require("path");
 const http = require("http");
 const os = require("os");
 const fs = require("fs");
+const { attachRecovery, memoryWatch } = require("./recovery.cjs");
 
 const BACKEND_PORT = process.env.ASSET_STUDIO_PORT || 8777;
 const BACKEND_ORIGIN = `http://127.0.0.1:${BACKEND_PORT}`;
@@ -28,6 +29,7 @@ let backendPid = 0;          // the pid that really serves — NOT always backen
 let backendPidAt = 0;        // when that pid was last confirmed, so a stale one is never killed
 let downSince = 0;           // when the watchdog first saw the backend unreachable
 let watchdog = null;
+let winRecovery = null;      // see recovery.cjs: brings a dead or unreachable page back
 
 // Stable Windows app identity. The taskbar groups a running window under a pinned
 // shortcut ONLY when their AppUserModelIDs match — so we set the same id here that the
@@ -149,6 +151,35 @@ function spawnBackend() {
   }
 }
 
+// One line per window failure, so the next black screen says why. Kept small.
+function windowLog(line) {
+  try {
+    const p = path.join(path.resolve(__dirname, "..", ".."), "data", "window.log");
+    try { if (fs.statSync(p).size > 500_000) fs.truncateSync(p, 0); } catch { /* not there yet */ }
+    fs.appendFileSync(p, `${new Date().toISOString()} ${line}\n`);
+  } catch { /* a log must never break the window */ }
+}
+
+function getJson(url) {
+  return new Promise((resolve, reject) => {
+    const r = http.get(url, (res) => {
+      let body = "";
+      res.on("data", (c) => { body += c; });
+      res.on("end", () => { try { resolve(JSON.parse(body)); } catch (e) { reject(e); } });
+    });
+    r.on("error", reject);
+    r.setTimeout(8000, () => r.destroy(new Error("timeout")));
+  });
+}
+
+const checkMemory = memoryWatch({
+  details: () => getJson(`${BACKEND_ORIGIN}/api/system/memory`),
+  notify: (title, body) => {
+    windowLog(`${title}: ${body}`);
+    if (Notification.isSupported()) new Notification({ title, body, icon: ICON_PNG }).show();
+  },
+});
+
 async function reloadWhenHealthy() {
   // Wait for the (re)spawned backend to answer, then refresh the window so the SPA reconnects
   // cleanly. The conversation lives on disk, so this is just your Ctrl+R — automated.
@@ -159,6 +190,8 @@ async function reloadWhenHealthy() {
   // precisely how it looked: taken to the Dashboard repeatedly, for no reason on screen.
   for (let i = 0; i < 60; i++) {
     if (await backendHealth()) {
+      // A page that is waiting for the backend goes back to its own address by itself.
+      if (winRecovery && winRecovery.pendingUrl()) return true;
       if (win && !win.isDestroyed()) {
         try { await win.webContents.session.clearCache(); } catch { /* ignore */ }
         try {
@@ -183,7 +216,8 @@ function startWatchdog() {
     if (isQuitting || restarting) return;
     // backendHealth rather than ping: the same 3s poll keeps the real serving pid current, so a
     // restart always has an up-to-date target and never has to guess.
-    if (await backendHealth()) { downSince = 0; return; }
+    const health = await backendHealth();
+    if (health) { downSince = 0; checkMemory(health); return; }
     if (!downSince) { downSince = Date.now(); return; }
     // 20 s of no answer, not 6: long enough that a busy backend is never taken for a dead one,
     // short enough that a real hang still comes back by itself.
@@ -336,7 +370,8 @@ async function createWindow() {
     const ok = await ensureBackend();
     // flush any stale HTTP cache so a rebuilt UI loads immediately (no manual Ctrl+R needed)
     try { await win.webContents.session.clearCache(); } catch { /* ignore */ }
-    await win.loadURL(ok ? BACKEND_ORIGIN : ERROR_HTML);
+    // A failed load rejects here; recovery.cjs already handles it, and the watchdog must still start.
+    try { await win.loadURL(ok ? BACKEND_ORIGIN : ERROR_HTML); } catch { /* recovery.cjs */ }
     startWatchdog();   // keep the backend alive for the whole session — never let it stay down
   }
   if (!win.isVisible() || win.isMinimized()) focusFront();
@@ -593,7 +628,27 @@ if (!gotLock) {
 
   // native right-click menu (cut/copy/paste/select-all) in any text field — the chat
   // box, rename inputs, search, etc. Applies to the main window AND every detached one.
+  // The graphics process restarts by itself, but a window can keep its last black frame.
+  app.on("child-process-gone", (_e, details) => {
+    if (details.type !== "GPU" || details.reason === "clean-exit") return;
+    windowLog(`graphics process gone (${details.reason}, code ${details.exitCode})`);
+    setTimeout(() => {
+      for (const w of BrowserWindow.getAllWindows()) if (!w.isDestroyed()) w.webContents.invalidate();
+    }, 1000);
+  });
+
   app.on("web-contents-created", (_e, contents) => {
+    if (contents.getType() === "window") {
+      const recovery = attachRecovery(contents, {
+        origins: [BACKEND_ORIGIN, DEV_URL], healthy: backendHealth,
+        isQuitting: () => isQuitting, log: windowLog,
+      });
+      // The main window's contents are created first, inside `new BrowserWindow`.
+      if (!winRecovery) {
+        winRecovery = recovery;
+        contents.once("destroyed", () => { winRecovery = null; });
+      }
+    }
     contents.on("context-menu", (_ev, params) => {
       const f = params.editFlags || {};
       const tmpl = [];

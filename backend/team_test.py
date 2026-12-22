@@ -14,7 +14,7 @@ class TeamTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = tmp.name
-        for key, value in [("_DIR", Path(tmp.name)), ("_hosts", {}), ("_jobs", {})]:
+        for key, value in [("_DIR", Path(tmp.name)), ("_hosts", {}), ("_jobs", {}), ("_edit_access", {})]:
             self.start(patch.object(team, key, value))
 
     def start(self, obj):
@@ -46,6 +46,100 @@ class TeamTests(unittest.TestCase):
         self.assertFalse(team.state("codex--folder", "different"))
         self.assertFalse(team.state("folder", "s"))
         self.assertEqual(codex_app.feed("folder", session="s")["companions"], rows)
+
+    def test_opus_work(self):
+        from asset_studio import agents
+        self.start(patch.object(team, "active", return_value="s"))
+        self.start(patch.object(agents, "detect", return_value="fake"))
+        self.start(patch.object(cc, "_resolve_node_shim", return_value=None))
+        self.start(patch.object(cc, "alt_agent", return_value=None))
+        stream = self.start(patch.object(team, "_stream_answer", return_value="done"))
+        token = team.register("folder", self.root, permission="plan")
+        self.assertFalse(team.delegate(token, "Opus 5.5 High", "edit", mode="work")["ok"])
+        stream.assert_not_called()
+        team.register("folder", self.root, permission="acceptEdits")
+        job = team.delegate(token, "Opus 5.5 High", "edit")
+        self.assertTrue(job["ok"], job)
+        self.wait("folder", "s")
+        args = stream.call_args.args[0]
+        self.assertEqual(args[args.index("--model")+1], "claude-opus-5-5")
+        self.assertEqual(args[args.index("--effort")+1], "high")
+        self.assertIn("Edit", args[args.index("--tools")+1])
+        self.assertEqual(team.cards("folder", "s")[0]["effort"], "high")
+        team.register("folder", self.root, permission="plan")
+        self.assertTrue(team.delegate(token, "claude", "review")["ok"])
+        self.wait("folder", "s")
+        args = stream.call_args.args[0]
+        self.assertNotIn("Edit", args[args.index("--tools")+1])
+
+    def test_gpt_work(self):
+        self.start(patch.object(team, "active", return_value="s"))
+        run = self.start(patch.object(codex_app, "run_once", return_value="ok"))
+        token = team.register("folder", self.root, permission="acceptEdits")
+        job = team.delegate(token, "GPT", "change file", model="GPT-6.3 Astra High")
+        self.assertTrue(job["ok"], job)
+        self.wait("folder", "s")
+        self.assertEqual(run.call_args.args[2:4], ("gpt-6.3-astra", "high"))
+        self.assertTrue(run.call_args.kwargs["work"])
+        self.assertFalse(team.routing_hint("review file"))
+        for on in (True, False):        # name the tools only where the chat has them
+            with patch.object(cc, "_mcp_on", return_value=on):
+                for text in (team.routing_hint("spawn GPT"), team.note("folder", self.root)):
+                    self.assertEqual("delegate_agent" in text, on)
+                    self.assertIn("/api/mcp/team", text)
+
+    def test_codex_parent_inherits_edits(self):
+        from types import SimpleNamespace
+        from asset_studio.routers.mcp import TeamRequest, team_request
+        self.start(patch.object(team, "active", return_value="s"))
+        parent = SimpleNamespace(thread_id="s", mode="full")
+        self.start(patch.object(codex_app, "_CONVS", {"folder": parent}))
+        answer = self.start(patch.object(team, "_answer", return_value="done"))
+        token = team.register("codex--folder", self.root)
+        request = TeamRequest(token=token, agent="Opus 5.5 High", task="fix it")
+        self.assertEqual(team_request(request)["mode"], "work")
+        self.wait("codex--folder", "s")
+        self.assertTrue(answer.call_args.kwargs["work"])
+        parent.mode = "read-only"
+        self.assertEqual(team_request(request)["mode"], "review")
+        self.wait("codex--folder", "s")
+        self.assertFalse(answer.call_args.kwargs.get("work"))
+
+    def test_ask_existing(self):
+        from asset_studio.routers import mission as api
+        rows = [{"id":"old", "active":False}, {"id":"current", "active":True}]
+        sessions = self.start(patch.object(api.mission, "list_sessions", return_value=rows))
+        self.start(patch.object(cc, "alt_agent", return_value=None))
+        send = self.start(patch.object(cc, "send", return_value={"ok":True}))
+        body = api.SendBody(agent="codex", message="review", new_session=True, fork=True, companions=[{"id":"claude"}])
+        self.assertTrue(api.ask_chat("folder", body)["ok"])
+        sessions.assert_called_once_with("codex--folder")
+        self.assertEqual(send.call_args.kwargs["session"], "current")
+        self.assertNotIn("companions", send.call_args.kwargs)
+        body.agent, body.session = "claude", "old"
+        self.assertTrue(api.ask_chat("folder", body)["ok"])
+        self.assertEqual(send.call_args.kwargs["session"], "old")
+        body.session = "missing"
+        self.assertFalse(api.ask_chat("folder", body)["ok"])
+        body.session = ""
+        sessions.return_value = []
+        self.assertFalse(api.ask_chat("folder", body)["ok"])
+        self.assertEqual(send.call_count, 2)
+
+    def test_ask_busy_codex(self):
+        from asset_studio import skills
+        self.start(patch.object(skills, "agent_note", return_value=""))
+        self.start(patch.object(codex_app, "_CONVS", {}))
+        for name in ("find_codex", "server", "_read_account", "ready_to_chat"):
+            self.start(patch.object(codex_app, name, return_value=True))
+        conv = codex_app._conv("folder")
+        conv.working, conv.thread_id, conv.turn_id = True, "open", "turn"
+        def ask(sid):
+            return codex_app.send("folder", "help", self.root, session=sid, direct=True)
+        self.assertFalse(ask("other")["ok"])
+        self.assertTrue(ask("open")["queued"])
+        self.assertEqual(len(conv.queue), 1)
+        self.assertEqual(conv.queue[0]["rec"]["text"], "help")
 
     def test_delegation(self):
         self.start(patch.object(team, "active", return_value="s"))
@@ -84,6 +178,7 @@ class TeamTests(unittest.TestCase):
         jid = team.launch("codex--folder","s",self.root,"deepseek","review",delegated=True)
         try:
             status = cc.live_status()
+            self.assertEqual(status["agent_feeds"]["codex--folder"]["providers"], ["river"])
             self.assertEqual(status["running_agents_total"],4)
             self.assertEqual(status["running_agents"]["folder"],4)
             self.assertEqual({k:v["count"] for k,v in status["agent_feeds"].items()},
@@ -129,9 +224,12 @@ class TeamTests(unittest.TestCase):
         with patch.dict(os.environ, STUDIO_TEAM="bound"), patch.object(mcp_engine,"_catalog",None), patch.object(
                 mcp_engine, "_http",return_value=(200,'{"tools":[]}')) as http:
             self.assertIn("delegate_agent",[t["name"] for t in mcp_engine._get_catalog()["tools"]])
-            mcp_engine._call("delegate_agent",dict(agent="claude",task="task",token="bad"))
+            mcp_engine._call("delegate_agent",dict(agent="claude",task="task",token="bad",effort="high",mode="work"))
             self.assertEqual(http.call_args.args[2]["token"], "bound")
+            self.assertEqual(http.call_args.args[2]["effort"], "high")
+            self.assertEqual(http.call_args.args[2]["mode"], "work")
 
 
 if __name__ == "__main__":
+    patch("asset_studio.phone.note_send").start()     # these sends are fake: keep them out of the user's data
     unittest.main()

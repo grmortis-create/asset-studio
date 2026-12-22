@@ -1,29 +1,20 @@
 // One short name for a model id, wherever the Studio shows one.
 //
 // It lived inside ModelBadge.tsx until Opus 5.5 shipped and showed why it belongs in a file with a
-// test: the rules are SUBSTRING rules read in order, so `opus-5` also matches `claude-opus-5-5` and
-// the badge called the new model "Opus 5". Longer ids come first now, and `models.test.ts` walks
-// every id the picker can send, with and without the `[1m]` suffix the backend adds.
+// test: a list of substring rules matched `opus-5` inside `claude-opus-5-5`, and the badge called the
+// new model "Opus 5". The version is now read out of the id, and `models.test.ts` walks every id the
+// picker can send, with and without the `[1m]` suffix the backend adds.
 
 export function friendlyModel(id: string): string {
   const m = (id || "").toLowerCase();
   if (!m) return "";
-  if (m.includes("opus-5-5") || m.includes("opus-5.5")) return "Opus 5.5";
-  if (m.includes("opus-5")) return "Opus 5";
-  if (m.includes("opus-4-8") || m.includes("opus-4.8")) return "Opus 4.8";
+  // Any version of a known family reads itself, so a new model needs no line here. A date after the
+  // version is not part of it: opus-5-20260601 is Opus 5.
+  const c = /(opus|sonnet|haiku|fable|mythos)-(\d{1,2})(?:[-.](\d{1,2}))?(?!\d)/.exec(m);
+  if (c) return `${c[1][0].toUpperCase()}${c[1].slice(1)} ${c[2]}${c[3] ? "." + c[3] : ""}`;
   if (m.includes("opus")) return "Opus";
-  // The same trap again with Sonnet 5.5 (2026-10-08): `sonnet-5` matched it and an agent card said
-  // "Sonnet 5" over an agent that ran on claude-sonnet-5-5.
-  if (m.includes("sonnet-5-5") || m.includes("sonnet-5.5")) return "Sonnet 5.5";
-  if (m.includes("sonnet-5")) return "Sonnet 5";
-  if (m.includes("sonnet-4-6") || m.includes("sonnet-4.6")) return "Sonnet 4.6";
   if (m.includes("sonnet")) return "Sonnet";
-  if (m.includes("haiku-4-5") || m.includes("haiku-4.5")) return "Haiku 4.5";
   if (m.includes("haiku")) return "Haiku";
-  if (m.includes("fable-5-2") || m.includes("fable-5.2")) return "Fable 5.2";
-  if (m.includes("fable-5-1") || m.includes("fable-5.1")) return "Fable 5.1";
-  if (m.includes("mythos-5-2")) return "Mythos 5.2";
-  if (m.includes("mythos-5-1")) return "Mythos 5.1";
   if (m.includes("mythos")) return "Mythos 5";
   if (m.includes("fable")) return "Fable 5";
   if (m.includes("kimi-k3")) return "Kimi K3";

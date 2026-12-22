@@ -279,8 +279,18 @@ def find_codex(refresh: bool = False) -> dict:
     return info
 
 
+# GIT IN THE SANDBOX. Codex's Windows sandbox runs a command as its own sandbox user, so git
+# finds a repository owned by somebody else and refuses everything ("detected dubious
+# ownership") — measured on 0.179: reads and the graph worked, `git log` did not. safe.directory
+# is honoured from command-scope config, which is what GIT_CONFIG_PARAMETERS is. Not the
+# GIT_CONFIG_COUNT/KEY_0 form: Codex strips every variable with KEY in its name from a command.
+_GIT_SAFE = "'safe.directory'='*'"
+
+
 def _env(info: dict) -> dict:
     env = dict(os.environ)
+    if _GIT_SAFE not in env.get("GIT_CONFIG_PARAMETERS", ""):
+        env["GIT_CONFIG_PARAMETERS"] = (env.get("GIT_CONFIG_PARAMETERS", "") + " " + _GIT_SAFE).strip()
     if info.get("npm") and info.get("package"):
         # what codex.js sets before it starts the binary (the update hint names npm)
         env["CODEX_MANAGED_BY_NPM"] = "1"
@@ -495,7 +505,7 @@ def server(start: bool = True) -> Optional[AppServer]:
         # every thread. They are part of the cache key: a server added (or the Vids MCP installed)
         # after start restarts the app-server on the next use instead of never loading.
         user_mcp = _user_mcp_args()
-        key = {"argv": info["argv"], "version": info.get("version", ""), "mcp": user_mcp}
+        key = {"argv": info["argv"], "version": info.get("version", ""), "mcp": user_mcp, "env": _GIT_SAFE}
         if _SRV is not None and _SRV.alive() and _SRV_KEY.get("v") == key:
             return _SRV
         if _SRV is not None and _SRV.alive() and _SRV_KEY.get("v") != key and not _busy() and not _LOGIN.get("pending"):
@@ -909,8 +919,42 @@ def _sandbox_state(srv: AppServer) -> str:
         v = str(r.get("status") or "")
     except Exception:
         v = ""
+    # readiness answers for the ELEVATED setup. The non-admin one the Studio sets up is chosen
+    # by config.toml's [windows] sandbox = "unelevated", and works while readiness still says
+    # notConfigured (0.179: reads ran, writes were refused, the panel said "not set up").
+    if v == "notConfigured" and _windows_sandbox_mode() == "unelevated":
+        v = "ready"
     _SANDBOX.update(v=v, at=now)
     return v
+
+
+def _codex_config() -> str:
+    try:
+        return (Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")) / "config.toml").read_text(encoding="utf-8-sig")
+    except OSError:
+        return ""
+
+
+def _toml_tables(text: str) -> dict:
+    """{table name: {key: value}} for the flat `key = "string"` lines of config.toml. The Studio
+    runs Python 3.10, which has no tomllib — the parse this replaces failed silently every time."""
+    out: dict = {}
+    cur = ""
+    for line in text.splitlines():
+        s = line.strip()
+        m = re.fullmatch(r"\[([^\[\]]+)\]", s)
+        if m:
+            cur = m.group(1).strip()
+            out.setdefault(cur, {})
+            continue
+        m = re.fullmatch(r"""([A-Za-z0-9_\-]+)\s*=\s*["']([^"']*)["']\s*(#.*)?""", s)
+        if m:
+            out.setdefault(cur, {})[m.group(1)] = m.group(2)
+    return out
+
+
+def _windows_sandbox_mode() -> str:
+    return str(_toml_tables(_codex_config()).get("windows", {}).get("sandbox") or "")
 
 
 def sandbox_setup(cwd: str = "") -> dict:
@@ -1320,13 +1364,9 @@ def _user_mcp_args() -> list[str]:
         return []
     if not servers:
         return []
-    try:
-        import tomllib
-        cfg = tomllib.loads((Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")) /
-                             "config.toml").read_text(encoding="utf-8"))
-        have = set((cfg.get("mcp_servers") or {}).keys())
-    except (OSError, ValueError, ImportError):
-        have = set()
+    # Python 3.10 has no tomllib: the table headers are enough to know which servers Codex has.
+    have = {next(g for g in m.groups() if g) for k in _toml_tables(_codex_config())
+            for m in [re.match(r"""mcp_servers\.(?:"([^"]+)"|'([^']+)'|([^.]+))""", k)] if m}
     out: list[str] = []
     for name, spec in servers.items():
         if not isinstance(spec, dict) or name.lower() == "blender" or name in have:
@@ -1438,7 +1478,7 @@ def _answer_approval(conv: _Conv, text: str) -> Optional[dict]:
 @_protect_launch
 def send(project_id: str, message: str, cwd: str, model: str = "default", effort: str = "default",
          mode: str = "", images: Optional[list[str]] = None, new_session: bool = False,
-         session: str = "", fast: bool = False) -> dict:
+         session: str = "", fast: bool = False, direct: bool = False) -> dict:
     """A chat message to Codex: answers a waiting approval, steers a running turn, or starts one."""
     info = find_codex()
     if not info:
@@ -1460,7 +1500,7 @@ def send(project_id: str, message: str, cwd: str, model: str = "default", effort
     conv = _conv(project_id)
     pid = conv.project_id
     conv.cwd = cwd or conv.cwd
-    answered = _answer_approval(conv, message) if not images else None
+    answered = _answer_approval(conv, message) if not images and not direct else None
     if answered is not None:
         return answered
     text = (message or "").strip()
@@ -1480,6 +1520,14 @@ def send(project_id: str, message: str, cwd: str, model: str = "default", effort
         with conv.lock:
             busy = bool(conv.working and conv.turn_id and conv.thread_id)
             cur_tid, cur_turn = conv.thread_id, conv.turn_id
+            if direct:
+                if not session or conv.approvals:
+                    return {"ok": False, "error": "Resolve the pending request in the receiving Codex chat first."}
+                if conv.working or conv.dispatching or conv.queue:
+                    if session != cur_tid or not busy:
+                        return {"ok": False, "error": "Codex is switching turns or busy in another conversation."}
+                    conv.queue.append(job)
+                    return {"ok": True, "agent": "codex", "session_id": session, "queued": True}
         switching = bool(new_session or (session and session != cur_tid))
         if busy and switching:
             # a new or another conversation while this one works: this one stops first, the way
@@ -1509,6 +1557,7 @@ def send(project_id: str, message: str, cwd: str, model: str = "default", effort
 def _interrupt_and_wait(conv: _Conv, srv: AppServer, wait: float = 8.0) -> None:
     with conv.lock:
         tid, turn = conv.thread_id, conv.turn_id
+        _log(tid, {"t":"recovery_stop"})
         conv.queue.clear()
     try:
         srv.request("turn/interrupt", {"threadId": tid, "turnId": turn}, timeout=15)
@@ -1646,6 +1695,10 @@ def _begin(conv: _Conv) -> None:
 
 
 def cancel(project_id: str) -> dict:
+    pid = bare(project_id)
+    active = _index(pid).get("active")
+    if active:
+        _log(active, {"t": "recovery_stop"})
     conv = _CONVS.get(bare(project_id))
     srv = server(start=False)
     if conv is None or srv is None or not conv.working:
@@ -1704,10 +1757,16 @@ def _on_note(srv: AppServer, method: str, p: dict) -> None:
                 if row.get("running"):
                     row.update(running=False, status="interrupted", ended=time.time())
             if c.working:
-                _log(c.thread_id, {"t": "error", "message": "The Codex app-server stopped. Send again to continue."})
+                from . import codex_recovery
+                recover = not c.approvals and not c.queue and not codex_recovery.closing.is_set()
+                if not recover:
+                    _log(c.thread_id, {"t":"recovery_stop"})
+                _log(c.thread_id, {"t":"note", "text":"Codex worker exited before completion."})
                 c.working = False
                 c.approvals.clear()
                 _publish(c, force=True)
+                if recover:
+                    codex_recovery.schedule(c.project_id)
         for w in list(_WAITERS.values()):
             w["error"] = "Codex stopped"
             w["ev"].set()
@@ -2235,16 +2294,49 @@ def _on_request(srv: AppServer, rid: Any, method: str, p: dict) -> None:
 # ---------------------------------------------------------------------------
 # One-shot runs (the co-agent review after a Claude turn)
 # ---------------------------------------------------------------------------
+class _Where:
+    """What _keep_image needs from a conversation: only where to put the picture."""
+    def __init__(self, cwd: str):
+        self.cwd = cwd
+
+
 def _on_waiter_note(w: dict, method: str, p: dict) -> None:
     item = p.get("item") or {}
     report = w.get("report")
-    if method == "item/started" and report and item.get("type") == "commandExecution":
-        report("Shell", str(item.get("command") or ""))
+    # A caller that can draw feed rows (a subagent card) gets each step as it starts, then the
+    # same row replaced by its outcome: the command's output, the page, the picture.
+    rows = getattr(report, "rows", None) if report else None
+    typ = item.get("type")
+    key = str(item.get("id") or "")
+    if method == "item/started" and typ in _ITEM_TYPES:
+        if rows and key:
+            at = time.time()
+            ev = _item_events({**item, "status": "inProgress"}, _hms(at), at, w.get("root", ""))[:1]
+            for e in ev:
+                e.pop("ok", None)          # still running: neither passed nor failed
+                e["running"] = True
+            rows(key, ev)
+        elif report and typ == "commandExecution":
+            report("Shell", str(item.get("command") or ""))
     elif method == "item/completed":
-        if item.get("type") == "agentMessage" and item.get("text"):
+        if typ == "agentMessage" and item.get("text"):
             w["texts"].append(str(item["text"]))
             if report:
                 report("", str(item["text"]))
+        elif rows and key and typ == "reasoning":
+            txt = "\n\n".join(str(x) for x in (item.get("summary") or []) if x).strip()
+            if txt:
+                at = time.time()
+                rows(key, [{"kind": "thinking", "ts": _hms(at), "at": at, "text": txt[:4000]}])
+        elif typ in _ITEM_TYPES:
+            if typ == "imageGeneration" and w.get("root"):
+                item = _keep_image(_Where(w["root"]), item)     # into the folder, where the card can show it
+                if item.get("studioPath"):
+                    w.setdefault("images", []).append(str(item["studioPath"]))
+            if not (rows and key):
+                return
+            at = time.time()
+            rows(key, _item_events(_slim(item), _hms(at), at, w.get("root", "")))
     elif method == "error" and not p.get("willRetry"):
         w["error"] = str((p.get("error") or {}).get("message") or "error")
     elif method == "turn/completed":
@@ -2256,8 +2348,9 @@ def _on_waiter_note(w: dict, method: str, p: dict) -> None:
 
 @_protect_launch
 def run_once(cwd: str, prompt: str, model: str = "default", effort: str = "default",
-             timeout: float = 900.0, images: Optional[list[str]] = None, report=None) -> str:
-    """Ask Codex one question in a throwaway conversation and return its answer (read-only)."""
+             timeout: float = 900.0, images: Optional[list[str]] = None, report=None, *,
+             work: bool = False, strict: bool = False) -> str:
+    """Ask Codex one question in a throwaway conversation and return its answer (read-only by default)."""
     if not find_codex():
         return "[Codex is not installed. Install it from the chat box: pick Codex, then Install.]"
     try:
@@ -2270,22 +2363,27 @@ def run_once(cwd: str, prompt: str, model: str = "default", effort: str = "defau
     if not ready_to_chat(acct):
         return "[Codex is not signed in. Sign in from the chat box: pick Codex, then Sign in.]"
     model, _note = fit_model(model)
-    tp = _thread_params(cwd, "read-only", model)
+    if strict and _note:
+        return "[Codex model unavailable. No task started.]"
+    fx = fit_effort(model, effort)
+    if strict and effort and effort != "default" and fx != effort:
+        return f"[Codex does not offer {effort} effort for this model.]"
+    mode = "ask" if work else "read-only"
+    tp = _thread_params(cwd, mode, model)
     tp["ephemeral"] = True
     try:
         r = srv.request("thread/start", tp, timeout=60) or {}
     except RpcError as e:
         return f"[Codex could not start a conversation: {e.message}]"
     tid = str(((r.get("thread") or {}).get("id")) or "")
-    w = {"ev": threading.Event(), "texts": [], "error": ""}
+    w = {"ev": threading.Event(), "texts": [], "error": "", "root": cwd}
     w["report"] = report
     _WAITERS[tid] = w
     try:
-        approval, pol = _policy("read-only")
+        _, pol = _policy(mode)
         params = {"threadId": tid, "input": _inputs(prompt, images), "additionalContext": _tool_context(), "approvalPolicy": "never", "sandboxPolicy": pol}
         if model and model != "default":
             params["model"] = model
-        fx = fit_effort(model, effort)
         if fx:
             params["effort"] = fx
         srv.request("turn/start", params, timeout=60)
@@ -2296,12 +2394,96 @@ def run_once(cwd: str, prompt: str, model: str = "default", effort: str = "defau
                 pass
             return "[timed out]"
         text = "\n\n".join(w["texts"]).strip()
+        # The lead sees only this text, so a picture it made is named here, where the lead can use it.
+        if w.get("images"):
+            text = (text + "\n\nImages created (saved by the Studio):\n" + "\n".join("- " + x for x in w["images"])).strip()
         if w["error"] and not text:
             return f"[Codex: {w['error']}]"
         return text or "[no answer]"
     except RpcError as e:
         return f"[Codex: {e.message}]"
     finally:
+        _WAITERS.pop(tid, None)
+
+
+# ---------------------------------------------------------------------------
+# /btw: a question on the side (side_question.py)
+# ---------------------------------------------------------------------------
+_SIDE_RULES = """This is a side question from the user, asked beside the conversation above. You are a separate copy of that conversation. The main agent keeps working and does not see this.
+- Answer directly and briefly, in one reply, from what the conversation already contains.
+- Do not use tools, run commands, read files or change anything, and do not continue the main task.
+- If the conversation does not hold the answer, say so and suggest to ask in the main chat."""
+
+
+def thread_of(project_id: str, session: str = "") -> str:
+    return _active_thread(bare(project_id), session)
+
+
+def side_cancel(rid: str) -> bool:
+    w = _SIDE.get(rid)
+    if w is None:
+        return False
+    w["cancelled"] = True
+    w["ev"].set()
+    return True
+
+
+_SIDE: dict[str, dict] = {}
+
+
+@_protect_launch
+def side_question(project_id: str, thread: str, question: str, history: Optional[list] = None, rid: str = "",
+                  path: str = "", timeout: float = 170.0) -> dict:
+    """Answer from a temporary, read-only fork of the thread. The thread itself is not touched, and
+    the fork is never saved."""
+    try:
+        srv = server()
+        if srv is None:
+            return {"error": "Codex is not installed."}
+        if not ready_to_chat(_read_account(srv)):
+            return {"error": "Codex is not signed in. Sign in from the chat box."}
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"Codex could not start: {getattr(e, 'message', e)}"}
+    params: dict = {"threadId": thread, "ephemeral": True, "excludeTurns": True,
+                    "approvalPolicy": "never", "sandbox": "read-only"}
+    cwd = known_cwd(project_id) or path
+    if cwd:
+        params["cwd"] = cwd
+    w: dict = {"ev": threading.Event(), "texts": [], "error": "", "cancelled": False}
+    tid = turn = ""
+    _SIDE[rid] = w
+    try:
+        r = srv.request("thread/fork", params, timeout=60) or {}
+        tid = str((r.get("thread") or {}).get("id") or "")
+        if not tid:
+            return {"error": "Codex opened no side conversation."}
+        _WAITERS[tid] = w
+        _STASH.pop(tid, None)
+        before = "".join(f"Earlier side question: {h.get('question')}\nYour answer: {h.get('response')}\n\n"
+                         for h in (history or [])[-20:])
+        start: dict = {"threadId": tid, "input": _inputs(f"{_SIDE_RULES}\n\n{before}The question: {question}", None),
+                       "approvalPolicy": "never", "sandboxPolicy": _policy("read-only")[1]}
+        fx = fit_effort(str(r.get("model") or ""), "low")     # an answer from memory, wanted now
+        if fx:
+            start["effort"] = fx
+        if not w["cancelled"]:
+            t = srv.request("turn/start", start, timeout=60) or {}
+            turn = str((t.get("turn") or {}).get("id") or "")
+            if not w["ev"].wait(timeout):
+                w["error"] = "Codex did not answer in time. Ask again."
+        if w["cancelled"]:
+            return {"cancelled": True}
+        text = (w["texts"] or [""])[-1].strip()
+        return {"answer": text} if text else {"error": w["error"] or "Codex gave no answer."}
+    except RpcError as e:
+        return {"error": f"Codex: {e.message}"}
+    finally:
+        if turn and (w["cancelled"] or not w["ev"].is_set()):
+            try:
+                srv.request("turn/interrupt", {"threadId": tid, "turnId": turn}, timeout=10)
+            except Exception:  # noqa: BLE001 - it ends by itself
+                pass
+        _SIDE.pop(rid, None)
         _WAITERS.pop(tid, None)
 
 
@@ -2599,6 +2781,79 @@ def _turn_end_last(recs: list[dict]) -> list[dict]:
     return out
 
 
+_ITEM_TYPES = ("commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch",
+               "sleep", "imageView", "imageGeneration")
+
+
+def _item_events(it: dict, ts: str, at: float, root: str = "") -> list[dict]:
+    """One Codex tool item as feed rows. Shared by a Codex chat's feed and a Codex subagent's card,
+    so the two show the same thing: the command and its output, the file read, the search, the
+    page, the MCP call, the generated picture."""
+    ev: list[dict] = []
+    typ = it.get("type")
+    if typ == "commandExecution":
+        ev += _cmd_events(it, ts, at, root)
+    elif typ == "fileChange":
+        ev += _file_events(it, ts, at, root)
+    elif typ == "mcpToolCall":
+        args = it.get("arguments")
+        brief = ""
+        if isinstance(args, dict):
+            for k in ("query", "q", "path", "url", "file", "name", "prompt"):
+                if isinstance(args.get(k), str) and args[k].strip():
+                    brief = args[k].strip()
+                    break
+            if not brief:
+                brief = json.dumps(args, ensure_ascii=False)[:200]
+        ev.append({"kind": "tool", "ts": ts, "at": at, "tool": f"mcp__{it.get('server')}__{it.get('tool')}",
+                   "title": f"{it.get('server')} · {it.get('tool')}", "icon": "tool", "subtitle": brief[:220]})
+        txt, ok = _mcp_result_text(it)
+        if txt.strip():
+            try:
+                from .mission import _clean_out
+                txt = _clean_out(txt)
+            except Exception:
+                txt = txt[:4000]
+            ev.append({"kind": "result", "ts": ts, "at": at, "ok": ok, "text": txt})
+    elif typ == "dynamicToolCall":
+        ev.append({"kind": "tool", "ts": ts, "at": at, "tool": str(it.get("tool") or "tool"),
+                   "title": str(it.get("tool") or "tool"), "icon": "tool",
+                   "subtitle": json.dumps(it.get("arguments"), ensure_ascii=False)[:200]})
+    elif typ == "webSearch":
+        # a search names its query; opening or searching a page names the page (0.145 spells
+        # the action types open_page / find_in_page, 0.159 openPage / findInPage)
+        act = it.get("action") if isinstance(it.get("action"), dict) else {}
+        kind = str(act.get("type") or "search").replace("_", "").lower()
+        if kind == "openpage":
+            title, sub = "WebFetch", str(act.get("url") or "")
+        elif kind == "findinpage":
+            title, sub = "WebFetch", f"{act.get('pattern') or ''} in {act.get('url') or ''}".strip()
+        else:
+            qs = act.get("queries") if isinstance(act.get("queries"), list) else []
+            title, sub = "WebSearch", str(it.get("query") or act.get("query") or " · ".join(map(str, qs)))
+        ev.append({"kind": "tool", "ts": ts, "at": at, "tool": title, "title": title,
+                   "icon": "globe", "subtitle": sub[:220]})
+    elif typ == "sleep":
+        secs = round(float(it.get("durationMs") or 0) / 1000.0, 1)
+        ev.append({"kind": "tool", "ts": ts, "at": at, "tool": "Wait", "title": "Wait",
+                   "icon": "tool", "subtitle": f"{secs:g} s" if secs else ""})
+    elif typ == "imageView":
+        ev.append({"kind": "tool", "ts": ts, "at": at, "tool": "Read", "title": "View image",
+                   "imagePath": str(it.get("path") or ""), "icon": "search", "subtitle": _rel(str(it.get("path") or ""), root)[:220]})
+    elif typ == "imageGeneration":
+        fail = it.get("failure")
+        rel = it.get("studioRel") or it.get("savedPath") or ""
+        ev.append({"kind": "tool", "ts": ts, "at": at, "tool": "ImageGen", "title": "Generate image",
+                   "icon": "tool", "subtitle": str(it.get("revisedPrompt") or "")[:220],
+                   "ok": bool(rel) and not fail and it.get("status") not in ("failed", "interrupted")})
+        if rel:
+            ev.append({"kind": "text", "ts": ts, "at": at, "text": str(rel)})
+        elif fail:
+            ev.append({"kind": "result", "ts": ts, "at": at, "ok": False,
+                       "text": str((fail or {}).get("message") if isinstance(fail, dict) else fail)})
+    return ev
+
+
 def events_for(thread_id: str, pid: str, root: str = "", tail_bytes: int = 0) -> list[dict]:
     """A Codex thread's log, drawn as feed events in the shape mission.project_feed returns."""
     recs = _turn_end_last(_read_log(thread_id, tail_bytes=tail_bytes))
@@ -2619,6 +2874,10 @@ def events_for(thread_id: str, pid: str, root: str = "", tail_bytes: int = 0) ->
         t = r.get("t")
         at = float(r.get("at") or 0)
         ts = _hms(at)
+        if t == "user" and r.get("recovery"):
+            ev.append({"kind":"result", "ts":ts, "at":at, "ok":True,
+                       "text":"Studio is continuing the interrupted task from saved work (one automatic attempt)."})
+            continue
         if t == "user":
             text = str(r.get("text") or "")
             ims = r.get("images") or []
@@ -2656,78 +2915,16 @@ def events_for(thread_id: str, pid: str, root: str = "", tail_bytes: int = 0) ->
                 if txt.strip() or not thought_in_turn:
                     ev.append({"kind": "thinking", "ts": ts, "at": at, "text": txt.strip()})
                     thought_in_turn = True
-            elif typ == "commandExecution":
-                ev += _cmd_events(it, ts, at, root)
-                tools += 1
-            elif typ == "fileChange":
-                fe = _file_events(it, ts, at, root)
+            elif typ in _ITEM_TYPES:
+                fe = _item_events(it, ts, at, root)
                 ev += fe
-                tools += 1
-                for f in fe:
-                    fileset.add(f.get("subtitle"))
-                    added += int((f.get("diff") or {}).get("added") or 0)
-                    removed += int((f.get("diff") or {}).get("removed") or 0)
-            elif typ == "mcpToolCall":
-                args = it.get("arguments")
-                brief = ""
-                if isinstance(args, dict):
-                    for k in ("query", "q", "path", "url", "file", "name", "prompt"):
-                        if isinstance(args.get(k), str) and args[k].strip():
-                            brief = args[k].strip()
-                            break
-                    if not brief:
-                        brief = json.dumps(args, ensure_ascii=False)[:200]
-                ev.append({"kind": "tool", "ts": ts, "at": at, "tool": f"mcp__{it.get('server')}__{it.get('tool')}",
-                           "title": f"{it.get('server')} · {it.get('tool')}", "icon": "tool", "subtitle": brief[:220]})
-                txt, ok = _mcp_result_text(it)
-                if txt.strip():
-                    try:
-                        from .mission import _clean_out
-                        txt = _clean_out(txt)
-                    except Exception:
-                        txt = txt[:4000]
-                    ev.append({"kind": "result", "ts": ts, "at": at, "ok": ok, "text": txt})
-                tools += 1
-            elif typ == "dynamicToolCall":
-                ev.append({"kind": "tool", "ts": ts, "at": at, "tool": str(it.get("tool") or "tool"),
-                           "title": str(it.get("tool") or "tool"), "icon": "tool",
-                           "subtitle": json.dumps(it.get("arguments"), ensure_ascii=False)[:200]})
-                tools += 1
-            elif typ == "webSearch":
-                # a search names its query; opening or searching a page names the page (0.145 spells
-                # the action types open_page / find_in_page, 0.159 openPage / findInPage)
-                act = it.get("action") if isinstance(it.get("action"), dict) else {}
-                kind = str(act.get("type") or "search").replace("_", "").lower()
-                if kind == "openpage":
-                    title, sub = "WebFetch", str(act.get("url") or "")
-                elif kind == "findinpage":
-                    title, sub = "WebFetch", f"{act.get('pattern') or ''} in {act.get('url') or ''}".strip()
-                else:
-                    qs = act.get("queries") if isinstance(act.get("queries"), list) else []
-                    title, sub = "WebSearch", str(it.get("query") or act.get("query") or " · ".join(map(str, qs)))
-                ev.append({"kind": "tool", "ts": ts, "at": at, "tool": title, "title": title,
-                           "icon": "globe", "subtitle": sub[:220]})
-                tools += 1
-            elif typ == "sleep":
-                secs = round(float(it.get("durationMs") or 0) / 1000.0, 1)
-                ev.append({"kind": "tool", "ts": ts, "at": at, "tool": "Wait", "title": "Wait",
-                           "icon": "tool", "subtitle": f"{secs:g} s" if secs else ""})
-            elif typ == "imageView":
-                ev.append({"kind": "tool", "ts": ts, "at": at, "tool": "Read", "title": "View image",
-                           "imagePath": str(it.get("path") or ""), "icon": "search", "subtitle": _rel(str(it.get("path") or ""), root)[:220]})
-                tools += 1
-            elif typ == "imageGeneration":
-                fail = it.get("failure")
-                rel = it.get("studioRel") or it.get("savedPath") or ""
-                ev.append({"kind": "tool", "ts": ts, "at": at, "tool": "ImageGen", "title": "Generate image",
-                           "icon": "tool", "subtitle": str(it.get("revisedPrompt") or "")[:220],
-                           "ok": bool(rel) and not fail and it.get("status") not in ("failed", "interrupted")})
-                if rel:
-                    ev.append({"kind": "text", "ts": ts, "at": at, "text": str(rel)})
-                elif fail:
-                    ev.append({"kind": "result", "ts": ts, "at": at, "ok": False,
-                               "text": str((fail or {}).get("message") if isinstance(fail, dict) else fail)})
-                tools += 1
+                if typ != "sleep":
+                    tools += 1
+                if typ == "fileChange":
+                    for f in fe:
+                        fileset.add(f.get("subtitle"))
+                        added += int((f.get("diff") or {}).get("added") or 0)
+                        removed += int((f.get("diff") or {}).get("removed") or 0)
             elif typ == "subAgentActivity":
                 sub = str(it.get("agentThreadId") or "")
                 if not sub:
@@ -2827,7 +3024,7 @@ def events_for(thread_id: str, pid: str, root: str = "", tail_bytes: int = 0) ->
                     card["agent"]["tools"] = int(live["tools"])
     if interrupted:
         ev.append({"kind": "result", "ts": "", "at": recs[-1].get("at", 0), "ok": False,
-                   "text": "No completion was recorded. Check the last changes before resending your message."})
+                   "text": "Studio lost the turn before its final answer. Check for an automatic continuation below. If none appears, continue from saved work."})
     return ev
 
 
@@ -2972,4 +3169,9 @@ def subagent_detail(project_id: str, agent_id: str, limit: int = 400) -> dict:
 
 
 def shutdown() -> None:
+    from . import codex_recovery
+    codex_recovery.closing.set()
+    for c in list(_CONVS.values()):
+        if c.working:
+            _log(c.thread_id, {"t":"recovery_stop"})
     stop_server()

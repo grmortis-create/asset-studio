@@ -15,6 +15,13 @@ function eq(name: string, got: unknown, want: unknown) {
 const section = (t: string) => console.log("\n" + t);
 
 section("the Opus family, newest first");
+eq("Opus 5.6", friendlyModel("claude-opus-5-6"), "Opus 5.6");
+eq("Opus 5.6 with the 1M suffix", friendlyModel("claude-opus-5-6[1m]"), "Opus 5.6");
+eq("Opus 5.6 on Bedrock", friendlyModel("global.anthropic.claude-opus-5-6"), "Opus 5.6");
+eq("Opus 5.6 written with a dot", friendlyModel("claude-opus-5.6"), "Opus 5.6");
+eq("Sonnet 5.6", friendlyModel("claude-sonnet-5-6"), "Sonnet 5.6");
+eq("Sonnet 5.6 with the 1M suffix", friendlyModel("claude-sonnet-5-6[1m]"), "Sonnet 5.6");
+eq("Haiku 5.5", friendlyModel("claude-haiku-5-5"), "Haiku 5.5");
 eq("Opus 5.5", friendlyModel("claude-opus-5-5"), "Opus 5.5");
 eq("Opus 5.5 with the 1M suffix", friendlyModel("claude-opus-5-5[1m]"), "Opus 5.5");
 eq("Opus 5.5 with a date", friendlyModel("claude-opus-5-5-20260601"), "Opus 5.5");
@@ -24,6 +31,11 @@ eq("Opus 5 is still Opus 5", friendlyModel("claude-opus-5"), "Opus 5");
 eq("Opus 5 with the 1M suffix", friendlyModel("claude-opus-5[1m]"), "Opus 5");
 eq("Opus 4.8", friendlyModel("claude-opus-4-8"), "Opus 4.8");
 eq("the moving alias", friendlyModel("opus"), "Opus");
+
+section("a model that did not exist when this was written");
+eq("Opus 5.7", friendlyModel("claude-opus-5-7[1m]"), "Opus 5.7");
+eq("Sonnet 6", friendlyModel("claude-sonnet-6"), "Sonnet 6");
+eq("Opus 5 with a date is not 5.20", friendlyModel("claude-opus-5-20260601"), "Opus 5");
 
 section("nothing else moved");
 eq("Sonnet 5", friendlyModel("claude-sonnet-5"), "Sonnet 5");

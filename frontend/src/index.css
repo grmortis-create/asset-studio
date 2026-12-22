@@ -99,6 +99,15 @@ body {
   background: transparent;
 }
 
+/* The left side, the file list, the top bars and the bottom bar: the panel colour of the theme, and real black
+   in the Black theme. */
+.side-black { background: rgb(var(--c-panel)); }
+[data-theme="black"] .side-black { background: #000; }
+
+/* The slim icon bar at the left of the Workspace. Only its own buttons, not the lists they open. */
+.side-rail > button { padding: 6px; border-radius: 8px; }
+.side-rail > button > svg { width: 17px; height: 17px; }
+
 /* Use the project list's right padding for the scrollbar, even before it overflows. */
 .explorer-projects {
   scrollbar-gutter: stable;
@@ -107,7 +116,7 @@ body {
   width: 4px;
 }
 .explorer-projects::-webkit-scrollbar-thumb {
-  background: rgb(var(--c-muted) / 0.55);
+  background: rgb(var(--c-muted) / 0.28);
 }
 
 @layer components {
@@ -206,6 +215,17 @@ body {
   background-size: 12px 100%;
   animation: wf-flow 0.6s linear infinite;
 }
+
+/* a running agent's bar on the Workflows timeline: slow diagonal stripes that move */
+@keyframes wf-stripes {
+  to { background-position: 28px 0; }
+}
+.wf-stripes {
+  background-image: repeating-linear-gradient(135deg, rgba(var(--c-brand), 0.16) 0 7px, transparent 7px 14px);
+  background-size: 28px 100%;
+  animation: wf-stripes 1.2s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) { .wf-stripes { animation: none; } }
 
 /* slow-drifting aurora gradient for the detail header */
 @keyframes wf-aurora {
@@ -309,6 +329,10 @@ html[data-skin="cli"],
   box-shadow: none;
 }
 
+[data-skin="cli"] .md-table {
+  border-radius: 2px;
+}
+
 /* The prompt box the CLI draws round its input keeps its soft corners. */
 [data-skin="cli"] .cli-prompt-box {
   border-radius: 6px;
@@ -396,6 +420,13 @@ html[data-skin="cli"],
   @apply w-8 border-transparent bg-transparent text-muted hover:bg-line hover:text-text;
 }
 .composer-toolbar > button:not(.composer-send) svg { width: 17px; height: 17px; }
+/* The connectors of the project, beside the agent and its settings, with how many are on. */
+.composer-toolbar > button.composer-plug:not(.composer-send) {
+  @apply inline-flex items-center gap-1 w-auto rounded-md px-2;
+  margin-right: auto;
+}
+.composer-toolbar > button.composer-plug svg { width: 14px; height: 14px; }
+.composer-toolbar > .composer-pickers:has(+ .composer-plug) { margin-right: 0; }
 .composer-toolbar > .composer-send {
   @apply gap-1 rounded-md;
   min-width: 64px;
