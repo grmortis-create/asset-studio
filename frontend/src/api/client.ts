@@ -728,7 +728,8 @@ export const api = {
     req<{ sending: boolean; pending?: number }>(`/api/mission/projects/${encodeURIComponent(projectId)}/sending`),
   liveStatus: () => req<{ statuses: Record<string, boolean>;
     agents?: Record<string, string>;
-    agent_feeds?: Record<string, {root:string;agent:string;count:number;providers?:string[]}>;
+    agent_feeds?: Record<string, {root:string;agent:string;count:number;providers?:string[];
+      jobs?:{id:string;agent:string;model?:string;effort?:string;task?:string;elapsed?:number}[]}>;
     work?: Record<string, import("../types").LiveWork>;
     /** subagents in flight per project: writing right now PLUS dispatched and quiet */
     running_agents?: Record<string, number>;

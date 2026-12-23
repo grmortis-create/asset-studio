@@ -3,6 +3,7 @@
 No agent runs and no real chat is read: the Studio's side is faked.
 Run: .venv/Scripts/python.exe phone_test.py
 """
+import io
 import json
 import tempfile
 import threading
@@ -109,6 +110,23 @@ class Phone(unittest.TestCase):
         self.assertEqual(c.get("/api/chats").status_code, 200)
         self.assertTrue(phone.forget(phone.devices()[0]["id"]))
         self.assertEqual(c.get("/api/chats").status_code, 401)
+
+    def test_a_phone_in_use_never_needs_a_new_code(self):
+        c, _ = self.paired()
+        self.assertNotIn("set-cookie", c.get("/api/chats").headers)
+        def later(**days):
+            d = json.loads(phone._DEVICES.read_text())
+            for v in d.values():
+                v.update({k: time.time() - n * 86400 for k, n in days.items()})
+            phone._DEVICES.write_text(json.dumps(d))
+        later(paired=900, seen=2, cookie=2)
+        r = c.get("/api/chats")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn(f"Max-Age={phone.KEY_DAYS * 86400}", r.headers["set-cookie"])     # the phone's copy starts again
+        self.assertIn("HttpOnly", r.headers["set-cookie"])
+        self.assertNotIn("set-cookie", c.get("/api/chats").headers)
+        later(paired=900, seen=phone.KEY_DAYS + 1)
+        self.assertEqual(c.get("/api/chats").status_code, 401)                          # forgotten in a drawer
 
     def test_nothing_without_a_key(self):
         c = self.web()
@@ -251,6 +269,18 @@ class Phone(unittest.TestCase):
             self.assertEqual(self.web().get("/api/media/" + got[0]["id"]).status_code, 401)
 
     # --- files, a new chat, a permission
+    def test_android_can_install_the_page_as_an_app(self):
+        """Chrome wants a 512 px icon; a name in the manifest that is not served would stop the install."""
+        from PIL import Image
+        web = self.web()
+        app = web.get("/manifest.webmanifest").json()
+        self.assertEqual(app["display"], "standalone")
+        for i in app["icons"]:
+            r = web.get(i["src"])
+            self.assertEqual((r.status_code, r.headers["content-type"]), (200, "image/png"))
+            self.assertEqual("%dx%d" % Image.open(io.BytesIO(r.content)).size, i["sizes"])
+        self.assertTrue(any(i["sizes"] == "512x512" and "purpose" not in i for i in app["icons"]))
+
     def test_the_changed_files_of_the_last_task(self):
         E = lambda path, ok=True: [{"kind": "tool", "title": "Edit", "subtitle": path, "diff": {
             "added": 2, "removed": 1, "hunks": [{"t": "add", "s": "x"}] * 40}}, {"kind": "result", "text": "r", "ok": ok}]

@@ -177,7 +177,7 @@ def tell(note: dict, fid: str = "", only: str = "") -> int:
     sent = 0
     for did, d in phone._load(phone._DEVICES).items():
         sub = d.get("push")
-        if not sub or (only and did != only) or time.time() - float(d.get("paired") or 0) > phone.KEY_DAYS * 86400:
+        if not sub or (only and did != only) or phone.stale(d):
             continue
         chat, at = _watching.get(did, ("", 0.0))
         if fid and chat == fid.lower() and time.monotonic() - at < 4:

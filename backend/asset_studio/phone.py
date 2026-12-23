@@ -55,7 +55,7 @@ _DIR = DATA_DIR / "phone"
 _DEVICES = _DIR / "devices.json"
 _LAST = _DIR / "last_send.json"
 COOKIE = "studio_phone"
-KEY_DAYS = 180
+KEY_DAYS = 180                                    # without use; a phone in use stays connected
 CODE_LIFE = 300.0
 CODE_TRIES = 8                      # wrong guesses, from anybody, before the code dies
 ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"      # nothing that reads like something else
@@ -123,6 +123,12 @@ def pair(code: str, name: str, ip: str) -> Optional[str]:
         return key
 
 
+def stale(d: dict) -> bool:
+    """Not used for so long that it needs a new code. Each use starts the time again: a person who is
+    outside cannot make a code."""
+    return time.time() - max(float(d.get("seen") or 0), float(d.get("paired") or 0)) > KEY_DAYS * 86400
+
+
 def device_for(key: str, ip: str = "") -> Optional[dict]:
     if not key:
         return None
@@ -132,12 +138,13 @@ def device_for(key: str, ip: str = "") -> Optional[dict]:
         for did, d in devices.items():
             if secrets.compare_digest(str(d.get("hash") or ""), h):
                 now = time.time()
-                if now - float(d.get("paired") or 0) > KEY_DAYS * 86400:
+                if stale(d):
                     return None
-                if now - float(d.get("seen") or 0) > 60 or (ip and ip != d.get("ip")):
-                    d.update(seen=now, ip=ip or d.get("ip"))
+                renew = now - float(d.get("cookie") or d.get("paired") or 0) > 86400
+                if renew or now - float(d.get("seen") or 0) > 60 or (ip and ip != d.get("ip")):
+                    d.update(seen=now, ip=ip or d.get("ip"), **({"cookie": now} if renew else {}))
                     _save(_DEVICES, devices)
-                return {"id": did, "name": d.get("name") or "Phone"}
+                return {"id": did, "name": d.get("name") or "Phone", "renew": renew}
     return None
 
 
@@ -573,6 +580,8 @@ async def _guard(request: Request, call_next):
             no = (401, "Connect this phone first.")
         request.state.device = who
     res = JSONResponse({"error": no[1]}, no[0]) if no else await call_next(request)
+    if no is None and (getattr(request.state, "device", None) or {}).get("renew"):
+        _keep(res, request.cookies[COOKIE], request)       # once a day: the browser's own copy must not run out
     for k, v in _HEADERS.items():
         if k != "Cache-Control" or "/media/" not in request.url.path or res.status_code >= 400:
             res.headers[k] = v
@@ -594,6 +603,11 @@ class TextBody(BaseModel):
     about: str = Field("", max_length=20_000)        # this message answers that permission request
 
 
+def _keep(res, key: str, request: Request) -> None:
+    res.set_cookie(COOKIE, key, max_age=KEY_DAYS * 86400, httponly=True, samesite="strict", path="/",
+                   secure=_away(request))
+
+
 @app.post("/api/pair")
 def _pair(body: PairBody, request: Request):
     key = pair(body.code, body.name, _ip(request))
@@ -601,8 +615,7 @@ def _pair(body: PairBody, request: Request):
         time.sleep(0.7)
         raise HTTPException(403, "This code is wrong or too old. Make a new one in Settings.")
     res = JSONResponse({"ok": True})
-    res.set_cookie(COOKIE, key, max_age=KEY_DAYS * 86400, httponly=True, samesite="strict", path="/",
-                   secure=_away(request))
+    _keep(res, key, request)
     return res
 
 
@@ -816,7 +829,7 @@ def _peer_leave(request: Request):
 
 _FILES = {"": "index.html", "phone.js": "phone.js", "phone.css": "phone.css", "icon.png": "icon.png",
           "manifest.webmanifest": "manifest.webmanifest",
-          **{f: f for f in ("claude.svg", "codex.svg", "deepseek.svg", "bot.svg", "sw.js")}}
+          **{f: f for f in ("claude.svg", "codex.svg", "deepseek.svg", "bot.svg", "sw.js", "icon-512.png", "icon-mask.png")}}
 
 
 @app.get("/{name}")

@@ -179,6 +179,10 @@ class TeamTests(unittest.TestCase):
         try:
             status = cc.live_status()
             self.assertEqual(status["agent_feeds"]["codex--folder"]["providers"], ["river"])
+            job, = status["agent_feeds"]["codex--folder"]["jobs"]      # enough to open it from its icon
+            self.assertEqual((job["id"], job["agent"], job["task"]), ("team-" + jid, "river", "review"))
+            with patch.object(cc.team, "running_counts", return_value={"codex--folder": ["river"]}):    # an older worker
+                self.assertEqual(cc.live_status()["agent_feeds"]["codex--folder"]["jobs"], [{"id": "", "agent": "river"}])
             self.assertEqual(status["running_agents_total"],4)
             self.assertEqual(status["running_agents"]["folder"],4)
             self.assertEqual({k:v["count"] for k,v in status["agent_feeds"].items()},

@@ -54,7 +54,7 @@ import {
 import { api } from "../api/client";
 import { useStore, type EditReview } from "../store/useStore";
 import { AgentMark, agentColor, ExplorerAgents, workspaceAgentsFor } from "../components/ExplorerAgents";
-import { busyAgentsOf } from "../components/busyAgents";
+import { busyAgentsOf, helpersOf, type Helper } from "../components/busyAgents";
 import type { AgentInfo, Checkpoint, CheckpointChange, EntryInfo, FileResult, LiveWork, Session, Skill, TreeEntry, WorkspaceRoot } from "../types";
 import { cls, pollWhileVisible, timeAgo, useSetting } from "../components/ui";
 import { agentToShow, folderAgent, notePick, pickedAt, sendSettings } from "../components/sendPrefs";
@@ -385,7 +385,8 @@ export default function Workspace() {
   // Subagents in flight per workspace. It rides on the same 1.5s poll as the spinner, because
   // "working" alone cannot tell one agent from a fan-out of nine, and those are the difference
   // between waiting a minute and waiting an hour.
-  const [agentFeeds,setAgentFeeds]=useState<Record<string,{root:string;agent:string;count:number}>>({});
+  const [agentFeeds,setAgentFeeds]=useState<NonNullable<Awaited<ReturnType<typeof api.liveStatus>>["agent_feeds"]>>({});
+  const helpers = useMemo(() => helpersOf(agentFeeds), [agentFeeds]);
   const [fanout, setFanout] = useState<Record<string, number>>({});
   // Of that fan-out, how many are quiet rather than typing. The badge counts every agent
   // still owed a result; this only feeds the tooltip that explains the number.
@@ -1431,6 +1432,8 @@ export default function Workspace() {
    *  were last in, else a new pane made by growing the shape. Never an agent's pane — that is
    *  somebody's running conversation. */
   const openAgents = () => setAgentsPanel((v) => !v);
+  /** The small icon of a delegated job. Without its id (an older agent worker), the list of agents. */
+  const openHelper = (h: Helper) => { setWsPanel(false); if (h.id) openAgentPane(h.id, h.feed); else setAgentsPanel(true); };
 
   function openAgentPane(agentId:string, ownerFeed:string) {
     const current=layout.panes.find(p=>p.kind==="agent" && p.ref===agentId && p.ownerFeed===ownerFeed);
@@ -2199,7 +2202,7 @@ ${text.trim()}`;
                 onSelect={openInPane} onContext={(r, x, y) => openRootMenu(r, x, y)}
                 statusOf={wsStatus} timeOf={wsTime} fanoutOf={(id) => fanout[id] || 0}
                 quietOf={(id) => quiet[id] || 0}
-                agentsOf={(id) => busyAgents[id] || []} colourOf={workingColour}
+                agentsOf={(id) => busyAgents[id] || []} colourOf={workingColour} helpersOf={(id) => helpers[id] || []} onHelper={openHelper}
                 drag={{
                   path: pinDrag,
                   onStart: (r, e) => {
@@ -2572,7 +2575,7 @@ ${text.trim()}`;
                     onContext={(r, x, y) => { setWsPanel(false); openRootMenu(r, x, y); }}
                     statusOf={wsStatus} timeOf={wsTime} fanoutOf={(id) => fanout[id] || 0}
                     quietOf={(id) => quiet[id] || 0}
-                    agentsOf={(id) => busyAgents[id] || []} colourOf={workingColour}
+                    agentsOf={(id) => busyAgents[id] || []} colourOf={workingColour} helpersOf={(id) => helpers[id] || []} onHelper={openHelper}
                     // Dragging a project into a pane worked from the old picker, so it has to work
                     // from here. Reordering does not: that is the pinned strip's job, and the
                     // panel is sorted by the workspace list's own order.
@@ -2632,7 +2635,8 @@ ${text.trim()}`;
           </div>
           <RunningNow activeId={activeRoot?.id} onContext={openRootMenu}
             rows={runningRows({roots:gitRoots,busy:busyMap,agents:busyAgents,work:liveWork,
-              asks:id=>wsStatus(id)==="asks",timeOf:wsTime,colourOf:workingColour})}
+              asks:id=>wsStatus(id)==="asks",timeOf:wsTime,colourOf:workingColour,helpers})}
+            onHelper={openHelper} colourOf={workingColour}
             onPick={row=>row.agent ? pickChat(row.root,row.agent) : openInPane(row.root)} />
           <div className="px-2 mb-1">
             <button className="input !py-1.5 text-xs flex items-center gap-2 w-full text-left hover:bg-panel2"

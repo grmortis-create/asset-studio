@@ -1,5 +1,7 @@
 import { useMemo } from "react";
+import type { Helper } from "./busyAgents";
 import { AgentMark } from "./ExplorerAgents";
+import { HelperMarks } from "./RunningNow";
 import { Bot, Check, CornerDownRight, GitBranch } from "lucide-react";
 import type { WorkspaceRoot } from "../types";
 import { cls } from "./ui";
@@ -67,6 +69,9 @@ export interface WorkspaceTreeProps {
   /** every engine working there, and the colour an engine was given in Settings → Models */
   agentsOf?: (id: string) => string[];
   colourOf?: (agent: string) => string;
+  /** the jobs those agents gave to other providers, and what a click on one does */
+  helpersOf?: (id: string) => Helper[];
+  onHelper?: (h: Helper) => void;
   /** drag support — only the pinned strip reorders, so this is optional */
   drag?: {
     path: string | null;
@@ -152,6 +157,7 @@ function Row({ p, x, kids, openKids, child }: {
       ) : <StateIcon st={st} colour={colour} who={who} />}
 
       <span className="truncate flex-1 min-w-0">{x.name}</span>
+      <HelperMarks list={p.helpersOf?.(x.id) || []} colourOf={p.colourOf} onOpen={p.onHelper} size={11} />
       {category && st !== "idle" && st !== "sleeping" &&
         <span className="rounded-full shrink-0 w-1.5 h-1.5" style={{background:working || category}}/>}
       {p.toggleChats && <button title="Toggle agent chats" className="opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-brand"

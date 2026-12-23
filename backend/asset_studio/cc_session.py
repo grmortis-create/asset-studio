@@ -426,7 +426,7 @@ def live_status() -> dict:
         pass
     # A worker can outlive a backend upgrade while a conversation is still running.
     try:
-        running = team.running_counts(providers=True)
+        running = team.running_counts(providers="jobs")
     except RuntimeError as err:
         if "unexpected keyword argument 'providers'" not in str(err):
             raise
@@ -438,7 +438,9 @@ def live_status() -> dict:
         agent = pfx[:-2] if pfx else "claude"
         feeds.setdefault(pid, {"root": bare, "agent": agent, "count": 0})["count"] += n
         if isinstance(providers, list):
-            feeds[pid]["providers"] = sorted(set(providers))
+            jobs = [j if isinstance(j, dict) else {"id": "", "agent": j} for j in providers]
+            feeds[pid]["providers"] = sorted({j["agent"] for j in jobs})
+            feeds[pid]["jobs"] = jobs
         if not out.get(bare):
             who[bare] = agent
         out[pid] = out[bare] = True
@@ -3660,6 +3662,27 @@ def _our_live_processes() -> list:
     return [p for p in found if p["marker"]]
 
 
+def _turn_open(log: Path, offset: int) -> bool:
+    """Does this log, from the last checkpoint on, hold a turn that began and did not end?
+
+    Only the start of a line is looked at: a long turn is megabytes, and this runs at startup."""
+    opened = False
+    try:
+        with open(log, "rb") as f:
+            f.seek(offset)
+            for line in f:
+                if line.startswith((b'{"type":"system","subtype":"init"', b'{"type":"assistant"',
+                                    b'{"type":"stream_event"', b'{"type":"user"')):
+                    opened = True
+                # The CLI does not always write "type" first in this one.
+                elif line.startswith(b'{"type":"result"') or (
+                        not line.startswith(b'{"type":') and b'"type":"result"' in line):
+                    opened = False
+    except OSError:
+        pass
+    return opened
+
+
 def _adopt_one(rec: dict) -> bool:
     """Rebuild a _Live around a process we inherited, and resume tailing its log."""
     pid = int(rec.get("pid") or 0)
@@ -3676,6 +3699,12 @@ def _adopt_one(rec: dict) -> bool:
     # never got to read.
     live.read_from = int(rec.get("offset") or 0)
     live.adopted = True
+    # A new _Live reads busy until its first `result`, because a message is on its way to it. This one
+    # may have finished long ago: no `result` would come, and the chat said "Working 0s" after every
+    # restart, until the next message (2026-12-22). `last_write` stays now, so the reaper's idle time
+    # starts here.
+    if not _turn_open(live.log_path, live.read_from):
+        live.last_result = live.last_write
     live.cost_total = rec.get("cost_total")
     # THE POINT OF THE KEEPER. Before it, an adopted session could be watched and stopped but not
     # written to, so the next message respawned the process -- and a background agent lives INSIDE

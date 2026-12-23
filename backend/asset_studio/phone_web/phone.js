@@ -99,6 +99,22 @@ const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform 
 const inBrowserOnIos = ios && !navigator.standalone;
 $("ioshint").hidden = !inBrowserOnIos;
 
+// Android: Chrome offers the page as an app of its own, without the address bar. Only over https.
+let offer = null;
+window.addEventListener("beforeinstallprompt", (e) => {
+  e.preventDefault();
+  offer = e;
+  $("install").hidden = !!localStorage.getItem("no-install");
+});
+window.addEventListener("appinstalled", () => { offer = null; $("install").hidden = true; });
+const [installYes, installNo] = $("install").querySelectorAll("button");
+installYes.onclick = async () => {
+  $("install").hidden = true;                      // Chrome lets one offer open once
+  if (offer) await offer.prompt();
+  offer = null;
+};
+installNo.onclick = () => { localStorage.setItem("no-install", "1"); $("install").hidden = true; };
+
 $("code").oninput = () => {
   const v = $("code").value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8);
   $("code").value = v.length > 4 ? v.slice(0, 4) + "-" + v.slice(4) : v;

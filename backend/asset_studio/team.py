@@ -144,14 +144,20 @@ def delegation_version():
 
 
 def running_counts(providers=False):
-    """Count only in-memory workers; no history scans on the live status poll."""
+    """Count only in-memory workers; no history scans on the live status poll.
+
+    `providers`: their names instead of a number; "jobs": what a small icon needs to open each one.
+    A worker from before "jobs" answers with the names, so the caller takes both."""
     counts = {}
     with _lock:
         for (pid, _), rows in _jobs.items():
             if providers:
-                for job in rows.values():
+                for jid, job in rows.items():
                     if job.get("running"):
-                        counts.setdefault(pid, []).append(job["agent"])
+                        counts.setdefault(pid, []).append(job["agent"] if providers != "jobs" else {
+                            "id": "team-" + jid, "agent": job["agent"], "model": job.get("model") or "",
+                            "effort": job.get("effort") or "", "task": job["task"][:160],
+                            "elapsed": round(time.time() - job["ts"], 1)})
                 continue
             n = sum(1 for job in rows.values() if job.get("running"))
             if n:

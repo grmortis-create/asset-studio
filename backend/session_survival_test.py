@@ -405,5 +405,35 @@ finally:
     cc._our_live_processes, cc._read_registry = _our, _reg
     cc._force_kill_tree, cc._open_background = _kf, _ob
 
+
+print("\nA restart finds a session that finished, and one in the middle of a turn")
+import os as _os          # noqa: E402
+import tempfile as _tmp   # noqa: E402
+from pathlib import Path  # noqa: E402
+INIT, SAY = '{"type":"system","subtype":"init"}', '{"type":"assistant","message":{"content":[]}}'
+END, END2 = '{"type":"result","subtype":"success"}', '{"duration_api_ms":5,"stop_reason":"end_turn","type":"result"}'
+_reaper, cc._start_reaper = cc._start_reaper, lambda: None
+_reader, cc._live_reader = cc._live_reader, lambda live: None
+try:
+    with _tmp.TemporaryDirectory() as _d:
+        for name, lines, want in (
+                ("nothing after the last turn", [], False),
+                ("only notes after the last turn", ['{"type":"system","subtype":"status"}'], False),
+                ("a turn that ended meanwhile", [INIT, SAY, END], False),
+                ("...also when type is not the first word", [INIT, SAY, END2], False),
+                ("a turn that waits for its first word", [END2, INIT], True),
+                ("a turn whose tool still runs", [INIT, SAY], True)):
+            log = Path(_d) / "s.log"
+            old = (INIT + "\n" + SAY + "\n" + END2 + "\n").encode()
+            log.write_bytes(old + "".join(x + "\n" for x in lines).encode())
+            cc._adopt_one({"pid": _os.getpid(), "project_id": "adopt-test", "log": str(log), "offset": len(old)})
+            live = cc._live["adopt-test"]
+            check(name + (" -> working" if want else " -> not working"), cc._stream_busy(live) is want
+                  and cc.live_state("adopt-test")["working"] is want)
+            check("...and its idle time starts now", __import__("time").time() - live.last_write < 5)
+finally:
+    cc._start_reaper, cc._live_reader = _reaper, _reader
+    cc._live.pop("adopt-test", None)
+
 print("\n  %d passed, %d failed" % (ok, fail))
 sys.exit(1 if fail else 0)

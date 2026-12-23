@@ -91,6 +91,12 @@ input:focus, textarea:focus { border-color: #5a5a5a; }
 .ask button:disabled { opacity: .45; }
 #older { display: block; margin: 0 auto 12px; color: #9a9a9a; font-size: 14px; }
 #list header { padding: 18px 20px 10px; }
+#install { display: flex; align-items: center; gap: 12px; margin: 4px 16px 10px; padding: 10px 6px 10px 12px; border: 1px solid #2a2a2a; border-radius: 18px; background: #0d0d0d; }
+#install[hidden] { display: none; }
+#install b, #install span { display: block; font-size: 15px; }
+#install span { color: #9a9a9a; font-size: 13px; }
+#install .main { height: 40px; flex: none; }
+#install .round { background: none; margin-left: -8px; }
 #list h1 { font-size: 28px; font-weight: 700; line-height: 1.2; overflow-wrap: anywhere; }
 #online { display: flex; align-items: center; gap: 7px; margin-top: 3px; font-size: 13px; color: #9a9a9a; }
 #online.off .state { background: #ff5c50; }
