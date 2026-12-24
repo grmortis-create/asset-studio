@@ -62,6 +62,7 @@ import { WorktreeDialog } from "../components/WorktreeDialog";
 import { CHAT_DND, ProjectDropZone, ProjectChats, useProjectGroups } from "../components/ProjectGroups";
 import { openConnectors } from "../components/connectors";
 import { LeftSide } from "../components/leftSide";
+import PromptHistory from "../components/PromptHistory";
 import { RunningNow, runningRows } from "../components/RunningNow";
 import { NewGameButton } from "../components/NewGameDialog";
 
@@ -199,6 +200,7 @@ export default function Workspace() {
   const [tabPane, setTabPane] = useState<Record<string, string>>({});
   const [paneFocus, setPaneFocus] = useState<Record<string, string>>({});
   const [focusPane, setFocusPane] = useState("");   // where the next opened file lands
+  const lastChat = useRef("");                      // the chat pane you were in last, see `chatShown`
   // Which pane is choosing a project, and where its menu hangs. Window coordinates, because
   // the header it opens from clips so that a pane can never paint over its neighbour.
   const [projMenu, setProjMenu] = useState<{ left: number; top: number; pane: string } | null>(null);
@@ -1413,6 +1415,19 @@ export default function Workspace() {
     const pane = layout.panes.find((p) => p.id === paneId);
     return pane ? rootOf(pane) : null;
   };
+  // The conversation of a project that is on screen: its pane, its agent, its session. Focus moves to
+  // a file pane the moment you click in one, so the chat you were in last is remembered; without it
+  // a list that follows the chat would jump to the other agent of the same project.
+  if (chatPanes.some((p) => p.id === focusPane)) lastChat.current = focusPane;
+  const chatShown = (root: WorkspaceRoot) => {
+    const mine = chatPanes.filter((p) => rootOf(p)?.id === root.id);
+    const pane = mine.find((p) => p.id === focusPane) || mine.find((p) => p.id === lastChat.current) || mine[0];
+    const provider = pane ? paneProvider(pane, root.id) : agentOf(root.id);
+    const agent = provider.startsWith("term:") ? "claude" : provider;
+    // same rule as chatPane: a pane's own agent counts before the custom list has arrived
+    const feed = pane?.agent && agent !== "claude" ? `${agent}--${root.id}` : feedOf(root, agent);
+    return { pane, agent, feed, mode: pane ? sessOf(pane.id) : { type: "live" } as SessMode };
+  };
   /** Every agent pane says which project it holds, so none of them is following the rail. */
   const pinAll = (panes: Pane[]) => panes.map((p) =>
     p.kind === "chat" && !p.ref ? { ...p, ref: rootOf(p)?.id || "" } : p);
@@ -2119,7 +2134,13 @@ ${text.trim()}`;
         else openFile({ path: review.full, name: review.full.split("/").pop()!, is_dir: false, size: 0 });
       }} />;
     }
-    if (tab.kind === "prompts") return activeRoot ? <PromptHistory root={activeRoot} /> : null;
+    if (tab.kind === "prompts") {
+      if (!activeRoot) return null;
+      const { pane, agent, feed, mode } = chatShown(activeRoot);
+      const session = mode.type === "session" ? mode.id : "", fresh = mode.type === "new";
+      return <PromptHistory key={`${feed}|${session}|${fresh}`} feed={feed} session={session} fresh={fresh}
+        project={activeRoot.name} agent={agent} inChat={!!pane && !paneProvider(pane, activeRoot.id).startsWith("term:")} />;
+    }
     if (tab.kind === "checkpoints") return activeRoot ? <CheckpointsPanel root={activeRoot} /> : null;
     if (tab.kind === "skills") return activeRoot ? <SkillsPanel key={activeRoot.path} root={activeRoot} /> : null;
     // `activeRoot.id`, NOT `feedId`: the composer is given `root.id`, and the feed id can carry
@@ -2955,140 +2976,6 @@ function TreeNode({ entry, depth, onOpen, activePath, onContext, onDropImport, n
   );
 }
 
-// Keep only genuine user prompts — drop tool results, slash-command wrappers, and
-// system/harness injections (task-notifications, reminders, caveats) that also land
-// in the transcript as "user" rows.
-function isRealPrompt(text: string): boolean {
-  const s = (text || "").trim();
-  if (!s) return false;
-  if (/^<(task-notification|system-reminder|local-command|command-name|command-message|command-args)/i.test(s)) return false;
-  if (s.includes("<task-notification>") || s.includes("tool-use-id") || s.includes("</command-")) return false;
-  if (s.startsWith("Caveat:") || /^\[SYSTEM/i.test(s)) return false;
-  return true;
-}
-
-// Table-of-contents of every prompt you sent in this session (summarized).
-// Click one to scroll the Claude feed (middle pane) to that exchange + its result.
-interface PromptItem { key: string; text: string; ts: string; n: number; answer: string; btw?: boolean }
-
-function PromptHistory({ root }: { root: WorkspaceRoot }) {
-  const [prompts, setPrompts] = useState<PromptItem[]>([]);
-  // a /btw already sent but not yet picked up by the hook — listed at once, so a side-note is
-  // never invisible between the moment you send it and the moment Claude reaches a tool boundary
-  const [btwPending, setBtwPending] = useState("");
-  const [showAnswers, setShowAnswers] = useState(() => localStorage.getItem("ph-answers") === "1");
-  const jumpToPrompt = useStore((s) => s.jumpToPrompt);
-  const listRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!root.id) { setPrompts([]); return; }
-    let alive = true;
-    const load = () => api.missionFeed(root.id, 2000, "", "user,text").then((r) => {
-      if (!alive) return;
-      setBtwPending((r.btw_pending || "").trim());
-      const lines = r.lines || [];
-      const items: PromptItem[] = [];
-      let n = 0;
-      for (let i = 0; i < lines.length; i++) {
-        const e = lines[i];
-        if (e.kind !== "user" || !isRealPrompt(e.text || "")) continue;
-        if (e.btw) { items.push({ key: `btw-${i}`, text: e.text || "", ts: e.ts, n, answer: "", btw: true }); continue; }
-        n++;
-        let answer = "";
-        for (let j = i + 1; j < lines.length; j++) {        // my reply = the LAST assistant text
-          const a = lines[j];                               // before the next prompt (the final summary)
-          if (a.kind === "user" && isRealPrompt(a.text || "")) break;
-          if (a.kind === "text" && (a.text || "").trim()) answer = a.text || "";
-        }
-        items.push({ key: `p-${i}`, text: e.text || "", ts: e.ts, n, answer });
-      }
-      setPrompts(items);
-    }).catch(() => {});
-    load();
-    const iv = window.setInterval(() => { if (!document.hidden) load(); }, 5000);
-    return () => { alive = false; window.clearInterval(iv); };
-  }, [root.id]);
-
-  function toggleAnswers() {
-    setShowAnswers((v) => { const n = !v; localStorage.setItem("ph-answers", n ? "1" : "0"); return n; });
-  }
-  const summarize = (t: string, max = 170) => {
-    const s = t.replace(/\s+/g, " ").trim();
-    return s.length > max ? s.slice(0, max) + "…" : s;
-  };
-  const latest = prompts[prompts.length - 1];
-
-  return (
-    <div className="h-full flex flex-col bg-bg">
-      <div className="shrink-0 flex items-center gap-2 px-2 py-1.5 border-b border-line text-xs bg-panel">
-        <History size={13} className="text-brand" />
-        <span className="font-semibold">Your prompts</span>
-        <span className="text-muted">· {prompts.length}</span>
-        <button className={cls("ml-auto chip hover:text-text", showAnswers && "border-brand text-brand")}
-          onClick={toggleAnswers} title="Show a summary of my answer under each prompt">
-          {showAnswers ? "Answers: on" : "Show answers"}
-        </button>
-        {latest && (
-          <button className="chip hover:border-brand hover:text-brand"
-            onClick={() => jumpToPrompt(root.id, "u:" + latest.text.slice(0, 120))} title="Jump to your latest prompt">
-            ↓ latest
-          </button>
-        )}
-      </div>
-      <div ref={listRef} className="flex-1 min-h-0 overflow-auto p-2 space-y-1">
-        {btwPending && (
-          <div className="rounded-md border border-warn/50 bg-warn/10 px-2 py-1.5">
-            <div className="flex items-center gap-2 text-[10px] text-warn">
-              <span>↪ side-note</span>
-              <span className="ml-auto">waiting — goes in at the next tool step</span>
-            </div>
-            <div className="text-text/85 text-[12px] mt-0.5 leading-snug whitespace-pre-wrap">{btwPending}</div>
-          </div>
-        )}
-        {prompts.length === 0 && !btwPending && <div className="text-muted/60 text-xs px-1 py-3">No prompts in this session yet.</div>}
-        {prompts.map((p) => p.btw ? (
-          // a side-note: not a prompt of its own, so it carries no number and no answer
-          <div key={p.key} className="rounded-md border border-accent/40 bg-accent/5 px-2 py-1.5">
-            <div className="flex items-center gap-2 text-[10px] text-accent/90">
-              <span>↪ side-note</span><span className="font-mono text-muted">{p.ts}</span>
-              <span className="ml-auto text-muted/70">delivered</span>
-            </div>
-            <div className="text-text/85 text-[12px] mt-0.5 leading-snug">{summarize(p.text, 200)}</div>
-          </div>
-        ) : (
-          <div key={p.key} className="group rounded-md border border-line bg-panel/40 hover:border-warn/50 transition-colors overflow-hidden">
-            {/* your prompt — click to jump to it (gold) */}
-            <button onClick={() => jumpToPrompt(root.id, "u:" + p.text.slice(0, 120))}
-              className="w-full text-left px-2 py-1.5 hover:bg-panel2">
-              <div className="flex items-center gap-2 text-[10px] text-muted">
-                <span className="font-mono text-warn">#{p.n}</span>
-                <span className="font-mono">{p.ts}</span>
-                <span className="ml-auto opacity-0 group-hover:opacity-100 text-warn">→ your prompt</span>
-              </div>
-              <div className="text-text/90 text-[13px] mt-0.5 leading-snug">{summarize(p.text)}</div>
-            </button>
-            {/* my answer — click to jump to it (blue line) */}
-            {showAnswers && (p.answer ? (
-              <button onClick={() => jumpToPrompt(root.id, "a:" + p.answer.slice(0, 120))}
-                className="w-full text-left px-2 py-1.5 border-t border-line border-l-2 border-l-brand/60 hover:bg-panel2">
-                <div className="flex items-center gap-2 text-[10px] text-muted">
-                  <span className="text-brand font-medium">↳ my answer</span>
-                  <span className="ml-auto opacity-0 group-hover:opacity-100 text-brand">→ jump</span>
-                </div>
-                <div className="text-muted text-[12px] mt-0.5 leading-snug">{summarize(p.answer, 200)}</div>
-              </button>
-            ) : (
-              <div className="px-2 py-1.5 border-t border-line border-l-2 border-l-brand/30 text-[12px] text-muted/60 italic">↳ no text reply captured</div>
-            ))}
-          </div>
-        ))}
-      </div>
-      <div className="shrink-0 px-2 py-1 border-t border-line text-[10px] text-muted/70">
-        Click a prompt to scroll the Claude feed to that point.
-      </div>
-    </div>
-  );
-}
 // RootPicker used to live here: a dropdown at the top of the explorer listing every workspace
 // with its worktrees nested underneath. The Workspaces panel on the activity bar now draws that
 // same tree — from the same WorkspaceTree component — with a filter on top of it, so keeping

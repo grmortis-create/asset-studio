@@ -102,8 +102,11 @@ interface AppState {
   clearAgentTarget: () => void;
 
   // cross-pane signal: jump the Claude feed to a specific prompt (Prompt History → feed)
-  feedJump: { id: string; key: string; nonce: number } | null;
-  jumpToPrompt: (id: string, key: string) => void;
+  feedJump: { id: string; key: string; session: string; nonce: number } | null;
+  jumpToPrompt: (id: string, key: string, session?: string) => void;
+  /** The jump that no row of the chat answered: the message is older than the chat loads. */
+  feedMiss: number;
+  missedJump: (nonce: number) => void;
 
   theme: ThemeId;
   setTheme: (t: ThemeId) => void;
@@ -263,7 +266,9 @@ export const useStore = create<AppState>((set, get) => ({
   clearFileTarget: () => set({ fileTarget: null }),
 
   feedJump: null,
-  jumpToPrompt: (id, key) => set((s) => ({ feedJump: { id, key, nonce: (s.feedJump?.nonce || 0) + 1 } })),
+  jumpToPrompt: (id, key, session = "") => set((s) => ({ feedJump: { id, key, session, nonce: (s.feedJump?.nonce || 0) + 1 } })),
+  feedMiss: 0,
+  missedJump: (nonce) => set({ feedMiss: nonce }),
 
   enabledTabs: cachedTabs(),
   setEnabledTabs: (t) => {

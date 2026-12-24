@@ -2844,7 +2844,7 @@ def project_feed(project_id: str, limit: int = 150, session: str = "", kinds: st
             return dict(_EMPTY_FEED)
     except Exception:
         return dict(_EMPTY_FEED)
-    from . import cc_session
+    from . import cc_session, prompts
     cli = cc_session.cli_runs.get(project_id)
     if cli and not session and cc_session.last_agent(project_id) != "claude":
         return {**_EMPTY_FEED, "working": cli["proc"].poll() is None,
@@ -2892,6 +2892,14 @@ def project_feed(project_id: str, limit: int = 150, session: str = "", kinds: st
             if note:
                 events.append({"kind": "user", "ts": ts, "text": note, "btw": True,
                                "id": o.get("uuid") or ""})
+                continue
+            # A message sent while the agent worked is an attachment too, of another kind. Without
+            # this it left the chat for good the moment it was delivered. `ref`, not `id`: an id
+            # offers "edit & retry from here", and there is no user row to rewind to.
+            sent = prompts.queued_text(o)
+            if sent:
+                events.append({"kind": "user", "ts": ts, "text": _clean_md(sent), "btw": True,
+                               "ref": o.get("uuid") or ""})
                 continue
             g = _graph_from_hook(o)
             if g:

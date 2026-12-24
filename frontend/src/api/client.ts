@@ -663,6 +663,12 @@ export const api = {
       `/api/mission/projects/${encodeURIComponent(projectId)}/feed?limit=${limit}${session ? `&session=${encodeURIComponent(session)}` : ""}${kinds ? `&kinds=${encodeURIComponent(kinds)}` : ""}`,
       { timeoutMs: 30_000 },
     ),
+  /** Every message the user wrote in one conversation. `known` = the `rev` already on screen. */
+  prompts: (feed: string, session = "", known = "") =>
+    req<import("../types").PromptList>(`/api/mission/projects/${encodeURIComponent(feed)}/prompts?session=${encodeURIComponent(session)}&known=${encodeURIComponent(known)}`,
+      { timeoutMs: 60_000 }),
+  promptFull: (feed: string, session: string, prompt: string) =>
+    req<{ ok: boolean; text?: string; answer?: string; error?: string }>(`/api/mission/projects/${encodeURIComponent(feed)}/prompts/one?session=${encodeURIComponent(session)}&prompt=${encodeURIComponent(prompt)}`),
   missionSessions: (projectId: string) =>
     req<{ id: string; sessions: import("../types").Session[] }>(`/api/mission/projects/${encodeURIComponent(projectId)}/sessions`),
   riverUsage: () => req<{session:number;weekly:number}>("/api/mission/usage/river"),

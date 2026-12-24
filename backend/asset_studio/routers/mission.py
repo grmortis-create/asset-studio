@@ -50,6 +50,19 @@ def project_feed(project_id: str, limit: int = 50, session: str = "", kinds: str
     return {"id": project_id, **mission.project_feed(project_id, limit, session, kinds)}
 
 
+@router.get("/projects/{project_id}/prompts")
+def project_prompts(project_id: str, session: str = "", known: str = ""):
+    """Every message the user wrote in one conversation (default: the one the chat shows)."""
+    from .. import prompts
+    return {"id": project_id, **prompts.listing(project_id, session, known)}
+
+
+@router.get("/projects/{project_id}/prompts/one")
+def project_prompt(project_id: str, prompt: str, session: str = ""):
+    from .. import prompts
+    return prompts.full(project_id, session, prompt)
+
+
 @router.get("/projects/{project_id}/sessions")
 def project_sessions(project_id: str):
     """All conversations for a project (newest first) — for clear/new + reopen."""

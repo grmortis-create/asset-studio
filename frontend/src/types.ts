@@ -486,6 +486,8 @@ export interface FeedEvent {
   agent_tools?: number;
   agent_s?: number;
   ts: string;
+  /** a message sent while the agent worked: its row in the transcript, which cannot be rewound to */
+  ref?: string;
   id?: string;   // transcript uuid (user messages) — used to rewind the conversation here
   /** a /btw side-note delivered mid-turn by the hook (recovered from the attachment entry) */
   btw?: boolean;
@@ -582,6 +584,20 @@ export interface SubAgentDetail {
 }
 
 export interface SubAgentClash { path: string; agents: string[]; symbols: string[]; }
+
+/** One message the user wrote. `text` and `answer` are the start; `more` = the rest is on request. */
+export interface PromptRow {
+  id: string; at: number; text: string; answer?: string; more?: boolean;
+  /** sent while the agent was working */
+  steer?: boolean;
+  /** a side-note */
+  btw?: boolean;
+  /** GPT rows have no transcript id: the start of the text as the chat draws it */
+  key?: string;
+}
+export interface PromptList {
+  id: string; session: string; rev: string; same?: boolean; prompts?: PromptRow[]; btw_pending?: string;
+}
 
 export interface FeedResponse {
   id: string;

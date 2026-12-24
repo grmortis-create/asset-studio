@@ -49,6 +49,7 @@ from pydantic import BaseModel, Field
 
 from . import phone_media, phone_push, together
 from .config import DATA_DIR, settings
+from .prompts import own_words
 
 WEB = Path(__file__).with_name("phone_web")
 _DIR = DATA_DIR / "phone"
@@ -331,6 +332,7 @@ _PIC_LINE = re.compile(r"(?:^|\n)[^\n]*\.studio-uploads/[^\n]+\.(?:png|jpe?g|web
 
 def _user_text(text: str) -> tuple[str, list[str]]:
     """(the words, the paths of the pictures sent with them)."""
+    text = own_words(text)              # not the label of a message sent while the agent worked
     m = _PICS.search(text)
     if m:
         return (text[:m.start()] + text[m.end():]).strip(), [

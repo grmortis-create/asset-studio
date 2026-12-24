@@ -141,6 +141,8 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
   const missionFont = useStore((s) => s.missionFont);
   const font = fontProp ?? missionFont;
   const feedJump = useStore((s) => s.feedJump);
+  const missedJump = useStore((s) => s.missedJump);
+  const askedLines = useRef(0);                   // the window the rows on screen were asked with
   // messages already fired into the live session but not yet echoed back by the
   // transcript — render them as optimistic "sent/queued" bubbles so you can SEE a
   // 2nd message landed. Dedupe against real user events so they don't double up.
@@ -304,10 +306,10 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
   // yanking the view back (which would fight the user scrolling away). If the prompt
   // isn't loaded yet we pull more history and retry on the next events update.
   useEffect(() => {
-    if (!feedJump || feedJump.id !== id) return;
+    if (!feedJump || feedJump.id !== id || feedJump.session !== session) return;
     if (handledJump.current === feedJump.nonce) return; // already landed — leave scroll alone
     stick.current = false;                              // don't auto-stick to bottom while seeking
-    const k = feedJump.key;                             // already prefixed (u:prompt / a:answer)
+    const k = feedJump.key;                             // already prefixed (id:row / u:prompt / a:answer)
     const el = rowEls.current[k];
     if (el) {
       handledJump.current = feedJump.nonce;
@@ -317,7 +319,11 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
       return () => window.clearTimeout(t);
     }
     if (limit < 2000) setLimit(2000);  // older prompt not loaded — fetch more, retry on update
-  }, [feedJump, events, id, limit]);
+    else if (askedLines.current >= 2000) {   // the widest window is here and the row is not in it
+      handledJump.current = feedJump.nonce;
+      missedJump(feedJump.nonce);
+    }
+  }, [feedJump, events, id, session, limit]);
 
   // CHAT-BLEED FIX: switching project/session must wipe the old conversation IMMEDIATELY.
   // The loader below is async and swallows errors, so without this the previous workspace's
@@ -329,6 +335,7 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
     // Seeded from THIS conversation's own last answer when there is one (see `lastFeed` above),
     // empty otherwise. Either way the previous project's messages are gone in the same frame.
     setReportedPlan(undefined);
+    askedLines.current = 0;
     setEvents(lastFeed.get(`${id}|${session}`) || []);
     setWorking(false); setAgents(0); setAgentOut(""); setCompanions({}); setLiveText("");
     setLiveImages([]); prevImages.current = [];
@@ -413,6 +420,7 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
         if (key !== convKey.current || rewinding.current) return;
         const lines = (r.lines || []).map(e => e.kind==="user" && e.text?.match(/\[Asset Studio (shared project context|manual asset review|delegation)\]/)
           ? {...e, text:e.text.split(/\[Asset Studio (?:shared project context|manual asset review|delegation)\]/)[0].trimEnd()} : e);
+        askedLines.current = asked;
         setEvents(lines);
         setReportedPlan((r as { plan?: FeedTodo[] }).plan);
         if (lines.length) {         // remembered so that coming back to this chat paints at once
@@ -849,9 +857,11 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
             const ev = e as FeedEvent;
             const k = ev.kind === "user" ? `u:${(ev.text || "").slice(0, 120)}`
               : ev.kind === "text" ? `a:${(ev.text || "").slice(0, 120)}` : "";
+            // "continue" sent ten times is ten rows with one text: the row's own id tells them apart
+            const own = ev.kind === "user" && (ev.id || ev.ref) ? `id:${ev.id || ev.ref}` : "";
             return (
-              <div key={i} data-anchor={rowName(ev, String(i))} ref={k ? (el) => { rowEls.current[k] = el; } : undefined}
-                className={cls(k && hlKey === k && "rounded-md ring-2 ring-brand/70 bg-brand/5 transition-all")}>
+              <div key={i} data-anchor={rowName(ev, String(i))} ref={k ? (el) => { rowEls.current[k] = el; if (own) rowEls.current[own] = el; } : undefined}
+                className={cls(k && (hlKey === k || (own && hlKey === own)) && "rounded-md ring-2 ring-brand/70 bg-brand/5 transition-all")}>
                 {replies.get(i)}
                 <RowTime.Provider value={ev.at || 0}>
                 {cli ? <CliRow e={ev} onAnswer={onAnswer} onRewind={rewindFrom} onOpenAgent={onOpenAgent} />
