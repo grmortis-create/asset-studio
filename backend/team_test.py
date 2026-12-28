@@ -151,6 +151,91 @@ class TeamTests(unittest.TestCase):
         self.assertEqual(team.delegate(token, job_id=job["job_id"])["text"], "review result")
         self.assertFalse(team.delegate(team.register("other", self.root), job_id=job["job_id"])["ok"])
 
+    def test_timer_runs_are_one_chat(self):
+        """A timer that asks GPT and DeepSeek the same thing: one line each in the chat, one pane each."""
+        self.start(patch.object(team, "active", return_value="s"))
+        self.start(patch.object(cc, "alt_agent", return_value=None))
+        ask = "You look after one robot. " * 20
+        reply = '{"diagnosis": "Run %d was fine.", "plans": [{"why": "' + "x" * 5000 + '"}]}'
+        n = iter(range(9))
+        def answer(agent, model, effort, cwd, task, images, report, **kw):
+            text = reply % next(n)
+            report("", text)
+            return text
+        self.start(patch.object(team, "_answer", side_effect=answer))
+        ids = []
+        for i in range(3):
+            for agent in ("codex", "claude"):
+                ids.append(team.launch("folder", "s", self.root, agent, ask + f"Data of round {i}", delegated=True))
+                self.wait("folder", "s")
+        rows = team.state("folder", "s")
+        self.assertEqual(len(rows), 6)
+        self.assertNotIn("prompt", str(rows.values()).replace("prompts", ""))
+        small = team.brief(rows)
+        self.assertEqual([(k, r["agent"], r["runs"], r["text"]) for k, r in small.items()],
+                         [(ids[0], "codex", 3, "Run 4 was fine."), (ids[1], "claude", 3, "Run 5 was fine.")])
+        self.assertLess(len(str(small)), 2500)
+        cards = team.cards("folder", "s")
+        self.assertEqual([(c["agent_id"], c["runs"]) for c in cards], [("team-" + ids[0], 3), ("team-" + ids[1], 3)])
+        for aid in (ids[0], ids[2], ids[4]):                    # every run opens the whole chat
+            lines = team.detail("folder", "team-" + aid)["lines"]
+            self.assertEqual([l["kind"] for l in lines], ["user", "text", "turn"] * 2 + ["user", "text"])
+            self.assertTrue(lines[-2]["text"].endswith("Data of round 2"))       # the whole request
+            self.assertEqual(lines[-1]["text"], reply % 4)                       # whole, and once
+        with team._lock:                                        # the first run is pruned: its pane goes on
+            del team._jobs[("folder", "s")][ids[0]]
+        self.assertEqual(len(team.detail("folder", "team-" + ids[0])["lines"]), 5)
+
+    def test_jobs_side_by_side_stay_apart(self):
+        gate = threading.Event()
+        self.start(patch.object(cc, "alt_agent", return_value=None))
+        self.start(patch.object(team, "_answer", side_effect=lambda *a, **k: gate.wait(5) and "ok"))
+        same = "Read the notes of this project and then check one part of it. " * 4
+        for part in "abc":
+            team.launch("folder", "s", self.root, "codex", same + part, delegated=True)
+        self.assertEqual(len(team.brief(team.state("folder", "s"))), 3)
+        gate.set()
+        self.wait("folder", "s")
+        for part in "abc":              # a user's own co-runs are never joined
+            team.launch("folder", "s", self.root, "codex", "continue")
+            self.wait("folder", "s")
+        self.assertEqual(len(team.brief(team.state("folder", "s"))), 6)
+
+    def test_older_stored_jobs(self):
+        full = '{"diagnosis": "All good here."' + " " * 5000 + "}"
+        old = dict(agent="river", model="m", effort="default", task="t" * 400, running=False, mode="work",
+                   delegated=True, error=False, text=full, steps=[dict(kind="text", ts="", at=2, text=full[:4000])])
+        team._DIR.mkdir(exist_ok=True)
+        import json
+        team._path("p", "s").write_text(json.dumps({"a": {**old, "ts": 1, "ended": 5}, "b": {**old, "ts": 9, "ended": 12}}))
+        self.assertEqual(list(team.brief(team.state("p", "s"))), ["a"])
+        out = team.detail("p", "team-b")
+        self.assertEqual([l["kind"] for l in out["lines"]], ["user", "text", "turn", "user", "text"])
+        self.assertEqual(out["lines"][-1]["text"], full.strip())
+        self.assertIn("only the start", out["lines"][0]["text"])
+        self.assertTrue(out["agent"]["description"].startswith("DeepSeek"))
+
+    def test_gist(self):
+        self.assertEqual(team.gist('```json\n{"n": 1, "a": [{"b": "x", "c": "Two words"}]}\n```'), "Two words")
+        self.assertEqual(team.gist("## **Done** with `it`\nmore"), "Done with it")
+        self.assertEqual(team.gist(""), "")
+
+    def test_steps_look_like_the_main_chat(self):
+        import json, sys
+        out = [{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Edit",
+                    "input": {"file_path": "a.py", "old_string": "x", "new_string": "y"}}]}},
+               {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "saved"}]}},
+               {"type": "result", "result": "done"}]
+        steps = {}
+        def report(tool, value): self.fail("a step without its row")
+        report.rows = lambda key, events: steps.update({key: events})
+        code = "import sys; sys.stdin.read(); print(sys.argv[1])"
+        self.assertEqual(team._stream_answer([sys.executable, "-c", code, "\n".join(map(json.dumps, out))],
+                                             self.root, None, "hi", report), "done")
+        edit, result = steps["t1"]
+        self.assertEqual((edit["title"], edit["subtitle"], edit["diff"]["added"]), ("Edit", "a.py", 1))
+        self.assertEqual((result["text"], result["ok"]), ("saved", True))
+
     def test_mixed_agents_live_list_and_details(self):
         from asset_studio import subagents, mission
         from asset_studio.routers import mission as api

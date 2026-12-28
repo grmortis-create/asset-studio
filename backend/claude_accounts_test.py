@@ -124,8 +124,16 @@ class Accounts(unittest.TestCase):
         cc_session._live.update({"p": object(), "alt": object(), "idle": object()})
         with patch.object(mission, "alt_prefix", lambda p: "kimi--" if p == "alt" else ""), \
                 patch.object(cc_session, "is_sending", lambda p: p in ("p", "alt")), \
-                patch.object(cc_session, "_open_background", lambda p: []):
+                patch.object(cc_session, "_owed_background", lambda p: []):
             self.assertEqual(ca.busy(), ["p"])
+
+    def test_switch_blockers_ignore_finished_journals(self):
+        cc_session._live.update({"done": object(), "script": object(), "agent": object()})
+        with patch.object(cc_session, "is_sending", return_value=False), \
+                patch.object(cc_session, "_has_recent_agent_activity", return_value=True), \
+                patch.object(cc_session, "_owed_background", side_effect=lambda p: p == "agent"), \
+                patch.object(cc_session, "_running_shell", side_effect=lambda p: p == "script"):
+            self.assertEqual(ca._blockers(), {"agent": "background agent", "script": "background command"})
 
     def test_idle_sessions_close_and_other_engines_stay(self):
         a, _ = self.two()
@@ -134,7 +142,7 @@ class Accounts(unittest.TestCase):
         killed = []
         with patch.object(mission, "alt_prefix", lambda p: "kimi--" if p == "alt" else ""), \
                 patch.object(cc_session, "is_sending", lambda p: False), \
-                patch.object(cc_session, "_open_background", lambda p: []), \
+                patch.object(cc_session, "_owed_background", lambda p: []), \
                 patch.object(cc_session, "_kill_live", killed.append):
             self.assertTrue(ca.switch(a)["ok"])
         self.assertEqual(killed, [mine])

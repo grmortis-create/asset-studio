@@ -179,14 +179,25 @@ def _claude_sessions() -> list:
     return [(pid, lv) for pid, lv in list(cc_session._live.items()) if not mission.alt_prefix(pid)]
 
 
-def busy() -> list[str]:
-    """Folders where Claude works right now: a turn in progress, or a background agent still owed."""
+def _blockers() -> dict[str, str]:
+    """A recent journal alone protects against automatic reaping, not an explicit switch."""
     from . import cc_session, mission
-    out = [pid for pid, _ in _claude_sessions()
-           if cc_session.is_sending(pid) or cc_session._open_background(pid)]
-    out += [pid for pid in list(cc_session._procs) if pid not in out and not mission.alt_prefix(pid)
-            and cc_session.is_sending(pid)]
+    out = {}
+    for pid, _ in _claude_sessions():
+        if cc_session.is_sending(pid):
+            out[pid] = "active chat"
+        elif cc_session._owed_background(pid):
+            out[pid] = "background agent"
+        elif cc_session._running_shell(pid):
+            out[pid] = "background command"
+    for pid in list(cc_session._procs):
+        if pid not in out and not mission.alt_prefix(pid) and cc_session.is_sending(pid):
+            out[pid] = "active chat"
     return out
+
+
+def busy() -> list[str]:
+    return list(_blockers())
 
 
 def _folder(project_id: str) -> str:
@@ -301,8 +312,7 @@ def switch(target: str) -> dict:
         if working:
             names = ", ".join(_folder(p) for p in working[:4])
             return {"ok": False, "busy": True,
-                    "error": f"Claude works in: {names}. Switch when it is done. (Background work counts "
-                             "for 15 minutes after its last sign of life.)"}
+                    "error": f"Claude still has work in {names}. Switching would stop it. Try again when it finishes."}
         if oauth:
             if not now_id:
                 return {"ok": False, "error": "Claude Code is changing its login right now. Try again in a moment."}
@@ -381,9 +391,10 @@ def listing() -> dict:
                      "expired": aid != active and _expired(m), "usage": usage.last_known(aid)})
     rows.sort(key=lambda r: (not r["active"], r["name"].lower()))
     # `busy` looks through agent journals, so it is left out of the fast poll during a sign-in.
+    blockers = {} if login["pending"] or len(rows) < 2 else _blockers()
     return {"ok": True, "accounts": rows, "login": login,
             "warm": _switch_cost() if len(rows) > 1 and not login["pending"] else {"chats": 0, "tokens": 0},
-            "busy": [] if login["pending"] or len(rows) < 2 else [_folder(p) for p in busy()]}
+            "busy": [_folder(p) for p in blockers], "busyReasons": list(blockers.values())}
 
 
 # ---------------------------------------------------------------------------- adding one

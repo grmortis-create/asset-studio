@@ -74,9 +74,10 @@ export function SubAgentCard({ agent, cli, onOpen, compact }: {
       {/* Model and effort as they REALLY ran, read from the agent's own transcript. An agent cannot
           see its own effort, so asking it is no check; this is. */}
       {!!a.model && <Stat icon={<Gauge size={11} className="text-muted/60" />}
-        value={(friendlyModel(a.model) || a.model) + (a.effort ? ` · ${a.effort}` : "")} label=""
+        value={(friendlyModel(a.model.split("/").pop() || "") || a.model) + (a.effort ? ` · ${a.effort}` : "")} label=""
         title={`Ran on ${a.model}${a.effort ? ` at ${a.effort} effort` : " (this model has no effort setting)"}`
           + " - read from the agent's own transcript, not from what it says about itself."} />}
+      {(a.runs || 1) > 1 && <Stat value={String(a.runs)} label="runs" title="This job ran more than once. All runs are in this chat; the time is of the newest." />}
       {!!a.ms && <Stat icon={<Clock size={11} className="text-muted/60" />}
         value={fmtMs(a.ms)} label="" title="wall clock" />}
       {!!a.tokens && <Stat icon={<Coins size={11} className="text-muted/60" />}

@@ -3067,7 +3067,7 @@ def feed(project_id: str, limit: int = 150, session: str = "", kinds: str = "") 
     from . import team
     return {"btw_pending": "", "plan": plan, "lines": events[-limit:], "working": working,
             "tokens": max(0, (c.out_now - c.out_base)) if c and c.working else 0,
-            "agents_active": subs, "agent": "", "agent_log": "", "companions": team.state("codex--" + pid, tid), "session": tid,
+            "agents_active": subs, "agent": "", "agent_log": "", "companions": team.brief(team.state("codex--" + pid, tid)), "session": tid,
             "awaiting_input": bool(c and c.approvals)}
 
 

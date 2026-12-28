@@ -498,6 +498,8 @@ export interface FeedEvent {
   /** minutes this shell command was allowed to take, when that is a long time */
   slow?: number;
   text?: string;
+  /** the text as the agent wrote it, when `text` is a more readable form of it (for Copy) */
+  raw?: string;
   tool?: string;
   title?: string;
   subtitle?: string;
@@ -524,6 +526,8 @@ export interface FeedEvent {
  *  Either way every field here is real; none of it is estimated. */
 export interface SubAgent {
   agent_id: string;
+  /** a job for another provider that ran more than once: its chat holds every run */
+  runs?: number;
   description?: string;
   agent_type?: string;
   model?: string;
@@ -665,6 +669,7 @@ export interface ClaudeAccounts {
   warm?: { chats: number; tokens: number };
   /** folders where Claude works now; a switch waits for them */
   busy?: string[] | boolean;
+  busyReasons?: string[];
   login?: { pending: boolean; success?: boolean; error?: string; email?: string; same?: boolean };
 }
 
@@ -1076,4 +1081,6 @@ export interface EngineGame {
 export interface TeamReply {
   agent?: string; model?: string; task?: string; text: string; ts: number;
   running: boolean; delegated?: boolean; error?: boolean; ended?: number;
+  /** how many times this same job ran (a timer); the row is the newest run */
+  runs?: number;
 }

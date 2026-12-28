@@ -2849,7 +2849,7 @@ def project_feed(project_id: str, limit: int = 150, session: str = "", kinds: st
     if cli and not session and cc_session.last_agent(project_id) != "claude":
         return {**_EMPTY_FEED, "working": cli["proc"].poll() is None,
                 "agent": cc_session.last_agent(project_id), "agent_log": cc_session.log_tail(project_id),
-                "companions": cc_session.companion_state(project_id, "cli-" + str(cli["proc"].pid))}
+                "companions": cc_session.team.brief(cc_session.companion_state(project_id, "cli-" + str(cli["proc"].pid)))}
     if not pdir.exists():
         return dict(_EMPTY_FEED)
     jsonls = list(pdir.glob("*.jsonl"))
@@ -3008,7 +3008,7 @@ def project_feed(project_id: str, limit: int = 150, session: str = "", kinds: st
         from . import cc_session
         last_ag = cc_session.last_agent(project_id)
         agent_log = cc_session.log_tail(project_id) if (last_ag and last_ag != "claude") else ""
-        companions = cc_session.companion_state(project_id, newest.stem)
+        companions = cc_session.team.brief(cc_session.companion_state(project_id, newest.stem))
     except Exception:
         last_ag, agent_log, companions = "", "", {}
     # A /btw written but not yet consumed by the hook. Surfacing it makes the note visible the

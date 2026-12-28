@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Bot, CornerDownRight, Loader2, RefreshCw, Send, X } from "lucide-react";
 import { api } from "../api/client";
 import type { SubAgentDetail } from "../types";
@@ -18,9 +18,11 @@ import { cls, pollWhileVisible } from "./ui";
 const TERMINAL = new Set(["completed", "stopped", "failed", "error", "cancelled",
                           "canceled", "killed", "timed_out", "timeout"]);
 
-export function SubAgentPanel({ projectId, agentId, cli, onClose, onContinue, chrome }: {
+export function SubAgentPanel({ projectId, agentId, path, cli, onClose, onContinue, chrome }: {
   projectId: string;
   agentId: string;
+  /** the project folder, for the file links in this chat */
+  path?: string;
   cli?: boolean;
   onClose?: () => void;
   /** The pane's own controls (drag grip, full window), drawn in this header beside the close
@@ -39,8 +41,10 @@ export function SubAgentPanel({ projectId, agentId, cli, onClose, onContinue, ch
   const load = useCallback(async () => {
     if (!projectId || !agentId) return;
     try {
-      setData(await api.subagent(projectId, agentId));
-      setErr("");
+      const next = await api.subagent(projectId, agentId);
+      // The worker was renewed and has not read this conversation yet: keep what is on the screen.
+      setData((old) => (next.ok === false && old?.ok ? old : next));
+      setErr(next.ok === false && next.error ? next.error : "");
     } catch (e: any) {
       setErr(/404/.test(e?.message || "")
         ? "Restart the backend to use this — the endpoint is newer than the running process."
@@ -56,6 +60,11 @@ export function SubAgentPanel({ projectId, agentId, cli, onClose, onContinue, ch
   useEffect(() => {
     return pollWhileVisible(() => (done ? undefined : load()), 2500);
   }, [load, done]);
+  // A job for another provider can run again (a timer): its next run appears here by itself.
+  useEffect(() => {
+    if (!done || !agentId.startsWith("team-")) return;
+    return pollWhileVisible(load, 15000);
+  }, [load, done, agentId]);
 
   // Follow the tail while it runs, unless you have scrolled up to read something.
   useEffect(() => {
@@ -65,6 +74,7 @@ export function SubAgentPanel({ projectId, agentId, cli, onClose, onContinue, ch
 
   const a = data?.agent;
   const lines = data?.lines || [];
+  const project = useMemo(() => ({ id: projectId, path: path || "" }), [projectId, path]);
 
   return (
     <div className="flex-1 min-h-0 flex flex-col bg-bg text-text" data-skin={cli ? "cli" : undefined}>
@@ -104,7 +114,7 @@ export function SubAgentPanel({ projectId, agentId, cli, onClose, onContinue, ch
             <Loader2 size={13} className="animate-spin" /> reading its transcript…
           </div>
         )}
-        {data && <FeedLines lines={lines} cli={cli} />}
+        {data && <FeedLines lines={lines} cli={cli} project={project} live={!!a?.running} />}
       </div>
 
       {onContinue && (

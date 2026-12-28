@@ -9,6 +9,10 @@ import { viewImage } from "./ImageView";
 import { resultView } from "./feedDetail";
 import { errorLine, isStep, pairSteps, shortResult, type StepItem } from "./steps";
 import { markSeen } from "./attention";
+import { AgentMark } from "./ExplorerAgents";
+import { agentName, boxRows, readableJson, type Job } from "./agentRuns";
+import { friendlyModel } from "./modelLabel";
+import { whenOf } from "./promptJump";
 import Prism from "prismjs";
 import "prismjs/components/prism-typescript";
 import "prismjs/components/prism-jsx";
@@ -499,56 +503,25 @@ export function SessionFeed({ id, rootPath = "", active, fast, onAnswer, classNa
   // it. Grouped here rather than inside the row so a fold keeps its open/closed state across
   // re-renders — and singles fold too, because "Read 1 file" is exactly the line the console
   // prints and the reason it stays readable through a long turn.
-  const cliRows = useMemo<{ e?: FeedEvent; run?: FeedEvent[]; steps?: FeedEvent[]; i: number }[]>(() => {
-    const out: { e?: FeedEvent; run?: FeedEvent[]; steps?: FeedEvent[]; i: number }[] = [];
-    let run: FeedEvent[] = [];
-    let at = 0;
-    let steps: FeedEvent[] = [];
-    let stepsAt = 0;
-    const flush = () => {
-      if (steps.length) { out.push({ steps, i: stepsAt }); steps = []; }
-      if (!run.length) return;
-      out.push({ run, i: at });
-      run = [];
-    };
-    for (let i = 0; i < events.length; i++) {
-      let e = events[i];
-      if (e.kind === "text") {
-        const plan = parseStudioPlan(e.text || "");
-        if (plan && !plan.rest) continue;
-        if (plan) e = { ...e, text: plan.rest };
-      }
-      if (e.tool==="TodoWrite" && e.todos?.length) {
-        if (!e.subtitle) continue;
-        e = { ...e, kind:"text", text:e.subtitle, todos:undefined };
-      }
-      if (cli && !e.imagePath && isFoldableTool(e)) { if (!run.length) at = i; run.push(e); continue; }
-      if (compact && isStep(e)) { if (!steps.length) stepsAt = i; steps.push(e); continue; }
-      flush();
-      out.push({ e, i });
-      const next = events[i + 1];
-      if (e.tool === "ImageGen" && e.ok !== false && next?.kind === "text"
-        && next.at === e.at && next.text && /\.(?:png|jpe?g|webp|gif|avif)$/i.test(next.text)) {
-        out[out.length - 1].e = { ...e, imagePath: next.text };
-        i++;
-      }
-    }
-    flush();
-    return out;
-  }, [events, cli, compact]);
+  const cliRows = useMemo(() => groupRows(events, !!cli, compact), [events, cli, compact]);
 
   // Keep each peer with its turn, including after a reload or a second co-run.
   const replies = useMemo(() => {
     const groups = new Map<number, React.ReactNode[]>();
+    const boxes = new Map<number, Job[]>();
     for (const [key, peer] of Object.entries(companions)) {
       const first = events[0]?.at;
       if (first && peer.ts < first - 2 && !peer.running) continue;
       const next = cliRows.find(r => r.e?.kind === "user" && (r.e.at || 0) > peer.ts + .25);
       const slot = next?.i ?? -1;
+      // A job this agent gave away is one line in the box of its turn; a co-run answers YOU, in full.
+      if (peer.delegated) { boxes.set(slot, [...(boxes.get(slot) || []), { id: key, peer }]); continue; }
       const items = groups.get(slot) || [];
       items.push(<PeerReply key={key} peer={peer} fallback={key} onOpen={onOpenAgent} />);
       groups.set(slot, items);
     }
+    for (const [slot, jobs] of boxes)
+      groups.set(slot, [...(groups.get(slot) || []), <AgentBox key="agents" jobs={jobs} onOpen={onOpenAgent} />]);
     return groups;
   }, [cliRows, companions, events, onOpenAgent]);
 
@@ -1849,39 +1822,105 @@ function sameEvent(a: { e: FeedEvent }, b: { e: FeedEvent }) {
     && x.agent === y.agent;
 }
 
-/** Render a list of feed lines with the SAME rows the live feed uses.
- *
- *  Exported so a subagent's own timeline is drawn by this code and not by a second, lesser copy
- *  of it — its diffs, its commands and its thinking then look exactly like the parent's, because
- *  they are the same component. */
-export function FeedLines({ lines, cli, className }: {
-  lines: FeedEvent[]; cli?: boolean; className?: string;
-}) {
-  // THE SAME PICTURE AS THE MAIN CHAT. A subagent's "Generate image" row and the picture's path
-  // row are merged into one card with the picture in its frame, exactly as the main feed merges
-  // them (cliRows above): two rows, a box saying 100% and a bare link under it, was the old look.
-  const rows = useMemo(() => {
-    const out: FeedEvent[] = [];
-    for (let i = 0; i < lines.length; i++) {
-      const e = lines[i];
-      const next = lines[i + 1];
-      if (e.tool === "ImageGen" && e.ok !== false && next?.kind === "text" && next.at === e.at
-        && next.text && /\.(?:png|jpe?g|webp|gif|avif)$/i.test(next.text.trim())) {
-        out.push({ ...e, imagePath: next.text.trim() });
-        i++;
-        continue;
-      }
-      out.push(e);
+type Grouped = { e?: FeedEvent; run?: FeedEvent[]; steps?: FeedEvent[]; i: number };
+/** The rows of a chat, folded the way the chosen look folds them. One rule for the main chat and
+ *  for the chat of a subagent, so the two cannot look different. */
+function groupRows(events: FeedEvent[], cli: boolean, compact: boolean, keepPlans = false): Grouped[] {
+  const out: Grouped[] = [];
+  let run: FeedEvent[] = [];
+  let at = 0;
+  let steps: FeedEvent[] = [];
+  let stepsAt = 0;
+  const flush = () => {
+    if (steps.length) { out.push({ steps, i: stepsAt }); steps = []; }
+    if (!run.length) return;
+    out.push({ run, i: at });
+    run = [];
+  };
+  for (let i = 0; i < events.length; i++) {
+    let e = events[i];
+    // The main chat shows the checklist above the message box; a subagent has it only in its rows.
+    if (e.kind === "text" && !keepPlans) {
+      const plan = parseStudioPlan(e.text || "");
+      if (plan && !plan.rest) continue;
+      if (plan) e = { ...e, text: plan.rest };
     }
-    return out;
-  }, [lines]);
-  return (
-    <div className={cls(cli ? "font-mono text-[13px] px-3 py-2" : "px-3 py-2 space-y-0.5", className)}>
-      {rows.map((e, i) => (cli
-        ? <CliRow key={i} e={e} />
-        : <EventRow key={i} e={e} />))}
-      {!rows.length && <div className="text-xs text-muted/60 py-6 text-center">nothing recorded yet</div>}
+    if (e.tool==="TodoWrite" && e.todos?.length && !keepPlans) {
+      if (!e.subtitle) continue;
+      e = { ...e, kind:"text", text:e.subtitle, todos:undefined };
+    }
+    if (cli && !e.imagePath && isFoldableTool(e)) { if (!run.length) at = i; run.push(e); continue; }
+    if (compact && isStep(e)) { if (!steps.length) stepsAt = i; steps.push(e); continue; }
+    flush();
+    out.push({ e, i });
+    const next = events[i + 1];
+    if (e.tool === "ImageGen" && e.ok !== false && next?.kind === "text"
+      && next.at === e.at && next.text && /\.(?:png|jpe?g|webp|gif|avif)$/i.test(next.text)) {
+      out[out.length - 1].e = { ...e, imagePath: next.text };
+      i++;
+    }
+  }
+  flush();
+  return out;
+}
+
+/** The request at the top of a subagent's chat. An agent writes pages where a person writes a line:
+ *  a long one is folded, so its answer is on the screen and not three screens down. */
+function LongRequest({ children }: { children: React.ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return <div>
+    <div className={cls(!open && "relative max-h-[8.5rem] overflow-hidden")}>
+      {children}
+      {!open && <div className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-bg to-transparent" />}
     </div>
+    <button type="button" aria-expanded={open} onClick={() => setOpen((v) => !v)}
+      className="mt-0.5 mb-1 inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-sans text-[11px] text-muted hover:text-text hover:bg-panel2">
+      <ChevronDown size={12} className={cls(open && "rotate-180")} /> {open ? "Show less" : "Show the whole request"}
+    </button>
+  </div>;
+}
+const isLong = (t = "") => t.length > 700 || t.split("\n").length > 9;
+
+/** A subagent's chat, in the look of the main chat: the same rows, the same folding, the same cards. */
+export function FeedLines({ lines, cli, className, project, live }: {
+  lines: FeedEvent[]; cli?: boolean; className?: string;
+  /** whose files the paths in this chat are */
+  project?: { id: string; path: string };
+  live?: boolean;
+}) {
+  const compact = useStore((s) => s.chatCompact) && !cli;
+  const rows = useMemo(() => groupRows(lines.map((e) => {
+    const text = e.kind === "text" ? readableJson(e.text || "") : "";
+    return text ? { ...e, text, raw: e.text } : e;
+  }), !!cli, compact, true), [lines, cli, compact]);
+  const ctx = useMemo(() => ({ id: project?.id || "", path: project?.path || "", notes: "" }), [project?.id, project?.path]);
+  return (
+    <FeedProject.Provider value={ctx}>
+    <div className={cls(cli ? "font-mono text-[13px] px-3 py-2" : "px-3 py-2 space-y-0.5", className)}>
+      <div className="relative">
+      {!cli && !!rows.length && <div className="absolute left-[4px] top-1 bottom-1 w-px bg-line/70" />}
+      {rows.map(({ e, run, steps, i }, n) => {
+        if (steps) return <div key={i} className="relative pl-5 py-[3px]">
+          <span className="absolute left-0 top-[7px] h-2.5 w-2.5 rounded-full ring-2 ring-bg"
+            style={{ background: steps.some((s) => s.ok === false) ? "rgb(var(--c-danger))" : "rgb(var(--c-accent))" }} />
+          <Ts ts={steps[0].ts} at={steps[0].at} />
+          <RowTime.Provider value={steps[steps.length - 1].at || 0}>
+            <StepBox steps={steps} live={!!live && n === rows.length - 1} />
+          </RowTime.Provider>
+        </div>;
+        if (run) return <RowTime.Provider key={i} value={run[run.length - 1].at || 0}><CliToolRun run={run} /></RowTime.Provider>;
+        const ev = e as FeedEvent;
+        const row = cli ? <CliRow e={ev} /> : <EventRow e={ev} />;
+        return <RowTime.Provider key={i} value={ev.at || 0}>
+          {ev.kind === "user" && isLong(ev.text) ? <LongRequest>{row}</LongRequest> : row}
+        </RowTime.Provider>;
+      })}
+      </div>
+      {live && <div className={cls("flex items-center gap-2 py-1.5 text-xs text-muted", !cli && "pl-5")}>
+        <Loader2 size={12} className="animate-spin text-brand" /> Working</div>}
+      {!rows.length && !live && <div className="text-xs text-muted/60 py-6 text-center">nothing recorded yet</div>}
+    </div>
+    </FeedProject.Provider>
   );
 }
 
@@ -2367,7 +2406,7 @@ const CliRow = memo(function CliRow({ e, onAnswer, onRewind, onOpenAgent }: { e:
           console cannot tell you at all. Fidelity to the console is not the goal on its own. */}
       <div className={cls("group/answer relative flex-1 min-w-0 text-text/90 border-l-2 pl-2",
         e.cut ? "border-warn/70" : "border-brand/70")}>
-        <CopyButton title="Copy this answer" text={() => e.text || ""}
+        <CopyButton title="Copy this answer" text={() => e.raw || e.text || ""}
           className="absolute right-0 -top-1 z-[2] bg-bg group-hover/answer:opacity-100" />
         <Markdown text={e.text || ""} />
         {e.cut && (
@@ -2432,7 +2471,7 @@ function EventBody({ e, onAnswer, onRewind }: { e: FeedEvent; onAnswer?: (t: str
   if (e.kind === "text")
     return (
       <div className={cls("group/answer relative border-l-2 pl-2 text-text/90", e.cut ? "border-warn/70" : "border-brand/60")} title="My answer">
-        <CopyButton title="Copy this answer" text={() => e.text || ""}
+        <CopyButton title="Copy this answer" text={() => e.raw || e.text || ""}
           className="absolute right-0 -top-1 z-[2] bg-bg group-hover/answer:opacity-100" />
         <Markdown text={e.text || ""} />
         {/* the MODEL hit its output ceiling — say so, so a genuinely cut answer is never
@@ -3000,9 +3039,45 @@ function TodoView({ todos, live = false }: { todos: FeedTodo[]; live?: boolean }
   </ol>;
 }
 
+/** The jobs of one turn, small: a title and at most three lines. A click on a line opens that
+ *  agent's whole chat beside this one. A timer's runs are one line, however many there were. */
+function AgentBox({ jobs, onOpen }: { jobs: Job[]; onOpen?: (id: string) => void }) {
+  const [all, setAll] = useState(false);
+  const { rows, hidden, running } = boxRows(jobs, all);
+  return (
+    <section aria-label="Agents" className="my-2 overflow-hidden rounded-xl border border-line bg-panel font-sans text-xs">
+      {jobs.length > 1 && <div className="flex items-center gap-2 px-3 py-1 border-b border-line bg-panel2/50 text-[11px] text-muted">
+        <span className="font-medium text-text">Agents</span>
+        <span>{running ? `${running} working` : "all finished"}</span>
+        {hidden > 0 && <button type="button" aria-expanded={all} onClick={() => setAll((v) => !v)}
+          className="ml-auto hover:text-text">{all ? "Show less" : `Show ${hidden} more`}</button>}
+      </div>}
+      <div className={cls(all && "max-h-64 overflow-y-auto")}>
+        {rows.map(({ id, peer }) => {
+          const agent = peer.agent || "", name = agentName(agent);
+          const model = peer.model && peer.model !== "default" ? friendlyModel(peer.model.split("/").pop() || "") : "";
+          return <button key={id} type="button" disabled={!onOpen} onClick={() => onOpen?.("team-" + id)}
+            title={`Open the chat of ${name}${model ? ` (${model})` : ""}${peer.task ? `\n\n${peer.task}` : ""}`}
+            className="group w-full flex items-center gap-2 px-3 py-1.5 text-left enabled:hover:bg-panel2">
+            <AgentMark id={agent} size={14} />
+            <strong className="shrink-0 font-medium text-text">{name}</strong>
+            <span className={cls("min-w-0 flex-1 truncate", peer.error ? "text-danger" : "text-muted")}>
+              {peer.running ? peer.task || "Working" : peer.text || peer.task}</span>
+            {(peer.runs || 1) > 1 && <span className="shrink-0 rounded-full bg-panel2 group-hover:bg-line px-1.5 text-[10px] tabular-nums text-muted">{peer.runs} runs</span>}
+            <span className="shrink-0 tabular-nums text-[11px] text-muted">{whenOf(peer.ended || peer.ts)}</span>
+            {peer.running ? <Loader2 size={13} aria-label="Working" className="shrink-0 animate-spin text-brand" />
+              : peer.error ? <AlertTriangle size={13} aria-label="Failed" className="shrink-0 text-danger" />
+              : <Check size={13} aria-label="Done" className="shrink-0 text-ok" />}
+          </button>;
+        })}
+      </div>
+    </section>
+  );
+}
+
 function PeerReply({ peer, fallback, onOpen }: { peer: TeamReply; fallback: string; onOpen?:(id:string)=>void }) {
   const agent = peer.agent || fallback;
-  const name = ({ codex: "OpenAI Codex", claude: "Claude Code", deepseek: "DeepSeek" } as Record<string, string>)[agent] || agent;
+  const name = ({ codex: "OpenAI Codex", claude: "Claude Code", deepseek: "DeepSeek", river: "DeepSeek" } as Record<string, string>)[agent] || agent;
   return (
     <section className="relative my-2 overflow-hidden rounded-xl border border-line bg-panel">
       <div className="flex items-center gap-2 px-3 py-2 text-xs border-b border-line bg-panel2/50">

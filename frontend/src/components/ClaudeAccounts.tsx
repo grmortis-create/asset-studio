@@ -80,7 +80,7 @@ export function ClaudeAccountList({ compact = false, manage = false }: { compact
         return (
           <div key={a.id} className={cls("flex items-center rounded-md", a.active ? "bg-panel2/60" : "hover:bg-panel2")}>
             <button type="button" disabled={off} onClick={() => use(a)} aria-pressed={a.active}
-              title={a.active ? "In use" : a.expired ? "The saved login has expired. Add the account again." : `Use ${a.name}`}
+              title={a.active ? "In use" : a.expired ? "The saved login has expired. Add the account again." : working.length ? "Claude is still working in " + working.join(", ") : `Use ${a.name}`}
               className={cls("flex items-center gap-2 flex-1 min-w-0 text-left", compact ? "px-1.5 py-1" : "p-2", off && !a.active && "cursor-default")}>
               <span className="w-3 shrink-0">
                 {busy === a.id ? <Loader2 size={12} className="animate-spin" /> : a.active && <Check size={13} className="text-ok" />}
@@ -126,7 +126,7 @@ export function ClaudeAccountList({ compact = false, manage = false }: { compact
       {note && <p className={cls("px-1 break-words leading-snug", note.bad ? "text-warn" : "text-ok")} role="status">{note.text}</p>}
       {list?.error && <p className="px-1 text-warn">{list.error}</p>}
       {accounts.length > 1 && (working.length > 0
-        ? <p className="px-1 text-[11px] text-muted leading-snug">Claude works in {working.slice(0, 3).join(", ")}{working.length > 3 ? ` and ${working.length - 3} more` : ""}. Switch when it is done. Background work counts for 15 minutes.</p>
+        ? <p className="px-1 text-[11px] text-muted leading-snug">Switching accounts would stop Claude in {working.slice(0, 3).map((w, i) => list?.busyReasons?.[i] ? `${w} (${list.busyReasons[i]})` : w).join(", ")}{working.length > 3 ? ` and ${working.length - 3} more` : ""}. Wait for the work to finish or stop it in that workspace.</p>
         : (list?.warm?.tokens || 0) >= 100_000
         ? <p className="px-1 text-[11px] text-warn leading-snug">A switch sends {list!.warm!.chats === 1 ? "1 recent chat" : `${list!.warm!.chats} recent chats`} in full again on the next message (about {Math.round(list!.warm!.tokens / 1000)}k tokens). One hour after their last turn, a switch adds no cost.</p>
         : !compact && <p className="px-1 text-[11px] text-muted leading-snug">A switch applies to all workspaces and to the claude command on this PC. Your chats stay.</p>)}

@@ -115,8 +115,73 @@ def _rows(pid, session):
                     job.update(running=False, error=True, text="Agent worker stopped before completion.")
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             rows = {}
+        _number(rows)
         _jobs[key] = rows
     return _jobs[key]
+
+
+def _head(job):
+    return " ".join(job["task"].split())[:160]
+
+
+def _series(rows, jid, job):
+    """The run that this job continues. A timer asks one agent the same thing every few minutes:
+    those runs are ONE conversation, with one line in the chat and one pane. Two jobs that work side
+    by side are never one conversation, even when their requests begin with the same words."""
+    if not job.get("delegated"):
+        return jid
+    same = [(old.get("series") or key, old) for key, old in rows.items() if key != jid and old.get("delegated")
+            and old["agent"] == job["agent"] and _head(old) == _head(job)]
+    busy = {series for series, old in same if old["running"] or old.get("ended", old["ts"]) > job["ts"] + 1}
+    return next((series for series, _ in reversed(same) if series not in busy), jid)
+
+
+def _number(rows):
+    """Jobs written before there were series, and rows from an older worker."""
+    seen = {}
+    for jid, job in rows.items():
+        if not job.get("series"):
+            job["series"] = _series(seen, jid, job)
+        seen[jid] = job
+    return rows
+
+
+def _runs(rows, series):
+    return sorted((job for jid, job in rows.items() if job.get("series", jid) == series), key=lambda j: j["ts"])
+
+
+def gist(text):
+    """One line that says what an answer says. An answer in JSON says it in its first sentence."""
+    text = (text or "").strip()
+    body = re.sub(r"^```\w*\s*|\s*```$", "", text)
+    if body[:1] in "{[":
+        try:
+            todo = [json.loads(body)]
+        except ValueError:
+            todo = []
+        while todo:
+            item = todo.pop(0)
+            if isinstance(item, str) and " " in item.strip():
+                return " ".join(item.split())[:240]
+            if isinstance(item, (dict, list)):
+                todo[:0] = list(item.values() if isinstance(item, dict) else item)
+    line = next((l for l in text.splitlines() if re.search(r"\w", l) and not l.lstrip().startswith("```")), text)
+    return " ".join(re.sub(r"^[\s#>*-]+|\*\*|`", "", line).split())[:240]
+
+
+def brief(rows):
+    """What the chat needs on every poll: one row for each series, with one line of its answer.
+    Forty timer jobs sent 200 KB of full answers about once a second. A co-run answers the user in
+    the chat itself, so that one keeps its whole text."""
+    out = {}
+    for jid, job in sorted(_number({k: dict(v) for k, v in rows.items()}).items(), key=lambda kv: kv[1]["ts"]):
+        if not job.get("delegated"):
+            out[jid] = job
+            continue
+        n = out.pop(job["series"], {}).get("runs", 0) + 1
+        text = job["text"][:240] if job.get("error") or job["running"] else gist(job["text"])
+        out[job["series"]] = {**job, "text": text, "runs": n}
+    return out
 
 
 def _save(pid, session):
@@ -135,12 +200,12 @@ def _save(pid, session):
 def state(pid, session=""):
     session = session or active(pid)
     with _lock:
-        return {k: {field: value for field, value in v.items() if field != "steps"}
+        return {k: {field: value for field, value in v.items() if field not in ("steps", "prompt")}
                 for k, v in _rows(pid, session).items()}
 
 
 def delegation_version():
-    return 4
+    return 5
 
 
 def running_counts(providers=False):
@@ -155,7 +220,7 @@ def running_counts(providers=False):
                 for jid, job in rows.items():
                     if job.get("running"):
                         counts.setdefault(pid, []).append(job["agent"] if providers != "jobs" else {
-                            "id": "team-" + jid, "agent": job["agent"], "model": job.get("model") or "",
+                            "id": "team-" + job.get("series", jid), "agent": job["agent"], "model": job.get("model") or "",
                             "effort": job.get("effort") or "", "task": job["task"][:160],
                             "elapsed": round(time.time() - job["ts"], 1)})
                 continue
@@ -165,13 +230,13 @@ def running_counts(providers=False):
     return counts
 
 
-def _card(jid, job, session):
-    name = {"codex": "Codex", "claude": "Claude", "river": "River AI",
+def _card(jid, job, session, runs=1):
+    name = {"codex": "GPT", "claude": "Claude", "river": "DeepSeek",
             "deepseek": "DeepSeek"}.get(job["agent"], job["agent"])
     running = job["running"]
     eff = job.get("effort") or ""
     eff = "" if eff in ("", "default") else " (" + eff + ")"
-    return dict(agent_id="team-" + jid, session=session, agent_type=name,
+    return dict(agent_id="team-" + job.get("series", jid), session=session, runs=runs, agent_type=name,
                 description=name + eff + " / " + job["task"], model=job.get("model", ""),
                 effort=eff[2:-1],
                 prompt=job["task"], result="" if running else job["text"],
@@ -184,26 +249,71 @@ def cards(pid, session=""):
     selected = session or active(pid)
     with _lock:
         _rows(pid, selected)
-        return [_card(jid, job, sid) for (owner, sid), rows in _jobs.items() if owner == pid
-                for jid, job in rows.items() if sid == selected or (not session and job["running"])]
+        out = {}
+        for (owner, sid), rows in _jobs.items():
+            if owner != pid:
+                continue
+            for jid, job in rows.items():
+                if sid == selected or (not session and job["running"]):
+                    key = sid, job.get("series", jid)
+                    out.pop(key, None)      # the newest run speaks for its series, in its own place
+                    out[key] = _card(jid, job, sid, len(_runs(rows, key[1])))
+        return list(out.values())
+
+
+_OLD_CUT = 4000     # an answer in the steps was cut here before 28 Dec 2026
+
+
+def _run_lines(job, newest):
+    """One run as rows of the chat: the request, what the agent did, its answer."""
+    asked = job.get("prompt")
+    if not asked:
+        asked = job["task"]
+        if len(asked) == 400:
+            asked += " …\n\n*The Studio kept only the start of this older request.*"
+    elif not newest and len(asked) > 4000:
+        asked = asked[:4000].rstrip() + " …\n\n*The rest of this earlier request is not shown.*"
+    lines = [{"kind": "user", "text": asked, "at": job["ts"], "ts": ""}]
+    whole = "" if job["running"] else job["text"].strip()
+    said = []
+    for step in job.get("steps", []):
+        if step.get("kind") == "text" and not step.get("key"):
+            text = step["text"].strip()
+            if len(step["text"]) == _OLD_CUT and whole.startswith(text):
+                text = whole
+                step = {**step, "text": text}
+            if said and said[-1] == text:
+                continue
+            said.append(text)
+        lines.append(step)
+    # The answer is every message joined (GPT) or the last one (Claude, DeepSeek). When it is on
+    # screen already, adding it again drew it twice.
+    if whole and whole != "\n\n".join(said) and whole not in said[-1:]:
+        lines.append({"kind": "text", "text": job["text"], "at": job.get("ended"), "ts": "",
+                      **({"cut": True} if len(job["text"]) >= 64000 else {})})
+    return lines
 
 
 def detail(pid, aid):
     jid = aid.removeprefix("team-")
     with _lock:
-        found = next(((sid, dict(rows[jid])) for (owner, sid), rows in _jobs.items()
-                      if owner == pid and jid in rows), None)
+        found = None
+        for (owner, sid), rows in _jobs.items():
+            if owner == pid and (jid in rows or _runs(rows, jid)):
+                found = sid, [dict(j) for j in _runs(rows, rows[jid].get("series", jid) if jid in rows else jid)]
+                break
     if not found:
         return {"ok": False, "error": "Agent no longer available", "lines": []}
-    sid, job = found
-    card = _card(jid, job, sid)
-    lines = [{"kind": "user", "text": job["task"], "at": job["ts"], "ts": ""}]
-    lines.extend(job.get("steps", []))
-    said = "\n\n".join(l["text"] for l in lines if l.get("kind") == "text" and not l.get("key")).strip()
-    # The answer is every message joined; when those messages are already the card's own text
-    # rows, adding the joined copy drew the first message twice at the bottom.
-    if not job["running"] and job["text"].strip() != said and (lines[-1]["kind"] != "text" or lines[-1]["text"] != job["text"]):
-        lines.append({"kind": "text", "text": job["text"], "at": job.get("ended"), "ts": ""})
+    sid, runs = found
+    job = runs[-1]
+    card = _card(jid, job, sid, len(runs))
+    lines = []
+    for one in runs:
+        lines += _run_lines(one, one is job)
+        if one is not job:      # the line that closes a turn in the main chat, between two runs here
+            lines.append({"kind": "turn", "ts": "", "at": one.get("ended"),
+                          "tools": sum(s.get("kind") == "tool" for s in one.get("steps", [])),
+                          "wall_s": round(max(1, one.get("ended", one["ts"]) - one["ts"]))})
     return {"ok": True, "agent": card, "lines": lines, "working": job["running"], "touched": []}
 
 
@@ -258,7 +368,9 @@ def _resolve(agent, model):
 
 
 def _stream_answer(args, cwd, env, prompt, report):
-    # Consume only public assistant messages, permitted tool calls and the final result.
+    # Consume only public assistant messages, permitted tool calls with their output, and the result.
+    from . import mission
+    rows, calls = getattr(report, "rows", None), {}
     with tempfile.TemporaryFile() as err, subprocess.Popen(
             args, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
             encoding="utf-8", errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
@@ -279,6 +391,14 @@ def _stream_answer(args, cwd, env, prompt, report):
                 if row.get("type") == "result":
                     result = str(row.get("result") or "")
                     failed = bool(row.get("is_error"))
+                elif row.get("type") == "user" and rows:
+                    parts = (row.get("message") or {}).get("content")
+                    for part in parts if isinstance(parts, list) else []:
+                        call = calls.pop(part.get("tool_use_id"), None) if isinstance(part, dict) else None
+                        if call:
+                            said, ok = mission._result_text(part)
+                            rows(part["tool_use_id"], [call] + ([{"kind": "result", "ts": "", "at": time.time(), "ok": ok,
+                                                                  "text": mission._clean_out(said)}] if said.strip() else []))
                 elif row.get("type") == "assistant":
                     for part in (row.get("message") or {}).get("content") or []:
                         if not isinstance(part, dict):
@@ -287,6 +407,11 @@ def _stream_answer(args, cwd, env, prompt, report):
                             report("", part.get("text", ""))
                         elif part.get("type") == "tool_use" and part.get("name") in ("Read", "Glob", "Grep", "Edit", "Write"):
                             data = part.get("input") or {}
+                            if rows and part.get("id"):
+                                # the same row as in the main chat: an edit with its lines, a read with its file
+                                calls[part["id"]] = {**mission._tool_event(part, ""), "at": time.time()}
+                                rows(part["id"], [calls[part["id"]]])
+                                continue
                             report(part["name"], data.get("file_path") or data.get("pattern") or data.get("path") or "")
             if proc.wait() or failed:
                 err.seek(0)
@@ -382,10 +507,12 @@ def launch(pid, session, cwd, agent, task, model="default", effort="default", im
                     if not r["running"] and not r["error"] and not r["delegated"] and r["agent"] == agent]
         context = "".join("\nEarlier request: " + r["task"] + "\n" + r["agent"] +
                           " replied: " + r["text"][:1500] for r in previous[-3:])
-    job = dict(agent=agent, model=model, effort=effort or "default", task=task[:400], ts=time.time(), running=True,
+    # `task` goes out with every poll and stays short; `prompt` is what the agent's own chat shows.
+    job = dict(agent=agent, model=model, effort=effort or "default", task=task[:400], prompt=task[:64000], ts=time.time(), running=True,
                text="Working...", mode=mode, delegated=delegated, error=False)
     with _lock:
         rows = _rows(pid, session)
+        job["series"] = _series(rows, jid, job)
         rows[jid] = job
         for key in list(rows)[:-40]:
             if not rows[key]["running"]:
@@ -397,7 +524,7 @@ def launch(pid, session, cwd, agent, task, model="default", effort="default", im
         if tool:
             entry.update(kind="tool", tool=tool, title=tool, subtitle=str(value)[:1000], icon="tool")
         elif value:
-            entry.update(kind="text", text=str(value)[:4000])
+            entry.update(kind="text", text=str(value)[:64000])
         else:
             return
         with _lock:

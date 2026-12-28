@@ -2019,7 +2019,7 @@ ${text.trim()}`;
         onMouseDownCapture={() => setFocusPane(pane.id)}
         onDragOver={paneOver(pane.id, false)} onDragLeave={paneLeave} onDrop={paneDrop(pane.id, false)}>
         {dropVeil(pane.id)}
-        <SubAgentPanel key={owner+":"+pane.ref} projectId={owner} agentId={pane.ref || ""} cli={cliOf(root?.id || "")}
+        <SubAgentPanel key={owner+":"+pane.ref} projectId={owner} agentId={pane.ref || ""} path={root?.path} cli={cliOf(root?.id || "")}
           chrome={paneChrome(pane, isMax, toggleMax)}
           onClose={() => closeAgentPane(pane.id)}
           onContinue={provider==="codex" || pane.ref?.startsWith("team-") ? undefined : (aid, text) => continueAgent(root, aid, text, provider)} />

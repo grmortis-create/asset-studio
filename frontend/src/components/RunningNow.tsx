@@ -1,6 +1,7 @@
 import type { LiveWork, WorkspaceRoot } from "../types";
 import { AgentMark } from "./ExplorerAgents";
 import type { Helper } from "./busyAgents";
+import { agentName as nameOf } from "./agentRuns";
 import { cls } from "./ui";
 
 /** What is at work this moment, at the top of the Explorer: one row per agent, and one for each
@@ -36,7 +37,6 @@ export function runningRows(p: {
   return [...out, ...waiting];
 }
 
-const nameOf = (id: string) => ({ claude: "Claude", codex: "GPT", river: "DeepSeek" } as Record<string, string>)[id] || id;
 
 /** The jobs an agent gave to other providers: small icons, and a click watches one in its own pane. */
 export function HelperMarks({ list, colourOf, onOpen, size = 12 }: {
