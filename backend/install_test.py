@@ -242,6 +242,8 @@ try:
         "tools": {"claude_path": "C:\\Users\\me\\.local\\bin\\claude.exe", "blender_path": "blender",
                   "comfyui_url": "http://127.0.0.1:8188"},
         "cc_live": True, "ui_prefs": {"ws-font": "15"},
+        "custom_providers": [{"id": "mine", "description": "Art of my game"}],
+        "cc_mcp_on": {"c--Users-me-Desktop-game": ["flow"]}, "later": {"codex--c--Users-me-Desktop-game": 1, "ok": 2},
         "pinned": ["C:\\Users\\me\\Desktop\\game", "rot-rush"]}), encoding="utf-8")
     bi.ROOT = fake
     sd, dropped = bi.seed_settings()
@@ -253,6 +255,14 @@ try:
     check("...and keeps the switches and the UI's own preferences",
           sd.get("cc_live") is True and sd.get("ui_prefs") == {"ws-font": "15"})
     check("...and takes the paths out of a list, keeping the rest", sd.get("pinned") == ["rot-rush"], sd.get("pinned"))
+    check("...and every trace of this user's projects: their own connections, and choices kept by folder",
+          not {"custom_providers", "cc_mcp_on"} & set(sd) and sd["later"] == {"ok": 2}, sd)
+    for bad in ({"a": {"c--Users-me-game": 1}}, {"a": ["river--c--Users-me-game"]}):
+        try:
+            bi.check_seed(bad)
+            check("the build stops on a project folder name", False, bad)
+        except SystemExit:
+            check("the build stops on a project folder name", True)
     check("...and marks its UI preferences as the installer's, so they win over first-load defaults",
           sd.get("ui_prefs_install_seed") is True)
 finally:

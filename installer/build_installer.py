@@ -139,7 +139,11 @@ def ensure_wheels(pydir: Path) -> Path:
 # ---------------------------------------------------------------------------------------------
 # THIS PC's settings, minus what only means something on this PC.
 _DROP_KEYS = {"workspace_roots", "chrome_path", "services", "blender_mcp", "videoloop_films", "shared_memory_since", "codex_path", "new_game_parent",
-              "phone_access", "phone_away"}        # each user switches their own phone on, in their own account
+              "phone_access", "phone_away",        # each user switches their own phone on, in their own account
+              "custom_providers",                  # connections made for this user's own projects
+              "cc_mcp_on", "cc_mcp_off"}           # connector choices, kept by project folder
+# A project id is its folder's path with dashes: it names the user and the project.
+_PROJECT_ID = re.compile(r"(?i)^(?:\w+--)?[a-z]--\w")
 _ABS = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/)")
 
 
@@ -155,7 +159,7 @@ def seed_settings() -> tuple[dict, list]:
             out = {}
             for k, v in obj.items():
                 p = (path + "." + k) if path else k
-                if k.lower() in {"password","secret","api_key","apikey","access_token","refresh_token","cookie","credentials","env"} or (not path and k in _DROP_KEYS):
+                if k.lower() in {"password","secret","api_key","apikey","access_token","refresh_token","cookie","credentials","env"} or (not path and k in _DROP_KEYS) or _PROJECT_ID.match(k):
                     dropped.append(p)
                     continue
                 if isinstance(v, str) and _ABS.match(v.strip()):
@@ -187,6 +191,8 @@ def check_seed(value):
     """Fail closed without echoing potential secrets to the build log."""
     if isinstance(value, dict):
         for k, v in value.items():
+            if _PROJECT_ID.match(k):
+                sys.exit("Project folder name in installer seed")
             if k.lower() == "authorization" and v != "Bearer {key}":
                 sys.exit("Refusing to ship a literal authorization header")
             if k.lower() in {"api_key","apikey","password","secret","token","access_token","cookie","credentials"} and v:
@@ -196,7 +202,7 @@ def check_seed(value):
         for v in value:
             check_seed(v)
     elif isinstance(value,str):
-        if re.search(r"(?i)(?:sk-|ghp_|github_pat_|gsk_|xox[baprs]-)[\w-]{12,}|[A-Z]:[\\/]Users[\\/]|https?://[^/\s]+@|[?&](?:key|token|secret)=",value):
+        if re.search(r"(?i)(?:sk-|ghp_|github_pat_|gsk_|xox[baprs]-)[\w-]{12,}|[A-Z]:[\\/]Users[\\/]|\b[a-z]--Users-|https?://[^/\s]+@|[?&](?:key|token|secret)=",value):
             sys.exit("Private value in installer seed")
 
 
