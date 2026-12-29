@@ -1,3 +1,4 @@
+import SentMessages, { useSentList } from "./SentMessages";
 import { MemoryPanel } from "./MemoryPanel";
 import { friendlyModel } from "./modelLabel";
 import { ConnectorSwitches } from "./ConnectorSwitches";
@@ -152,6 +153,15 @@ function readDraft(projectId: string): { msg: string; files: string[]; images: s
 /** The highest `composerInsert` nonce any composer on this page has already taken. */
 let takenInsert = 0;
 
+function Grip({ onPointerDown, title, className }: { onPointerDown: (e: React.PointerEvent) => void; title: string; className: string }) {
+  return (
+    <div onPointerDown={onPointerDown} title={title}
+      className={cls("absolute left-1/2 -translate-x-1/2 z-20 h-3 w-12 flex items-center justify-center cursor-ns-resize touch-none group/grip", className)}>
+      <div className="h-1 w-9 rounded-full bg-line group-hover/grip:bg-brand transition-colors" />
+    </div>
+  );
+}
+
 export function ChatComposer({
   projectId, paneAgent, paneFeed, askPanes, onPaneAgent, acceptInsert=true, rootPath, rootName, variant = "panel", disabled, onSendingChange,
   session = "", newSession = false, onSent, onClear, cliLook, onTerminalCommand,
@@ -283,6 +293,7 @@ export function ChatComposer({
   // messages already fired into the live session, draining as Claude works through them.
   // Kept per-project in the store so they persist across workspace/tab switches.
   const inflight = useStore((s) => s.inflight[channel] || EMPTY_INFLIGHT);
+  const sentList = useSentList();
   const pushInflight = useStore((s) => s.pushInflight);
   const dropInflight = useStore((s) => s.dropInflight);
   const clearInflight = useStore((s) => s.clearInflight);
@@ -1060,12 +1071,10 @@ export function ChatComposer({
       onDragOver={(e) => { if (rootPath && e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDropping(true); } }}
       onDragLeave={() => setDropping(false)} onDrop={onDrop}>
 
-      {/* drag to set how tall the input can grow */}
-      <div onPointerDown={startComposerResize}
-        className="absolute top-0 left-1/2 -translate-x-1/2 -mt-1 z-20 h-3 w-12 flex items-center justify-center cursor-ns-resize touch-none group/grip"
-        title="Drag to resize the message box">
-        <div className="h-1 w-9 rounded-full bg-line group-hover/grip:bg-brand transition-colors" />
-      </div>
+      {/* drag to set how tall the input can grow - or, with a list of sent messages on top, that list */}
+      {inflight.length > 1
+        ? <Grip onPointerDown={sentList.startResize} title="Drag to resize the list of sent messages" className="top-0 -mt-1" />
+        : <Grip onPointerDown={startComposerResize} title="Drag to resize the message box" className="top-0 -mt-1" />}
 
       {dropping && (
         <div className="absolute inset-1 z-30 rounded-lg border-2 border-dashed border-brand bg-brand/10 flex items-center justify-center text-brand text-xs pointer-events-none">
@@ -1525,17 +1534,11 @@ export function ChatComposer({
       )}
 
       {/* in-flight messages — ALL already delivered into the live session; these drain as Claude answers */}
-      {inflight.length > 0 && (
-        <div className="flex flex-col gap-1 mb-2">
-          {inflight.map((q, i) => (
-            <div key={i} className="flex items-center gap-1.5 text-xs bg-panel2/60 border border-line rounded px-2 py-1">
-              {i === 0
-                ? <Loader2 size={11} className="text-brand shrink-0 animate-spin" />
-                : <Check size={11} className="text-ok shrink-0" />}
-              <span className="truncate flex-1 text-text/80">{q.full.split("\n")[0]}</span>
-              <span className="text-[10px] text-muted/60 shrink-0">{i === 0 ? "working…" : "sent · Claude picks this up next"}</span>
-            </div>
-          ))}
+      <SentMessages items={inflight} state={sentList} />
+      {/* with the list above it, the message box keeps its own grip right on its own edge */}
+      {inflight.length > 1 && (
+        <div className="relative">
+          <Grip onPointerDown={startComposerResize} title="Drag to resize the message box" className="-top-1.5" />
         </div>
       )}
 

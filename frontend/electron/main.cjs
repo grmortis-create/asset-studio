@@ -12,6 +12,7 @@ const http = require("http");
 const os = require("os");
 const fs = require("fs");
 const { attachRecovery, memoryWatch } = require("./recovery.cjs");
+const { noticeBoard } = require("./notices.cjs");
 
 const BACKEND_PORT = process.env.ASSET_STUDIO_PORT || 8777;
 const BACKEND_ORIGIN = `http://127.0.0.1:${BACKEND_PORT}`;
@@ -518,22 +519,24 @@ ipcMain.handle("studio:open-path", async (_evt, payload) => {
   }
 });
 
+// Clicking one lands you back in the app, on the project it was about. The page opens the project
+// (App -> useTurnEndNotifier): it knows its panes and tabs, this side does not.
+const showNotice = noticeBoard({
+  Notification, icon: fs.existsSync(ICON_PNG) ? ICON_PNG : undefined,
+  open: (project) => {
+    try {
+      showWindow();
+      if (project && win && !win.isDestroyed()) win.webContents.send("studio:open-project", project);
+    } catch { /* window went away */ }
+  },
+});
+
 ipcMain.handle("studio:notify", (_evt, payload) => {
-  const { title, body } = payload || {};
+  const { title, body, path: project } = payload || {};
   if (!title) return false;
   const focused = !!win && !win.isDestroyed() && win.isFocused();
   try {
-    if (Notification.isSupported()) {
-      const n = new Notification({
-        title: String(title).slice(0, 120),
-        body: String(body || "").slice(0, 400),
-        icon: fs.existsSync(ICON_PNG) ? ICON_PNG : undefined,
-        silent: false,
-      });
-      // Clicking it should land you back in the app, not just dismiss the toast.
-      n.on("click", () => { try { showWindow(); } catch { /* window went away */ } });
-      n.show();
-    }
+    showNotice({ title, body, path: project });
   } catch { /* a failed toast must never break the caller's turn */ }
   try {
     // Only flash when the window is NOT focused. Flashing a window the user is already

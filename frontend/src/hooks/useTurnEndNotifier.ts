@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { api } from "../api/client";
 import { useStore } from "../store/useStore";
+import { turnEndNotice, type NoticeRoot } from "../components/turnEndNotice";
 
 /**
  * Native OS notification when a workspace finishes a turn.
@@ -29,42 +30,38 @@ import { useStore } from "../store/useStore";
 const POLL_MS = 4000;
 const SETTINGS_EVERY = 4; // re-read the on/off switch every 4th tick (~16s)
 
-/** `c--Users-Administrator-Desktop-brainrot-3d-game-research` -> `brainrot 3d game research`. */
-function fallbackName(projectId: string): string {
-  const withoutDrive = projectId.replace(/^[a-z]--/i, "");
-  const tail = withoutDrive.split("-").filter(Boolean).slice(-6).join(" ");
-  return tail || projectId;
-}
+// A workspace in its own window (`?root=`) runs this too. The main window tells you already, and a
+// click must not turn the other window to a different project.
+const OWN_WINDOW = typeof location !== "undefined" && new URLSearchParams(location.search).has("root");
 
-type Bridge = { notify?: (title: string, body: string) => Promise<boolean> };
+type Bridge = {
+  notify?: (title: string, body: string, project?: string) => Promise<boolean>;
+  onOpenProject?: (open: (path: string) => void) => () => void;
+};
+const bridgeOf = () => (window as unknown as { studioBridge?: Bridge }).studioBridge;
 
 export function useTurnEndNotifier() {
   const wasBusy = useRef<Record<string, boolean> | null>(null);
-  const names = useRef<Record<string, string>>({});
-  const namesFetchedAt = useRef(0);
+  const roots = useRef<NoticeRoot[]>([]);
   const enabled = useRef(true);
   const ticks = useRef(0);
+
+  // A click on a notification: straight to the project that finished.
+  useEffect(() => bridgeOf()?.onOpenProject?.((path) => {
+    if (path) useStore.getState().openInWorkspace(path);
+  }), []);
 
   useEffect(() => {
     let alive = true;
 
-    async function resolveName(projectId: string): Promise<string> {
-      if (names.current[projectId]) return names.current[projectId];
-      // The overview is much heavier than live-status, so only reach for it when an id is
-      // genuinely unknown, and at most once a minute — otherwise a workspace that never
-      // appears in the list would cost a fetch on every finish.
-      if (Date.now() - namesFetchedAt.current > 60000) {
-        namesFetchedAt.current = Date.now();
-        try {
-          const ov = await api.mission();
-          for (const p of ov.projects || []) {
-            if (p && p.id) names.current[p.id] = p.name || fallbackName(p.id);
-          }
-        } catch {
-          /* fall through to the derived name */
-        }
+    // The Explorer's own list: the names you see there, and the folder a click has to open.
+    async function noticeOf(projectId: string, agent: string) {
+      try {
+        roots.current = await api.wsRoots();
+      } catch {
+        /* the last list, or a name made from the id */
       }
-      return names.current[projectId] || fallbackName(projectId);
+      return turnEndNotice(projectId, agent, roots.current);
     }
 
     async function tick() {
@@ -136,12 +133,11 @@ export function useTurnEndNotifier() {
           /* private mode / storage disabled */
         }
         if (typeof document !== "undefined" && document.hasFocus() && openRoot === id) continue;
-        const bridge = (window as unknown as { studioBridge?: Bridge }).studioBridge;
-        if (!bridge?.notify) continue; // plain browser tab: no Electron, nothing to show
-        const name = await resolveName(id);
-        const who = agents[id] || "claude";
+        const bridge = bridgeOf();
+        if (!bridge?.notify || OWN_WINDOW) continue; // plain browser tab: no Electron, nothing to show
+        const { title, body, path } = await noticeOf(id, agents[id] || "claude");
         try {
-          await bridge.notify("Asset Studio — turn finished", `${who} finished in ${name}`);
+          await bridge.notify(title, body, path);
         } catch {
           /* a failed toast must never disturb the poll loop */
         }

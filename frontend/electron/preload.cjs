@@ -20,12 +20,19 @@ contextBridge.exposeInMainWorld("studioBridge", {
   // flashFrame live in the main process. Resolves false rather than throwing if anything is
   // wrong, so a caller can treat "no notification" as an ordinary outcome — and in a plain
   // browser window.studioBridge is simply undefined, which callers must handle anyway.
-  notify: (title, body) => {
+  // `project` (a folder path) is what a click on the notification opens; see onOpenProject.
+  notify: (title, body, project) => {
     try {
-      return ipcRenderer.invoke("studio:notify", { title, body });
+      return ipcRenderer.invoke("studio:notify", { title, body, path: project });
     } catch {
       return Promise.resolve(false);
     }
+  },
+  // A click on a notification about a project. Returns the function that stops listening.
+  onOpenProject: (open) => {
+    const heard = (_evt, project) => open(String(project || ""));
+    ipcRenderer.on("studio:open-project", heard);
+    return () => ipcRenderer.removeListener("studio:open-project", heard);
   },
   // Restart the backend through the LAUNCHER rather than through the backend itself.
   //
